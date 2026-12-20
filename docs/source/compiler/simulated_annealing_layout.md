@@ -9,8 +9,9 @@ document exists.
 
 The solver's code lives in the following files, under `torch_spyre/_inductor/`.
 
-- **`optimizer/solver/plan_solver.py`** — the `MemoryPlanSolver` ABC. The boxes it places
-  (`Box`, `ComputeNode`, `InputNode`) live in `torch_spyre/_inductor/optimizer/`.
+- **`firstfit_bestfit_solver.py`** — the `first_fit` and `best_fit` placement routines, which
+  seed the search. The boxes they place (`Box`, `ComputeNode`, `InputNode`) live in
+  `torch_spyre/_inductor/optimizer/`.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of
   the earlier-placed buffers it overlaps in time (with in-place reuse) and re-places under
@@ -19,10 +20,10 @@ The solver's code lives in the following files, under `torch_spyre/_inductor/`.
   a test oracle only.
 - **`scratchpad/cooling_schedules.py`** — the `CoolingSchedule` family: `ExponentialCoolingSchedule` and the
   default, auto-calibrated `SelfCalibratingReheatingSchedule`.
-- **`optimizer/solver/simulated_annealing.py`** — `SimulatedAnnealingLayoutSolver`, a simulated-annealing search over allocation
+- **`optimizer/solver/simulated_annealing.py`** — `PlacementAnnealer`, a simulated-annealing search over allocation
   orders (following a paper by Imanishi & Xu) that drives the permutation solver by composition. It
-  is wired in as the opt-in `layout_solver = "simulated_annealing"` config option; the default is
-  `cpsat`.
+  is `SAFamily`'s placement mode, run for the opt-in `layout_solver = "simulated_annealing"` config
+  option when every division is fixed; the default is `cpsat`.
 
 Runnable examples that drive the solver in isolation — a fixed-ordering layout plot,
 a first-fit vs simulated-annealing quality comparison, and an in-place convergence
@@ -96,7 +97,7 @@ and its inverse are edited in one pass and the layout is re-placed, so the cost 
 
 ### The annealing search
 
-`SimulatedAnnealingLayoutSolver` is the search that optimises the layout, following the
+`PlacementAnnealer` is the search that optimises the layout, following the
 simulated-annealing algorithm of Imanishi & Xu. Each step picks a buffer and probes every reinsertion
 position by bubbling it across a throwaway `copy()` of the plan, recording `quality()` at each, and
 accepts a move by the Metropolis criterion.

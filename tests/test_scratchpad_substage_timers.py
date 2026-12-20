@@ -216,7 +216,7 @@ class TestCpSatSolveStage(TestCase):
         solver.WallTime.return_value = 1.2345
         # A real solver's default: no time limit.
         solver.parameters.max_time_in_seconds = float("inf")
-        # `buffers` has to be a real sequence: MemoryPlanSolver.__init__ sets it
+        # `buffers` has to be a real sequence: OrToolsFamily.__init__ sets it
         # to list(buffers), and a bare Mock attribute has no len().
         this = mock.Mock(spec=solver_cls)
         this.buffers = [object()] * 48

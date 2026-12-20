@@ -82,9 +82,7 @@ from torch_spyre._inductor.op_spec import (
 from torch_spyre._inductor.pass_utils import PerCoreView
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import first_fit
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs
 from torch_spyre._inductor.core_mapping import remap_work_division
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
@@ -1008,7 +1006,7 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
-    allocator = ScratchpadAllocator(FirstFitLayoutSolver, 256)
+    allocator = ScratchpadAllocator(None, 256, pin=first_fit)
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
     producer = SimpleNamespace(name="source", get_name=lambda: "source")

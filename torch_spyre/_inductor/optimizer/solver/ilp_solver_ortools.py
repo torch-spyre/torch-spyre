@@ -96,8 +96,8 @@ the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
 The same model also serves plain :class:`Box` objects via
-``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
-calls). Those buffers carry no candidate divisions, so the division-dependent
+``plan_layout``, the placement mode the planner runs when every division is
+fixed. Those buffers carry no candidate divisions, so the division-dependent
 pieces -- per-core sizing, the slicing-match gate, the merge division gate and
 the parallelism and balance objectives -- simply drop out: the
 footprint is the buffer's ``size`` and the solve reduces to minimising HBM
@@ -156,7 +156,6 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    CoreDivisionLayoutSolver,
     SolveError,
     _check_in_place_relationships,
 )
@@ -799,7 +798,7 @@ class OrToolsModel:
     solution: Optional["cp_model.CpSolver"] = None
 
 
-class OrToolsFamily(CoreDivisionLayoutSolver):
+class OrToolsFamily:
     """Joint core-division + LX placement via an OR-Tools CP-SAT search
     (``config.layout_solver == "cpsat"``). See the module docstring for the
     model (joint division, slicing-match residency gate, 2D no-overlap with
@@ -808,8 +807,12 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
 
     A plan is three steps over the family's graph: :meth:`encode` builds the
     model, :meth:`solve` runs its stages, and :meth:`read_back` writes the
-    plan onto the boxes.
+    plan onto the boxes. Single-use: construct a fresh one for each graph.
     """
+
+    #: The objective the last joint solve minimized (``Hardware.cost`` of its
+    #: graph), for the cost-expression dump; None when it had none.
+    cost_expr: sympy.Expr | None = None
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
@@ -844,7 +847,10 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
                 "Install it with 'pip install ortools' "
                 "or select a different layout_solver (e.g. 'firstfit')."
             )
-        super().__init__(graph)
+        self.graph = graph
+        self.buffers: list[Box] = list(graph.boxes)
+        self.limit = graph.capacity
+        self.alignment = graph.hardware.alignment
         # What the last solve cost and returned, for the cost-expression dump.
         # Here rather than on the base class: this is the only solver that
         # reports it, and the allocator reads it with a default, so the base
@@ -869,7 +875,11 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
         ``cost_expr`` for the plan it chose. Empty when it added none."""
         return dict(self._off_expression)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
+    def score_ns(self) -> Optional[float]:
+        """None: this engine minimizes ``cost_expr`` itself."""
+        return None
+
+    def plan_layout(self) -> list[Box]:
         """Place buffers on their already-fixed core divisions (placement-only).
 
         Same model as :meth:`plan_layout_and_core_divisions` minus the joint
@@ -887,7 +897,7 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
         The full model described in the module docstring. Every buffer must
         carry enumerated candidate divisions; the chosen index is written back
         to ``chosen_division`` for the allocator to commit."""
-        cost_expr = self._cost()
+        cost_expr = self.cost_expr = self.graph.hardware.cost(self.graph)
         buffers = self.buffers
         assert all(len(b.core_divisions) != 0 for b in buffers), (
             "All buffers must have at least 1 valid core division"
@@ -922,7 +932,7 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
         # ``partition`` these out -- we still hand the barred buffers to the
         # model (they must stay available for slicing matching and in-place
         # chains) but pin them non-resident below, so we only need the reasons.
-        self.record_exclusions()
+        self.graph.record_exclusions(lift_untiled_bar=self.tilings_from_menu())
         forced = {b: b.spill_reason for b in buffers if b.spill_reason is not None}
 
         model = cp_model.CpModel()
@@ -2225,7 +2235,7 @@ class OrToolsFamily(CoreDivisionLayoutSolver):
         copies: dict[tuple[str, int], _BoxVars],
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
-        :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
+        ``SpyreOptimizationGraph.record_exclusions``) and install the per-buffer residency
         gate. In the joint model that gate is the slicing match, driven entirely
         by the precomputed ``division_pairs``; placement-only buffers
         have no gate.

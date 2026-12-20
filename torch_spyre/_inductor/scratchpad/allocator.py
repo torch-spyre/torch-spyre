@@ -20,7 +20,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    cast,
+    NamedTuple,
+    Optional,
+    TypeAlias,
+)
 
 import sympy
 from torch._inductor.ir import (
@@ -82,8 +90,6 @@ from torch_spyre._inductor.optimizer.hardware import (
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.solver.plan_solver import (
     cost_expr_record,
-    CoreDivisionLayoutSolver,
-    MemoryPlanSolver,
     SolveError,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
@@ -93,11 +99,9 @@ from torch_spyre._inductor.optimizer.tiling import (
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
-)
-from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
+    best_fit,
+    first_fit,
+    note_no_room,
 )
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
@@ -216,6 +220,12 @@ _COST_PARAMS = CostParams(
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+
+#: A solver family: the engine that solves what the pins leave open.
+Family: TypeAlias = "type[OrToolsFamily] | type[SAFamily]"
+#: A placement routine that pins every address it can on the graph.
+Pin = Callable[[SpyreOptimizationGraph], list[Box]]
 
 logger = get_inductor_logger("scratchpad.allocator")
 
@@ -615,24 +625,28 @@ class ScratchpadAllocator:
 
     def __init__(
         self,
-        layout_planning: type[MemoryPlanSolver],
+        layout_planning: Optional[Family],
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
+        *,
+        pin: Optional[Pin] = None,
     ):
-        """Configure the allocator with a solver class and graph passes.
+        """Configure the allocator with a solver family, a pin and graph passes.
 
         Args:
-            layout_planning: Class of the solver that assigns LX addresses to
-                lifetime-bound buffers, asked for its capabilities before any
-                solve. A solver is single-use -- buffers are required at its
-                construction -- so the allocator builds a fresh one per solve
-                (see :meth:`_build_solver`) rather than holding a live instance.
+            layout_planning: The family that solves whatever the pin leaves
+                open, asked for its capabilities before any solve; None when the
+                pin decides everything. A family instance is single-use, so the
+                allocator builds a fresh one per solve (see
+                :meth:`_build_solver`) rather than holding a live instance.
             size: LX size
             pre_optimization_passes: Graph passes applied before layout planning.
                 Defaults to no passes.
             post_optimization_passes: Graph passes applied after layout planning.
                 Defaults to no passes.
+            pin: Placement routine (:func:`first_fit`, :func:`best_fit`) that
+                pins every address it can before any solve.
         """
         if pre_optimization_passes is None:
             pre_optimization_passes = []
@@ -641,7 +655,8 @@ class ScratchpadAllocator:
 
         self.pre_optimization_passes = pre_optimization_passes
         self.post_optimization_passes = post_optimization_passes
-        self.layout_planning: Optional[type[MemoryPlanSolver]] = layout_planning
+        self.layout_planning = layout_planning
+        self.pin = pin
         self.size = size
         # Validated post-loop materialization plans, computed once per solve by
         # the joint allocator's _prepare_buffers and retained through the
@@ -650,7 +665,7 @@ class ScratchpadAllocator:
         # placement path leaves this empty, which is its pre-change behavior.
         self._validated_drain_plans: dict[str, DrainPlan] = {}
 
-    def _build_solver(self, graph: SpyreOptimizationGraph) -> MemoryPlanSolver:
+    def _build_solver(self, graph: SpyreOptimizationGraph) -> Any:
         """Build a fresh solver over ``graph`` from :attr:`layout_planning`."""
         assert self.layout_planning is not None
         return self.layout_planning(graph)
@@ -663,8 +678,9 @@ class ScratchpadAllocator:
     ):
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
 
-        This is a template method: the skeleton (pre-passes ->
-        generate buffers -> solve -> :func:`apply_plan` -> post-passes) is
+        This is a template method: the skeleton (pre-passes -> generate
+        buffers -> pin -> solve what is left open -> :func:`apply_plan` ->
+        post-passes) is
         fixed, while subclasses override the ``_prepare_buffers`` / ``_solve``
         hooks to swap in their buffer type and solver call. The base hooks
         implement the fixed-division, placement-only flow. :func:`apply_plan`
@@ -700,8 +716,10 @@ class ScratchpadAllocator:
             program=program,
             span_overflow_menus=span_overflow_menus,
         )
-        solver = self._build_solver(buffers)
-        self._solve(solver, graph)
+        if self.pin is not None:
+            self.pin(buffers)
+        if buffers.under_constrained:
+            self._solve(self._build_solver(buffers), graph)
         apply_plan(buffers, graph)
         self._run_passes(self.post_optimization_passes, graph)
 
@@ -724,35 +742,20 @@ class ScratchpadAllocator:
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
         nothing and passes it to :meth:`_generate_buffers` for the buffers'
         uses and lifetimes."""
-        assert self.layout_planning is not None
         if config.lx_planner_relayout:
             logger.debug(
                 "LX relayout is not supported by %s; continuing without relayout",
-                self.layout_planning.__name__,
+                _planner_name(self),
             )
         return SpyreOptimizationGraph(
             self._generate_buffers(graph, program=program), self.size, target_hardware()
         )
 
-    def _solve(
-        self,
-        solver: MemoryPlanSolver,
-        graph: GraphLowering,
-    ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``.
-
-        The ``spill_reason`` the solver left on a buffer is authoritative -- it
-        carries the declared verdict (``residency_reason``) or its capacity
-        check. Anything spilled without one simply did not fit once the
-        higher-value buffers were placed, and is given that reason here.
-        """
-        allocation = solver.plan_layout(log_lx_usage=True)
-        for b in allocation:
-            if b.address is None and not b.spill_reason:
-                b.spill_reason = (
-                    f"no room on scratchpad (t={b.start_time}-{b.end_time},"
-                    f" size={b.size // 1024} KB)"
-                )
+    def _solve(self, solver: Any, graph: GraphLowering) -> Sequence[Any]:
+        """Assign LX addresses. Base: the family's placement mode
+        (``plan_layout``), every division fixed; see :func:`note_no_room`."""
+        allocation = solver.plan_layout()
+        note_no_room(allocation)
         return allocation
 
     def _get_op_name(self, op: Any) -> str:
@@ -2028,7 +2031,7 @@ class _DivisionMap(NamedTuple):
 class CoOptimizingAllocator(ScratchpadAllocator):
     def __init__(
         self,
-        layout_planning: type[CoreDivisionLayoutSolver],
+        layout_planning: Family,
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
@@ -2039,8 +2042,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             layout_planning: Class of a core-division-aware solver -- the
                 OR-Tools ``OrToolsFamily`` (ILP) or
                 ``SAFamily``. This allocator drives the *joint*
-                entry point, so it needs the ``CoreDivisionLayoutSolver``
-                interface rather than a plain ``MemoryPlanSolver``. The
+                entry point, ``plan_layout_and_core_divisions``. The
                 ortools-missing fallback to first-fit placement lives in
                 :func:`select_allocator`, which never constructs this
                 allocator without a valid factory.
@@ -2053,9 +2055,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             pre_optimization_passes=pre_optimization_passes,
             post_optimization_passes=post_optimization_passes,
         )
-        # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
-        # entry point requires the core-division interface.
-        self.layout_planning: Optional[type[CoreDivisionLayoutSolver]] = layout_planning
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
         self._tilings_from_menu = layout_planning.tilings_from_menu()
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
@@ -2136,12 +2135,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             },
         )
 
-    def _solve(
-        self,
-        solver: MemoryPlanSolver,
-        graph: GraphLowering,
-    ) -> Sequence[Any]:
-        assert isinstance(solver, CoreDivisionLayoutSolver)
+    def _solve(self, solver: Any, graph: GraphLowering) -> Sequence[Any]:
         result = solver.plan_layout_and_core_divisions()
         cost_expr = solver.cost_expr
         if config.dump_cost_expr_file and cost_expr is not None:
@@ -3651,35 +3645,39 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ]
 
 
-_PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
-    "bestfit": BestFitLayoutSolver,
-    "firstfit": FirstFitLayoutSolver,
-}
+#: The placement routines, by ``config.layout_solver`` name: they decide every
+#: address themselves and leave nothing to a family.
+_PINS: dict[str, Pin] = {"bestfit": best_fit, "firstfit": first_fit}
 
 
-def family_for(solver: str, hardware: Hardware) -> type[MemoryPlanSolver]:
-    """The family that plans with ``solver`` (a ``config.layout_solver`` name)
-    on ``hardware``. Every family plans for any card today.
+def _planner_name(allocator: "ScratchpadAllocator") -> str:
+    """The family's class name, or the pin's function name."""
+    if allocator.layout_planning is not None:
+        return allocator.layout_planning.__name__
+    assert allocator.pin is not None
+    return allocator.pin.__name__
 
-    ``"cpsat"`` is :class:`OrToolsFamily`, or ``FirstFitLayoutSolver`` when
-    ortools is unavailable; ``"simulated_annealing"`` is :class:`SAFamily`; the
-    other names keep their solver classes. Resolved to a class once, when the
-    allocator is selected, so the capabilities the allocator asks of it are the
-    chosen family's. ``ilp_solver_ortools`` imports without ortools and leaves
-    ``cp_model`` ``None``; it is imported lazily so every non-cpsat path skips
-    it.
+
+def family_for(solver: str, hardware: Hardware) -> Optional[Family]:
+    """The family that solves for ``solver`` (a ``config.layout_solver`` name)
+    on ``hardware``, or None when a placement routine (:data:`_PINS`) decides
+    every address. Every family plans for any card today.
+
+    ``"cpsat"`` is :class:`OrToolsFamily`, or None (first-fit placement) when
+    ortools is unavailable; ``"simulated_annealing"`` is :class:`SAFamily`.
+    ``ilp_solver_ortools`` imports without ortools and leaves ``cp_model``
+    ``None``; it is imported lazily so every non-cpsat path skips it.
     """
     if solver == "simulated_annealing":
         return SAFamily
     if solver != "cpsat":
-        try:
-            return _PLACEMENT_SOLVERS[solver]
-        except KeyError:
-            raise ValueError(
-                f"Invalid layout_solver config option '{solver}'. "
-                "Valid options are: "
-                f"{', '.join(['cpsat', *_PLACEMENT_SOLVERS, 'simulated_annealing'])}."
-            )
+        if solver in _PINS:
+            return None
+        raise ValueError(
+            f"Invalid layout_solver config option '{solver}'. "
+            "Valid options are: "
+            f"{', '.join(['cpsat', *_PINS, 'simulated_annealing'])}."
+        )
     from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
     if ilp_solver_ortools.cp_model is not None:
@@ -3691,32 +3689,25 @@ def family_for(solver: str, hardware: Hardware) -> type[MemoryPlanSolver]:
         "cpsat layout solver unavailable (%s); falling back to first-fit placement.",
         ilp_solver_ortools._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
     )
-    return FirstFitLayoutSolver
+    return None
 
 
 def select_allocator() -> ScratchpadAllocator:
-    """Build the scratchpad allocator and inject its layout solver from config.
+    """Build the scratchpad allocator and inject its family from config.
 
-    This is the single place that maps config to an (allocator, solver) pair, so
-    the allocators themselves take an explicit solver factory and never inspect
-    config:
+    This is the single place that maps config to an allocator, so the
+    allocators themselves take an explicit family and never inspect config:
 
     * Without ``co_optimizing_lx_planning``, returns a :class:`ScratchpadAllocator`
-      instance that solves for LX placement only.
+      that plans LX placement only: the configured placement routine pins every
+      address, or else the family solves in placement mode.
     * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
-      instance over the core-division-capable family :func:`family_for`
-      resolves (:class:`SAFamily`, or :class:`OrToolsFamily` when ortools is
-      available); every other family is placement-only, so co-optimization
-      with it raises ``ValueError``.
-
-    The annealer is deliberately its own engine rather than one class in two
-    modes (unlike the cpsat pair, where the same solver simply does less work):
-    the layout-only annealer stays a usable :class:`MemoryPlanSolver`, while the
-    joint engine composes the same packer and adds the division moves. Do not
-    merge them.
+      over the family :func:`family_for` resolves (:class:`SAFamily`, or
+      :class:`OrToolsFamily` when ortools is available); a placement routine
+      cannot co-optimize, so asking it to raises ``ValueError``.
     """
     size = _lx_planning_size()
-    solver_cls = family_for(config.layout_solver, target_hardware())
+    family = family_for(config.layout_solver, target_hardware())
 
     # LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to
     # LX across an extern kernel" guard with a real fix (bracket the risky
@@ -3734,7 +3725,7 @@ def select_allocator() -> ScratchpadAllocator:
     )
 
     if config.co_optimizing_lx_planning:
-        if not solver_cls.chooses_core_divisions():
+        if family is None:
             raise ValueError(
                 f"co_optimizing_lx_planning=True with layout_solver="
                 f"'{config.layout_solver}' has no core-division-capable "
@@ -3744,24 +3735,20 @@ def select_allocator() -> ScratchpadAllocator:
                 "co_optimizing_lx_planning=False (or "
                 "CO_OPTIMIZING_LX_PLANNING=0) to use placement-only solving."
             )
-        # chooses_core_divisions() holds exactly for CoreDivisionLayoutSolver
-        # subclasses (MemoryPlanSolver.__init_subclass__ checks it).
         return CoOptimizingAllocator(
-            layout_planning=cast(type[CoreDivisionLayoutSolver], solver_cls),
+            layout_planning=family,
             size=size,
             # As on main, the annealer's joint solve runs no post passes.
             post_optimization_passes=(
-                [] if solver_cls is SAFamily else post_optimization_passes
+                [] if family is SAFamily else post_optimization_passes
             ),
         )
 
     return ScratchpadAllocator(
-        # Placement-only annealing keeps its own engine until stage 9.
-        layout_planning=(
-            SimulatedAnnealingLayoutSolver if solver_cls is SAFamily else solver_cls
-        ),
+        layout_planning=family,
         size=size,
         post_optimization_passes=post_optimization_passes,
+        pin=(_PINS.get(config.layout_solver, first_fit) if family is None else None),
     )
 
 
@@ -3770,16 +3757,14 @@ def solve_decides_work_division() -> bool:
     enumerate, so work division can be left to it (``defer_work_division``).
 
     True exactly when :func:`select_allocator` builds a
-    :class:`CoOptimizingAllocator` with a native core-division engine: simulated
-    annealing, or CP-SAT with ortools. Keep the two in step. Every
-    placement-only allocator keeps the committed split as it is.
+    :class:`CoOptimizingAllocator`, which needs a family: simulated annealing,
+    or CP-SAT with ortools. Keep the two in step. Every placement-only
+    allocator keeps the committed split as it is.
     """
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
     try:
-        return family_for(
-            config.layout_solver, target_hardware()
-        ).chooses_core_divisions()
+        return family_for(config.layout_solver, target_hardware()) is not None
     except ValueError:
         # An unknown solver is select_allocator's error to raise, not this one's.
         return False
@@ -3905,7 +3890,8 @@ def scratchpad_planning(
         )
         divide_deferred_ops(graph)
         ScratchpadAllocator(
-            FirstFitLayoutSolver,
+            None,
             size=_lx_planning_size(),
             post_optimization_passes=allocator.post_optimization_passes,
+            pin=first_fit,
         ).plan_allocation(graph)

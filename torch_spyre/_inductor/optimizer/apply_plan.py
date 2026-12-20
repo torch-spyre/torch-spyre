@@ -75,7 +75,8 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     planned_splits,
 )
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
+    first_gap,
+    free_gaps,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -437,9 +438,7 @@ def _stage_collective_outputs(
     # Not the solve's program: the graph has been edited since it was built.
     program = LoopProgram(lowering)
     current_uses = liveness(program)
-    gaps = FirstFitLayoutSolver(
-        SpyreOptimizationGraph([], graph.capacity, graph.hardware)
-    )
+    alignment = graph.hardware.alignment
     placed: list[Box] = []
     for b in graph.boxes:
         if b.address is None:
@@ -454,7 +453,7 @@ def _stage_collective_outputs(
                 b.name,
             )
             return
-        span = round_up_to_alignment(span, gaps.alignment)
+        span = round_up_to_alignment(span, alignment)
         placed.append(Box(b.name, span, [0], address=b.address))
 
     outputs = set(lowering.get_output_names())
@@ -536,10 +535,10 @@ def _stage_collective_outputs(
         except (ValueError, TypeError):
             continue
         scratch = Box(b.name, span, [0])
-        gap = gaps._pick_gap(gaps._build_gaps(scratch, placed), span)
+        gap = first_gap(free_gaps(scratch, placed, graph.capacity), span, alignment)
         if gap is None:
             continue
-        scratch.address = round_up_to_alignment(gap.start, gaps.alignment)
+        scratch.address = round_up_to_alignment(gap.start, alignment)
         placed.append(scratch)
         b.address, b.lx_view, b.spill_reason = scratch.address, view, None
         b.collective_stage = accesses

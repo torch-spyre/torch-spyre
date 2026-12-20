@@ -39,17 +39,12 @@ from torch_spyre._inductor.pass_counters import (
 )
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    ScratchpadAllocator,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    CoreDivisionLayoutSolver,
-    MemoryPlanSolver,
-    solved_bindings,
-)
+from torch_spyre._inductor.optimizer.solver.plan_solver import solved_bindings
 from torch_spyre._inductor.optimizer.apply_plan import _spill_reasons
 from torch_spyre._inductor.optimizer.cost import (
     extra_tile_tiebreak,
@@ -85,14 +80,12 @@ except ImportError:
     OrToolsFamily = None  # type: ignore[assignment,misc]
 
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
     _check_in_place_relationships,
     _topological_sort,
+    best_fit,
+    first_fit,
 )
-from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import PlacementAnnealer
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.optimizer.symbols import Sym
 
@@ -133,26 +126,29 @@ class TestCoreDivisionAndTiling(TestCase):
 class TestAllocatorSpillReasons(TestCase):
     """The allocator reports spill reasons from the solved boxes alone."""
 
-    def _solver(self, *extra):
+    def _graph(self):
         barred = box("barred", 64, [0, 1], residency_reason="op not allowed")
         first = box("first", 128, [0, 1])
-        return FirstFitLayoutSolver(graph_of([barred, first, *extra], 128, 1))
+        return graph_of([barred, first, box("late", 128, [0, 2])], 128, 1)
 
-    def test_placement_allocator(self):
+    def test_placement_routine(self):
         # "first" and "late" contend for the one 128-byte slot. "first" has
         # the shorter lifetime, so first-fit's shortest-first order places it
         # and "late" cannot fit.
-        solver = self._solver(box("late", 128, [0, 2]))
-        ScratchpadAllocator(FirstFitLayoutSolver, 128)._solve(solver, None)
-        reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
+        graph = self._graph()
+        first_fit(graph)
+        reasons = _spill_reasons(graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(set(reasons), {"barred", "late"})
         self.assertEqual(reasons["barred"], "op not allowed")
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        solver = self._solver(box("late", 128, [0, 2]))
-        solver.plan_layout()
-        reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
+        # A joint solve that placed "first" and gave "late" no reason: the
+        # report names only what the solve recorded.
+        graph = self._graph()
+        graph.record_exclusions(lift_untiled_bar=False)
+        next(b for b in graph.boxes if b.name == "first").address = 0
+        reasons = _spill_reasons(graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(reasons, {"barred": "op not allowed"})
 
     def test_an_op_the_solve_never_saw_is_named_only_after_a_joint_solve(self):
@@ -338,7 +334,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
+    allocator = CoOptimizingAllocator(SAFamily, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
@@ -598,7 +594,16 @@ def _assert_legal_layout(test, result, size, alignment):
 
 
 class BaseLayoutSolverTests:
-    solver_class: type[MemoryPlanSolver] = None  # type: ignore[assignment]
+    #: The family whose placement mode the suite drives (:meth:`place`).
+    solver_class: type = None  # type: ignore[assignment]
+    #: A placement routine (``first_fit``, ``best_fit``) driven instead.
+    routine = None
+
+    def place(self, graph):
+        """Place ``graph``'s boxes, every division fixed; return them."""
+        if self.routine is not None:
+            return self.routine(graph)
+        return self.solver_class(graph).plan_layout()
 
     def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
         """Build the buffer flavour the solver under test consumes, allowed to
@@ -613,8 +618,7 @@ class BaseLayoutSolverTests:
         return in_place(box(name, size, uses, **kwargs), *in_place_of)
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
-        self.last_solver = self.solver_class(graph_of(buffers, size, alignment))
-        result = self.last_solver.plan_layout()
+        result = self.place(graph_of(buffers, size, alignment))
         # Checked here, not in check_result: several tests call solve() directly
         # and assert addresses themselves, and legality holds for those too.
         _assert_legal_layout(self, result, size, alignment)
@@ -1092,7 +1096,7 @@ from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
-from {solver_module} import {solver_class}
+from {solver_module} import {solver_class} as placement
 def b(n, s, st, en):
     uses = [st] if en - 1 == st else [st, en - 1]
     return ComputeNode(name=n, size=s, uses=uses)
@@ -1102,7 +1106,9 @@ bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5)]
 connect_reads(bufs[2], ["pA", "pB"], {{x.name: x for x in bufs}})
 set_in_place(bufs[2], ["pA", "pB"])
 graph = SpyreOptimizationGraph(bufs, 10_000, replace(SPYRE_V1, alignment=1))
-{solver_class}(graph).plan_layout()
+placed = placement(graph)
+if hasattr(placed, "plan_layout"):
+    placed.plan_layout()
 print("RESULT " + json.dumps({{x.name: x.address for x in bufs}}))
 """
 
@@ -1225,28 +1231,27 @@ class ScoreOrderingTests:
 
     def test_inplace_parent_choice_is_hashseed_independent(self):
         """Placement must not depend on PYTHONHASHSEED (set-iteration order)."""
-        results = _run_determinism_snippets(
-            self.solver_class.__name__, self.solver_class.__module__
-        )
+        placement = self.routine or self.solver_class
+        results = _run_determinism_snippets(placement.__name__, placement.__module__)
         base = results[0]
         for hashseed, result in zip(_DETERMINISM_HASHSEEDS, results):
             self.assertEqual(result, base, f"PYTHONHASHSEED={hashseed}")
 
 
-class TestFirstFitLayoutSolver(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
-    solver_class = FirstFitLayoutSolver
+class TestFirstFit(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
+    routine = staticmethod(first_fit)
 
     def test_picks_first_gap_not_tightest(self):
-        result = self.solver_class(graph_of(_two_gap_buffers(), 120, 1)).plan_layout()
+        result = first_fit(graph_of(_two_gap_buffers(), 120, 1))
         x_addr = next(b.address for b in result if b.name == "x")
         self.assertEqual(x_addr, 0)
 
 
-class TestBestFitLayoutSolver(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
-    solver_class = BestFitLayoutSolver
+class TestBestFit(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
+    routine = staticmethod(best_fit)
 
     def test_picks_tightest_gap(self):
-        result = self.solver_class(graph_of(_two_gap_buffers(), 120, 1)).plan_layout()
+        result = best_fit(graph_of(_two_gap_buffers(), 120, 1))
         x_addr = next(b.address for b in result if b.name == "x")
         self.assertEqual(x_addr, 100)
 
@@ -1298,7 +1303,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
     """
 
     # Narrower than the base suite's: these tests drive the joint entry point.
-    solver_class: type[CoreDivisionLayoutSolver] = None  # type: ignore[assignment]
+    solver_class: type = None  # type: ignore[assignment]
 
     def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
         # The joint solver requires every buffer to carry at least one core
@@ -2272,9 +2277,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_an_untiled_bar_is_absolute_for_a_solver_without_tilings(self):
         buf = box("out", 128, [0], untiled_bar="no consumer reads it from LX")
-        solver = FirstFitLayoutSolver(graph_of([buf], 1 << 20))
+        graph = graph_of([buf], 1 << 20)
         self.assertEqual(
-            solver.record_exclusions(), {"out": "no consumer reads it from LX"}
+            graph.record_exclusions(lift_untiled_bar=False),
+            {"out": "no consumer reads it from LX"},
         )
 
     def test_a_cut_is_charged_the_traffic_of_its_copy(self):
@@ -2921,10 +2927,8 @@ class TestCpSatUnallocatedReads(TestCase):
         self.assertNotIn("b0", pinned)
 
 
-class TestSimulatedAnnealingLayoutSolver(
-    ScoreOrderingTests, BaseLayoutSolverTests, TestCase
-):
-    solver_class = SimulatedAnnealingLayoutSolver
+class TestPlacementAnnealer(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
+    solver_class = PlacementAnnealer
 
     def test_largest_buffer_evicted_when_full(self):
         # unlike other solvers, simulated annealing finds the optimal solution

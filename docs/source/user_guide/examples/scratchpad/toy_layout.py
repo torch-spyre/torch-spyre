@@ -37,7 +37,7 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
 )
 from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
+    PlacementAnnealer,
 )
 from torch_spyre._inductor.scratchpad.utils import plot_buffers
 
@@ -48,7 +48,7 @@ buffers = [
     ComputeNode("B3", 8, [3, 5]),
 ]
 
-solver = SimulatedAnnealingLayoutSolver(
+solver = PlacementAnnealer(
     SpyreOptimizationGraph(buffers, 14, replace(SPYRE_V1, alignment=1)),
     initial=[0, 1, 2, 3],
     schedule=ExponentialCoolingSchedule(

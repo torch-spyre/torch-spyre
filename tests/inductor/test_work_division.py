@@ -101,11 +101,8 @@ from torch_spyre._inductor.scratchpad.allocator import (
     ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import first_fit
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
-from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.division_frame import (
@@ -183,10 +180,10 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 )
 
 
-# A solver class for allocator tests that never solve: never built, only asked
-# for its capabilities. Answers the joint minimum -- it chooses core divisions
-# and nothing else.
-class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
+# A family for allocator tests that never solve: never built, only asked for
+# its capabilities. Answers the joint minimum -- it chooses core divisions and
+# nothing else.
+class _UnbuiltJointSolver:
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
@@ -274,7 +271,7 @@ def _residency_graph(producer, output_names=()):
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
     def setUp(self):
-        self.allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        self.allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
 
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
         from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
@@ -827,7 +824,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(layout=empty)
         )
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         with patch.object(
             allocator_module, "clone_at_graph_boundaries", return_value=True
         ):
@@ -864,7 +861,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
 class TestMutatedInputLxEligibility(unittest.TestCase):
     def test_input_written_in_place_is_not_cloned(self):
         """Both planners refuse to clone a graph input the graph writes in place."""
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         nonempty = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -916,7 +913,7 @@ class TestServedReadsGate(unittest.TestCase):
     _GATE = "no consumer reads it from LX"
 
     def test_an_input_read_every_trip_passes_the_count_gate(self):
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -951,7 +948,7 @@ class TestServedReadsGate(unittest.TestCase):
         """``partial_lx_reads`` (the judge's rule, until #7370) refuses an input
         only when the served count admits it and the flat count would not, so
         every input the flat count already admitted is judged as on main."""
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -999,7 +996,7 @@ class TestServedReadsGate(unittest.TestCase):
             self.assertEqual(reason([0, 1], 5), after)
 
     def test_an_intermediate_read_every_trip_passes_the_untiled_bar(self):
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         bar = allocator._untiled_residency_bar
         self.assertIsNone(bar("buf", served_reads=3, graph_output_names=set()))
         self.assertEqual(
