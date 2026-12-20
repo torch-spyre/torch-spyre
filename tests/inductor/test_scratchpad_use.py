@@ -1581,6 +1581,11 @@ class TestSelectAllocator(unittest.TestCase):
             a = select_allocator()
             self.assertIsInstance(a, CoOptimizingAllocator)
             self.assertEqual(a.layout_planning, SAFamily)
+            self.assertEqual(a.post_optimization_passes, [])
+        from torch_spyre._inductor.scratchpad.allocator import family_for
+        from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+
+        self.assertIs(family_for("simulated_annealing", SPYRE_V1), SAFamily)
 
         # Without co-optimization the same config value selects the layout-only
         # annealer, placement-only.
