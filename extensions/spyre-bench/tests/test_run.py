@@ -147,13 +147,19 @@ class PlanTests(unittest.TestCase):
 
     def test_subject_attrs_reach_the_request(self):
         """What the subject WAS, for the store: the id alone does not say which versions were in it."""
-        doc = plan_doc("--purpose", "nightly", "--subject-id", SUBJECT,
-                       "--subject-attr", "subject.dep.torch-spyre=main@b92d15f",
-                       "--subject-attr", "subject.lineage=main")
+        doc = plan_doc(
+            "--purpose",
+            "nightly",
+            "--subject-id",
+            SUBJECT,
+            "--subject-attr",
+            "subject.dep.torch-spyre=main@b92d15f",
+            "--subject-attr",
+            "subject.lineage=main",
+        )
         subject = doc["request"]["subject"]
         self.assertEqual(subject["artifact_id"], SUBJECT)
-        self.assertEqual(subject["attrs"],
-                         {"subject.dep.torch-spyre": "main@b92d15f", "subject.lineage": "main"})
+        self.assertEqual(subject["attrs"], {"subject.dep.torch-spyre": "main@b92d15f", "subject.lineage": "main"})
 
     def test_a_subject_attr_outside_its_class_root_is_refused(self):
         """`subject.` is the class's root; another prefix lands in another class's namespace."""

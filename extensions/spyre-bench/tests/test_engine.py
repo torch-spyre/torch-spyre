@@ -960,7 +960,13 @@ class UnhashedFieldsAndClean(unittest.TestCase):
         c = cat("llm-demo")
         case = next(x for x in c.cases if x["name"] == self.NAME)
         return engine.build_result(
-            c, case, "r", subject, {"env.fp.kernel": "6.8"}, {}, {},
+            c,
+            case,
+            "r",
+            subject,
+            {"env.fp.kernel": "6.8"},
+            {},
+            {},
             [{"run.repeat": 1, "placement": {"nodes": ["n"]}, "samples": {"llm.ttft.p99": [1.0]}}],
             **kw,
         )
