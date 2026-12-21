@@ -71,6 +71,7 @@ from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
     _table_relation,
 )
 from torch_spyre._C import NativePermutationLayoutSolver
+from torch_spyre._inductor.optimizer import divisions as divisions_module
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
 from cooptimization_capture_loader import load_captures
@@ -468,7 +469,7 @@ class UnsizedBufferTest(TestCase):
     capacity gate -- so an unsized buffer that ever reached the search would be
     placed occupying no space and the buffer above it would land on the same
     address. What prevents that is a coupling across ``utils.mem_usage_by_buf``,
-    ``allocator._op_output_good_for_lx_reuse`` and ``_eligible``'s pin gate,
+    ``residency._op_output_good_for_lx_reuse`` and ``_eligible``'s pin gate,
     which no single file states. ``_assert_unsized_buffers_are_pinned`` states
     it; these pin that it holds on the corpus and that it actually bites.
     """
@@ -3040,8 +3041,6 @@ class ApplyGroupAgreementTest(TestCase):
         self.enterContext(patch_row_major_out_coords())
 
     def _solver(self, operations):
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-
         from torch._inductor.virtualized import V
 
         op_by_name = {op.get_name(): op for op in operations}
@@ -3051,9 +3050,7 @@ class ApplyGroupAgreementTest(TestCase):
             buf = _run_buffer(
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
-            tile_reads[buf.name] = CoOptimizingAllocator._tile_reads(
-                V.graph, op, op_by_name
-            )
+            tile_reads[buf.name] = divisions_module.tile_reads(V.graph, op, op_by_name)
             bufs.append(buf)
         wire(
             bufs,

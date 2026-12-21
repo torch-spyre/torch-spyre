@@ -67,6 +67,8 @@ from torch_spyre._inductor.constants import RESTICKIFY_OP
 from torch_spyre._inductor.loop_facts import counted_loop_path
 from torch_spyre._inductor.loop_node import LoopNode, all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer import residency as residency_module
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.wsr.for_each_tile import Gather, for_each_tile
 import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
@@ -984,13 +986,13 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         reasons: dict[str, set] = {}
         built: dict[str, int | None] = {}
         placed: set[str] = set()
-        orig_reason = ScratchpadAllocator._input_residency_reason
+        orig_reason = residency_module.input_residency_reason
         orig_cd_build = Builder.build_pass
         orig_build = ScratchpadAllocator._build_bound_buffers
         orig_push = apply_plan_module._push_allocation
 
-        def record_reason(self, graph, name, uses, **kwargs):
-            reason = orig_reason(self, graph, name, uses, **kwargs)
+        def record_reason(graph, name, uses, **kwargs):
+            reason = orig_reason(graph, name, uses, **kwargs)
             reasons.setdefault(name, set()).add(reason)
             return reason
 
@@ -1013,7 +1015,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             config.patch(lx_planning=True, co_optimizing_lx_planning=co_optimizing),
             # A cache hit would skip the planner this test inspects.
             torch._inductor.config.patch(force_disable_caches=True),
-            patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
+            patch.object(allocator_module, "input_residency_reason", record_reason),
             # The joint planner builds its graph here, the placement-only
             # ladder in _build_bound_buffers.
             patch.object(

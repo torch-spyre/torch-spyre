@@ -77,12 +77,12 @@ def bundle_terms(graph: SpyreOptimizationGraph) -> list[tuple[list[str], sympy.E
     flat. The cost-expression dump (``SPYRE_DUMP_COST_EXPR_FILE``) records
     these terms."""
     from torch_spyre._inductor.cost_model import price_bundles
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     assert graph.bundles is not None
     prices = price_bundles(
         [[_features(node) for node in bundle] for bundle in graph.bundles],
-        _COST_PARAMS,
+        COST_PARAMS,
     )
     return [
         ([node.name for node in bundle], price)
@@ -100,9 +100,9 @@ def idle_core_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
     only orders those ties, toward more cores. An op whose division is
     already decided contributes a constant, and a box with no division
     to choose contributes nothing."""
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    per_core = _COST_PARAMS.idle_core_tiebreak_ns
+    per_core = COST_PARAMS.idle_core_tiebreak_ns
     if per_core <= 0:
         return sympy.Integer(0)
     return sympy.sympify(
@@ -127,9 +127,9 @@ def extra_tile_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
     never offer untiled: under ``auto_coarse_tiling`` it would also favour
     leaving an op untiled. A box with no tiling to choose contributes a
     constant, or nothing."""
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    per_trip = _COST_PARAMS.extra_tile_tiebreak_ns
+    per_trip = COST_PARAMS.extra_tile_tiebreak_ns
     if per_trip <= 0:
         return sympy.Integer(0)
     return sympy.sympify(
@@ -152,9 +152,9 @@ def planner_tiling_tiebreak(nodes: Sequence[Kernel]) -> sympy.Expr:
     ``_tiling_refusal`` refused it (an axis that lowers to no loop, or no
     legal core split per tile). Then it is the first of the other tilings,
     and the plan is still deterministic."""
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    rate = _COST_PARAMS.planner_tiling_tiebreak_ns
+    rate = COST_PARAMS.planner_tiling_tiebreak_ns
     return sympy.sympify(
         sum(
             rate

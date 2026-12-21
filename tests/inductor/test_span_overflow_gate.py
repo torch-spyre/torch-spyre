@@ -82,6 +82,7 @@ from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.optimizer import divisions as divisions_module
 
 from utils_inductor import expects_raise
 
@@ -629,9 +630,9 @@ def _candidates(
         mock.patch.object(
             enumerate_tilings, "enumerate_tile_options", enumerate_options
         ),
-        mock.patch.object(allocator_module, "_spec_within_read_distance", within),
+        mock.patch.object(divisions_module, "_spec_within_read_distance", within),
         mock.patch.object(
-            allocator_module, "_op_read_span_is_evaluable", lambda op: evaluable
+            divisions_module, "_op_read_span_is_evaluable", lambda op: evaluable
         ),
         mock.patch.object(
             span_overflow_hint_analysis,
@@ -918,7 +919,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_builder():
     """The menus reach ``_division_map``, which builds the candidates, and the
     builder, which sets each op's menu on its node for the cost to price."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
-    calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    calls.divide.return_value = divisions_module.DivisionMap({}, set())
     calls.build.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
@@ -951,7 +952,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
             _DivisionPins=pins,
             _fp8_matmul_consumer_seeds=lambda graph: {},
             _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
-            _legal_fixed_division=lambda op, divs, reason: divs,
+            legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):

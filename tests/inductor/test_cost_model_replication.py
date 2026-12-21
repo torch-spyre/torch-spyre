@@ -52,7 +52,7 @@ from torch_spyre._inductor.cost_model import (
     predict_ops,
 )
 from torch_spyre._inductor.cost_features import _replication
-from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
 ELEMS = 4096
 BYTES = ELEMS * 2
@@ -330,20 +330,20 @@ def _projection(n_split, k_split, *, weight_lx=False, macs=W_ELEMS, **fields):
     )
 
 
-def _excess_ns(cores, p=_COST_PARAMS):
+def _excess_ns(cores, p=COST_PARAMS):
     return W_BYTES * (1 / (cores * p.mm_partitioned_read_gbps_per_core) - 1 / 150)
 
 
 def test_the_planner_prices_partitioned_reads_by_default():
-    assert _COST_PARAMS.mm_partitioned_read_gbps_per_core > 0
+    assert COST_PARAMS.mm_partitioned_read_gbps_per_core > 0
     assert (
-        _COST_PARAMS.mm_partitioned_read_gbps_per_core
+        COST_PARAMS.mm_partitioned_read_gbps_per_core
         == CostParams().mm_partitioned_read_gbps_per_core
     )
 
 
 def test_fewer_reading_cores_pay_the_slower_delivery_and_all_cores_pay_nothing():
-    p = _COST_PARAMS
+    p = COST_PARAMS
     assert _partitioned_operand_read_excess([_projection(25, 1)], p) == pytest.approx(
         _excess_ns(25)
     )
@@ -360,13 +360,13 @@ def test_the_decode_gate_ranking_follows_the_cores_that_stream_the_weight():
     # The measured reversal: the planner ranked 25 cores x 1 above 2 x 16 (all 32
     # cores), while the device ran the 32-core split faster. Pricing the slower
     # 25-core delivery puts the 32-core split ahead; nothing about K is guessed.
-    off = dataclasses.replace(_COST_PARAMS, mm_partitioned_read_gbps_per_core=0.0)
+    off = dataclasses.replace(COST_PARAMS, mm_partitioned_read_gbps_per_core=0.0)
 
     def price(p, splits):
         return predict_ops([_projection(*splits)], p)
 
     assert price(off, (25, 1)) < price(off, (2, 16))
-    assert price(_COST_PARAMS, (2, 16)) < price(_COST_PARAMS, (25, 1))
+    assert price(COST_PARAMS, (2, 16)) < price(COST_PARAMS, (25, 1))
 
 
 def test_a_bundle_with_any_looped_op_keeps_its_price():
@@ -377,10 +377,10 @@ def test_a_bundle_with_any_looped_op_keeps_its_price():
     ]
     for fields in looped:
         bundle = [_projection(25, 1), _projection(25, 1, **fields)]
-        assert _partitioned_operand_read_excess(bundle, _COST_PARAMS) == 0
+        assert _partitioned_operand_read_excess(bundle, COST_PARAMS) == 0
     advancing = _projection(25, 1)
     advancing.args[0] = dataclasses.replace(advancing.args[0], loop_factor=4)
-    assert _partitioned_operand_read_excess([advancing], _COST_PARAMS) == 0
+    assert _partitioned_operand_read_excess([advancing], COST_PARAMS) == 0
 
 
 def _expert_loop_projection(cores, *, trips=4, **fields):
@@ -442,7 +442,7 @@ def test_a_for_each_tile_loop_prices_the_operand_it_walks_and_nothing_else():
     single-pass arithmetic; the operand the loop re-enters at one address carries the
     trip count and keeps its price.
     """
-    p = _COST_PARAMS
+    p = COST_PARAMS
     op = _expert_loop_projection(25)
     assert _partitioned_operand_read_excess([op], p) == pytest.approx(_excess_ns(25))
     # The walked operand alone: drop the re-entered activation, same price.
@@ -467,7 +467,7 @@ def test_a_for_each_tile_loop_prices_the_operand_it_walks_and_nothing_else():
 
 
 def test_a_for_each_tile_loop_price_depends_on_how_many_cores_stream_the_operand():
-    p = _COST_PARAMS
+    p = COST_PARAMS
     priced = [
         _partitioned_operand_read_excess([_expert_loop_projection(cores)], p)
         for cores in (8, 16, 25, 32)
@@ -493,7 +493,7 @@ def test_the_for_each_tile_price_is_symbolic_in_the_core_count_and_matches_numer
     cores = sympy.Symbol("cores", integer=True, positive=True)
     sym = _expert_loop_projection(1)
     sym.cores = cores
-    expr = _partitioned_operand_read_excess([sym], _COST_PARAMS)
+    expr = _partitioned_operand_read_excess([sym], COST_PARAMS)
     at = sympy.lambdify([cores], expr, modules="math")
     for c in (4, 8, 16, 32):
         concrete = _partitioned_operand_read_excess(
@@ -502,22 +502,22 @@ def test_the_for_each_tile_price_is_symbolic_in_the_core_count_and_matches_numer
                 if c == 1
                 else dataclasses.replace(_expert_loop_projection(1), cores=c)
             ],
-            _COST_PARAMS,
+            COST_PARAMS,
         )
         assert at(c) == pytest.approx(concrete, rel=1e-9, abs=1e-6)
 
 
 def test_an_unpartitionable_loop_read_keeps_the_price_without_delivery_estimation():
-    off = dataclasses.replace(_COST_PARAMS, mm_partitioned_read_gbps_per_core=0.0)
+    off = dataclasses.replace(COST_PARAMS, mm_partitioned_read_gbps_per_core=0.0)
     cores = sympy.Symbol("cores", integer=True, positive=True)
     for c in (8, 16, 32, cores):
         op = dataclasses.replace(_expert_loop_projection(1), cores=c)
         op.args = [
             dataclasses.replace(a, has_partitioning_candidate=False) for a in op.args
         ]
-        assert _partitioned_operand_read_excess([op], _COST_PARAMS) == 0
+        assert _partitioned_operand_read_excess([op], COST_PARAMS) == 0
         difference = sympy.simplify(
-            predict_ops([op], _COST_PARAMS) - predict_ops([op], off)
+            predict_ops([op], COST_PARAMS) - predict_ops([op], off)
         )
         assert difference.is_zero is True
 
@@ -528,7 +528,7 @@ def test_a_coarse_tiled_dense_matmul_keeps_its_price():
     same factors an expert loop records for its walked and re-entered operands, but the
     loop is not a for_each_tile loop and nothing here is priced -- alone, in a bundle,
     and at every core count."""
-    p = _COST_PARAMS
+    p = COST_PARAMS
     off = dataclasses.replace(p, mm_partitioned_read_gbps_per_core=0.0)
     for cores in (8, 16, 32):
         op = _coarse_tiled_dense_matmul(cores)
@@ -543,7 +543,7 @@ def test_a_mixed_bundle_prices_the_walked_operand_and_leaves_single_pass_matmuls
     """Looped and single-pass matmuls in one bundle: the loop's walked operand is
     priced and a single-pass matmul keeps its previous price (zero), because the bundle
     is not all single-pass."""
-    p = _COST_PARAMS
+    p = COST_PARAMS
     other = _projection(25, 1)
     other.args[2] = dataclasses.replace(other.args[2], name="arg99_1")
     mixed = [_expert_loop_projection(25), other]
@@ -559,14 +559,14 @@ def test_a_bundle_with_any_looped_op_keeps_its_price_outside_the_walked_operand(
     ]
     for fields in looped:
         bundle = [_projection(25, 1), _projection(25, 1, **fields)]
-        assert _partitioned_operand_read_excess(bundle, _COST_PARAMS) == 0
+        assert _partitioned_operand_read_excess(bundle, COST_PARAMS) == 0
     advancing = _projection(25, 1)
     advancing.args[0] = dataclasses.replace(advancing.args[0], loop_factor=4)
-    assert _partitioned_operand_read_excess([advancing], _COST_PARAMS) == 0
+    assert _partitioned_operand_read_excess([advancing], COST_PARAMS) == 0
 
 
 def test_reused_replicated_resident_or_unknown_operands_keep_their_price():
-    p = _COST_PARAMS
+    p = COST_PARAMS
     # Row reuse: prefill rows, or a GQA group sharing one KV head, feed each
     # element to several MACs -- a regime this rate was not measured in.
     assert (
@@ -586,7 +586,7 @@ def test_reused_replicated_resident_or_unknown_operands_keep_their_price():
 
 def test_one_graph_input_read_twice_in_a_bundle_is_charged_once():
     both = [_projection(25, 1), _projection(25, 1)]
-    assert _partitioned_operand_read_excess(both, _COST_PARAMS) == pytest.approx(
+    assert _partitioned_operand_read_excess(both, COST_PARAMS) == pytest.approx(
         _excess_ns(25)
     )
 
@@ -610,7 +610,7 @@ def test_tp1_gqa_decode_attention_reads_are_reused_and_keep_their_price():
             is_matmul=True,
             matmul_macs=macs,
         )
-        assert _partitioned_operand_read_excess([qk], _COST_PARAMS) == 0
+        assert _partitioned_operand_read_excess([qk], COST_PARAMS) == 0
 
 
 def test_the_symbolic_price_equals_the_committed_price_at_every_candidate():
@@ -621,11 +621,11 @@ def test_the_symbolic_price_equals_the_committed_price_at_every_candidate():
     is_lx = sympy.Symbol("is_lx")
     sym = _projection(n, k, weight_lx=is_lx)
     sym.cores = n * k
-    expr = _partitioned_operand_read_excess([sym], _COST_PARAMS)
+    expr = _partitioned_operand_read_excess([sym], COST_PARAMS)
     at = sympy.lambdify([n, k, is_lx], expr, modules="math")
     for n_i, k_i, lx in ((25, 1, 0), (2, 16, 0), (1, 32, 0), (1, 16, 0), (25, 1, 1)):
         concrete = _partitioned_operand_read_excess(
-            [_projection(n_i, k_i, weight_lx=bool(lx))], _COST_PARAMS
+            [_projection(n_i, k_i, weight_lx=bool(lx))], COST_PARAMS
         )
         assert at(n_i, k_i, lx) == pytest.approx(concrete, rel=1e-9, abs=1e-6)
 
@@ -666,7 +666,7 @@ def test_cp_sat_keeps_the_term_at_every_candidate():
     n, k = sympy.symbols("split_n split_k", integer=True, positive=True)
     sym = _projection(n, k)
     sym.cores = n * k
-    expr = _partitioned_operand_read_excess([sym], _COST_PARAMS)
+    expr = _partitioned_operand_read_excess([sym], COST_PARAMS)
     menu = [(25, 1), (2, 16), (1, 32), (10, 2), (5, 4)]
     for i, (n_i, k_i) in enumerate(menu):
         exact = _excess_ns(n_i * k_i) if n_i * k_i < 32 else 0.0
@@ -684,7 +684,7 @@ def test_cp_sat_follows_symbolic_weight_replication_and_residency():
     sym = _projection(n, k, weight_lx=is_lx)
     sym.cores = n * k * m
     sym.args[2] = dataclasses.replace(sym.args[2], replication=m)
-    expr = _partitioned_operand_read_excess([sym], _COST_PARAMS)
+    expr = _partitioned_operand_read_excess([sym], COST_PARAMS)
     menu = [(25, 1, 1), (10, 2, 1), (10, 1, 2), (5, 2, 2), (2, 16, 1)]
     for i, (n_i, k_i, m_i) in enumerate(menu):
         for resident in (0, 1):
@@ -715,7 +715,7 @@ def _requests_excess_ns(run, ns=7.5):
 def test_loop_operand_requests_skip_resident_and_single_pass_reads():
     """The request term is ``(1 - is_lx)`` times the excess, symbolically, and prices
     looped matmuls only, so it stays disjoint from the single-pass estimate."""
-    p = _COST_PARAMS
+    p = COST_PARAMS
     added = _requests_excess_ns(128) - _excess_ns(16)
     assert added > 0
     is_lx = sympy.Symbol("is_lx_w", integer=True, nonnegative=True)
@@ -749,8 +749,8 @@ def test_a_candidate_tile_count_declines_the_looped_matmul_terms():
     op = dataclasses.replace(
         _with_run(_expert_loop_projection(16), 128), loop_trip=tiles
     )
-    assert _partitioned_operand_read_excess([op], _COST_PARAMS) == 0
-    assert _loop_operand_request_excess([op], _COST_PARAMS) == 0
+    assert _partitioned_operand_read_excess([op], COST_PARAMS) == 0
+    assert _loop_operand_request_excess([op], COST_PARAMS) == 0
 
 
 @pytest.mark.parametrize("boundary", [True, False])
@@ -761,7 +761,7 @@ def test_a_weight_read_by_two_looped_matmuls_is_counted_by_its_owner(boundary, o
     composed price is the slowest use (B's requests), not A's delivery plus B's
     requests beyond B's delivery. An internal buffer is two loads, each read at
     its own slower bottleneck."""
-    p = _COST_PARAMS
+    p = COST_PARAMS
     a = (_excess_ns(4), _requests_excess_ns(256))
     b = (_excess_ns(16), _requests_excess_ns(128))
     assert a[0] > a[1] > 0 and b[1] > a[0] > b[0] > 0
@@ -792,8 +792,8 @@ def test_cp_sat_composes_two_symbolic_readers_by_ownership(boundary):
         _with_run(_expert_loop_projection(cores), extent / cores, is_boundary=boundary)
         for cores, extent in ((n, 4096), (k, 8192))
     ]
-    delivery = _partitioned_operand_read_excess(uses, _COST_PARAMS)
-    extra = _loop_operand_request_excess(uses, _COST_PARAMS)
+    delivery = _partitioned_operand_read_excess(uses, COST_PARAMS)
+    extra = _loop_operand_request_excess(uses, COST_PARAMS)
     assert delivery.free_symbols == extra.free_symbols == {n, k}
     menu = [(4, 16), (16, 4), (32, 16), (16, 32)]
     rows = []
@@ -803,7 +803,7 @@ def test_cp_sat_composes_two_symbolic_readers_by_ownership(boundary):
             max(
                 0,
                 _requests_excess_ns(
-                    extent / c, ns=_COST_PARAMS.transport_dma_ns_per_request[c]
+                    extent / c, ns=COST_PARAMS.transport_dma_ns_per_request[c]
                 ),
             )
             for c, extent in zip(cores, (4096, 8192))
@@ -822,10 +822,10 @@ def test_cp_sat_composes_two_symbolic_readers_by_ownership(boundary):
 
 
 def test_explain_reports_the_limit():
-    text = explain([_projection(25, 1)], _COST_PARAMS)
+    text = explain([_projection(25, 1)], COST_PARAMS)
     assert "partitioned-read core limit" in text
     assert "partitioned-read core limit" not in explain(
-        [_projection(2, 16)], _COST_PARAMS
+        [_projection(2, 16)], COST_PARAMS
     )
 
 
@@ -934,19 +934,19 @@ def _gate_up(M, m, n, k, *, weight_lx=False):
     )  # fmt: skip
 
 
-def _decode_expected(m, k, cores, p=_COST_PARAMS):
+def _decode_expected(m, k, cores, p=COST_PARAMS):
     bw = wd._decode_weight_delivery_gbps(cores, m, k)
     return max(0.0, GU_W_BYTES / bw - GU_W_BYTES / p.bw_peak_gbps)
 
 
 @pytest.mark.parametrize("m, n, k", [(4, 8, 1), (8, 4, 1), (1, 16, 1), (8, 2, 2)])
 def test_the_excess_is_the_measured_delivery_over_the_peak(m, n, k):
-    got = _decode_weight_delivery_excess([_gate_up(8, m, n, k)], _COST_PARAMS)
+    got = _decode_weight_delivery_excess([_gate_up(8, m, n, k)], COST_PARAMS)
     assert got == pytest.approx(_decode_expected(m, k, m * n * k))
 
 
 def test_the_joint_price_ranks_sharing_by_four_ahead_of_eight():
-    p = _COST_PARAMS
+    p = COST_PARAMS
     by_4 = predict_ops([_gate_up(8, 4, 8, 1)], p)
     by_8 = predict_ops([_gate_up(8, 8, 4, 1)], p)
     unshared_16 = predict_ops([_gate_up(8, 1, 16, 1)], p)
@@ -955,22 +955,22 @@ def test_the_joint_price_ranks_sharing_by_four_ahead_of_eight():
 
 
 def test_a_resident_weight_pays_no_delivery():
-    assert _decode_weight_delivery_excess([_gate_up(8, 8, 4, 1, weight_lx=True)], _COST_PARAMS) == 0  # fmt: skip
+    assert _decode_weight_delivery_excess([_gate_up(8, 8, 4, 1, weight_lx=True)], COST_PARAMS) == 0  # fmt: skip
 
 
 @pytest.mark.parametrize("M", [1, 64])
 def test_outside_the_measured_rows_the_cohort_excess_still_prices(M):
     op = _gate_up(M, 16, 2, 1)  # shared by 16: past the cohort limit
-    assert _decode_weight_delivery_excess([op], _COST_PARAMS) == 0
+    assert _decode_weight_delivery_excess([op], COST_PARAMS) == 0
     expected = (
-        GU_W_BYTES * (wd._matmul_multicast_penalty(16) - 1) / _COST_PARAMS.bw_peak_gbps
+        GU_W_BYTES * (wd._matmul_multicast_penalty(16) - 1) / COST_PARAMS.bw_peak_gbps
     )
-    assert _shared_operand_read_excess([op], _COST_PARAMS) == pytest.approx(expected)
+    assert _shared_operand_read_excess([op], COST_PARAMS) == pytest.approx(expected)
 
 
 def test_in_scope_the_cohort_excess_steps_aside():
     op = _gate_up(8, 16, 2, 1)  # replication 16: the old cohort penalty would fire
-    assert _shared_operand_read_excess([op], _COST_PARAMS) == 0
+    assert _shared_operand_read_excess([op], COST_PARAMS) == 0
 
 
 @pytest.mark.parametrize("symbolic", [False, True])
@@ -985,10 +985,10 @@ def test_decode_weight_delivery_and_stream_prices_are_disjoint(symbolic, weight_
     )
     # The activation is below the stream threshold, but the 2D shared weight
     # qualifies. Eight rows on few cores used to pay both delivery terms.
-    assert op.args[0].elems * 2 < _COST_PARAMS.mm_stream_min_bytes
-    assert op.args[1].elems * 2 > _COST_PARAMS.mm_stream_min_bytes
-    stream = _reused_operand_stream_excess_ns([op], _COST_PARAMS)
-    delivery = _decode_weight_delivery_excess([op], _COST_PARAMS)
+    assert op.args[0].elems * 2 < COST_PARAMS.mm_stream_min_bytes
+    assert op.args[1].elems * 2 > COST_PARAMS.mm_stream_min_bytes
+    stream = _reused_operand_stream_excess_ns([op], COST_PARAMS)
+    delivery = _decode_weight_delivery_excess([op], COST_PARAMS)
     for m, n, k in [(1, 1, 1), (8, 1, 1), (4, 8, 1)] if symbolic else [(8, 1, 1)]:
         at = _at(m, n, k)
         assert float(sympy.sympify(stream).xreplace(at)) == 0
@@ -1055,14 +1055,14 @@ def test_batched_matmuls_keep_cohort_pricing(batch, shared_weight, symbolic):
             dataclasses.replace(output, elems=output.elems * batch),
         ],
     )
-    assert _decode_weight_delivery_excess([op], _COST_PARAMS) == 0
-    cohort = _shared_operand_read_excess([op], _COST_PARAMS)
+    assert _decode_weight_delivery_excess([op], COST_PARAMS) == 0
+    cohort = _shared_operand_read_excess([op], COST_PARAMS)
     actual = float(sympy.sympify(cohort).xreplace(_at(16, 2, 1)))
     expected = (
         weight.elems
         * op.dtype_bytes
         * (wd._matmul_multicast_penalty(16) - 1)
-        / _COST_PARAMS.bw_peak_gbps
+        / COST_PARAMS.bw_peak_gbps
     )
     assert actual == pytest.approx(expected)
 
@@ -1071,7 +1071,7 @@ def test_batched_matmuls_keep_cohort_pricing(batch, shared_weight, symbolic):
 def test_decode_delivery_charges_a_shared_boundary_weight_once(symbolic):
     op = _decode_symbolic(8) if symbolic else _gate_up(8, 4, 8, 1)
     other = _gate_up(8, 8, 4, 1)
-    expr = _decode_weight_delivery_excess([op, other], _COST_PARAMS)
+    expr = _decode_weight_delivery_excess([op, other], COST_PARAMS)
     for m, n, k in DECODE_MENU if symbolic else [(4, 8, 1)]:
         actual = float(sympy.sympify(expr).xreplace(_at(m, n, k)))
         expected = max(_decode_expected(m, k, m * n * k), _decode_expected(8, 1, 32))
@@ -1079,7 +1079,7 @@ def test_decode_delivery_charges_a_shared_boundary_weight_once(symbolic):
 
 
 def test_the_symbolic_price_equals_the_concrete_price_at_every_candidate():
-    expr = _decode_weight_delivery_excess([_decode_symbolic(8)], _COST_PARAMS)
+    expr = _decode_weight_delivery_excess([_decode_symbolic(8)], COST_PARAMS)
     at = sympy.lambdify([SPLIT_M, SPLIT_N, SPLIT_K], expr, modules="math")
     for m, n, k in DECODE_MENU:
         expected = _decode_expected(m, k, m * n * k)
@@ -1091,7 +1091,7 @@ def test_the_symbolic_price_equals_the_concrete_price_at_every_candidate():
 def test_a_resident_symbolic_weight_pays_nothing():
     is_lx = sympy.Symbol("is_lx_arg1_1", integer=True, nonnegative=True)
     expr = _decode_weight_delivery_excess(
-        [_decode_symbolic(8, weight_lx=is_lx)], _COST_PARAMS
+        [_decode_symbolic(8, weight_lx=is_lx)], COST_PARAMS
     )
     at = sympy.lambdify([SPLIT_M, SPLIT_N, SPLIT_K, is_lx], expr, modules="math")
     assert at(8, 4, 1, 1) == 0
@@ -1126,7 +1126,7 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
 
     is_lx = sympy.Symbol("is_lx_arg1_1", integer=True, nonnegative=True)
     expr = _decode_weight_delivery_excess(
-        [_decode_symbolic(8, weight_lx=is_lx)], _COST_PARAMS
+        [_decode_symbolic(8, weight_lx=is_lx)], COST_PARAMS
     )
     buffer = _decode_buffer()
     for i, (m, n, k) in enumerate(DECODE_MENU):
@@ -1162,7 +1162,7 @@ def test_cp_sat_leaves_a_split_without_an_owner_unpriced():
         lower_cost_with_tables,
     )
 
-    expr = _decode_weight_delivery_excess([_decode_symbolic(8)], _COST_PARAMS)
+    expr = _decode_weight_delivery_excess([_decode_symbolic(8)], COST_PARAMS)
     assert lower_cost_with_tables(cp_model.CpModel(), {}, {}, expr, cap=8192) == 0
 
 
@@ -1174,7 +1174,7 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
 
     is_lx = sympy.Symbol("is_lx_arg1_1", integer=True, nonnegative=True)
     expr = _decode_weight_delivery_excess(
-        [_decode_symbolic(8, weight_lx=is_lx)], _COST_PARAMS
+        [_decode_symbolic(8, weight_lx=is_lx)], COST_PARAMS
     )
     buffer = _decode_buffer()
     model = cp_model.CpModel()

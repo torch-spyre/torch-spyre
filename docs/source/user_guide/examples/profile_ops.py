@@ -903,13 +903,9 @@ def _relayout_workload():
             "relayout needs LX_PLANNING=1 and CO_OPTIMIZING_LX_PLANNING=1: only a "
             "co-optimizing allocator offers its solver relayouts"
         )
-    # Ask the allocator the compile will use, so a solver that does not decide
-    # relayouts stops here with its name rather than as a FAILED run per config.
-    allocator = select_allocator()
-    if not (
-        isinstance(allocator, CoOptimizingAllocator)
-        and allocator.layout_planning.decides_lx_relayouts()
-    ):
+    # Ask the allocator the compile will use, so one that co-optimizes nothing stops
+    # here with its name rather than as a FAILED run per config.
+    if not isinstance(select_allocator(), CoOptimizingAllocator):
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "
             f"LAYOUT_SOLVER={config.layout_solver!r} does not (use cpsat)"

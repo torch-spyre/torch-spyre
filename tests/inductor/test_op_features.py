@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
+from torch_spyre._inductor.optimizer import relayouts as relayouts_module
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 from torch_spyre._inductor.optimizer.symbols import Sym
@@ -83,7 +84,6 @@ class CandidateDivisionTest(TestCase):
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
         from torch_spyre._inductor.optimizer.builder import node_features
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         m, n, k = sympy.symbols("m n k", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
@@ -103,7 +103,7 @@ class CandidateDivisionTest(TestCase):
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
             patch("torch_spyre._inductor.cost_model.predict_ops", return_value=1.0),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.relayouts.op_read_writes",
                 return_value=SimpleNamespace(reads=[SimpleNamespace(name="weight")]),
             ),
             # The fake op has no read/writes to classify its split axes from;
@@ -127,7 +127,7 @@ class CandidateDivisionTest(TestCase):
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            CoOptimizingAllocator._relayout_consumer_costs(
+            relayouts_module._relayout_consumer_costs(
                 op,
                 divisions,
                 "weight",
@@ -322,15 +322,15 @@ class SymbolicTiledFeatureTest(TestCase):
     feature and there is no regression surface to test.
 
     Tests that model the co-optimizer's objective take its derate settings from
-    ``allocator._COST_PARAMS``, which every symbolic call in the allocator
+    ``pricing.COST_PARAMS``, which every symbolic call in the allocator
     passes. Those zero the coarse-underfill and LX-spill exponents, so neither
     derate keeps the split symbol. With the default params both derates are
-    fractional powers of a symbolic ``rpc``. The rest of ``_COST_PARAMS`` (the
+    fractional powers of a symbolic ``rpc``. The rest of ``COST_PARAMS`` (the
     upstream matmul model) needs matmul fields this fixture predates, so it is
     left at the defaults.
     """
 
-    #: The ``CostParams`` fields with which ``allocator._COST_PARAMS`` neutralizes
+    #: The ``CostParams`` fields with which ``pricing.COST_PARAMS`` neutralizes
     #: the tiling derates.
     _DERATE_FIELDS = (
         "coarse_underfill_exp",
@@ -342,11 +342,11 @@ class SymbolicTiledFeatureTest(TestCase):
 
     @classmethod
     def _params(cls) -> CostParams:
-        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+        from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
         return dataclasses.replace(
             CostParams(),
-            **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
+            **{f: getattr(COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
     #: One residency symbol PER BUFFER NAME, matching ``Sym.is_lx``
@@ -635,9 +635,9 @@ class SymbolicMatmulSplitCostTest(TestCase):
     M, N, K, DTYPE_BYTES = 1024, 1024, 64, 2
 
     def _params(self):
-        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+        from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-        return _COST_PARAMS
+        return COST_PARAMS
 
     def _matmul(self) -> OpFeatures:
         """The record ``_matmul_features`` emits under symbolic work slices.

@@ -49,17 +49,14 @@ import sympy
 
 pytest.importorskip("ortools")
 
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.optimizer import relayouts as relayouts_module
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools, sa_cooptimizer
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
-    _sibling_pinned_divisions,
-)
+from torch_spyre._inductor.optimizer.relayouts import _sibling_pinned_divisions
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily, SAModel
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import logger as sa_logger
@@ -98,7 +95,7 @@ def test_relayout_shortlist_prices_the_consumer(cap, costs, expected):
             _candidate("C", 0, 1000, group=1, j=1),
         ]
         divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
-        kept = CoOptimizingAllocator._cap_relayout_groups(
+        kept = relayouts_module._cap_relayout_groups(
             "P", "C", candidates, divisions, costs
         )
         assert [c.group for c in kept] == expected
@@ -112,7 +109,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     an ordinary HBM read too."""
     consumer_op = SimpleNamespace(get_name=lambda: "C")
     monkeypatch.setattr(
-        allocator_module,
+        relayouts_module,
         "op_read_writes",
         lambda op: SimpleNamespace(
             reads=[SimpleNamespace(name="P"), SimpleNamespace(name="other")]
@@ -149,7 +146,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         Mock(side_effect=[10.0, 20.0]),
     )
 
-    costs = CoOptimizingAllocator._relayout_consumer_costs(
+    costs = relayouts_module._relayout_consumer_costs(
         consumer_op,
         consumer_divs,
         "P",
@@ -192,7 +189,7 @@ def test_relayout_full_replica_preserves_sibling_pins(cap, pinned, expected):
             ),
         ]
         divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 3
-        kept = CoOptimizingAllocator._cap_relayout_groups(
+        kept = relayouts_module._cap_relayout_groups(
             "P",
             "C",
             candidates,
@@ -226,7 +223,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         _candidate("C", 0, 200, group=1, j=1),
     ]
     divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
-    kept = CoOptimizingAllocator._cap_relayout_groups(
+    kept = relayouts_module._cap_relayout_groups(
         "P", "C", candidates, divisions, pinned_consumer_divisions=pinned
     )
     assert [c.group for c in kept] == ([1] if tiled else [0])

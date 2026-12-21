@@ -1201,13 +1201,13 @@ def test_report_charges_a_loop_invariant_matmul_operand_once():
 def test_planner_params_keep_the_repeats_in_the_base_read():
     """The allocator disables the separate term; its repeats stay in R at the
     peak rate, exactly as before the report fix."""
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
-    assert _COST_PARAMS.loop_reread_scale == 0.0
-    assert _loop_reread_base_bytes([looped], _COST_PARAMS) == 0
+    assert COST_PARAMS.loop_reread_scale == 0.0
+    assert _loop_reread_base_bytes([looped], COST_PARAMS) == 0
 
-    p = dataclasses.replace(_COST_PARAMS, overlap_gamma=0.0)
+    p = dataclasses.replace(COST_PARAMS, overlap_gamma=0.0)
     extra = predict_ops([looped], p) - predict_ops([single], p)
     assert extra == pytest.approx(_repeat_bytes() / p.bw_peak_gbps, rel=1e-6)
 
@@ -1358,12 +1358,12 @@ def test_symbolic_predictions_match_the_numeric_construction():
     numeric construction's prediction."""
     import itertools
 
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
     x, y, z = sympy.Symbol("x_lx"), sympy.Symbol("y_lx"), sympy.Symbol("z_lx")
     grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1), z: (0, 1)}
-    params = (CostParams(overlap_gamma=0.0), CostParams(), _COST_PARAMS)
+    params = (CostParams(overlap_gamma=0.0), CostParams(), COST_PARAMS)
     # The residency-dependent override really is conditional.
     assert any(
         bw and cond not in (sympy.true, sympy.false)
@@ -1393,21 +1393,21 @@ def test_planner_params_do_not_evaluate_the_reread_term(monkeypatch):
     """At loop_reread_scale == 0 nothing is moved out of R, so the fitted term is
     skipped, not evaluated and multiplied by zero."""
     from torch_spyre._inductor import cost_model
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     for bundle in (
         [_row_tiled_matmul(TRIPS)],
         [_row_tiled_matmul(TRIPS), _bias_add()],
         _shared_weight_bundle(None),
     ):
-        expected = predict_ops(bundle, _COST_PARAMS)
+        expected = predict_ops(bundle, COST_PARAMS)
 
         def refuse(ops):
             raise AssertionError("evaluated at scale 0")
 
         with monkeypatch.context() as m:
             m.setattr(cost_model, "_loop_reread_bytes", refuse)
-            assert predict_ops(bundle, _COST_PARAMS) == expected
+            assert predict_ops(bundle, COST_PARAMS) == expected
 
 
 def test_a_shared_weight_follows_the_symbolic_max_r_keeps():

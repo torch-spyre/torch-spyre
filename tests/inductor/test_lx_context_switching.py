@@ -63,19 +63,18 @@ def _pr3683_guard_disabled():
     simultaneously turns LxContextSwitchingPass on (allocator.py's
     select_allocator()).
 
-    The guard is patched where it is bound: in the allocator, which calls it in
-    the residency checks, and in boundary_clones, whose input-clone hoist calls
-    it.
+    The guard is patched where it is bound: in the optimizer's residency
+    checks, and in boundary_clones, whose input-clone hoist calls it.
 
-    Imports the scratchpad modules lazily so importing this test module (and
+    Imports the patched modules lazily so importing this test module (and
     collecting TestMarkLxSafe/TestIsCpuOnlyFallback, which need neither
     allocator nor a device) doesn't require it to succeed.
     """
-    from torch_spyre._inductor.scratchpad import allocator as ts_allocator
+    from torch_spyre._inductor.optimizer import residency
     from torch_spyre._inductor.scratchpad import boundary_clones
 
     with contextlib.ExitStack() as stack:
-        for module in (ts_allocator, boundary_clones):
+        for module in (residency, boundary_clones):
             stack.enter_context(
                 patch.object(
                     module,

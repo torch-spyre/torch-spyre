@@ -46,6 +46,11 @@ from torch_spyre._inductor.loop_facts import (
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import relayout_copy_name
+from torch_spyre._inductor.optimizer.carries import loop_carry_update_edge
+from torch_spyre._inductor.optimizer.divisions import (
+    hard_domain_violation,
+    split_option_is_legal,
+)
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     CoreDivisionAndTiling,
@@ -298,9 +303,6 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     An op whose work division was left to this solve (``defer_work_division``)
     counts as divided by the work-division pass: committing here decides it.
     """
-    # The hard-domain checks are the allocator's, shared with its menus.
-    from torch_spyre._inductor.scratchpad import allocator
-
     splits, violations = planned_splits(lowering, graph.boxes)
     if violations:
         raise Unsupported("; ".join(violations))
@@ -331,11 +333,9 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
         # on the resized ranges of the op the apply built.
         if not getattr(
             op, JOINT_TILING_AND_DIVISION_ATTR, False
-        ) and not allocator._split_option_is_legal(op, op_splits):
+        ) and not split_option_is_legal(op, op_splits):
             raise Unsupported(
-                allocator._hard_domain_violation(
-                    op, op_splits, _chosen_division(graph, op.name)
-                )
+                hard_domain_violation(op, op_splits, _chosen_division(graph, op.name))
             )
         commits.append((op, op_splits))
     for op, op_splits in commits:
@@ -892,7 +892,6 @@ def _assert_drain_plan_committed(
     drain.
     """
     # Local import: the allocator imports this module.
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
     if plan.anchor_op not in lowering.operations:
         raise AssertionError(
@@ -934,7 +933,7 @@ def _assert_drain_plan_committed(
             f"drain plan for {plan.storage_name}: solver left the storage or "
             "update division unchosen"
         )
-    edge = CoOptimizingAllocator._loop_carry_update_edge(
+    edge = loop_carry_update_edge(
         update_op, lowering.try_get_buffer, {}, graph=lowering
     )
     pairs = (

@@ -121,6 +121,9 @@ from torch_spyre._inductor.optimizer.tiling import (
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
+from torch_spyre._inductor.optimizer import carries as carries_module
+from torch_spyre._inductor.optimizer import divisions as divisions_module
+from torch_spyre._inductor.optimizer import residency as residency_module
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 from torch_spyre._inductor.spyre_kernel import (
     _codegen_op_spec_list,
@@ -7231,9 +7234,9 @@ class TestPredictFrame(unittest.TestCase):
         """What the solve prices an uneven tiling by: its footprint is the
         predicted tile of 4 rows, not 10 / 3 of them, and it runs the op over
         12 rows of a device extent of 10."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _uneven_padded_extents,
-            _uneven_tile_sizes,
+        from torch_spyre._inductor.optimizer.divisions import (
+            uneven_padded_extents,
+            uneven_tile_sizes,
         )
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -7249,10 +7252,10 @@ class TestPredictFrame(unittest.TestCase):
                 CoreDivisionAndTiling(tiling=uneven),
             ],
         )
-        buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
+        buffer.tile_sizes = uneven_tile_sizes(op, buffer)
         self.assertEqual(buffer.tile_sizes, {uneven: 4 * 64 * 2})
         self.assertEqual([buffer.per_core_size(i) for i in range(3)], [1280, 640, 512])
-        buffer.padded_extents = _uneven_padded_extents(op, buffer)
+        buffer.padded_extents = uneven_padded_extents(op, buffer)
         self.assertEqual(buffer.padded_extents, {0: (10, 10)})
         self.assertEqual(
             [buffer.padded_extent(0, cd.tiling) for cd in buffer.core_divisions],
@@ -8987,48 +8990,40 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     """
 
     def test_drain_lifetime_extension_reaches_graph_exit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
-        )
+        from torch_spyre._inductor.optimizer.carries import extend_drained_lifetimes
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 3), "other": (2, 9)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 7), "other": (2, 9)})
 
     def test_drain_lifetime_extension_keeps_an_end_past_the_graph_exit(self):
         """max(): an end already past ``graph_end`` is kept, not shortened."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
-        )
+        from torch_spyre._inductor.optimizer.carries import extend_drained_lifetimes
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 7)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
         self.assertEqual(live_ranges, {"buf2": (1, 7)})
 
     def test_drain_lifetime_extension_skips_a_name_with_no_range(self):
         """A drained storage with no uses has no range and no buffer to extend."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
-        )
+        from torch_spyre._inductor.optimizer.carries import extend_drained_lifetimes
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"other": (2, 4)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"other": (2, 4)})
 
     def test_collective_drain_keeps_the_storage_lifetime(self):
         """The collective reads the storage after the drain, so the storage's
         own lifetime already covers the drain; extending it to the graph exit
         would hold every layer's carry in LX until the last layer."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
-        )
+        from torch_spyre._inductor.optimizer.carries import extend_drained_lifetimes
 
         plan = SimpleNamespace(storage_name="buf2", collective=_SentinelOp("ar"))
         live_ranges = {"buf2": (1, 3)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 3)})
 
     def test_drain_lifetime_extension_rejects_stale_in_place_handoff(self):
@@ -9088,13 +9083,13 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         }
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
-            patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
+            patch.object(carries_module, "op_read_writes", side_effect=read_writes),
             # The program reads each op's accesses through its own import.
             patch.object(
                 loop_queries_module, "op_read_writes", side_effect=read_writes
             ),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=False
+                residency_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(
                 builder_module, "clone_at_graph_boundaries", return_value=False
@@ -9102,16 +9097,21 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(allocator_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(builder_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
-                allocator,
-                "_op_inputs_good_for_lx_inplace",
+                allocator_module,
+                "op_inputs_good_for_lx_inplace",
+                side_effect=lambda op: inputs[op.name],
+            ),
+            patch.object(
+                builder_module,
+                "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
                 allocator, "_residency_by_buf", return_value=dict.fromkeys(by_name)
             ),
-            patch.object(allocator, "_parent_residency_edges", return_value={}),
-            patch.object(allocator, "_cd_parent_matches", return_value={}),
-            patch.object(allocator, "_cd_parent_relayouts", return_value={}),
+            patch.object(builder_module, "parent_residency_edges", return_value={}),
+            patch.object(builder_module, "parent_matches", return_value={}),
+            patch.object(builder_module, "parent_relayouts", return_value={}),
         ):
             in_place = allocator._determine_in_place_division_invariant(
                 graph, program=LoopProgram(graph.operations, input_names=())
@@ -9124,7 +9124,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                     program=LoopProgram(graph.operations, input_names=()),
                     planner=allocator,
                     in_place=in_place,
-                    division_map=allocator_module._DivisionMap(divisions, set()),
+                    division_map=divisions_module.DivisionMap(divisions, set()),
                 )
                 .boxes
             )
@@ -9153,7 +9153,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
+            patch.object(
+                allocator_module, "op_inputs_good_for_lx_inplace", return_value=[]
+            ),
             self.assertRaisesRegex(
                 RuntimeError, "_determine_in_place_division_invariant.*stale"
             ),

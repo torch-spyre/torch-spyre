@@ -26,6 +26,8 @@ from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import cost_model as cm
 from torch_spyre._inductor import cost_features as dcm
+from torch_spyre._inductor.optimizer import divisions as divisions_module
+from torch_spyre._inductor.optimizer import pricing as pricing_module
 
 
 B, X, N = sympy.symbols("b x n", integer=True, nonnegative=True)
@@ -741,7 +743,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     result = allocator._solve(solver, graph)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
-    direct = allocator._pricing_operations(graph, buffers)[0]
+    direct = pricing_module.pricing_operations(graph, buffers)[0]
     costs = [
         cm._transport_dma_excess_ns(
             [dcm.extract_op_features(direct, splits)], cm.CostParams()
@@ -835,16 +837,26 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         if failure in ("disabled_pricing", "core_budget"):
             monkeypatch.setattr(
                 am,
-                "_COST_PARAMS",
-                replace(am._COST_PARAMS, transport_dma_ns_per_request={}),
+                "COST_PARAMS",
+                replace(pricing_module.COST_PARAMS, transport_dma_ns_per_request={}),
+            )
+            monkeypatch.setattr(
+                pricing_module,
+                "COST_PARAMS",
+                replace(pricing_module.COST_PARAMS, transport_dma_ns_per_request={}),
             )
         elif failure == "unsupported_core_count":
-            rates = dict(am._COST_PARAMS.transport_dma_ns_per_request)
+            rates = dict(pricing_module.COST_PARAMS.transport_dma_ns_per_request)
             del rates[2]
             monkeypatch.setattr(
                 am,
-                "_COST_PARAMS",
-                replace(am._COST_PARAMS, transport_dma_ns_per_request=rates),
+                "COST_PARAMS",
+                replace(pricing_module.COST_PARAMS, transport_dma_ns_per_request=rates),
+            )
+            monkeypatch.setattr(
+                pricing_module,
+                "COST_PARAMS",
+                replace(pricing_module.COST_PARAMS, transport_dma_ns_per_request=rates),
             )
         elif failure == "unknown_geometry":
             monkeypatch.setattr(
@@ -874,7 +886,9 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             pass  # read_copy_elision=False, patched above
         elif failure == "hint":
             monkeypatch.setattr(
-                am, "has_resolved_work_div_hint", lambda op: op is consumer
+                divisions_module,
+                "has_resolved_work_div_hint",
+                lambda op: op is consumer,
             )
         allocator = am.CoOptimizingAllocator(OrToolsFamily, size=2**20)
         if failure in ("source_clone", "relayout"):
@@ -915,4 +929,4 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             graph, program=LoopProgram(graph.operations, input_names=())
         ).boxes
         actual = next(buf for buf in buffers if buf.name == consumer.name)
-        assert actual.core_divisions == [am._fixed_core_division(consumer)]
+        assert actual.core_divisions == [divisions_module.fixed_core_division(consumer)]

@@ -24,6 +24,7 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
+from torch_spyre._inductor.optimizer import pricing as pricing_module
 from torch_spyre._inductor.optimizer.builder import add_relayout_copies
 from torch_spyre._inductor.optimizer.cost import (
     extra_tile_tiebreak,
@@ -418,10 +419,8 @@ def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
 
 
 def test_no_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
     monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
+        pricing_module, "COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
     )
     assert idle_core_tiebreak([_tied_buffer()]) == 0
 
@@ -463,10 +462,8 @@ def test_the_tile_tiebreak_charges_each_extra_trip():
 
 
 def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
     monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
+        pricing_module, "COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
     )
     assert extra_tile_tiebreak([_tiled_buffer()]) == 0
 

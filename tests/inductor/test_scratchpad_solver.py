@@ -38,12 +38,12 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer import relayouts as relayouts_module
 from torch_spyre._inductor.optimizer.solver.plan_solver import solved_bindings
 from torch_spyre._inductor.optimizer.apply_plan import _spill_reasons
 from torch_spyre._inductor.optimizer.cost import (
@@ -191,7 +191,7 @@ class TestLxPlanningContract(TestCase):
 
 
 def _executions(op):
-    """The same-group relayout cost multiplier ``_cd_parent_relayouts`` asks the
+    """The same-group relayout cost multiplier ``parent_relayouts`` asks the
     program for, on a one-op program (the op's pending levels)."""
     return LoopProgram([op], input_names=()).executions_estimate(op)
 
@@ -293,12 +293,11 @@ class TestRelayoutTripMultiplier(TestCase):
 
 
 def _relayout_candidate_costs(place_parent_in_body):
-    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
+    """The real ``parent_relayouts`` on one parent/consumer edge, with every
     geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
     parent has no loop membership; it is placed in a 4-trip body or at top level.
     """
     from torch_spyre._inductor.loop_node import LoopNode
-    from torch_spyre._inductor.scratchpad import allocator as allocator_module
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutPrice
 
     def op(name):
@@ -334,9 +333,9 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(SAFamily, size=2**20)
-    allocator._decides_lx_relayouts = True
+    views = iter([[(source, False, True)], [(destination, False, True)]])
     patches = {
+        "views_for_divisions": lambda *a: next(views),
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
         "local_lx_subrange_geometry": lambda *a: None,
@@ -347,7 +346,6 @@ def _relayout_candidate_costs(place_parent_in_body):
         "partition_footprint": lambda *a: 64,
         "solver_relayout_pair_price": lambda *a, **k: RelayoutPrice(10.0, True),
     }
-    views = iter([[(source, False, True)], [(destination, False, True)]])
     with (
         config.patch(
             {
@@ -356,12 +354,9 @@ def _relayout_candidate_costs(place_parent_in_body):
                 "lx_solver_relayout_groups_per_edge": 0,
             }
         ),
-        mock.patch.multiple(allocator_module, **patches),
-        mock.patch.object(
-            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
-        ),
+        mock.patch.multiple(relayouts_module, **patches),
     ):
-        relayouts = allocator._cd_parent_relayouts(
+        relayouts = relayouts_module.parent_relayouts(
             None,
             consumer,
             [division],
@@ -374,6 +369,7 @@ def _relayout_candidate_costs(place_parent_in_body):
             pair_costs={},
             view_groups={},
             program=program,
+            capacity=2**20,
         )
     return [candidate.cost_ns for candidate in relayouts["parent"]]
 
@@ -3134,12 +3130,12 @@ class TestObjectiveCostParams(TestCase):
 
     def test_the_objective_neutralizes_the_derates(self):
         from torch_spyre._inductor.cost_model import CostParams, coarse_underfill_eff
-        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+        from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
         # A symbolic tile height leaves no fractional power behind.
         is_lx, split = sympy.symbols("is_lx_buf0 split_buf0_d0", positive=True)
         rpc = (256 * (1 - is_lx) + 1024 * is_lx) / split
-        eff = sympy.sympify(coarse_underfill_eff(rpc, 512, _COST_PARAMS))
+        eff = sympy.sympify(coarse_underfill_eff(rpc, 512, COST_PARAMS))
         self.assertFalse(eff.free_symbols)
         self.assertEqual(float(eff), 1.0)
         self.assertLess(coarse_underfill_eff(2.0, 512, CostParams()), 1)

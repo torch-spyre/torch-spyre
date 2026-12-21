@@ -191,14 +191,11 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
 
     family = SimpleNamespace(
         __name__="Family",
-        chooses_tilings=lambda: True,
         ranks_auto_tilings_by_cost=lambda: ranks_by_cost,
     )
-    planner = SimpleNamespace(
-        layout_planning=family, _pricing_operations=lambda lowering, boxes: []
-    )
+    planner = SimpleNamespace(layout_planning=family)
     graph = graph_of([], 0)
-    lowering = SimpleNamespace(operations=[])
+    lowering = SimpleNamespace(operations=[], get_output_names=lambda: [])
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
         mock.patch.object(builder, "mem_usage_by_buf", return_value={}) as mem_usage,

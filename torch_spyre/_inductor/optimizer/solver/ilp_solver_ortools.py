@@ -815,16 +815,8 @@ class OrToolsFamily:
     cost_expr: sympy.Expr | None = None
 
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return True
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return True
 
     @classmethod
     def tilings_from_menu(cls) -> bool:
@@ -1543,7 +1535,7 @@ class OrToolsFamily:
                     # An input clone may be hoisted to the entry of the nest
                     # that reads it, so its slot is held from the nest's start.
                     # Defense in depth: today a resident clone forces its readers
-                    # untiled (``_views_for_divs``), so this never binds.
+                    # untiled (``views_for_divisions``), so this never binds.
                     untiled_start = _Slots.write_slot(sb.start_time)
                     sb.start = model.new_int_var(0, untiled_start, f"start_{sb.name}")
                     for kid in read_by_a_nest:

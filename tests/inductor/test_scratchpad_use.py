@@ -47,6 +47,10 @@ from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.utils import liveness
 from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.optimizer import builder as builder_module
+from torch_spyre._inductor.optimizer import matches as matches_module
+from torch_spyre._inductor.optimizer import relayouts as relayouts_module
+from torch_spyre._inductor.optimizer import residency as residency_module
 
 
 try:
@@ -1039,22 +1043,20 @@ class TestCloneAtGraphBoundaries(
 class TestClonedOutputReinterpretViewExclusion(BaseTestScratchpadUsage):
     """Coverage for #3154: a graph output that is a ReinterpretView (e.g. a
     transpose of a computed intermediate) must be excluded from LX via
-    ScratchpadAllocator._buffer_residency_reason's "graph output is a
+    residency._output_residency_reason's "graph output is a
     ReinterpretView" reason.
     """
 
     def _compile_and_capture_reasons(self, fn, args):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = residency_module._output_residency_reason
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
+        def wrapper(graph, name, uses, op, **kwargs):
+            reason = orig(graph, name, uses, op, **kwargs)
             captured[name] = reason
             return reason
 
-        with patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper):
+        with patch.object(residency_module, "_output_residency_reason", wrapper):
             compiled = torch.compile(fn, fullgraph=True)
             raw = compiled(*args)
         result = (
@@ -1108,7 +1110,7 @@ class TestIntermediatePartialReadNotPinned(BaseTestScratchpadUsage):
     """An *intermediate* buffer read partially (sliced) must not be LX-pinned.
 
     Companion to ``TestCloneAtGraphBoundaries``, which guards graph
-    input/output clones. ``ScratchpadAllocator._residency_reasons`` applies the
+    input/output clones. ``residency.residency_reasons`` applies the
     same ``buffer_not_read_in_full`` guard to intermediate buffers: a buffer that is
     produced in full and then read over a sub-extent (an inner-dim slice that
     feeds a chained op) would be LX-pinned and mis-addressed by the single-base
@@ -1671,9 +1673,7 @@ class TestSolverCapabilities(unittest.TestCase):
     """The capability class methods each family answers."""
 
     _NAMES = (
-        "decides_lx_relayouts",
         "generates_divisions",
-        "chooses_tilings",
         "tilings_from_menu",
         "ranks_auto_tilings_by_cost",
     )
@@ -1693,15 +1693,11 @@ class TestSolverCapabilities(unittest.TestCase):
         expected = {
             SAFamily: {
                 **none,
-                "decides_lx_relayouts": True,
                 "generates_divisions": True,
-                "chooses_tilings": True,
                 "ranks_auto_tilings_by_cost": True,
             },
             OrToolsFamily: {
                 **none,
-                "decides_lx_relayouts": True,
-                "chooses_tilings": True,
                 "tilings_from_menu": True,
             },
         }
@@ -2027,7 +2023,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b = a * 2.0
             return b + 3.0
 
-        # The check must run inside the spy: _op_inputs_good_for_lx_inplace needs
+        # The check must run inside the spy: op_inputs_good_for_lx_inplace needs
         # the virtualized (V) compile context, which is torn down once the
         # torch.compile block exits.
         violations: list[str] = []
@@ -2043,7 +2039,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 op = op_by_name.get(buf_name)
                 if op is None:
                     continue
-                eligible = self._op_inputs_good_for_lx_inplace(op)
+                eligible = residency_module.op_inputs_good_for_lx_inplace(op)
                 for parent in parents:
                     edge_count[0] += 1
                     if parent not in eligible:
@@ -2281,7 +2277,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     def test_input_clone_matches_visible_to_relayout_candidate_capping(self):
         """Clone-supplied free divisions are merged into cd_parent_matches
-        BEFORE _cd_parent_relayouts runs, so its cap-and-rank sibling pinning
+        BEFORE parent_relayouts runs, so its cap-and-rank sibling pinning
         can preserve the candidate group that would let a parent join a
         division an input clone already occupies for free (#3212's reverse
         parent).
@@ -2293,21 +2289,19 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         solver's eventual choice."""
         import inspect
 
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-
         x = self.rand_device((64, 1024))
 
         def fn(x):
             return x * 2.0 + x * 3.0
 
         captured: list[set] = []
-        orig = CoOptimizingAllocator._cd_parent_relayouts
+        orig = relayouts_module.parent_relayouts
 
-        def spy(self, *a, **k):
-            bound = inspect.signature(orig).bind(self, *a, **k)
+        def spy(*a, **k):
+            bound = inspect.signature(orig).bind(*a, **k)
             matches = bound.arguments.get("cd_parent_matches") or {}
             captured.append(set(matches))
-            return orig(self, *a, **k)
+            return orig(*a, **k)
 
         # True input-clone names: the inputs that actually produced clone
         # divisions are exactly the keys input_clone_matches ends up with.
@@ -2316,19 +2310,17 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # parent and satisfy the ordering assertion without any clone being
         # visible.
         clone_names: set[str] = set()
-        orig_cdm = CoOptimizingAllocator._clone_divisions_and_matches
+        orig_cdm = matches_module.clone_divisions_and_matches
 
-        def spy_cdm(self, input_name, *a, **k):
-            divs, matches = orig_cdm(self, input_name, *a, **k)
+        def spy_cdm(input_name, *a, **k):
+            divs, matches = orig_cdm(input_name, *a, **k)
             if divs:
                 clone_names.add(input_name)
             return divs, matches
 
         with (
-            patch.object(CoOptimizingAllocator, "_cd_parent_relayouts", spy),
-            patch.object(
-                CoOptimizingAllocator, "_clone_divisions_and_matches", spy_cdm
-            ),
+            patch.object(builder_module, "parent_relayouts", spy),
+            patch.object(builder_module, "clone_divisions_and_matches", spy_cdm),
         ):
             with ts_inductor_config.patch(
                 lx_planning=True,
@@ -2338,7 +2330,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_cd_parent_relayouts was not called")
+        self.assertTrue(captured, "parent_relayouts was not called")
         self.assertTrue(
             clone_names,
             "expected at least one input clone with a valid core division",
@@ -2346,7 +2338,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         self.assertTrue(
             any(clone_names & seen for seen in captured),
             "input-clone matches were not visible in cd_parent_matches at "
-            "_cd_parent_relayouts call time (merged only after the call, so "
+            "parent_relayouts call time (merged only after the call, so "
             "the cap-and-rank sibling pinning cannot preserve the group "
             "matching the clone's free division)",
         )

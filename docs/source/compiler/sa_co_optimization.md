@@ -160,7 +160,7 @@ already tiled is offered no tiling. This search still only finds tilings that pa
 residency.
 
 That payoff is not a derate. Every tiling-sensitive derate in the cost model is bounded by 1.0, and
-the objective's `_COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
+the objective's `COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
 tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as well as
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
@@ -173,8 +173,8 @@ axis already holds the padding, never to a matmul (whose MACs the padding does n
 never to relieve a span: the span check judges it by the untiled op.
 
 The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
-solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
-`config.auto_coarse_tiling` (off by default; see its comment).
+solver that `generates_divisions()` (this engine), and `config.auto_coarse_tiling` (off by
+default; see its comment).
 
 Four move types:
 
@@ -239,7 +239,7 @@ buffer's division space may tile, and the annealer binds each through the chosen
 resolves each axis to the op's loop variable and hands the symbols to the extractor as a candidate
 tiling (`dump_cost_model._candidate_tiling`). `tiles_output_dim` is then a condition over them, and
 every branch on it a `Piecewise` (`cost_model._select`). With the derates pinned and the loop
-re-read not double-counted (`_COST_PARAMS`), depth reaches the price mainly through the
+re-read not double-counted (`COST_PARAMS`), depth reaches the price mainly through the
 `loop_factor` of each operand the loop re-reads.
 
 ### Residency across a tiling boundary
