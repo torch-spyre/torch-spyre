@@ -151,6 +151,16 @@ class Sandbox:
         ("chat_turn_retention", "ts >= now() - INTERVAL {days} DAY", "(actor, ts)"),
         ("model_priority_events", "ts >= now() - INTERVAL {days} DAY", "(event_id)"),
         (
+            "gh_pull_requests",
+            "updated_at >= now() - INTERVAL {days} DAY",
+            "(host, repo, number)",
+        ),
+        (
+            "gh_pr_fetch_status",
+            "fetched_at >= now() - INTERVAL {days} DAY",
+            "(host, repo, fetched_at)",
+        ),
+        (
             "dispatch_targets",
             "published_at >= now() - INTERVAL {days} DAY",
             "(published_at, target_type, target_prefix)",

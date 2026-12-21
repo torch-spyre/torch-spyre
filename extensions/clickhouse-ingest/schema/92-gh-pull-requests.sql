@@ -1,0 +1,127 @@
+-- Pull requests of the tracked component repos, one row per PR, written by the gh-prs collector.
+-- Privacy: no title and no login is stored; author_key is a salted hash, only good for telling authors apart.
+-- Classification (author_kind, head_ref_kind, is_revert) is done at ingest by the collector's config rules and
+-- stamped with rules_version, so a rule change is auditable and re-derivable by re-fetching.
+-- ReplacingMergeTree(updated_at): an older view of a PR never replaces a newer one; on a tie the later insert wins.
+-- Readers go through FINAL (the named views below).
+CREATE TABLE IF NOT EXISTS gh_pull_requests
+(
+    host            LowCardinality(String),                  -- github.com | a GitHub Enterprise host
+    repo            String,                                  -- owner/name
+    number          UInt32,
+    author_kind     LowCardinality(String),                  -- human | bot | agent
+    author_key      String DEFAULT '',                       -- salted hash of the login; '' when the author is gone
+    state           LowCardinality(String),                  -- open | closed | merged
+    is_draft        UInt8 DEFAULT 0,
+    base_ref        String,
+    head_ref_kind   LowCardinality(String),                  -- promotion | backport | feature | other
+    created_at      DateTime64(3, 'UTC'),
+    merged_at       Nullable(DateTime64(3, 'UTC')),
+    closed_at       Nullable(DateTime64(3, 'UTC')),
+    first_review_at Nullable(DateTime64(3, 'UTC')),
+    additions       Nullable(UInt32),
+    deletions       Nullable(UInt32),
+    is_revert       UInt8 DEFAULT 0,
+    is_cross_repo   UInt8 DEFAULT 0,
+    review_count    UInt32 DEFAULT 0,
+    updated_at      DateTime64(3, 'UTC'),                    -- the PR's own updatedAt: the version and the watermark
+    fetched_at      DateTime64(3, 'UTC'),
+    rules_version   LowCardinality(String),
+    props           Map(LowCardinality(String), String),
+    audit_uuid      UUID DEFAULT generateUUIDv7(),
+    audit_timestamp DateTime64(3) DEFAULT now64(3),
+
+    CONSTRAINT chk_host          CHECK host != '' AND repo != '' AND number != 0,
+    CONSTRAINT chk_author_kind   CHECK author_kind IN ('human', 'bot', 'agent'),
+    CONSTRAINT chk_state         CHECK state IN ('open', 'closed', 'merged'),
+    CONSTRAINT chk_head_ref_kind CHECK head_ref_kind IN ('promotion', 'backport', 'feature', 'other'),
+    CONSTRAINT chk_merged        CHECK (state = 'merged') = (merged_at IS NOT NULL),
+    CONSTRAINT chk_open          CHECK state != 'open' OR closed_at IS NULL,
+    CONSTRAINT chk_rules_version CHECK rules_version != ''
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY (host, repo, number);
+
+
+-- One row per repo per collector run. issue_count is GitHub's own count for the window and is NULL for a repo that
+-- could not be read: an unreadable repo is a missing figure, never a zero (GitHub search answers 0 for a repo the
+-- token cannot see).
+CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
+(
+    host            LowCardinality(String),
+    repo            String,
+    fetched_at      DateTime64(3, 'UTC'),
+    mode            LowCardinality(String) DEFAULT 'poll',   -- poll | reconcile | backfill
+    readable        UInt8,
+    http_status     UInt16 DEFAULT 0,                        -- 0 when no response came back
+    issue_count     Nullable(UInt32),
+    rows_written    UInt32 DEFAULT 0,
+    window_from     Nullable(DateTime64(3, 'UTC')),          -- updatedAt window the run covered
+    window_to       Nullable(DateTime64(3, 'UTC')),
+    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | count_mismatch
+    props           Map(LowCardinality(String), String),
+    audit_uuid      UUID DEFAULT generateUUIDv7(),
+    audit_timestamp DateTime64(3) DEFAULT now64(3),
+
+    CONSTRAINT chk_host      CHECK host != '' AND repo != '',
+    CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
+    CONSTRAINT chk_readable  CHECK readable IN (0, 1),
+    CONSTRAINT chk_unreadable CHECK readable = 1 OR (issue_count IS NULL AND rows_written = 0 AND error_class != ''),
+    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'count_mismatch')
+)
+ENGINE = MergeTree()
+ORDER BY (host, repo, fetched_at);
+
+
+-- Merged PRs per repo and month. The rules (exclude bots, exclude promotions) are the reader's: each is a column, and
+-- the *_human_* crosses let a reader subtract them (humans excluding promotions = merged_human - merged_human_promotion).
+CREATE VIEW IF NOT EXISTS v_gh_pr_merged_monthly AS
+SELECT
+    host,
+    repo,
+    toStartOfMonth(assumeNotNull(merged_at), 'UTC')    AS month,
+    count()                                            AS merged,
+    countIf(author_kind = 'human')                     AS merged_human,
+    countIf(author_kind = 'bot')                       AS merged_bot,
+    countIf(author_kind = 'agent')                     AS merged_agent,
+    countIf(head_ref_kind = 'promotion')               AS merged_promotion,
+    countIf(head_ref_kind = 'backport')                AS merged_backport,
+    countIf(is_revert = 1)                             AS merged_revert,
+    countIf(author_kind = 'human' AND head_ref_kind = 'promotion') AS merged_human_promotion,
+    countIf(author_kind = 'human' AND head_ref_kind = 'backport')  AS merged_human_backport,
+    groupUniqArray(rules_version)                      AS rules_versions
+FROM gh_pull_requests FINAL
+WHERE state = 'merged'
+GROUP BY host, repo, month;
+
+
+-- Merged PRs and hours from creation to merge per host and month. A per-host median cannot be built from per-repo
+-- medians, so it is computed from the rows; quantileExactInclusive interpolates (the mean of the two middle values on
+-- an even count). Each median/p90 pair is one named cut: the cuts a reader may want cannot be derived from each other.
+CREATE VIEW IF NOT EXISTS v_gh_pr_velocity_monthly AS
+SELECT
+    host,
+    toStartOfMonth(assumeNotNull(merged_at), 'UTC')    AS month,
+    count()                                            AS merged,
+    countIf(author_kind = 'human')                     AS merged_human,
+    countIf(author_kind = 'bot')                       AS merged_bot,
+    countIf(author_kind = 'agent')                     AS merged_agent,
+    countIf(head_ref_kind = 'promotion')               AS merged_promotion,
+    countIf(head_ref_kind = 'backport')                AS merged_backport,
+    countIf(is_revert = 1)                             AS merged_revert,
+    countIf(author_kind = 'human' AND head_ref_kind = 'promotion') AS merged_human_promotion,
+    countIf(author_kind = 'human' AND head_ref_kind = 'backport')  AS merged_human_backport,
+    quantileExactInclusive(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.)  AS ttm_h_median_all,
+    quantileExactInclusive(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.)  AS ttm_h_p90_all,
+    quantileExactInclusiveIf(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
+                                  author_kind = 'human')                                           AS ttm_h_median_human,
+    quantileExactInclusiveIf(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
+                                  author_kind = 'human')                                           AS ttm_h_p90_human,
+    quantileExactInclusiveIf(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
+                                  author_kind = 'human' AND head_ref_kind != 'promotion')          AS ttm_h_median_human_excl_promotion,
+    quantileExactInclusiveIf(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
+                                  author_kind = 'human' AND head_ref_kind != 'promotion')          AS ttm_h_p90_human_excl_promotion,
+    groupUniqArray(rules_version)                      AS rules_versions
+FROM gh_pull_requests FINAL
+WHERE state = 'merged'
+GROUP BY host, month;
