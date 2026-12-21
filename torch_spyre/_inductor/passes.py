@@ -38,7 +38,6 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from . import timing_recorder
 from .logging_utils import get_inductor_logger
-from .parallel_precompile import report_output_layouts
 from . import pass_counters
 from .pass_counters import COUNTERS
 from .provenance import SpyreGraphTransformObserver, reset_provenance_warnings
@@ -55,8 +54,6 @@ from .temp_passes import (
     mm_to_bmm_pass,
     strided_stick_slice_to_index_select,
 )
-from .wsr.coarse_tile import validate_coarse_tile_groups
-from .wsr.coarse_tile_span_overflow import span_overflow_groups
 from .wsr.for_each_tile_lowering import (
     clear_marker_maps,
     splice_while_loops,
@@ -85,20 +82,8 @@ from .insert_restickify import (
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
-from .sharded_hbm import plan_sharded_hbm
-from .work_division import pin_work_divisions
-from .optimizer.pins import (
-    build_optimization_graph,
-    divide_later,
-    optimization_graph,
-)
+from .optimizer.optimize import optimize
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
-from .scratchpad.allocator import (
-    plan_allocation,
-    solve_decides_span_overflow_tiling,
-    solve_decides_work_division,
-)
-from .scratchpad.coarse_tiling import apply_pinned_tilings
 from .fusion import sink_collective_waits, spyre_fuse_nodes
 from .scheduler import (
     prepare_spyre_kernels,
@@ -118,9 +103,7 @@ from .loop_node import (
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
-from .read_copy_elision import elide_proven_read_copies
 from .materialize_hinted_views import materialize_hinted_views
-from .wsr.loop_tiling_lowering import tile_groups
 from .precision_cast_barriers import drop_precision_cast_barriers
 from .dump_cost_model import dump_cost_model
 
@@ -198,13 +181,10 @@ def _uuid(passes: list[Callable]) -> Optional[Any]:
     # (torch_spyre_key, #5149), so an edit to a lowering, the codegen, or _C
     # invalidates the Inductor caches, not just an edit to a pass.
     #
-    # A pass is still hashed by its own source file on top of that, unless it
-    # is a wrapper that declares the real passes it runs via @_runs — then we
-    # hash those. The package hash already covers every in-package file; the
-    # per-pass hash remains for a @_runs entry that lives outside the package.
-    files = [
-        inspect.getfile(fn) for p in passes for fn in getattr(p, "_pass_sources", (p,))
-    ]
+    # A pass is still hashed by its own source file on top of that. The package
+    # hash already covers every in-package file; the per-pass hash remains for a
+    # pass that lives outside the package.
+    files = [inspect.getfile(p) for p in passes]
     # Use dict.fromkeys instead of set for deterministic order.
     pass_files = get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
     return f"{torch_spyre_key()}:{pass_files}"
@@ -389,69 +369,6 @@ class CustomPostFusionPasses(_SpyreNodePassPipeline):
         )
 
 
-# Several pre-scheduling steps are config-gated or need arguments beyond the
-# graph (coarse-tile groups, k-fast ops, a scratchpad allocator). They are
-# wrapped below as uniform Callable[[GraphLowering], None] so the pipeline can
-# run every step with a single ``pass_(graph)`` call. Each wrapper is tagged
-# with @_runs(...) so uuid() still keys the Inductor cache on the source files
-# of the real passes it invokes, not just this module.
-
-
-def _runs(*passes: Callable) -> Callable[[Callable], Callable]:
-    """Tag a wrapper with the underlying passes it invokes (for uuid keying)."""
-
-    def annotate(wrapper: Callable) -> Callable:
-        setattr(wrapper, "_pass_sources", passes)
-        return wrapper
-
-    return annotate
-
-
-@_runs(
-    span_overflow_groups,
-    validate_coarse_tile_groups,
-    tile_groups,
-    apply_pinned_tilings,
-)
-def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
-    """Span-overflow coarse tiling only.  Runs POST-stickification.
-
-    Requires FixedTiledLayout (device_layout) on all ops.
-    Loops built from for_each_tile (splice_while_loops) are intentionally
-    absent: they have already run pre-stickification.
-
-    Uses tile_groups: layout propagation has already
-    committed every op's device layout by this point, so a read-copy here
-    would only produce an HBM-to-HBM copy with no layout-reconciliation
-    benefit.
-
-    With span-overflow hints off (the default) only ops taking part in an
-    indirect access are planned; see ``span_overflow_groups``.  That is why the
-    hints flag is not checked here: ``solve_decides_span_overflow_tiling``
-    already returns False while it is set, so this pass keeps those ops.
-
-    Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
-    ``plan_allocation`` runs the planner instead, before the solve, so that
-    the solve picks the tilings.
-    """
-    if solve_decides_span_overflow_tiling(graph):
-        return
-    span_overflow_groups(optimization_graph(graph))
-    apply_pinned_tilings(graph)
-
-
-@_runs(pin_work_divisions, divide_later)
-def _distribute_work(graph: GraphLowering) -> None:
-    if solve_decides_work_division():
-        # The co-optimizing LX solve re-chooses every split it can enumerate, so
-        # a split committed here would be overwritten. The allocator divides the
-        # ops it pins, and whatever the solve leaves, on demand.
-        sog = optimization_graph(graph)
-        divide_later(sog, [node for node in sog.nodes if node.divisible])
-        return
-    pin_work_divisions(optimization_graph(graph))
-
-
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
     """The per-pass IR dump (``SPYRE_LOG_PASSES``), of the nested structure.
 
@@ -505,11 +422,10 @@ class CustomPreSchedulingPasses:
     GraphLowering). Each pass takes the GraphLowering so it can read and mutate
     ``graph.operations`` directly.
 
-    :meth:`get_passes` is the single ordered pipeline: plain passes appear
-    directly, while config-gated or parameterized steps are wrapped (see the
-    ``_maybe_*`` / ``_distribute_work`` helpers above) so every entry is a
-    uniform ``Callable[[GraphLowering], None]``. :meth:`__call__` just runs them
-    in order, and the inherited :meth:`uuid` keys the cache on their sources.
+    ``self.passes`` is the single ordered pipeline, the same for every
+    configuration: every entry is a uniform ``Callable[[GraphLowering], None]``
+    that reads its own config. :meth:`__call__` just runs them in order, and the
+    inherited :meth:`uuid` keys the cache on their sources.
     """
 
     @property
@@ -629,35 +545,14 @@ class CustomPreSchedulingPasses:
             #
             dedup_and_promote_constants,
             #
-            # Working Set Reduction (device-layout-aware, post-stickification)
-            # These passes require FixedTiledLayout.device_layout (device_size,
-            # stride_map, elems_per_stick) for physical span arithmetic. Under
-            # CP-SAT the planner runs in LX planning instead (see the pass).
-            #
-            # The optimization graph: the passes from here to LX planning decide
-            # on it and pin their decisions on its nodes (optimizer/pins.py).
-            build_optimization_graph,
-            _maybe_coarse_tile_span_overflow,
-            #
-            # Core Division
-            # The shard plan pins the split of ops on sharded operands first.
-            # Invariant: this must run before any pass that could insert a
-            # consumer of a sharded buffer (its rejection loops only see the
-            # graph as of this point); compute_ops' all-sharded check is the
-            # second net. LX planning tiles only span-overflow groups that touch
-            # no sharded storage (span_overflow_tilings), so it adds no such
-            # consumer. Every division computes the op's span floors itself.
-            plan_sharded_hbm,
-            _distribute_work,
-            #
-            # The graph outputs' layouts are final here. A forked precompile child
-            # reports them to its parent before the planning below (parallel_precompile).
-            report_output_layouts,
-            # LX Planning
-            plan_allocation,
-            # Preserve copies through physical planning, then remove only
-            # those whose direct-read form is proven equivalent.
-            elide_proven_read_copies,
+            # The optimizer: span-overflow tiling, work division and LX
+            # planning, in one pass that is the same for every configuration.
+            # What the configured solve does not decide is pinned when the
+            # optimizer generates its graph (optimizer.optimize.generate). It
+            # needs every buffer's FixedTiledLayout.device_layout (device_size,
+            # stride_map, elems_per_stick) for physical span arithmetic, so it
+            # runs after all the layout passes.
+            optimize,
         ]
 
     def __call__(self, graph: GraphLowering) -> None:

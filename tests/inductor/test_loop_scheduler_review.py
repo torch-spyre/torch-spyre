@@ -57,6 +57,7 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
+from torch_spyre._inductor.optimizer import optimize as optimize_module
 from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.loop_facts import (
@@ -357,26 +358,26 @@ def _left_to_the_solve(graph) -> set[str]:
 
 @contextlib.contextmanager
 def _recording_deferral(record: dict):
-    """Record whether ``_distribute_work`` deferred, and which ops it left
-    to the solve (the ``divide_later`` pins on the optimization graph)."""
-    real = ts_passes.divide_later
+    """Record whether the graph generation deferred work division, and which
+    ops it left to the solve (the ``divide_later`` pins on the optimization
+    graph)."""
+    real = optimize_module.divide_later
 
     def defer(graph, nodes):
         real(graph, nodes)
         record["deferred"] = {node.name for node in nodes if node.pins.divide_later}
         record["body_ops"] = {node.name for node in nodes if is_looped(node.op)}
 
-    with mock.patch.object(ts_passes, "divide_later", defer):
+    with mock.patch.object(optimize_module, "divide_later", defer):
         yield
 
 
 @pytest.mark.parametrize("solve_decides", [True, False], ids=["deferred", "upfront"])
 @pytest.mark.parametrize("case", list(_CASES))
 def test_work_division_with_and_without_deferral(case, solve_decides):
-    """``_distribute_work`` runs inside the pass loop against the flat view of the
-    loop body, so the body's ops are recorded for the solve (or divided up front)
-    and every one of them reaches the scheduler with a split, whichever way the
-    work is divided."""
+    """The graph generation works on the flat view of the loop body, so the body's
+    ops are recorded for the solve (or divided up front), and every one of them
+    reaches the scheduler with a split, whichever way the work is divided."""
     fn, make_args, extra_patch = _CASES[case]
     record: dict = {}
 

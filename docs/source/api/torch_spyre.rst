@@ -718,7 +718,7 @@ Environment Variables
      - Fraction of LX scratchpad available to the planner (default ``0.2``)
    * - ``LX_PLANNING``
      - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
-       ``plan_allocation`` pass)
+       ``plan_allocation`` step)
    * - ``SPYRE_LX_PLANNER_RELAYOUT``
      - Enable certified LX-to-LX movement, exact fused-axis views,
        consumer-compatible producer ordering and same-core restickify

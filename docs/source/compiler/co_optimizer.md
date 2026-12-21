@@ -93,7 +93,7 @@ graph is then `under_constrained`, and the solver family's solve
 (`plan_layout_and_core_divisions`) decides residency, address and division together; a graph
 with nothing open, such as an empty one, is not solved. `apply_plan` then commits the chosen
 divisions, and the division work division would have given to every op the solve left
-undivided. It runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
+undivided. It runs inside a pre-scheduling pass (`optimize`): `V.graph` is live but `V.graph.scheduler` is still `None`, so
 fusion hasn't happened yet. The cost model therefore can't read a kernel's real fused grouping
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
 Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it

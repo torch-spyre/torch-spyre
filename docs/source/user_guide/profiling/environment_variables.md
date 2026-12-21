@@ -184,6 +184,7 @@ The `stage:` regions are:
 | `stage:CustomPreSchedulingPasses:finalize_work_division` | Work-division ownership handoff to the scheduler |
 | `stage:CustomPreSchedulingPasses:log_before` / `:log_after` | The IR dumps, only when INFO logging is on |
 | `validate:CustomPreSchedulingPasses:<pass>` | The operation-order check after one pass, only with `SPYRE_VALIDATE_EVERY_PASS=1` |
+| `stage:optimize:<step>` | One step of the `optimize` pass: `build_optimization_graph`, `tile_span_overflow`, `plan_sharded_hbm`, `divide_work`, `report_output_layouts`, `plan_allocation`, `elide_proven_read_copies` |
 | `stage:CoOptimizingAllocator:span_overflow_tilings` | Under CP-SAT with span-overflow tiling on: the span-overflow planner and the menus it gives the solve, before the allocator reads the graph (`meta` counts the ops with a menu and the groups left to the solve or kept from it) |
 | `stage:Scratchpad:run_passes` | LX planning's pre- or post-passes, once per run of them |
 | `stage:Scratchpad:prepare_buffers` | The drain plans and the allocator's boxes, built over the optimization graph |

@@ -7064,7 +7064,7 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
         different code: ``splice_while_loops`` (``for_each_tile``) runs
         PRE-stickification, so the operands still carry a plain ``FixedLayout``
         and ``_insert_read_copy_ops`` takes its ``else`` branch, while
-        ``_maybe_coarse_tile_span_overflow`` runs POST-stickification, hits the
+        the span-overflow tiling runs POST-stickification, hits the
         ``FixedTiledLayout`` branch, and cannot map a bmm's iteration space
         onto an operand's dimensions (see the TODO there).
 

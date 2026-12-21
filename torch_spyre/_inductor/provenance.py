@@ -364,9 +364,7 @@ SOURCELESS_CREATION_PASSES = frozenset(
     }
 )
 
-# Entries use the observer-visible name from passes._get_pass_name. For a pass
-# hidden behind an @_runs wrapper, this is the wrapper name (for example,
-# ``_maybe_coarse_tile``), not the wrapped function name.
+# Entries use the observer-visible name from passes._get_pass_name.
 
 # Passes that intentionally remap provenance on existing buffers. Keep this
 # separate and conservative: add an entry only after verifying that dropping an

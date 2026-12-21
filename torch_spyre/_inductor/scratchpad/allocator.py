@@ -3216,18 +3216,18 @@ def allocator_plans_span_overflow(
     allocator: ScratchpadAllocator, graph: GraphLowering
 ) -> bool:
     """Whether LX planning with ``allocator`` runs the span-overflow planner on
-    ``graph``, in place of the span-overflow pass, so that the solve picks the
+    ``graph``, in place of the graph generation, so that the solve picks the
     tilings (:func:`_plan_span_overflow`).
 
     This is the one switch for who runs the planner. LX planning asks it about
-    the allocator it runs, and the pass about the configured allocator
+    the allocator it runs, and the generation about the configured allocator
     (:func:`solve_decides_span_overflow_tiling`), so a patch here switches both.
 
     Span-overflow tiling must be on, and the allocator must take span-overflow
-    menus. That is CP-SAT with ortools. The annealer and the greedy placement
-    routines keep the pass. Work division must
-    be left to the solve as well (:func:`solve_decides_work_division`), because
-    the planner's tilings are then applied after work division.
+    menus. That is CP-SAT with ortools. For the annealer and the greedy
+    placement routines the generation pins the planner's tilings. Work division
+    must be left to the solve as well (:func:`solve_decides_work_division`),
+    because the planner's tilings are then applied after work division.
 
     A graph with sharded placements is planned here too, so the answer does not
     depend on ``graph``; callers and tests still pass it.
@@ -3240,8 +3240,9 @@ def allocator_plans_span_overflow(
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
     """Whether LX planning with the configured allocator (:func:`allocator_for`)
-    runs the span-overflow planner on ``graph``, in place of the pass
-    (:func:`allocator_plans_span_overflow`). The span-overflow pass asks this.
+    runs the span-overflow planner on ``graph``
+    (:func:`allocator_plans_span_overflow`). The graph generation
+    (``optimizer.optimize.generate``) asks this, and pins no tiling if so.
     """
     # The cheap checks first, so no allocator is built when the answer is no.
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
@@ -3257,12 +3258,12 @@ def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
 def _plan_span_overflow(
     allocator: ScratchpadAllocator, graph: GraphLowering
 ) -> SpanOverflowTilings:
-    """Run the span-overflow planner here, in place of its pass, when
-    ``allocator``'s solve picks the tilings. Otherwise return no tilings.
+    """Run the span-overflow planner here, in place of the graph generation,
+    when ``allocator``'s solve picks the tilings. Otherwise return no tilings.
 
-    :func:`allocator_plans_span_overflow` decides whether it does. The pass
-    calls the same function with the configured allocator, so exactly one of
-    the two runs the planner.
+    :func:`allocator_plans_span_overflow` decides whether it does. The
+    generation calls the same function with the configured allocator, so exactly
+    one of the two runs the planner.
 
     A group the solve cannot take is tiled at once, with the planner's
     tilings, before the allocator reads the graph. The caller passes the menus
@@ -3283,8 +3284,9 @@ def _plan_span_overflow(
 
 
 def plan_allocation(lowering: GraphLowering) -> None:
-    """The LX planning pass (``config.lx_planning``): assign LX scratchpad
-    addresses to eligible buffers in ``lowering``.
+    """LX planning (``config.lx_planning``), a step of the optimizer pass
+    (``optimizer.optimize``): assign LX scratchpad addresses to eligible buffers
+    in ``lowering``.
 
     Runs after stickification and core division. Fixes the canonical owner
     order of LX-relayout sources, then plans with the allocator config asks
@@ -3323,7 +3325,7 @@ def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:
             config.layout_solver,
             error,
         )
-        # Tile what was left to the failed solve, as the pass would have; the
+        # Tile what was left to the failed solve, as the generation would have; the
         # annealer divides what was left, and apply_plan anything it leaves.
         apply_pinned_tilings(graph, solve_failed=True)
         ScratchpadAllocator(

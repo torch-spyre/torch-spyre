@@ -26,7 +26,7 @@ and point ``TORCH_SPYRE_TIMING_OUT`` at a path to get a record (separately,
 a profiler records; see ``stage``)::
 
     {"meta": {...},
-     "events": [{"name": "pass:CustomPreSchedulingPasses:plan_sharded_hbm",
+     "events": [{"name": "pass:CustomPreSchedulingPasses:insert_restickify",
                  "ordinal": 4, "parent_ordinal": 1,
                  "t_start_ns": ..., "t_end_ns": ...,
                  "inclusive_ns": ..., "self_ns": ...,

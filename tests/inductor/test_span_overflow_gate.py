@@ -61,6 +61,7 @@ from torch._inductor.utils import run_and_get_code
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
 from torch_spyre._inductor import nonstick_dim_order, work_division
+from torch_spyre._inductor.optimizer import optimize as optimize_module
 from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -862,6 +863,102 @@ def test_a_k_tilings_fill_is_left_to_work_division():
 
     left = {op.get_name() for op in graph.operations if sog.node(op).pins.divide_later}
     assert left == {"coarse_tile_fill_buf0"}
+
+
+_OPTIMIZER_STEPS = (
+    "build_optimization_graph",
+    "span_overflow_groups",
+    "apply_pinned_tilings",
+    "plan_sharded_hbm",
+    "divide_later",
+    "pin_work_divisions",
+    "report_output_layouts",
+    "plan_allocation",
+    "elide_proven_read_copies",
+)
+
+
+@pytest.mark.parametrize(
+    "solve_tiles, solve_divides, generated",
+    [
+        (True, True, ["plan_sharded_hbm", "divide_later"]),
+        (
+            False,
+            True,
+            [
+                "span_overflow_groups",
+                "apply_pinned_tilings",
+                "plan_sharded_hbm",
+                "divide_later",
+            ],
+        ),
+        (
+            False,
+            False,
+            [
+                "span_overflow_groups",
+                "apply_pinned_tilings",
+                "plan_sharded_hbm",
+                "pin_work_divisions",
+            ],
+        ),
+    ],
+    ids=["cpsat", "annealer", "greedy"],
+)
+def test_the_optimizer_pins_what_the_solve_does_not_decide(
+    solve_tiles, solve_divides, generated
+):
+    """The steps of ``optimize`` depend on the solve only while it generates the
+    graph: the tilings and the divisions are pinned unless the solve decides
+    them. The planning after it is the same for all."""
+    calls = MagicMock()
+    with mock.patch.multiple(
+        optimize_module,
+        solve_decides_span_overflow_tiling=lambda graph: solve_tiles,
+        solve_decides_work_division=lambda: solve_divides,
+        optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
+        **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
+    ):
+        optimize_module.optimize(SimpleNamespace(operations=[]))
+    assert [call[0] for call in calls.mock_calls] == [
+        "build_optimization_graph",
+        *generated,
+        "report_output_layouts",
+        "plan_allocation",
+        "elide_proven_read_copies",
+    ]
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("raised by the test")])
+def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
+    """IR in, IR out: ``optimize`` does not plan on the graph the layout passes
+    left on the lowering, and leaves none behind, also when a step raises."""
+    lowering = SimpleNamespace(operations=[_stand_in("buf0")])
+    before = pins.optimization_graph(lowering)
+    planned_on = []
+
+    def plan(graph):
+        planned_on.append(pins.built_graph(graph))
+        if error is not None:
+            raise error
+
+    raises = pytest.raises(RuntimeError, match="raised by the test")
+    with (
+        mock.patch.multiple(
+            optimize_module,
+            solve_decides_span_overflow_tiling=lambda graph: True,
+            solve_decides_work_division=lambda: True,
+            plan_sharded_hbm=lambda graph: None,
+            report_output_layouts=lambda graph: None,
+            plan_allocation=plan,
+            elide_proven_read_copies=lambda graph: None,
+        ),
+        raises if error is not None else contextlib.nullcontext(),
+    ):
+        optimize_module.optimize(lowering)
+    (graph,) = planned_on
+    assert graph is not None and graph is not before
+    assert pins.built_graph(lowering) is None
 
 
 def test_span_overflow_tiling_refuses_ops_on_sharded_storage():

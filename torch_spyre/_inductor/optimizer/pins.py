@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The optimization graph of one compile, kept on the lowering: the passes
-before LX planning pin their decisions on its nodes (``Box.pins``) and on its
-reads (a :class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`), and
-apply them to the lowering where main applied them. A pin replaces the one
-before it.
+"""The optimization graph of a lowering, kept on it while passes share it:
+decisions taken before the solve are pinned on its nodes (``Box.pins``) and on
+its reads (a :class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`),
+and applied to the lowering. A pin replaces the one before it.
+
+There are two such spans. The layout passes share one graph for their layout
+pins. The optimizer (:func:`~.optimize.optimize`) drops it, builds its own from
+the ops as the layout passes left them, and drops that one when it returns.
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ _GRAPH_ATTR = "_spyre_optimization_graph"
 
 
 def build_optimization_graph(lowering: "GraphLowering") -> list[Box]:
-    """Pre-scheduling pass, and the step after each change to the program's
+    """The step before the first decision, and after each change to the program's
     ops: ``lowering``'s optimization graph, a node per op in program order,
     each with its facts and joined to what it reads. Returns the nodes this
     build added."""
@@ -164,6 +167,12 @@ def optimization_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
         graph = built_graph(lowering)
         assert graph is not None
     return graph
+
+
+def drop_optimization_graph(lowering: "GraphLowering") -> None:
+    """Forget ``lowering``'s optimization graph, if it has one."""
+    if built_graph(lowering) is not None:
+        delattr(lowering, _GRAPH_ATTR)
 
 
 def divide_later(graph: SpyreOptimizationGraph, nodes: Iterable[Box]) -> None:

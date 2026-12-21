@@ -709,7 +709,7 @@ def _derive_hint_id_base(graph: GraphLowering) -> int:
 
 def _derive_group_idx_offset(graph: GraphLowering) -> int:
     """``max(loop_group_id[0] present, default=-1) + 1`` -- the same derivation
-    ``_maybe_coarse_tile_span_overflow`` uses to avoid a ``loop_group_id``
+    :func:`_tile_planner_groups` uses to avoid a ``loop_group_id``
     collision with a for_each_tile group stamped pre-stickification."""
     used = [
         path[0]
@@ -804,10 +804,10 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     validate_coarse_tile_groups(groups)
     reject_nested_loops(groups, "allocator coarse tiling")
     # This pass runs inside scratchpad/LX planning -- after stickification
-    # (insert_restickify) and the post-stickify span-overflow WSR pass -- so
-    # every op already carries a committed FixedTiledLayout. Use the
-    # post-stickify entry point, exactly as the sibling post-stickify
-    # consumer (_maybe_coarse_tile_span_overflow) does.
+    # (insert_restickify) and any pinned span-overflow tiling -- so every op
+    # already carries a committed FixedTiledLayout. Use the post-stickify entry
+    # point, exactly as the sibling post-stickify consumer
+    # (apply_pinned_tilings) does.
     before = {op.get_operation_name() for op in all_ops(graph.operations)}
     untiled_symbols = {
         op.get_name(): _symbols_by_dim(op)
@@ -987,13 +987,14 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the span-overflow pass does nothing. plan_allocation runs the
-# planner instead, before the allocator reads the graph (span_overflow_tilings,
-# called by allocator._plan_span_overflow). Each op of a planner group gets a
+# Under CP-SAT the graph generation (optimizer.optimize.generate) pins no
+# span-overflow tiling. plan_allocation runs the planner instead, before the
+# allocator reads the graph (span_overflow_tilings, called by
+# allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
 # each menu, and apply_chosen_tilings applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
-# (apply_pinned_tilings), as the pass would have tiled it.
+# (apply_pinned_tilings), as the generation would have tiled it.
 # --------------------------------------------------------------------------
 
 
@@ -1216,8 +1217,9 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     """Run the span-overflow planner, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    ``plan_allocation`` calls this before the joint solve, in place of the
-    span-overflow pass (``solve_decides_span_overflow_tiling``). A group whose
+    ``plan_allocation`` calls this before the joint solve, when the graph
+    generation left the tilings to it (``solve_decides_span_overflow_tiling``).
+    A group whose
     every op has a menu (:func:`_span_overflow_menu`) is left to the solve, and
     its pins say so. A group is left only whole, because it is one loop nest.
     The other groups are kept: the caller tiles them before the solve, with the

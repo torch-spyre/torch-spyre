@@ -1052,7 +1052,7 @@ def solver_relayout_edge_context(
     # tile, direct read, no staging op between them -- so
     # that one case is let through, unless the consumer is already a
     # restickify under read-copy-elision's own deferred direct-read handling
-    # (the same marker _distribute_work's division gate checks): that
+    # (the same marker work division's gate checks): that
     # mechanism already owns this edge's placement, so relayout must not
     # also offer a candidate for it. The fitted relayout law still prices
     # one tile's worth; _cd_parent_relayouts (allocator.py) scales that by

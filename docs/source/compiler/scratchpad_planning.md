@@ -151,35 +151,47 @@ insert_post_mutation_restickify
 insert_restickify_padding
 insert_staggered_ea_padding
 dedup_and_promote_constants
-build_optimization_graph              # the optimization graph the passes below pin on
-_maybe_coarse_tile_span_overflow      # span-overflow coarse tiling (post-stickification)
-plan_sharded_hbm                      # pin the shard plan's splits
-_distribute_work                      # work division: pin each split, or divide_later (*)
+optimize                              # the optimizer: the steps below
+```
+
+`optimize` (`optimizer/optimize.py`) takes the IR and leaves the IR. The pass
+list is the same for every configuration; what varies is in the generation of
+the optimization graph:
+
+```
+generate
+  build_optimization_graph            # a node per op
+  span_overflow_groups                # pin span-overflow tilings and apply them,
+    + apply_pinned_tilings            #   unless the solve picks them
+  plan_sharded_hbm                    # pin the shard plan's splits
+  pin_work_divisions or divide_later  # work division: pin each split, or leave it (*)
 report_output_layouts
-plan_allocation                       # ← THIS PASS, gated by config.lx_planning
+plan_allocation                       # ← LX PLANNING, gated by config.lx_planning
 elide_proven_read_copies
 ```
 
-(*) `_distribute_work` pins each op's division on its node of the
+(*) Work division pins each op's division on its node of the
 optimization graph (`pin_work_divisions`, through `optimizer/pins.py`), or
 marks the ops for the LX solve to divide (`divide_later`) when the solve
 chooses the splits itself (see below).
 
-The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) is
-built once, by `build_optimization_graph`, and kept on the lowering. It has a
+The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) has a
 node per op in program order, each joined to the buffers it reads by data
-edges. The passes from layout propagation to LX planning record their
-decisions on it as pins (`Pins`, `optimizer/graph.py`; the helpers are in
-`optimizer/pins.py`), each tagged with the pass that decided it
-(`PinSource`). Layout propagation pins a slice write it moves onto its
+edges. Decisions are recorded on it as pins (`Pins`, `optimizer/graph.py`; the
+helpers are in `optimizer/pins.py`), layout decisions and restickify steps
+tagged with the pass that decided them (`PinSource`). The optimizer builds its
+own graph from the ops as the layout passes left them, and drops it when it
+returns. The layout passes before it share an earlier graph for their own pins.
+
+On that earlier graph, layout propagation pins a slice write it moves onto its
 target's alternate layout, the restickify beam search and
 `reorder_nonstick_dims` pin each op's device layout, `insert_restickify` and
 `enforce_indirect_access_layout` pin a `Restickify` step on each read that
-needs one, the span-overflow pass pins tilings, `plan_sharded_hbm` pins the
-shard plan's splits and work division pins core divisions
-(`pin_division`). A pass that edits the program syncs the graph to its ops
-(`synced_graph`), and existing nodes keep their pins. LX planning reads the
-same graph.
+needs one. On the optimizer's, the span-overflow planner pins tilings,
+`plan_sharded_hbm` pins the shard plan's splits and work division pins core
+divisions (`pin_division`), and LX planning reads them. A step that edits the
+program syncs the graph to its ops (`synced_graph`), and existing nodes keep
+their pins.
 
 Every candidate split the planner considers must keep each op's per-core
 span under 256 MB. Those minimum splits, the
@@ -196,13 +208,13 @@ Two ordering constraints fix this slot:
   whether adjacent ops have compatible core splits. Incompatible splits
   trigger `core_div_mismatch` and disqualify shared buffers from LX (see
   [Current limitations](#current-limitations)). So without
-  co-optimization, `_distribute_work` divides every op first.
+  co-optimization, work division divides every op first.
 
   The co-optimizing solve (CP-SAT with ortools, or simulated annealing)
   chooses the split of every op it can enumerate, and would overwrite a
   split committed up front. When `solve_decides_work_division()` holds,
-  `_distribute_work` only marks the ops it would have divided
-  (`divide_later`). The allocator commits the pass's split for one
+  work division only marks the ops it would have divided
+  (`divide_later`). The allocator commits work division's split for one
   of those ops only where it still reads it:
 
   - when it pins the op to a fixed division (a hint, indirect access, a
@@ -212,15 +224,15 @@ Two ordering constraints fix this slot:
     (below) included.
 
   Every op still ends with a committed split, and a pinned op keeps the one
-  the pass would have given it.
+  work division would have given it.
 - **Stickification must run first.** All buffers need `FixedTiledLayout`
   for device-memory size computation.
 
 ### Span-overflow tiling in the solve
 
-Under CP-SAT with ortools, the span-overflow pass does nothing.
+Under CP-SAT with ortools, the graph generation pins no span-overflow tiling.
 `plan_allocation` runs the planner instead (`_plan_span_overflow`), before
-the allocator builds its boxes. The pass and `plan_allocation`
+the allocator builds its boxes. `generate` and `plan_allocation`
 ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
@@ -277,7 +289,7 @@ the split of the op it drains, as a copy op does (`planned_splits`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away
-(`apply_pinned_tilings`), so the solve plans the graph the pass would have
+(`apply_pinned_tilings`), so the solve plans the graph `generate` would have
 built for those groups. If the solve ends without a plan, `plan_allocation`
 tiles the groups left to it with the planner's tilings before the simulated
 annealing solver plans the graph (see [A solve with no plan](#a-solve-with-no-plan)).
@@ -379,7 +391,7 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 ### Architecture
 
 Scratchpad planning has three layers with separate concerns: the
-optimization graph and the passes that pin decisions on it, the allocator
+optimization graph and the steps that pin decisions on it, the allocator
 that builds the graph's boxes and decides what is left, and the solver
 family that does the deciding when a solve is needed.
 
@@ -401,7 +413,8 @@ The optimization graph lives in `torch_spyre/_inductor/optimizer/`:
 | File | Responsibility |
 |---|---|
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), `Pins`, `Pin`, `PinSource` |
-| `pins.py` | `build_optimization_graph` (the pass), `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
+| `optimize.py` | `optimize` (the pass), and `generate`, which builds the graph and pins what the configured solve does not decide |
+| `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve, their candidates and menus; `price_nodes` |
 | `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
 | `apply_plan.py` | `apply_plan`, which writes a decided graph into the lowering |
@@ -414,7 +427,7 @@ The allocator and the solver families live under
 
 | File | Responsibility |
 |---|---|
-| `allocator.py` | `plan_allocation` (the pass), `family_for`, `allocator_for`, `ScratchpadAllocator`, `ScratchpadOptimizationPass`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `allocator.py` | `plan_allocation`, `family_for`, `allocator_for`, `ScratchpadAllocator`, `ScratchpadOptimizationPass`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
 | `residency_rules.py` | `BUFFER_RESIDENCY_RULES`, `buffer_residency_reason`, `TransferCertificate` |
 | `boundary_clones.py` | loop-carry drain plans (`validated_drain_plans`) and clone helpers |
 | `coarse_tiling.py` | span-overflow menus and tilings (`span_overflow_tilings`, `apply_pinned_tilings`, `apply_chosen_tilings`) |

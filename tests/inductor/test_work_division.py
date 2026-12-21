@@ -72,6 +72,7 @@ from torch_spyre._C import (
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes
+from torch_spyre._inductor.optimizer import optimize as optimize_module
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
 from torch_spyre._inductor.constants import (
@@ -5603,7 +5604,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 )
 
     def test_pinned_op_keeps_the_pass_split(self):
-        """An op the allocator pins ends with the split ``_distribute_work``
+        """An op the allocator pins ends with the split work division
         commits up front, though with work division deferred only the pin
         divides it.
 
@@ -5677,7 +5678,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 if not defer:
                     stack.enter_context(
                         patch.object(
-                            passes,
+                            optimize_module,
                             "solve_decides_work_division",
                             return_value=False,
                         )

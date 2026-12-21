@@ -42,7 +42,7 @@ packaged into kernels.
      ┌────────────────────────────────────────▼────────────────────────────┐
      │                    CustomPreSchedulingPasses                        │
      │  deadcode ▸ split_multi_ops ▸ layouts ▸ restickify ▸ coarse_tile    │
-     │  ▸ work_division ▸ plan_allocation                                  │
+     │  ▸ optimize (work division, LX planning)                            │
      └────────────────────────────────────────┬────────────────────────────┘
                                               │
                           ═══════════ IR IS FINAL HERE ═══════════

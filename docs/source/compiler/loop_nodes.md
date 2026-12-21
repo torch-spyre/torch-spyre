@@ -260,8 +260,8 @@ through `tile_groups(graph, groups, group_idx_offset)`:
   hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`)
   for every op except one taking part in an indirect access, which is always
   considered because work division cannot bring a large one under the limit.
-  The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
-  CP-SAT the pass does nothing: `plan_allocation` runs the planner
+  The optimizer's graph generation (`generate` in `optimizer/optimize.py`)
+  calls it. Under CP-SAT it does not: `plan_allocation` runs the planner
   instead, before the solve, so that the solve picks the tilings, and calls it
   for the groups the solve cannot take
   ([Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve));

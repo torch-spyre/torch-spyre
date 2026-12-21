@@ -715,7 +715,7 @@ def test_declaring_the_carry_does_not_change_the_kernel(case, fn, shapes):
 
 
 def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
-    """The graph already holds a node when the span-overflow pass runs, so the pass
+    """The graph already holds a node when the span-overflow planner runs, so it
     sees the flat view of it; the new node is built after the pass, beside the
     existing one, with its own name and its own variable."""
     fn, args, limit = _mixed_graph()

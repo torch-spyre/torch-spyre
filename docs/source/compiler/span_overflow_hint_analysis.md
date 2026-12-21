@@ -886,7 +886,7 @@ scheduler/codegen lower the resulting nested `LoopNode`s as nested counted loops
    `op.dim_hints`: the pins are the only thing it writes. The apply
    (`apply_pinned_tilings` in `scratchpad/coarse_tiling.py`) sets them from the
    pins immediately before `validate_coarse_tile_groups` and `tile_groups`
-   run. It runs from `_maybe_coarse_tile_span_overflow` in `passes.py`, or
+   run. It runs from `generate` in `optimizer/optimize.py`, or
    under CP-SAT from `plan_allocation`, where a group whose tiling the solve
    picks is applied only if the solve fails (see
    [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve)).
@@ -1195,7 +1195,8 @@ terminating its group.
 | `torch_spyre/_inductor/wsr/span_overflow_hint_analysis.py` | Candidate collection, combo search, post-tile validation, tile-plan dataclasses |
 | `torch_spyre/_inductor/wsr/coarse_tile_span_overflow.py` | `span_overflow_groups`: adapter from tile plans to synthetic `DimHint`s |
 | `torch_spyre/_inductor/wsr/loop_tiling_lowering.py` | The loop-tiling lowering (`tile_groups`, `lower_loop_tiling`) |
-| `torch_spyre/_inductor/passes.py` | Wires `splice_while_loops` (`for_each_tile`) and automatic span-overflow tiling into the pipeline |
+| `torch_spyre/_inductor/passes.py` | Wires `splice_while_loops` (`for_each_tile`) into the pipeline |
+| `torch_spyre/_inductor/optimizer/optimize.py` | Runs automatic span-overflow tiling in the optimizer pass (`generate`) |
 | `torch_spyre/_inductor/propagate_layouts.py` | Preserves pointwise producer layouts from copy-back elision when automatic span-overflow is explicitly enabled |
 | `torch_spyre/_inductor/ir.py` | Spyre layout resize/reconstruction helpers |
 | `torch_spyre/_inductor/work_division.py` | Span limit constants and downstream per-core span diagnostics |

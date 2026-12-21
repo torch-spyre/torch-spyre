@@ -159,7 +159,7 @@ joint verdict is not nested either, so whatever falls back from a tiled config t
 checks the twin, as the recolor anchor does.
 
 So a tiling can pair with smaller splits than the untiled op can take. An op that fits at no split
-untiled is still tiled, if at all, by the opt-in span-overflow pass before the search, and an op
+untiled is still tiled, if at all, by the opt-in span-overflow planner before the search, and an op
 already tiled is offered no tiling. This search still only finds tilings that pay through LX
 residency.
 
