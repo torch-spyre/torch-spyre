@@ -46,6 +46,16 @@ def _symbolic_arg(sk: SymbolKind, arg_offset: int) -> SymbolicArg:
             value=sk.offset,
             num_shards=sk.split_count,
         )
+    if sk.is_replica_kernel:
+        # The copy core sk.core_idx reads of a per-core or per-HBM-group
+        # replica: the whole operand, in its own allocation.
+        return SymbolicArg(
+            kind=SymbolicArgKind.kReplicaAddress,
+            tensor_id=sk.arg_index + arg_offset,
+            dim_index=sk.replica_idx,
+            value=sk.offset,
+            num_shards=sk.split_count,
+        )
     if sk.is_loop_dimension:
         # The varying dimension behind a symbolic loop bound. The descriptor
         # stays invariant across launches; what varies is the value read through

@@ -309,10 +309,13 @@ def _sharding_key(tensor) -> tuple | None:
 
     Part of guards and the FX graph cache key: a sharded input compiles to a
     non-unified kernel, so it must never reuse an unsharded kernel (or one
-    with another sharding), and vice versa. A ``Replicate()``-tagged tensor
-    has its own signature, so its placement is part of what a kernel was
-    compiled for and a replicated tensor never shares an entry with a plain
-    unified one.
+    with another sharding), and vice versa. A ``Replicate()`` tensor has its
+    own signature, ``("replicate", locality, copies, core_to_replica)``, so
+    its placement is part of what a kernel was compiled for: a replicated
+    tensor never shares an entry with a plain unified one, and replicas with
+    different copy topologies never share one either. It is read from the
+    storage record directly, since this runs on every guard evaluation, and
+    names the same fields as the placement receipt.
     """
     import torch
 
@@ -325,10 +328,10 @@ def _sharding_key(tensor) -> tuple | None:
         return None
     from torch_spyre import _C
 
-    if _C._spyre_is_replicated(tensor):
-        # (kind, copies): one unified copy today; a per-core replica would be
-        # a different copy count, hence a different key.
-        return ("replicate", 1)
+    replication = _C._spyre_replication_signature(tensor)
+    if replication is not None:
+        locality, copies, core_to_replica = replication
+        return ("replicate", locality, copies, core_to_replica)
     if not _C._spyre_is_sharded(tensor):
         return None
     info = _C._spyre_sharding_info(tensor)
