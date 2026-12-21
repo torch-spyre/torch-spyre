@@ -2014,3 +2014,57 @@ def tile_step_device_dim(
         ):
             j = i
     return j
+
+
+def tile_advance_refusal(
+    device_size: Sequence[Any],
+    stride_map: Sequence[Any],
+    step: sympy.Expr,
+    trips: Any,
+    name: str,
+) -> str | None:
+    """Why a loop's per-trip advance of ``name`` cannot be addressed, or ``None``.
+
+    ``tiling_expr_to_device_expr`` puts a level's whole per-trip step of ``step``
+    host elements on one device dim (:func:`tile_step_device_dim`), as one
+    coefficient per level, over ``trips`` trips. Two cases cannot be expressed that
+    way, and the trips would read the wrong elements:
+
+    - the step lands on the stick, the last device dim: a later trip would start
+      inside a stick, which is not addressable (a tile of the stick dim smaller
+      than a stick);
+    - ``step * trips`` exceeds the dim's extent: a later trip would have to carry
+      into an outer device dim, as for a dim that a reshape merged from several
+      dims whose blocks the device lays out apart (the batch of
+      ``x.reshape(-1, K)`` for a ``[N, H, W, K]`` ``x``).
+
+    Codegen refuses these (``spyre_kernel._check_tile_advance_is_expressible``)
+    and read-copy elision declines a direct read that has one, from this one
+    predicate. ``None`` also when nothing here can decide: a trip count that is not
+    a known integer above 1, a step that is not a positive integer, or a dim
+    whose size or stride is symbolic.
+    """
+    if not (isinstance(trips, int) and trips > 1 and step.is_Integer and step > 0):
+        return None
+    dim = tile_step_device_dim(device_size, stride_map, step)
+    if dim < 0 or not (
+        sympy.sympify(stride_map[dim]).is_Integer
+        and sympy.sympify(device_size[dim]).is_Integer
+    ):
+        return None
+    extent = f"device dim {dim} ({int(device_size[dim])} x {int(stride_map[dim])})"
+    if dim == len(device_size) - 1:
+        # TODO(#7275): lay the tiled dim out of the stick, or tile whole sticks.
+        return (
+            f"tile loop over {name}: a step of {int(step)} elements lands inside "
+            f"the stick, {extent}; a tile of the stick dim needs whole sticks"
+        )
+    if int(step) * trips > int(stride_map[dim]) * int(device_size[dim]):
+        # TODO(#7275): carry the advance into the outer device dim with a second
+        # loop level (an outer level over the block, an inner one over its tiles).
+        return (
+            f"tile loop over {name}: {trips} trips of {int(step)} elements overrun "
+            f"{extent}; a tiled dim merged from several device dims needs a tile "
+            "that covers whole blocks of its outer dim"
+        )
+    return None

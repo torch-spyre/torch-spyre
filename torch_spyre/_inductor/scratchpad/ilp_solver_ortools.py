@@ -120,6 +120,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
+    Literal,
     Optional,
     TypeVar,
     Union,
@@ -131,6 +132,8 @@ import torch
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
+
+    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
 
     _CP_MODEL_IMPORT_ERROR = ""
 else:
@@ -157,6 +160,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     SolveError,
     BufferType,
+    TileSpec,
     _check_in_place_relationships,
 )
 from torch_spyre._inductor import config, timing_recorder
@@ -222,6 +226,75 @@ class _TilingGroups:
     runs: list[list[str]]
     # Per op except a run's first: true iff it shares its predecessor's nest.
     joined: dict[str, "cp_model.IntVar"]
+
+
+def _tilings(sb: _LifetimeBufferWithCpVars) -> dict[TileSpec, int]:
+    """The distinct tilings of ``sb``'s divisions, each to its index in menu
+    order."""
+    distinct = dict.fromkeys(cd.tiling for cd in sb.buffer.core_divisions)
+    return {tiling: i for i, tiling in enumerate(distinct)}
+
+
+def _tiling_index(
+    model: "cp_model.CpModel",
+    sb: _LifetimeBufferWithCpVars,
+    tilings: dict[TileSpec, int],
+    cache: dict[str, "cp_model.IntVar"],
+) -> "cp_model.IntVar":
+    """The index in ``tilings`` of the tiling ``sb``'s chosen division carries,
+    made once per buffer and kept in ``cache``."""
+    var = cache.get(sb.name)
+    if var is None:
+        var = model.new_int_var(0, len(tilings) - 1, f"tiling_{sb.name}")
+        model.add_element(
+            sb.division,
+            [tilings[cd.tiling] for cd in sb.buffer.core_divisions],
+            var,
+        )
+        cache[sb.name] = var
+    return var
+
+
+def _misread(
+    model: "cp_model.CpModel",
+    producer: _LifetimeBufferWithCpVars,
+    consumer: _LifetimeBufferWithCpVars,
+    reads: "TileReads",
+    tiling_index: dict[str, "cp_model.IntVar"],
+) -> Optional[Union["cp_model.IntVar", Literal[True]]]:
+    """Whether ``consumer`` reads ``producer`` out of step with its tiles under
+    the tilings their divisions choose: ``None`` if never, ``True`` if always,
+    else a literal tied to the pair.
+
+    Only a pair of tilings on one nest is asked, since only such a pair can
+    share a stretch; any other pair counts as in step.
+    """
+    p_tilings, c_tilings = _tilings(producer), _tilings(consumer)
+    one_nest = [
+        (a, b)
+        for a in p_tilings
+        for b in c_tilings
+        if not a.is_untiled and not b.is_untiled and a.level_counts == b.level_counts
+    ]
+    bad = {(a, b) for a, b in one_nest if not reads.aligned(a, b)}
+    if not bad:
+        return None
+    if len(bad) == len(one_nest):
+        return True
+    lit = model.new_bool_var(f"misread_tiles_{producer.name}_{consumer.name}")
+    model.add_allowed_assignments(
+        [
+            _tiling_index(model, producer, p_tilings, tiling_index),
+            _tiling_index(model, consumer, c_tilings, tiling_index),
+            lit,
+        ],
+        [
+            (i, j, int((a, b) in bad))
+            for a, i in p_tilings.items()
+            for b, j in c_tilings.items()
+        ],
+    )
+    return lit
 
 
 def _chose_a_tiling(buffer: LifetimeBoundBuffer) -> bool:
@@ -1281,6 +1354,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         An op that can never be tiled -- one with only untiled candidates, or
         no op-output buffer in the solve at all -- always breaks the run, so it
         starts a new *segment* instead of a literal.
+
+        ``derive_tiling_groups`` also starts a group at an op that does not read
+        some producer of its *stretch* tile by tile (``TileReads``), where the
+        stretch is every op since the nest last changed. ``joined`` is false
+        there too, although the nest is the same (see :meth:`_misread_breaks`).
+        Without that break, a consumer whose only tilings share its producer's
+        nest but not its tiles has no plan at all.
         """
         position = {
             name: sb.buffer.uses[0]
@@ -1294,6 +1374,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         segment: dict[str, int] = {}
         runs: list[list[str]] = []
         joined_to_prev: dict[str, "cp_model.IntVar"] = {}
+        # Per op except a run's first: true iff it runs its predecessor's nest,
+        # tiled or not.
+        same_as_prev: dict[str, "cp_model.IntVar"] = {}
+        tiling_index: dict[str, "cp_model.IntVar"] = {}
         segments = 0
         prev: Optional[str] = None
         for name, pos in sorted(position.items(), key=lambda item: item[1]):
@@ -1308,9 +1392,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 is_tiled = tiled[name]
                 model.add(prev_loop_id == loop_id).only_enforce_if(same)
                 model.add(prev_loop_id != loop_id).only_enforce_if(same.negated())
+                same_as_prev[name] = same
+                breaks = CpSatLayoutSolver._misread_breaks(
+                    model, divided, runs[-1], name, same_as_prev, tiling_index
+                )
                 joined = model.new_bool_var(f"joined_{prev}_{name}")
-                model.add_bool_and([same, is_tiled]).only_enforce_if(joined)
-                model.add_bool_or([same.negated(), is_tiled.negated()]).only_enforce_if(
+                lits = [same, is_tiled, *(brk.negated() for brk in breaks)]
+                model.add_bool_and(lits).only_enforce_if(joined)
+                model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
                     joined.negated()
                 )
                 var = model.new_int_var(0, len(position), f"tile_group_{name}")
@@ -1321,6 +1410,42 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 joined_to_prev[name] = joined
             prev = name
         return _TilingGroups(group, segment, runs, joined_to_prev)
+
+    @staticmethod
+    def _misread_breaks(
+        model: "cp_model.CpModel",
+        divided: dict[str, _LifetimeBufferWithCpVars],
+        run: list[str],
+        name: str,
+        same_as_prev: dict[str, "cp_model.IntVar"],
+        tiling_index: dict[str, "cp_model.IntVar"],
+    ) -> list["cp_model.IntVar"]:
+        """One literal per producer in ``run`` (the ops of ``name``'s segment
+        before it) that ``name`` may read out of step with its tiles. It is true
+        exactly when the producer is in ``name``'s stretch -- every op from the
+        producer through ``name`` runs one nest -- and the pair of tilings their
+        divisions choose is not read tile by tile (``TileReads``):
+        ``derive_tiling_groups`` starts a group at ``name`` then."""
+        breaks = []
+        for producer, reads in divided[name].buffer.tile_reads.items():
+            if producer not in run:
+                continue
+            misread = _misread(
+                model, divided[producer], divided[name], reads, tiling_index
+            )
+            if misread is None:
+                continue
+            stretch = [same_as_prev[op] for op in run[run.index(producer) + 1 :]]
+            lits = [*stretch, same_as_prev[name]]
+            if misread is not True:
+                lits.append(misread)
+            brk = model.new_bool_var(f"misread_{producer}_{name}")
+            model.add_bool_and(lits).only_enforce_if(brk)
+            model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
+                brk.negated()
+            )
+            breaks.append(brk)
+        return breaks
 
     def _tile_count_terms(
         self,

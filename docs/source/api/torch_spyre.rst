@@ -892,8 +892,9 @@ Environment Variables
      - For unpriced CP-SAT solves, skip presolve above this many relayout
        copies (default ``0``, which disables the threshold)
    * - ``SPYRE_READ_COPY_ELISION``
-     - Remove a proven-redundant read copy after LX planning; a failed proof
-       leaves the graph unchanged (default ``1``; set ``0`` to disable)
+     - Remove a proven-redundant read copy after LX planning, including a
+       nested ``for_each_tile``'s per-trip tile copy of a graph input; a failed
+       proof leaves the graph unchanged (default ``1``; set ``0`` to disable)
    * - ``SPYRE_DUMP_COST_EXPR_FILE``
      - Append one JSON record per co-optimized graph with the symbolic cost
        objective, the chosen symbol values, each term evaluated under them,
