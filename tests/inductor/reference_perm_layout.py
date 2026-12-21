@@ -33,9 +33,7 @@ import math
 
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    check_in_place_parent_is_read,
-)
+from torch_spyre._inductor.optimizer.graph import check_in_place_parent_is_read
 
 # The native packer holds every tick in an int64, so a plan it is meant to
 # agree with cannot carry a use it could not represent.
@@ -384,7 +382,7 @@ class ReferencePermutationBasedLayoutSolver:
                     # the pair is not expressible rather than merely unprofitable.
                     # Checked here because this is the one place that resolves
                     # declared pairs. Of the three in-place invariants checked
-                    # by ``_check_in_place_relationships`` only the size one is
+                    # by ``check_in_place_edges`` only the size one is
                     # a placement-time gate here rather than a precondition --
                     # an oversized child is simply not placed in-place, see
                     # ``_can_inplace`` -- so checking it would reject plans this
@@ -394,7 +392,7 @@ class ReferencePermutationBasedLayoutSolver:
                     # exactly one tick, the child's first. The in-place
                     # candidates upstream enforce it
                     # (``BuildPass._in_place_edge_ok``), and
-                    # ``_check_in_place_relationships`` re-checks it. The
+                    # ``check_in_place_edges`` re-checks it. The
                     # native packer relies on it and rejects a violation here,
                     # so the oracle must reject the same plans.
                     if (

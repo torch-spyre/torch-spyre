@@ -9040,9 +9040,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.optimizer.solver.plan_solver import (
-            _check_in_place_relationships,
-        )
+        from torch_spyre._inductor.optimizer.graph import check_in_place_edges
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         ops = [
@@ -9132,7 +9130,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
-        _check_in_place_relationships(built)
+        check_in_place_edges(built)
         buffers = {b.name: b for b in built}
         self.assertEqual(buffers["carry"].end_time, len(ops))
         self.assertEqual(buffers["reader"].in_place, ())

@@ -16,9 +16,10 @@ import heapq
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    _check_in_place_relationships,
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    SpyreOptimizationGraph,
+    check_in_place_edges,
 )
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
@@ -217,7 +218,7 @@ def _fit(
     assert all(buf.address is None for buf in buffers), (
         "Buffers cannot be previously or partially planned"
     )
-    _check_in_place_relationships(buffers)
+    check_in_place_edges(buffers)
     limit = graph.capacity
     alignment = graph.hardware.alignment
 

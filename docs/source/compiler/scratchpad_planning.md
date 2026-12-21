@@ -411,12 +411,13 @@ The optimization graph lives in `torch_spyre/_inductor/optimizer/`:
 
 | File | Responsibility |
 |---|---|
-| `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), `Pins`, `Pin`, `PinSource` |
+| `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `optimize.py` | `optimize` (the pass), and `generate`, which builds the graph and pins what the configured solve does not decide |
 | `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve, their candidates and menus; `price_nodes` |
 | `apply_plan.py` | `apply_plan`, which writes a decided graph into the lowering |
 | `cost.py`, `hardware.py` | `spyre_v1_cost` and its tie-break terms; `Hardware` (cost, address alignment, `span_limit`), `SPYRE_V1`, `target_hardware` |
+| `cost_record.py` | `cost_expr_record`, the dump record of one solve, and `solved_bindings` |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
 | `steps.py`, `symbols.py`, `flags.py`, `nodes.py` | `Restickify` and `Relayout` steps, `Sym`, `Restriction`, node types |
 
@@ -425,7 +426,7 @@ The solvers live in `torch_spyre/_inductor/optimizer/solver/`:
 | File | Responsibility |
 |---|---|
 | `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
-| `plan_solver.py` | `SolveError`, `InfeasiblePlan` and the shared solve checks |
+| `errors.py` | `SolveError` and `InfeasiblePlan`, how a solve that ends without a plan says so |
 | `firstfit_bestfit_solver.py` | the gap engine (`free_gaps`, `first_gap`, `tightest_gap`) the greedy routines and the SA seed pack with |
 | `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |

@@ -1084,7 +1084,7 @@ def test_the_symbolic_price_equals_the_concrete_price_at_every_candidate():
     for m, n, k in DECODE_MENU:
         expected = _decode_expected(m, k, m * n * k)
         assert at(m, n, k) == pytest.approx(expected, abs=1.0), (m, n, k)
-        # The substituted node folds, and evalf (plan_solver's reading) agrees.
+        # The substituted node folds, and evalf (cost_record's reading) agrees.
         assert float(expr.xreplace(_at(m, n, k))) == pytest.approx(expected, abs=1.0)
 
 

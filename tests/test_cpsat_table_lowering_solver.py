@@ -27,7 +27,7 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.optimizer.solver.plan_solver import solved_bindings
+from torch_spyre._inductor.optimizer.cost_record import solved_bindings
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.symbols import Sym

@@ -44,14 +44,18 @@ from torch_spyre._inductor.scratchpad.allocator import (
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.optimizer.solver.plan_solver import solved_bindings
+from torch_spyre._inductor.optimizer.cost_record import solved_bindings
 from torch_spyre._inductor.optimizer.apply_plan import _spill_reasons
 from torch_spyre._inductor.optimizer.cost import (
     extra_tile_tiebreak,
     idle_core_tiebreak,
     planner_tiling_tiebreak,
 )
-from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    BufferType,
+    check_in_place_edges,
+)
 from torch_spyre._inductor.optimizer.pins import divide_later
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -81,7 +85,6 @@ except ImportError:
     OrToolsFamily = None  # type: ignore[assignment,misc]
 
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
-    _check_in_place_relationships,
     _topological_sort,
     best_fit,
     first_fit,
@@ -698,7 +701,7 @@ class BaseLayoutSolverTests:
         # over data nothing consumes.
         #
         # The two solver families check this at different points -- the gap-based
-        # and ILP solvers in ``_check_in_place_relationships``, the
+        # and ILP solvers in ``check_in_place_edges``, the
         # permutation-based ones (which simulated annealing drives) in
         # ``_compute_inplace_partners`` -- and they share no base class, so
         # running one case against all of them is what pins the coverage.
@@ -992,13 +995,13 @@ class BaseLayoutSolverTests:
         p = box("P", 20, [0, 4])
         c = in_place(box("C", 15, [3, 8]), p)  # uses[0]=3, need P.uses[-1]+1==4
         with self.assertRaises(ValueError):
-            _check_in_place_relationships([p, c])
+            check_in_place_edges([p, c])
 
     def test_rejects_oversized_child(self):
         p = box("P", 10, [0, 4])
         c = in_place(box("C", 15, [4, 8]), p)  # child larger than parent
         with self.assertRaises(ValueError):
-            _check_in_place_relationships([p, c])
+            check_in_place_edges([p, c])
 
     def test_rejects_write_only_computed_parent(self):
         # P's single use is its write, so it is never read: C would take over
@@ -1009,7 +1012,7 @@ class BaseLayoutSolverTests:
         c = in_place(box("C", 15, [3, 8]), p)
         self.assertEqual(p.end_time, c.start_time + 1)
         with self.assertRaises(ValueError):
-            _check_in_place_relationships([p, c])
+            check_in_place_edges([p, c])
 
     def test_allows_single_use_input_parent(self):
         # A graph input's single use is a read, so handing its storage over is
@@ -1017,7 +1020,7 @@ class BaseLayoutSolverTests:
         # computed buffer above.
         p = box("P", 20, [3], first_use_is_read=True)
         c = in_place(box("C", 15, [3, 8]), p)
-        _check_in_place_relationships([p, c])
+        check_in_place_edges([p, c])
 
     def test_uses_must_be_strictly_increasing(self):
         # One distinct index per accessing op. A repeat would describe a buffer
@@ -1073,14 +1076,14 @@ class BaseLayoutSolverTests:
         # message for the same reason.
         p = box("P", 20, [2, 3])
         c = in_place(box("C", 15, [3, 8]), p)
-        _check_in_place_relationships([p, c])  # baseline: accepted
+        check_in_place_edges([p, c])  # baseline: accepted
         p.uses = [3, 3]  # bypasses __post_init__
         self.assertEqual(p.end_time, c.start_time + 1)  # geometry still holds
         self.assertEqual(p.read_count, 1)  # read_count is fooled...
         with self.assertRaisesRegex(  # ...the invariant is not
             ValueError, "computed buffer that is never read"
         ):
-            _check_in_place_relationships([p, c])
+            check_in_place_edges([p, c])
 
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -1583,7 +1586,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # ``gp`` has to be an input clone (``first_use_is_read``) rather than a
         # computed buffer: a computed buffer's lone use is its write, so it is
         # never read and cannot hand storage over at all -- forbidden by
-        # ``_check_in_place_relationships``. A clone read exactly once is the
+        # ``check_in_place_edges``. A clone read exactly once is the
         # real shape of a single-use in-place parent. The flag does reach
         # ``spill_cost`` -- it is read there unconditionally -- but cancels: it
         # raises ``read_count`` by one and is discounted by one, so the cost is

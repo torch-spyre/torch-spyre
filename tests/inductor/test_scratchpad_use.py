@@ -1473,7 +1473,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.lx_context_switching import (
             LxContextSwitchingPass,
         )
-        from torch_spyre._inductor.optimizer.solver.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.errors import SolveError
 
         failing, graph, fallback, logs = self._plan_failing(
             SolveError("forced"), co_optimizing=True
@@ -1498,7 +1498,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         """A solve over committed divisions with no plan falls back to the
         annealer, which solves the same graph: its divisions stay committed."""
         from torch_spyre._inductor.scratchpad.allocator import SAFamily
-        from torch_spyre._inductor.optimizer.solver.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.errors import SolveError
 
         _, graph, fallback, _ = self._plan_failing(
             SolveError("forced"), co_optimizing=False
@@ -1510,7 +1510,7 @@ class TestSolveErrorFallback(unittest.TestCase):
 
     def _assert_infeasible(self, ops, expected):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.optimizer.solver.plan_solver import InfeasiblePlan
+        from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan
 
         def hinted(op):
             return op.get_name() in {"buf1", "buf3"}
@@ -1562,7 +1562,7 @@ class TestNoPlanStatus(unittest.TestCase):
             _no_plan,
             cp_model,
         )
-        from torch_spyre._inductor.optimizer.solver.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.errors import (
             InfeasiblePlan,
             SolveError,
         )

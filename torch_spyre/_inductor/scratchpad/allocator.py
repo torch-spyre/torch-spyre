@@ -87,11 +87,8 @@ from torch_spyre._inductor.optimizer.pins import (
     decide_division,
     optimization_graph,
 )
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    cost_expr_record,
-    InfeasiblePlan,
-    SolveError,
-)
+from torch_spyre._inductor.optimizer.cost_record import cost_expr_record
+from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
 from torch_spyre._inductor.optimizer.solver.greedy import best_fit, first_fit
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (

@@ -401,7 +401,7 @@ Two useful flags:
   examples — it applies unchanged here, since the co-optimizer calls the same `explain()`. A
   human-readable report, meant for reading at the terminal rather than parsing.
 - `SPYRE_DUMP_COST_EXPR_FILE=<path>`: a companion machine-readable dump, one JSON line per
-  solve (`cost_expr_record` in `optimizer/solver/plan_solver.py`; a graph with nothing left to solve,
+  solve (`cost_expr_record` in `optimizer/cost_record.py`; a graph with nothing left to solve,
   such as an empty one, writes none), recording the objective's
   per-bundle terms as lossless `sympy.srepr` strings, the symbol bindings the solver actually
   chose, every term evaluated under those bindings, the terms the solver adds outside the

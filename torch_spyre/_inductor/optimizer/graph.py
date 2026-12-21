@@ -18,6 +18,7 @@ Plain data types. This module imports no solver.
 """
 
 import copy
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Generic, Optional, TYPE_CHECKING, TypeVar
@@ -682,3 +683,66 @@ class SpyreOptimizationGraph:
             )
             for b in self.boxes
         )
+
+
+def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
+    """Reject an in-place parent whose storage is never read before handover.
+
+    The child takes the parent's storage over at the parent's last use, so that
+    use has to be a read. For a computed buffer the first use is the write, so a
+    single use means the buffer is written and never read -- handing it to a
+    child would overwrite data nothing ever consumed, and it would make parent
+    and child come alive on the same tick while sharing storage. Graph inputs are
+    exempt: all their uses are reads, so one use is enough.
+
+    Split out of :func:`check_in_place_edges` because the
+    permutation-based layout solvers call it directly, where they resolve
+    declared pairs (``_compute_inplace_partners``), alongside their own copy of
+    the abutment check -- their incremental machinery samples the contact
+    profiles at the single tick the pair overlaps and so cannot re-derive a
+    longer overlap. The size invariant is the one they do *not* take as a
+    precondition: an oversized child is simply not placed in-place (see
+    ``_can_inplace``), so checking it here would reject inputs they handle
+    correctly.
+    """
+    # Tested as "a use strictly after the first" rather than via ``read_count``:
+    # the two agree whenever ``uses`` is strictly increasing, but ``uses`` is
+    # validated at construction and can be mutated afterwards, and this way a
+    # repeated index cannot pass as a read.
+    has_read_after_write = len(parent.uses) > 1 and parent.uses[-1] > parent.uses[0]
+    if not (parent.first_use_is_read or has_read_after_write):
+        raise ValueError(
+            f"In-place parent {parent.name} is a computed buffer that is never "
+            f"read (uses={parent.uses}), so it cannot hand its storage to child "
+            f"{child_name}"
+        )
+
+
+def check_in_place_edges(
+    buffers: Sequence[Box],
+) -> None:
+    """Reject any declared in-place pair that violates a required invariant."""
+    buf_by_name = {b.name: b for b in buffers}
+    for child in buffers:
+        for edge in child.in_place:
+            parent_name = edge.parent.name
+            parent = buf_by_name.get(parent_name)
+            if parent:
+                if parent.end_time != child.start_time + 1:
+                    raise ValueError(
+                        f"In-place parent {parent_name}.end_time={parent.end_time} "
+                        f"must equal child {child.name}.start_time+1="
+                        f"{child.start_time + 1}"
+                    )
+                check_in_place_parent_is_read(parent, child.name)
+                # With core_divisions ``size`` is the *total* footprint, so a static
+                # size check doesn't apply; the per-core match is enforced against the
+                # chosen division in ``OrToolsFamily._add_inplace_relaxation``. Only
+                # the division-fixed case (plain ``Box``, no
+                # ``core_divisions``) keeps the static check.
+                if not (parent.core_divisions or child.core_divisions):
+                    if child.size > parent.size:
+                        raise ValueError(
+                            f"In-place child {child.name}.size={child.size} "
+                            f"must be <= parent {parent_name}.size={parent.size}"
+                        )

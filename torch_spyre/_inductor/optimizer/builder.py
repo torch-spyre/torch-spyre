@@ -1144,7 +1144,7 @@ class BuildPass:
           lifetime loops included (so a buffer kept live across a loop never
           qualifies), both before and after the drain extension: the single
           handoff tick the solvers' in-place relaxation relies on (see
-          ``_check_in_place_relationships``).
+          ``check_in_place_edges``).
 
         The solver checks the per-core footprints and the slicing against the
         division it chooses (``eff_size`` equality and the ``division_pairs``

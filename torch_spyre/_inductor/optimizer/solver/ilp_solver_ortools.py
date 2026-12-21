@@ -34,7 +34,7 @@ constraint model over :class:`Box`es:
   encoded by *shortening the child's lifetime* by the single handoff tick when
   the merge fires, so the parent and its in-place child abut in time and may
   legally share an offset; the single-tick-overlap invariant
-  (``_check_in_place_relationships``) makes this exact. The parent keeps its
+  (``check_in_place_edges``) makes this exact. The parent keeps its
   full lifetime, so the footprint above a smaller child stays protected on the
   handoff tick (``_add_no_overlap_2d``).
 * **Objective** (lexicographic, in ``solve``; each level locks the prior
@@ -144,14 +144,11 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
+    check_in_place_edges,
     DataEdge,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    InfeasiblePlan,
-    SolveError,
-    _check_in_place_relationships,
-)
+from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor import config, timing_recorder
@@ -857,7 +854,7 @@ class OrToolsFamily:
             "Buffers cannot be previously or partially planned"
         )
 
-        _check_in_place_relationships(buffers)
+        check_in_place_edges(buffers)
 
         # Declarative exclusion, shared with every other solver: whatever the
         # allocator barred (each buffer's ``residency_reason``), plus the
@@ -1958,7 +1955,7 @@ class OrToolsFamily:
         parent->child edge gets a merge bool that, when active, pins the pair to
         one shared base. Rather than lifting a pairwise no-overlap, an active
         merge *shortens the child's lifetime by the single handoff tick* it
-        shares with the parent (``_check_in_place_relationships`` guarantees the
+        shares with the parent (``check_in_place_edges`` guarantees the
         overlap is exactly that one tick): the two then become time-adjacent
         rectangles that may legally sit at the same offset under the global 2D
         no-overlap (see ``_add_no_overlap_2d``). Chains are induced transitively
