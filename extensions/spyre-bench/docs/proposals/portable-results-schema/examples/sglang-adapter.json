@@ -2,12 +2,18 @@
   "apiVersion": "bench/v1alpha1",
   "kind": "ResultsAdapter",
   "metadata": {
-    "name": "sglang-bench-serving",
-    "description": "Imports SGLang's bench_serving output. Field names verified against sgl-project/sglang benchmark/hicache/bench_serving.py: the result dict is APPENDED to a JSONL file ('# Append results to a JSONL file', open(..., 'a')), so one file holds many runs, one object per line -- not a single JSON object.",
-    "verified_against": "sgl-project/sglang @ main, benchmark/hicache/bench_serving.py"
+    "name": "sglang-server-traffic",
+    "description": "Imports SGLang's server-traffic benchmark output. The tool is `sglang.benchmark.server_traffic`; `python/sglang/bench_serving.py` was removed on 2026-11-03 and `sglang.benchmark.serving` remains only as a deprecated shim. The result dict is APPENDED to a JSONL file, so one file holds many runs, one object per line -- not a single JSON object.",
+    "verified_against": "sgl-project/sglang @ main, sglang.benchmark.server_traffic"
   },
   "_comment_format": "JSON Lines: each line is one run, so a sweep arrives as one file whose lines become cases.",
   "format": "jsonl",
+  "_comment_infinity": "The default `request_rate=inf` is written as the bare token `Infinity`, which is NOT valid JSON: a strict parser rejects the line outright. A reader must accept it (Python's json does by default; most others do not) and treat it as 'no rate set', which is the closed-loop case below.",
+  "lenient_json": [
+    "Infinity",
+    "-Infinity",
+    "NaN"
+  ],
   "records": "$[*]",
   "_comment_detect": "SGLang and vLLM share backend/request_throughput/max_concurrency, so those cannot discriminate. total_output_tokens_retokenized and input_throughput are SGLang-only; model_id and endpoint_type are vLLM-only.",
   "detect": {
@@ -22,7 +28,7 @@
     ]
   },
   "run_mode": "serve",
-  "_comment_model": "bench_serving does not write the model into its result dict -- it is only the --model argument. So the model cannot be extracted and must be supplied, the same gap vLLM's own output has.",
+  "_comment_model": "server_traffic does not write the model into its result dict -- it is only the --model argument. So the model cannot be extracted and must be supplied, the same gap vLLM's own output has.",
   "system": [
     {
       "key": "model.name",
@@ -50,17 +56,25 @@
       "otherwise": true
     },
     {
+      "_comment": "The SETTING, from the run arguments. `$.concurrency` in the output is a MEASURED AVERAGE of in-flight requests and must never be read as identity: it varies run to run, so it would give every repeat its own benchmark.",
       "key": "concurrency",
-      "from": "$.max_concurrency"
+      "from": "$.args.max_concurrency",
+      "fallback_from": "$.max_concurrency",
+      "never_from": "$.concurrency"
     },
     {
+      "_comment": "Absent or `Infinity` means no rate was set, which is the closed_loop case above.",
       "key": "request_rate",
       "from": "$.request_rate",
-      "optional": true
+      "optional": true,
+      "drop_when_not_finite": true
     },
     {
+      "_comment": "The REQUESTED count, from the run arguments. `$.completed` counts only requests that succeeded, so a single failure would re-key the benchmark.",
       "key": "num_prompts",
-      "from": "$.completed"
+      "from": "$.args.num_prompts",
+      "fallback_from": "$.num_prompts",
+      "never_from": "$.completed"
     },
     {
       "key": "dataset",
@@ -104,6 +118,7 @@
       "from": "$.total_output_tokens_retokenized"
     }
   ],
+  "_comment_iterations": "`completed` is right HERE and wrong for num_prompts above: iterations is the n behind the aggregates, which really is the number of requests that finished, and it is not identity.",
   "iterations": {
     "from": "$.completed"
   }
