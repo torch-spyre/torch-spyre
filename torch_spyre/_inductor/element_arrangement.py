@@ -67,6 +67,7 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .nonstick_dim_order import redirect_deferred_reorders
+from .optimizer.graph import SpyreOptimizationGraph
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -761,7 +762,7 @@ def _loop_info_for_shuffle(op, src: str, shuffle_buf: ComputedBuffer):
     )
 
 
-def insert_ea_shuffle(graph: GraphLowering) -> None:
+def insert_ea_shuffle(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Insert a shuffle before every op marked by ``_mark_mismatched_ea``.
 
     A (buffer, EA) pair is shuffled once and the shuffle is shared by all the
@@ -791,6 +792,9 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
         )
+        # The rebuilt op still makes the relocated write.
+        relocated = sog.node(op).pins.relocated_write
+        sog.node(new_op).pins.relocated_write = relocated
         redirect_deferred_reorders(
             graph,
             op,

@@ -133,8 +133,8 @@ optimizer to choose:
 ## Pass 2 — Restickify Optimization (`optimize_restickify_locations`)
 
 Given the candidate STL sets and cost nodes established during propagation, the beam
-optimizer commits one STL per op (written to `op.committed_stl`) with the goal of minimizing
-total restickify cost.
+optimizer commits one STL per op (pinned on the op's node of the optimization graph,
+`optimizer/pins.py`) with the goal of minimizing total restickify cost.
 
 ### STL candidates as stick-dimension proxies
 
@@ -244,7 +244,7 @@ Applies performance-motivated reorderings, respecting `pinned_dims` from phase 1
 
 - **Matmul perf reorder**: a fixed heuristic that swaps the largest non-pinned non-stick dim into the slot between the two stick dims (`outer_stick+1`). Applied to matmul input buffers by default; output buffer reorder is off by default (`SPYRE_NDO_MATMUL_OUTPUT_REORDER=1` to enable).
 
-For `ComputedBuffer`s, both phases update `committed_stl` in place. Cases that require inserting copy nodes — graph inputs and scatter mutation destinations — are deferred to `reorder_nonstick_dims_mutation`.
+For `ComputedBuffer`s, both phases move the pinned STL in place. Cases that require inserting copy nodes — graph inputs and scatter mutation destinations — are deferred to `reorder_nonstick_dims_mutation`.
 
 ---
 
@@ -252,7 +252,7 @@ For `ComputedBuffer`s, both phases update `committed_stl` in place. Cases that r
 
 ### `finalize_layouts`
 
-Finalization runs in two steps. First, every op's `committed_stl` is frozen
+Finalization runs in two steps. First, every op's pinned STL is frozen
 into a `FixedTiledLayout` and assigned as the op's permanent layout —
 optimizer-only attributes are cleaned up. Once all layouts are frozen, each
 input edge is checked: if the producer's committed STL is incompatible with
@@ -292,14 +292,14 @@ propagate_spyre_tensor_layouts(graph)
     → op.layouts + op.restick_cost_fn for every op
 
 optimize_restickify_locations(graph)
-    → op.committed_stl for every op
+    → a pinned STL on every op's node
 
 reorder_nonstick_dims(graph)
-    → rewrites committed_stl for non-stick dimensions
+    → moves pinned STLs for non-stick dimensions
     → records deferred work in graph.nonstick_deferred
 
 finalize_layouts(graph)
-    → op.layout = FixedTiledLayout(committed_stl) for every op
+    → op.layout = FixedTiledLayout(pinned STL) for every op
     → graph.restickify_plan = {op_name: [{arg_name, target_layout}, ...], ...}
 
 insert_restickify(graph)

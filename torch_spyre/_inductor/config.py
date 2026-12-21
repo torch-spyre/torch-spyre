@@ -219,13 +219,12 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
     "yes",
 )
 
-# Let a co-optimizing solver that decides LX relayouts (one whose
-# decides_lx_relayouts() is true) choose them. Set SPYRE_LX_SOLVER_RELAYOUT=0 to
+# Let the co-optimizing solver choose LX relayouts. Set SPYRE_LX_SOLVER_RELAYOUT=0 to
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
-# first-fit fallback after a failed solve, which plans no LX relayouts: no
-# placement-only solver supports paired buffers. For measuring what a relayout is
+# first-fit fallback after a failed solve, which plans no LX relayouts: the
+# placement-only flow decides none. For measuring what a relayout is
 # worth (the cost-model sweep's `relayout` op) and for tests that need the spill
 # side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
@@ -434,7 +433,7 @@ frontend_only: bool = os.getenv("TORCH_SPYRE_FRONTEND_ONLY", "0").lower() in (
 )
 
 # Predicted-runtime reporting from the analytical cost model (cost_model.py,
-# cost_model_pass.py).  NOT related to work_division.cost_model_matmul_division,
+# cost_model_pass.py).  NOT related to work_division.cost_model_division,
 # which is a separate model used to choose a matmul work division.
 #   ""/"0"/"false"  disabled -- the pass returns before touching the graph, so
 #                   leaving it off costs one attribute read per compilation
@@ -504,20 +503,18 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 # Set SPYRE_INDUCTOR_SDSC_CACHE=0 to disable.
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
-# Layout solver class used by default in scratchpad.allocator.ScratchpadAllocator.
-# Options:
-#  "bestfit":      BestFitLayoutSolver,
-#  "firstfit":     FirstFitLayoutSolver,
-#  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
-#              ``co_optimizing_lx_planning`` is set -- SaCoOptimizingSolver, the
-#              joint work-division + LX-placement annealer. Two different
-#              solvers sharing one config value, not one solver in two modes.
-#  "cpsat":    CpSatLayoutSolver (OR-Tools CP-SAT joint core-division +
+# How LX planning (scratchpad.allocator) decides placement. Options:
+#  "bestfit":      the best_fit placement routine,
+#  "firstfit":     the first_fit placement routine,
+#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer
+#              (placement-only, it anneals the order of the fixed-division
+#              boxes),
+#  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; the placement-only
-# solvers cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
+# joint-ness is selected by ``co_optimizing_lx_planning``; the placement
+# routines cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
 # joint "simulated_annealing" solver's search effort is set by
 # ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
@@ -528,29 +525,29 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
 # "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
-# "cpsat" without ortools -- raises ValueError in select_allocator(); set
+# "cpsat" without ortools -- raises ValueError in plan_allocation(); set
 # co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
 # The co-optimizing allocator normally passes a cost expression, which is
-# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# minimized in a single solve (OrToolsFamily._minimize_cost_expr). Automatic
 # coarse-tiling discovery can omit it when the solver chooses tilings using a
 # linear cost. Without an expression, or when the table lowering refuses it
-# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# and cpsat_table_lowering_fallback is on, OrToolsFamily.solve solves a
 # lexicographic ladder instead, in stages named as the time-limit warning names
 # them: residency, cut tiebreak, parallelism, division shape, tile count. Each
 # stage that runs gets the full budget, so a graph that times out in every
 # stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
-# scratchpad_planning falls back to first-fit placement. Raise it for graphs
+# plan_allocation falls back to first-fit placement. Raise it for graphs
 # that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
 # The largest table, in entries, the CP-SAT cost objective's table lowering
-# (``scratchpad/cpsat_table_lowering.py``) makes.
+# (``optimizer/solver/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
 
 # What a CP-SAT solve does when the table lowering refuses its cost objective: a

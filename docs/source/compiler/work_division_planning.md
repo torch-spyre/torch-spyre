@@ -32,8 +32,13 @@ tensor within the 256 MB per-core span limit.
    cores across the output dimensions first by decreasing size, then
    across at most one reduction dimension.
 
-Every eligible op is finalised by either Pass 1 or Pass 2. The two passes
-are implemented in
+Every eligible op is finalised by either Pass 1 or Pass 2.
+`pin_work_divisions` runs both, in that order, over the nodes of the
+optimization graph (`optimizer/pins.py`): each decides a node's split from the
+node, pins it on the node and commits it to the node's op. When the joint LX
+solve decides work division, the passes do not run up front: the ops are left
+to the solve (`divide_later`), and an op the solve does not divide gets the
+split the two passes would have given it. The two passes are implemented in
 [work_division.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/work_division.py)
 and dispatched from `CustomPreSchedulingPasses` in
 [passes.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/passes.py).
@@ -243,7 +248,7 @@ The arithmetic generalises:
 floor is the smallest `split` that brings the span under 256 MB on the
 outermost dimension that violates it.
 
-## Pass 1 — Cost-Model Matmul Division (`cost_model_matmul_division`)
+## Pass 1 — Cost-Model Matmul Division (`cost_model_division`)
 
 Pass 1 compares feasible matmul splits and picks the one with the
 lowest estimated runtime. It only takes over when its choice uses at
@@ -284,8 +289,7 @@ Any "no" exits to Pass 2.
 When all checks pass, the planner enumerates the Cartesian product of
 divisors of `B`, `M`, `n_sticks`, `k_sticks`, prices each feasible
 combination whose total core count does not exceed `max_cores`, and
-commits the argmin. The op is added to a `cost_model_ops` list that
-Pass 2 consults to skip already-divided ops.
+pins the argmin. Pass 2 skips an op that already has a pinned split.
 
 ### The cost equation
 
@@ -380,7 +384,7 @@ internal tuning constants and are not user-configurable. The values are
 fit to measured Spyre behaviour and re-tuned across hardware revisions.
 :::
 
-## Pass 2 — Work Distribution (`work_distribution`)
+## Pass 2 — Work Distribution (`default_division`)
 
 This pass is the default for every op Pass 1 did not claim. It runs
 after Pass 1 has finished across all operations.
@@ -402,8 +406,9 @@ For each remaining op, `work_distribution_pass` does three things:
    greedily assigns the largest valid divisor of each remaining
    dimension to the leftover core budget.
 
-The final splits are committed to `op.iteration_space_ownership`, which
-stays in operation-symbol space through LX planning.
+The final splits are pinned on the op's graph node and committed to
+`op.iteration_space_ownership`, which stays in operation-symbol space through
+LX planning.
 
 ### Hard split domains
 

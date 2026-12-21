@@ -622,7 +622,7 @@ def _compile_seeing_carries(fn, args, limit, *, in_solve=True):
     carry storage to the allocator, storage op has the record, update has it)])])``
     as the pass loop leaves the nodes just before the scheduler."""
     from torch_spyre._inductor.loop_node import all_ops
-    from torch_spyre._inductor.scratchpad.allocator import _is_loop_carry_storage
+    from torch_spyre._inductor.optimizer.residency import _is_loop_carry_storage
 
     seen: dict = {}
     original = passes._hand_off_loop_nodes
@@ -715,7 +715,7 @@ def test_declaring_the_carry_does_not_change_the_kernel(case, fn, shapes):
 
 
 def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
-    """The graph already holds a node when the span-overflow pass runs, so the pass
+    """The graph already holds a node when the span-overflow planner runs, so it
     sees the flat view of it; the new node is built after the pass, beside the
     existing one, with its own name and its own variable."""
     fn, args, limit = _mixed_graph()

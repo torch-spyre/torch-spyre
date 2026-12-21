@@ -201,7 +201,7 @@ tile
   is built from one or more {term}`stick`s.
 
 work distribution
-  The default work-division pass (`work_distribution()`). Starting from
+  The default work division (`default_division()`, pinned by `pin_work_divisions()`). Starting from
   the op's {term}`span floors`, assigns its iteration dimensions to the
   32 cores. Enforces equal stick counts per core (no load imbalance) and
   per-core addressable device memory limits. See

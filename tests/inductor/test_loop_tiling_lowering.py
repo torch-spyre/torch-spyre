@@ -346,10 +346,8 @@ def _allocator_post_call_state():
     from torch._inductor import config as t_inductor_config
 
     from torch_spyre._inductor.loop_node import all_ops
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.work_division_constraints import (
-        JOINT_TILING_AND_DIVISION_ATTR,
-    )
+    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+    from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
     from torch_spyre.constants import DEVICE_NAME
 
     seen: dict = {}
@@ -374,7 +372,7 @@ def _allocator_post_call_state():
     torch._dynamo.reset()
     with (
         mock.patch.object(
-            CoOptimizingAllocator, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
+            ScratchpadAllocator, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
@@ -508,7 +506,7 @@ def _compile_with_menu(fn, args, menu):
     from test_solver_auto_coarse_tiling import CollectTilingPasses
     from torch._inductor import config as t_inductor_config
 
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
     cpu = fn(*args)
     torch._dynamo.reset()
@@ -516,7 +514,7 @@ def _compile_with_menu(fn, args, menu):
     CollectTilingPasses.read_advances = {}
     with (
         mock.patch.object(
-            CoOptimizingAllocator, "_tiling_candidates", lambda a, op, cores: menu(op)
+            ScratchpadAllocator, "_tiling_candidates", lambda a, op, cores: menu(op)
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
@@ -677,7 +675,7 @@ def test_a_loop_member_may_not_read_a_reductions_partial_result():
 
 
 def test_both_callers_tile_through_tile_groups():
-    """The planner's tilings (``apply_planner_tilings``) and the allocator's
+    """The planner's tilings (``apply_pinned_tilings``) and the allocator's
     ``apply_tilings`` reach the lowering through one entry point, ``tile_groups``,
     and both pass it the groups they built."""
     from torch_spyre._inductor.wsr import loop_tiling_lowering as lowering

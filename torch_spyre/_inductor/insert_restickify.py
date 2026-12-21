@@ -28,6 +28,8 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
+from .optimizer.graph import SpyreOptimizationGraph
+from .optimizer.pins import pinned_layout
 from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
@@ -70,17 +72,19 @@ logger = get_inductor_logger("insert_restickify")
 # Cross-pass attribute protocol — dynamic attributes stamped on IR nodes by
 # various passes and consumed here (or set here and consumed downstream):
 #
-#   op.committed_stl          set by optimize_restickify; consumed+deleted by finalize_layouts
 #   op.layouts                set by propagate_layouts / stickify; consumed+deleted by finalize_layouts
 #   op.restick_cost_fn        set by propagate_layouts; consumed+deleted by finalize_layouts
 #   (loop facts)              owned by the LoopNodes once built; insert_restickify_on_node_inputs
 #                             places the copy in the consumer's loops (pass_utils)
-#   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
 #   op._tiled_reduction_accum_name  set by coarse_tile; read by finalize_layouts
 #   op._input_layout_overrides      set by insert_post_mutation_restickify; read by codegen
 #   op._emit_set_layout             set by insert_post_mutation_restickify; read by codegen
 #   op._read_copy_elision_record    set by propagate_layouts; moved/updated by insert_restickify_on_node_inputs
 #   tensor_box.layouts        set by stickify (graph inputs); consumed+deleted by finalize_layouts
+#
+# The layouts the beam search chose are pins on the layout passes' optimization
+# graph (optimizer/pins.py), as is a slice write propagate_layouts moves onto an
+# alternate layout.
 
 
 @dataclass
@@ -680,18 +684,16 @@ def insert_restickify(graph: GraphLowering) -> None:
             )
 
 
-def finalize_layouts(graph: GraphLowering) -> None:
-    """Convert committed STLs (set by the optimizer) to FixedTiledLayouts and build
+def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
+    """Commit the pinned STLs (set by the optimizer) as FixedTiledLayouts and build
     graph.restickify_plan for insert_restickify.
 
     Two steps:
-    - Commit: wrap each op's committed_stl in a FixedTiledLayout and assign it to
-      op.layout; clean up optimizer-only attributes (layouts, restick_cost_fn,
-      committed_stl).
+    - Commit: wrap each op's pinned STL in a FixedTiledLayout and assign it to
+      op.layout; clean up optimizer-only attributes (layouts, restick_cost_fn).
     - Schedule restickifies: for each input edge where the committed input STL is
       incompatible with what the op requires, record a restickify in the plan.
     """
-    operations = flat_view(graph.operations)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -701,20 +703,23 @@ def finalize_layouts(graph: GraphLowering) -> None:
             and hasattr(tensor_box, "layouts")
         ):
             input_buf = tensor_box.data.data
-            assert hasattr(input_buf, "committed_stl"), (
+            stl = pinned_layout(sog, tensor_box)
+            assert stl is not None, (
                 f"graph input {name} has no committed_stl — optimizer did not run"
             )
-            stl = input_buf.committed_stl
             input_buf.layout = _fixed_tiled(input_buf.layout, stl)
             del tensor_box.layouts
 
     plan: defaultdict[str, list[RestickifyArgInfo]] = defaultdict(list)
 
-    for op in operations:
+    for node in sog.nodes:
+        op = node.op
         cost_fn = getattr(op, "restick_cost_fn", None)
         op_layouts = getattr(op, "layouts", None)
-        committed = getattr(op, "committed_stl", None)
-        for attr in ("layouts", "restick_cost_fn", "committed_stl"):
+        # Committed below, so the pin goes (main deleted committed_stl here).
+        committed = pinned_layout(sog, op)
+        node.pins.layout = None
+        for attr in ("layouts", "restick_cost_fn"):
             if hasattr(op, attr):
                 delattr(op, attr)
 
@@ -792,7 +797,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
                         committed,
                     )
             elif isinstance(mut_target_buf, SpyreEmptyFallback) and committed is None:
-                # committed_stl was cleaned up; fall back to the target's layout.
+                # No layout is pinned; fall back to the target's layout.
                 accum_layout = mut_target_buf.get_layout()
                 if isinstance(accum_layout, FixedTiledLayout):
                     committed = accum_layout.device_layout
@@ -966,14 +971,16 @@ def _bracket_mutation(operations, mutation_op, buf_tmp, buf_copyback) -> None:
     move_after(operations, mutation_op, buf_copyback)
 
 
-def insert_post_mutation_restickify(graph: GraphLowering) -> None:
+def insert_post_mutation_restickify(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """
     Move a slice mutation onto an alternate layout when the original layout
     cannot express the required stick offset.
 
-    In that case, propagate_layouts picks an alternate layout and stores
-    op._restickify_plan = (target_name, orig_stl, alt_stl). What this pass then
-    does depends on the target kind:
+    In that case, propagate_layouts picks an alternate layout and pins the move
+    on the op's node (a RelocatedWrite of the target from orig_stl to alt_stl).
+    What this pass then does depends on the target kind:
 
     An **internal buffer** is compiler-allocated, so it is already allocated in
     alt_stl and has no caller address or prior data to preserve. Nothing is
@@ -1007,13 +1014,15 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
     operations = flat_view(graph.operations)
-    tagged_ops = [op for op in operations if hasattr(op, "_restickify_plan")]
-    if not tagged_ops:
-        return
-
-    for mutation_op in tagged_ops:
-        target_name, orig_stl, alt_stl = mutation_op._restickify_plan
-        del mutation_op._restickify_plan
+    tagged = [
+        (node, node.pins.relocated_write)
+        for node in sog.nodes
+        if node.pins.relocated_write
+    ]
+    for node, pin in tagged:
+        mutation_op, write = node.op, pin.value
+        node.pins.relocated_write = None
+        target_name, orig_stl, alt_stl = write.target, write.original, write.alternate
         assert isinstance(mutation_op, ComputedBuffer)
 
         graph_input = graph.graph_inputs.get(target_name)

@@ -884,16 +884,14 @@ def _relayout_workload():
     Whether a relayout fired is checked after the compile (``_check_relayout``): a run
     whose relayout count is not what its divisions ask for is reported FAILED rather
     than stored under a label that says otherwise. An `off` run whose solve failed
-    still passes it: the first-fit fallback plans no LX relayouts, because no
-    placement-only solver supports paired buffers.
+    still passes it: the first-fit fallback plans no LX relayouts, because the
+    placement-only flow decides none.
     """
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache
     from torch_spyre._inductor import config, spyre_hint
-    from torch_spyre._inductor.scratchpad.allocator import (
-        CoOptimizingAllocator,
-        select_allocator,
-    )
+    from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+    from torch_spyre._inductor.scratchpad.allocator import family_for
 
     global _PREPARE
     if RL_MODE not in ("on", "off"):
@@ -903,13 +901,11 @@ def _relayout_workload():
             "relayout needs LX_PLANNING=1 and CO_OPTIMIZING_LX_PLANNING=1: only a "
             "co-optimizing allocator offers its solver relayouts"
         )
-    # Ask the allocator the compile will use, so a solver that does not decide
-    # relayouts stops here with its name rather than as a FAILED run per config.
-    allocator = select_allocator()
-    if not (
-        isinstance(allocator, CoOptimizingAllocator)
-        and allocator.layout_planning.decides_lx_relayouts()
-    ):
+    # Ask the family the compile will use, so a placement routine (no family),
+    # which decides no relayouts, stops here with its name rather than as a FAILED
+    # run per config.
+    family = family_for(config.layout_solver, SPYRE_V1)
+    if family is None:
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "
             f"LAYOUT_SOLVER={config.layout_solver!r} does not (use cpsat)"
@@ -1068,7 +1064,7 @@ def make_workload():
     if OP == "relayout":  # one LX relayout between two hinted ops (RL_* knobs)
         return _relayout_workload()
     if OP == "mm":  # matmul [M=ROWS, K=COLS] @ [K=COLS, N=BENCH_N]: a Reduction over K
-        # -> work-division Pass 2 (cost_model_matmul_division) picks the (m,n,k) split.
+        # -> work division's cost model (cost_model_division) picks the (m,n,k) split.
         mm = lambda a, b: a @ b  # noqa: E731
         return torch.compile(mm), (_rand(ROWS, COLS), _rand(COLS, NCOLS))
     if OP == "mmwd":  # matmul with a FORCED (m,n,k) split via WD_M/WD_N/WD_K

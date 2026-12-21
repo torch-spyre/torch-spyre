@@ -255,13 +255,13 @@ The loop-tiling lowering (`wsr/loop_tiling_lowering.py`) tiles ops that a pass
 decided to tile, without a user-written loop. It has two entry points, both
 through `tile_groups(graph, groups, group_idx_offset)`:
 
-- the **span-overflow planner's tilings** (`apply_planner_tilings` in
+- the **span-overflow planner's tilings** (`apply_pinned_tilings` in
   `scratchpad/coarse_tiling.py`), for ops whose per-core span would exceed the
   hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`)
   for every op except one taking part in an indirect access, which is always
   considered because work division cannot bring a large one under the limit.
   The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
-  CP-SAT the pass does nothing: `scratchpad_planning` runs the planner
+  CP-SAT the pass does nothing: `plan_allocation` runs the planner
   instead, before the solve, so that the solve picks the tilings, and calls it
   for the groups the solve cannot take
   ([Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve));

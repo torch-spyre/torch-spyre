@@ -718,7 +718,7 @@ Environment Variables
      - Fraction of LX scratchpad available to the planner (default ``0.2``)
    * - ``LX_PLANNING``
      - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
-       ``scratchpad_planning`` pass)
+       ``plan_allocation`` pass)
    * - ``SPYRE_LX_PLANNER_RELAYOUT``
      - Enable certified LX-to-LX movement, exact fused-axis views,
        consumer-compatible producer ordering and same-core restickify
@@ -740,7 +740,7 @@ Environment Variables
        ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
-       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       cost objective (``optimizer/solver/cpsat_table_lowering.py``) makes
        (``config.cpsat_table_cap``; default ``8192``). By default an
        objective that needs a larger table is refused with
        ``TableLoweringError``, which fails the compile: raise the cap, or
@@ -873,8 +873,8 @@ Environment Variables
        lowering with per-buffer LX dump and restore clones, so LX-resident
        buffers survive the call (default ``1``; set ``0`` to disable)
    * - ``SPYRE_LX_SOLVER_RELAYOUT``
-     - Let a co-optimizing solver that decides LX relayouts (today only
-       CP-SAT) choose them (default ``1``). Set ``0`` to offer it no relayout
+     - Let the co-optimizing solver choose LX relayouts (default ``1``).
+       Set ``0`` to offer it no relayout
        candidates, so an edge whose views differ spills to HBM and nothing
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the

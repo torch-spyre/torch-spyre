@@ -120,6 +120,7 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
             build_pending_loop_nodes,
             flat_view,
         )
+        from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.passes import _operations_have_spyre_device
 
         if not _operations_have_spyre_device(flat_view(graph.operations)):
@@ -145,9 +146,10 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         # gets the real list back.
         guard = GuardedOperations(graph.operations)
         graph.operations = guard
+        layout_graph = SpyreOptimizationGraph(graph)
         try:
             for pass_fn in pass_list[:dedup_idx]:
-                pass_fn(graph)
+                self.run_pass(graph, layout_graph, pass_fn)
                 assert graph.operations is guard, "a pass rebound graph.operations"
                 build_pending_loop_nodes(graph)
         finally:

@@ -38,6 +38,7 @@ from .constants import (
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
 )
 from .loop_node import all_ops
+from .optimizer.graph import Box, Pin, PinSource, SpyreOptimizationGraph
 from .pass_utils import (
     compute_restickify_needed,
     compute_size1_restickify_target,
@@ -561,8 +562,8 @@ def _no_feasible_layout_error(op) -> NotImplementedError:
 class BeamState:
     """One hypothesis in the beam: a partial assignment of STLs to ops, with accumulated cost.
 
-    assignments is a tuple parallel to a shared buf_names list — index i holds the
-    chosen SpyreTensorLayout for buf_names[i], or None for passthrough ops.
+    assignments is a tuple parallel to the shared buffer nodes — index i holds the
+    chosen SpyreTensorLayout for nodes[i], or None for passthrough ops.
     lower_bound = cost + future_min_cost for the last assigned op's candidate.
     """
 
@@ -576,17 +577,17 @@ MAX_BEAM_STATES_LOGGED = 10
 
 
 class Frontier:
-    """Beam search frontier: shared buf_names index plus a list of BeamStates."""
+    """Beam search frontier: shared buffer node index plus a list of BeamStates."""
 
     def __init__(self, K: int):
         self.K = K
-        self.buf_names: list[str] = []  # parallel index for BeamState.assignments
-        self._buf_idx: dict[str, int] = {}  # name -> index into buf_names
+        self.nodes: list[Box] = []  # parallel index for BeamState.assignments
+        self._buf_idx: dict[str, int] = {}  # name -> index into nodes
         self.states: list[BeamState] = [BeamState(assignments=(), cost=0.0)]
 
-    def add_buf(self, name: str) -> None:
-        self._buf_idx[name] = len(self.buf_names)
-        self.buf_names.append(name)
+    def add_buf(self, node: Box) -> None:
+        self._buf_idx[node.name] = len(self.nodes)
+        self.nodes.append(node)
 
     def input_stl(self, state: BeamState, name: str) -> "SpyreTensorLayout | None":
         """Return the hypothesized STL for an input buffer in this state."""
@@ -740,7 +741,7 @@ def _compute_last_use(operations: list, step_of: "dict[str, int]") -> "dict[str,
     return last_use
 
 
-def beam_global_min_cost(operations: list) -> None:
+def beam_global_min_cost(sog: SpyreOptimizationGraph, operations: list) -> None:
     """Global beam search layout selection.
 
     Processes ops in topological order. For each op with a restick_cost_fn,
@@ -786,8 +787,9 @@ def beam_global_min_cost(operations: list) -> None:
             and hasattr(tb, "layouts")
         ):
             stl = next(iter(tb.layouts))
-            tb.data.data.committed_stl = stl
-            frontier.add_buf(name)
+            node = sog.node(tb)
+            node.pins.layout = Pin(stl, PinSource.BEAM_SEARCH)
+            frontier.add_buf(node)
             total_inp_future += future_min_cost.get(name, {}).get(stl, 0.0)
             frontier.states = [
                 BeamState(
@@ -814,7 +816,7 @@ def beam_global_min_cost(operations: list) -> None:
             continue
 
         current_step = step_of[op.get_name()]
-        frontier.add_buf(op.get_name())
+        frontier.add_buf(sog.node(op))
 
         assert hasattr(op, "restick_cost_fn"), (
             f"op {op.get_name()} has layouts but no restick_cost_fn"
@@ -844,12 +846,12 @@ def beam_global_min_cost(operations: list) -> None:
         # Absent from last_use = graph output; treated as dead (cost already sunk).
         # Co-output slots written by this op are kept live in the key so that states
         # where those slots differ are not incorrectly merged: each expansion of this
-        # op writes co_output[i] = committed_stl, and we must preserve those distinct
+        # op writes its co-output slots, and we must preserve those distinct
         # values across states until the beam can prune the dominated ones.
         live_indices = frozenset(
             i
-            for i, name in enumerate(frontier.buf_names)
-            if last_use.get(name, -1) > current_step
+            for i, node in enumerate(frontier.nodes)
+            if last_use.get(node.name, -1) > current_step
         )
         before_merge = len(next_states)
         canon: dict[tuple, BeamState] = {}
@@ -871,7 +873,7 @@ def beam_global_min_cost(operations: list) -> None:
                 len(next_states),
                 merged,
                 len(live_indices),
-                len(frontier.buf_names),
+                len(frontier.nodes),
             )
 
         frontier.states = next_states
@@ -883,8 +885,8 @@ def beam_global_min_cost(operations: list) -> None:
             lines = [f"beam after {op.get_name()} [{len(frontier.states)} states]:"]
             for i, s in enumerate(frontier.states[:MAX_BEAM_STATES_LOGGED]):
                 lines.append(f"  state {i} (cost={s.cost}):")
-                for name, stl in zip(frontier.buf_names, s.assignments):
-                    lines.append(f"    {name}: stride_map={list(stl.stride_map)}")
+                for node, stl in zip(frontier.nodes, s.assignments):
+                    lines.append(f"    {node.name}: stride_map={list(stl.stride_map)}")
             extra = len(frontier.states) - MAX_BEAM_STATES_LOGGED
             if extra > 0:
                 lines.append(f"    ... {extra} additional states not logged")
@@ -897,14 +899,15 @@ def beam_global_min_cost(operations: list) -> None:
         merged_total,
     )
 
-    # Commit the best state's assignments to all ops.
+    # Pin the best state's assignments on all ops.
     best = frontier.best()
-    for name, stl in zip(frontier.buf_names, best.assignments):
-        op = V.graph.get_buffer(name)
-        op.committed_stl = stl
+    for node, stl in zip(frontier.nodes, best.assignments):
+        node.pins.layout = Pin(stl, PinSource.BEAM_SEARCH)
 
 
-def optimize_restickify_locations(graph: GraphLowering) -> None:
+def optimize_restickify_locations(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Select restickify locations for all ops, minimizing total restickify cost."""
     logger.info("optimizer: beam (global)")
-    beam_global_min_cost(list(all_ops(graph.operations)))
+    beam_global_min_cost(sog, list(all_ops(graph.operations)))

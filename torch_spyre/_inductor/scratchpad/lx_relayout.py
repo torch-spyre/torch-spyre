@@ -117,7 +117,7 @@ class LXRelayoutPlan:
 class RelayoutCandidate:
     """One priced way for a divided producer to stay LX-resident for one consumer.
 
-    Born in the allocator's enumeration (``_cd_parent_relayouts``) and carried
+    Born in the allocator's enumeration (``parent_relayouts``) and carried
     unchanged through the CP-SAT model, the extraction and the commit path: the
     solver keys its pair literal by this record, extraction attaches the solved
     placement (:class:`ChosenRelayout`), and the commit path folds the fired
@@ -130,7 +130,7 @@ class RelayoutCandidate:
     ``group`` identifies the DESTINATION per-core view of ``parent``, interned
     per parent by the allocator for one solve: every candidate that lands on
     the same view of the same parent shares one shuffle and one LX destination
-    (``RelayoutCopyBuffer``), so the solver prices and places the group once,
+    (``Relayout``), so the solver prices and places the group once,
     not per edge.
 
     Each view carries the physical core count it was built for (every core's
@@ -236,7 +236,7 @@ class ChosenRelayout:
     """A fired :class:`RelayoutCandidate` with the solved address of its copy.
 
     Every consumer of one (parent, group) the solver served reads the group's
-    single copy (``RelayoutCopyBuffer``), so all of them carry the same
+    single copy (``Relayout``), so all of them carry the same
     address; the commit path folds them into one plan
     (:meth:`FiredRelayoutGroup.from_chosen`).
     """
@@ -1052,10 +1052,10 @@ def solver_relayout_edge_context(
     # tile, direct read, no staging op between them -- so
     # that one case is let through, unless the consumer is already a
     # restickify under read-copy-elision's own deferred direct-read handling
-    # (the same marker _distribute_work's division gate checks): that
+    # (the same marker work division's gate checks): that
     # mechanism already owns this edge's placement, so relayout must not
     # also offer a candidate for it. The fitted relayout law still prices
-    # one tile's worth; _cd_parent_relayouts (allocator.py) scales that by
+    # one tile's worth; parent_relayouts (allocator.py) scales that by
     # the parent's own loop trip count before handing a same-group candidate
     # to the solver, so a repeated shuffle is priced at its real total cost,
     # not once.
@@ -1805,13 +1805,11 @@ def collect_lx_relayout_plans(
             ownership_override=(ownership_overrides or {}).get(source_name),
         )
         source_num_cores = _op_num_cores(producer)
-        # This discovery runs only under a paired-buffer solver (the unit
-        # tests' stub) or the non-co-optimizing anchor pass; no production
-        # solver supports paired buffers since #6951, so this collector and
-        # the completed-reduction offers it makes here are pending removal
-        # with the rest of the dead machinery (#7152). The co-optimizing
-        # path's own discovery (_completed_reduction_for_div) and the
-        # commit-time check (check_completed_reduction_plans) stay live.
+        # This discovery runs only in the non-co-optimizing anchor pass, which
+        # asks whether a plan exists and materializes none, so the
+        # completed-reduction offers made here never reach a copy. The
+        # co-optimizing path's own discovery (_completed_reduction_for_div) and
+        # the commit-time check (check_completed_reduction_plans) do.
         reduction = (
             completed_reduction_on_buf(producer, write, source_name)
             if partial
@@ -2134,15 +2132,14 @@ def collect_lx_relayout_plans(
     return result
 
 
-def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] | None:
+def anchor_lx_relayout_ownership(graph: GraphLowering) -> None:
     """Choose the unique canonical producer order accepted by its consumers.
 
     Work-division split counts are already final here. This pass only changes
     their canonical owner order, and only when the ordinary relayout planner
     proves one unique order makes the complete source group expressible. The
     allocator records the accepted physical view; kernel preparation consumes
-    it without choosing another owner order. Return the collected plans for
-    immediate allocation only if no ownership changed; otherwise recollect.
+    it without choosing another owner order.
     """
 
     if (
@@ -2150,12 +2147,10 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
         or config.co_optimizing_lx_planning
         or config.ktir_emitter
     ):
-        return None
+        return
 
     unprojectable_sources: list[str] = []
-    plans: list[LXRelayoutPlan] | None = collect_lx_relayout_plans(
-        graph, unprojectable_sources=unprojectable_sources
-    )
+    collect_lx_relayout_plans(graph, unprojectable_sources=unprojectable_sources)
     operations = {op.get_name(): op for op in all_ops(graph.operations)}
 
     def direct_consumers_match(
@@ -2248,13 +2243,11 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
             )
             continue
         commit_tensor_work_division(producer, selected)
-        plans = None
         logger.debug(
             "consumer-anchored LX ownership source=%s mapping=%s",
             source_name,
             selected.core_id_to_work_slice,
         )
-    return plans
 
 
 def validate_relayout_spans(plan: LXRelayoutPlan) -> None:
@@ -2285,15 +2278,14 @@ def check_completed_reduction_plans(
     division is committed. Both must give the same core at the last reduction
     position, or the copy would read a core that holds no finished value.
 
-    ``_finalize_lx_relayout_allocation`` already proves that the committed
-    views equal the priced views. This check adds the part those views do not
-    carry: the reduction positions, which come from the committed ownership.
+    ``fired_relayout_plans`` already proves that the committed views equal the
+    priced views. This check adds the part those views do not carry: the
+    reduction positions, which come from the committed ownership.
     """
-    operations = {op.get_name(): op for op in all_ops(graph.operations)}
     for plan in plans:
         if not plan.completed_producer_cores:
             continue
-        producer = operations[plan.source_name]
+        producer = graph.get_buffer(plan.source_name)
         write = (
             _single_write(producer, plan.source_name)
             if isinstance(producer, ComputedBuffer)
