@@ -118,6 +118,7 @@ from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
     concretize_index,
+    declared_max_or_none,
     device_coordinates,
     find_reduction_var,
     find_fx_node,
@@ -132,6 +133,7 @@ from .pass_utils import (
     lower_pad_sequence,
     op_read_writes,
     patch_env,
+    pin_fixed_copy_extent_to_declared_max,
     prepend_dim_valid_elements,
     redirect_computed_buffer_reads,
     replace_computed_buffer_body,
@@ -1810,6 +1812,16 @@ def _clone_input_for_padding(
         reason="redirect consumer to padded input",
         index_shift=index_shift,
     )
+    # A clone of a declared input is sized by the declared dim, and an op sized
+    # by a declared dim cannot run outside a loop over it. The input is reserved
+    # at the declared maximum, so the clone copies that much; its consumer reads
+    # only the rows of the trips the launch runs. An undeclared symbol reserves
+    # nothing, so a clone sized by one keeps its size.
+    size_syms = set().union(
+        *(sympy.sympify(d).free_symbols for d in clone_buf.get_size())
+    )
+    if size_syms and all(declared_max_or_none(s) is not None for s in size_syms):
+        pin_fixed_copy_extent_to_declared_max(clone_buf)
     logger.debug(
         "%s: inserted clone %s for input of %s",
         pass_name,

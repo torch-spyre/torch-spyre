@@ -155,10 +155,6 @@ _SIGLIP_ENCODER_REJECT = (
     "#6556",
     r"Unexpected stick expression",
 )
-_YOLO_BN_FAIL = (
-    "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
-    InductorError,
-)
 _YOLO_MAXPOOL_FAIL = (
     "AssertionError _delinearize_index: recovered coordinate is out of bounds in for_each_tile, #6492",
     InductorError,
@@ -2150,7 +2146,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="norm",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
     ),
     Case(
         "yolo26_SiLU",
@@ -2219,7 +2214,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
     ),
     Case(
         "yolo26_SPPF",
