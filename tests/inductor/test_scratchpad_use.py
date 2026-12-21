@@ -1497,7 +1497,9 @@ class TestSolveErrorFallback(unittest.TestCase):
             # assertLogs needs one record; the fallback's warning is it, and
             # an InfeasiblePlan raises before logging anything else.
             optimizer_module.logger.info("planning")
-            optimizer_module.Optimizer(SPYRE_V1, failing).plan(graph)
+            optimizer_module.run_states(
+                optimizer_module.after_generate(graph, SPYRE_V1, failing)
+            )
         failed.assert_called_once()
         self.assertIsInstance(failed.call_args.args[1], OrToolsFamily)
         first, replanned = built

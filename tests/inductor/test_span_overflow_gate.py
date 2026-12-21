@@ -74,7 +74,6 @@ from torch_spyre._inductor.optimizer.graph import Box, TilingPin
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.optimizer import (
     BuildOptions,
-    Optimizer,
     TilingMenus,
 )
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
@@ -536,7 +535,7 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     # sharded storage (``test_span_overflow_tiling_refuses_ops_on_sharded_storage``).
     sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
     with config.patch({**on, "layout_solver": "cpsat"}):
-        state = optimizer_module._after_generate(sharded, SPYRE_V1, configured_solver())
+        state = optimizer_module.after_generate(sharded, SPYRE_V1, configured_solver())
     assert isinstance(state, TilingMenus)
 
 
@@ -1043,11 +1042,9 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     span-overflow planner. It tiles the kept groups with the planner's tilings
     and passes the menus of the others on. If the solve fails, ``Replan`` tiles
     those groups too, then plans the graph with the simulated annealing solver.
-    The optimizer stores none of it: the same one then plans a graph without
-    menus."""
+    Without ``TilingMenus`` the solve gets no menus."""
     graph = SimpleNamespace(operations=[])
-    optimizer = Optimizer(SPYRE_V1, _cpsat_solver())
-    stored = dict(vars(optimizer))
+    solver = _cpsat_solver()
     tilings = coarse_tiling.SpanOverflowTilings(
         {"buf0": (_D0,)}, left=["left"], kept=["kept"]
     )
@@ -1070,7 +1067,9 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
             mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
             mock.patch.object(BuildOptions, "run", plan),
         ):
-            optimizer.plan(graph)
+            optimizer_module.run_states(
+                optimizer_module.after_generate(graph, SPYRE_V1, solver)
+            )
         return calls.mock_calls
 
     def solve(menus):
@@ -1087,7 +1086,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         mock.call.fallback(graph, SAFamily, menus={}),
     ]
     assert steps(planner_in_pass=True) == [solve({})]
-    assert vars(optimizer) == stored
 
 
 @needs_ortools

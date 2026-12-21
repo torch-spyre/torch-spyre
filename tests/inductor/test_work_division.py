@@ -6090,11 +6090,11 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                 qa, qb, scale_a=sa, scale_b=sb, bias=bias, out_dtype=torch.float16
             )
 
-        run = optimizer_module.Optimizer.run
+        optimize_for = optimizer_module.optimize_for
         planned = []
 
-        def run_and_record(optimizer, lowering):
-            run(optimizer, lowering)
+        def optimize_and_record(lowering, hardware, solver):
+            optimize_for(lowering, hardware, solver)
             seeds = divisions_module._fp8_matmul_consumer_seeds(lowering)
             planned.extend(
                 "lx" in mm.get_layout().allocation for (mm,) in seeds.values()
@@ -6118,11 +6118,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                     "torch_spyre._inductor.scheduler.demote_lx_relayout_group",
                     wraps=lx_relayout.demote_lx_relayout_group,
                 ) as demote,
-                patch.object(
-                    optimizer_module.Optimizer,
-                    "run",
-                    run_and_record,
-                ),
+                patch.object(optimizer_module, "optimize_for", optimize_and_record),
             ):
                 out = torch.compile(scaled_mm)(
                     qa, qb, s.to(dev), s.to(dev), bias.to(dev)

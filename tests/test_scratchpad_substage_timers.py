@@ -153,8 +153,8 @@ class TestStateRegions(TestCase):
                 **work,
             ),
         ):
-            optimizer = optimizer_module.Optimizer(SPYRE_V1, solver)
-            optimizer.run(SimpleNamespace(operations=[]))
+            lowering = SimpleNamespace(operations=[])
+            optimizer_module.optimize_for(lowering, SPYRE_V1, solver)
         return work
 
     def test_a_solve_that_picks_the_tilings(self):

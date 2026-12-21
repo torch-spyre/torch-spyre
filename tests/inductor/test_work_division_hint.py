@@ -887,7 +887,9 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         decide.return_value.step = "decide"
         decide.return_value.run.return_value = None
         solver = configured_solver()
-        optimizer_module.Optimizer(target_hardware(), solver).plan(graph)
+        optimizer_module.run_states(
+            optimizer_module.after_generate(graph, target_hardware(), solver)
+        )
     if enabled:
         elide.assert_not_called()
         anchor.assert_called_once_with(graph)

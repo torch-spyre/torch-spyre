@@ -155,9 +155,9 @@ optimize                              # the optimizer: the steps below
 ```
 
 `optimize` (`optimizer/optimizer.py`) takes the IR and leaves the IR. The pass
-list is the same for every configuration. `optimize` runs an `Optimizer`, which
-is a card (`Hardware`) and a solver type (`SolverType`), over the lowering. A
-run is a sequence of states: each does one step and returns the state that
+list is the same for every configuration. `optimize` plans the lowering for a
+card (`Hardware`) with a solver type (`SolverType`). A run is a sequence of
+states: each does one step and returns the state that
 follows. The solver type decides which states run, and which decisions the first
 one pins:
 
@@ -396,7 +396,7 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 ### Architecture
 
 Scratchpad planning has three parts with separate concerns: the optimization
-graph, on which each step pins its decisions; the `Optimizer`, whose states build
+graph, on which each step pins its decisions; the optimizer, whose states build
 the graph's boxes, get them decided and apply the result; and the solver, which
 decides what is open.
 
@@ -405,12 +405,12 @@ decides what is open.
 :width: 640px
 :align: center
 
-The states of one run of the `Optimizer`. Each does one step on the lowering
+The states of one run of the optimizer. Each does one step on the lowering
 and returns the next. A solve that fails is planned again with simulated
 annealing; one proven infeasible fails the compile.
 :::
 
-An `Optimizer` is parameterized by two values and holds nothing of a run:
+The optimizer takes two parameters:
 
 - `Hardware` (`optimizer/hardware.py`) is the card: the most bytes one core may
   span in one access (`span_limit`), the address alignment, the LX bytes a plan
@@ -426,7 +426,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 
 | File | Responsibility |
 |---|---|
-| `optimizer.py` | `optimize` (the pass), `Optimizer` and its states |
+| `optimizer.py` | `optimize` (the pass), `optimize_for` and the states |
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
@@ -475,7 +475,7 @@ What the states edit the lowering with lives in
 
 ```python
 def optimize(lowering):
-    Optimizer(target_hardware(), configured_solver()).run(lowering)
+    optimize_for(lowering, target_hardware(), configured_solver())
 ```
 
 `configured_solver()` returns the solver type the config asks for, or `None` when
@@ -494,7 +494,7 @@ def optimize(lowering):
 - `switches_context` follows `config.enable_lx_context_switching`, except that
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
-`Optimizer.run` drops the graph the layout passes shared, runs the states from
+`optimize_for` drops the graph the layout passes shared, runs the states from
 `Generate`, and drops its own graph at the end. After each state it builds the
 loop nodes the step asked for and checks the loop tree. Each step is timed as
 `stage:optimize:<step>` (see

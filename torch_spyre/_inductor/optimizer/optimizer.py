@@ -14,8 +14,8 @@
 
 """The optimizer as one pre-scheduling pass: IR in, IR out.
 
-An :class:`Optimizer` is a card and a solver type, and a run of it is a state
-machine over one lowering. Each :class:`State` does its step on the lowering and
+A run is a state machine over one lowering, for a card and a solver type
+(:func:`optimize_for`). Each :class:`State` does its step on the lowering and
 returns the state that follows, or None when the lowering is planned::
 
     Generate -> [TilingMenus] -> BuildOptions -> Decide -> ApplyPlan
@@ -88,47 +88,37 @@ logger = get_inductor_logger("scratchpad.allocator")
 def optimize(lowering: "GraphLowering") -> None:
     """Pre-scheduling pass: tile, divide and place ``lowering``'s ops, for the
     target card and with the solver config asks for."""
-    Optimizer(target_hardware(), configured_solver()).run(lowering)
+    optimize_for(lowering, target_hardware(), configured_solver())
 
 
-class Optimizer:
-    """Plans a lowering for one card with one solver type (None: LX planning is
-    off, so every decision is pinned and nothing is placed). It holds nothing
-    of a run: the states do."""
+def optimize_for(
+    lowering: "GraphLowering", hardware: Hardware, solver: SolverType | None
+) -> None:
+    """Tile, divide and place ``lowering``'s ops for ``hardware``, with
+    ``solver`` (None: LX planning is off, so every decision is pinned and
+    nothing is placed).
 
-    def __init__(self, hardware: Hardware, solver: SolverType | None) -> None:
-        self.hardware = hardware
-        self.solver = solver
-
-    def run(self, lowering: "GraphLowering") -> None:
-        """Tile, divide and place ``lowering``'s ops.
-
-        Every buffer must have its final device layout (``FixedTiledLayout``).
-        The optimization graph lives only as long as this call: it starts from
-        the ops as they are now, not from what the layout passes noted on
-        theirs, and nothing after it reads the graph.
-        """
+    Every buffer must have its final device layout (``FixedTiledLayout``).
+    The optimization graph lives only as long as this call: it starts from
+    the ops as they are now, not from what the layout passes noted on
+    theirs, and nothing after it reads the graph.
+    """
+    drop_optimization_graph(lowering)
+    try:
+        run_states(Generate(lowering, hardware, solver))
+    finally:
         drop_optimization_graph(lowering)
+
+
+def run_states(state: "State | None") -> None:
+    """Run ``state`` and every state that follows it."""
+    while state is not None:
+        current = state
         try:
-            self.run_from(Generate(lowering, self.hardware, self.solver))
-        finally:
-            drop_optimization_graph(lowering)
-
-    def plan(self, lowering: "GraphLowering") -> None:
-        """Plan ``lowering`` over the decisions already pinned on its
-        optimization graph: a run without :class:`Generate`."""
-        self.run_from(_after_generate(lowering, self.hardware, self.solver))
-
-    @staticmethod
-    def run_from(state: "State | None") -> None:
-        """Run ``state`` and every state that follows it."""
-        while state is not None:
-            current = state
-            try:
-                with _step(current.lowering, current.step):
-                    state = current.run()
-            except SolveError as error:
-                state = current.without_plan(error)
+            with _step(current.lowering, current.step):
+                state = current.run()
+        except SolveError as error:
+            state = current.without_plan(error)
 
 
 @contextmanager
@@ -210,13 +200,14 @@ class Generate(State):
         # reports them to its parent before the solve (parallel_precompile).
         with _step(lowering, "report_output_layouts"):
             report_output_layouts(lowering)
-        return _after_generate(lowering, self.hardware, solver)
+        return after_generate(lowering, self.hardware, solver)
 
 
-def _after_generate(
+def after_generate(
     lowering: "GraphLowering", hardware: Hardware, solver: SolverType | None
 ) -> State:
-    """The state that plans over a generated graph."""
+    """The state that follows :class:`Generate`: it plans over the decisions
+    pinned on ``lowering``'s optimization graph."""
     if solver is None:
         return ElideReadCopies(lowering, hardware, solver)
     if solver.plans_span_overflow:

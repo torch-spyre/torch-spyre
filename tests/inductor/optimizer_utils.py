@@ -26,7 +26,7 @@ from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, Hardware
 from torch_spyre._inductor.optimizer.optimizer import (
     BuildOptions,
     Decide,
-    Optimizer,
+    run_states,
 )
 from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
@@ -58,4 +58,4 @@ def plan(
     """Plan ``graph`` with ``solver`` and write the plan to it, over the
     decisions already pinned on it. Runs no span-overflow planner: ``menus`` are
     the tilings to pick from."""
-    Optimizer.run_from(BuildOptions(graph, card(size), solver, menus=menus or {}))
+    run_states(BuildOptions(graph, card(size), solver, menus=menus or {}))

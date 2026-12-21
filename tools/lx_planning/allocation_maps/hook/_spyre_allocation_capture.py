@@ -522,7 +522,7 @@ def _capture_pre_commit(state, allocation, spans, accepted_lx_relayouts):
         "inductor_graph_name": getattr(graph, "name", None),
         "inductor_graph_id": getattr(graph, "graph_id", None),
         "inductor_post_grad_graph_id": getattr(graph, "post_grad_graph_id", None),
-        "allocator": "Optimizer",
+        "allocator": "optimize",
         "solver": state.solver.name,
         "capacity_bytes": capacity,
         "global_watermark_bytes": global_watermark,

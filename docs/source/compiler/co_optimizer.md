@@ -84,8 +84,8 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer runs inside the `optimize` pass (`Optimizer` in
-`torch_spyre/_inductor/optimizer/optimizer.py`), gated by `config.co_optimizing_lx_planning`
+The co-optimizer runs inside the `optimize` pass
+(`torch_spyre/_inductor/optimizer/optimizer.py`), gated by `config.co_optimizing_lx_planning`
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`;
 `configured_solver` (`optimizer/solver/solver_type.py`) turns the two into a `SolverType`.
 Under it, work division pins no division: it marks each op it would divide (`divide_later`),
