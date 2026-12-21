@@ -37,10 +37,17 @@ stickification, while every buffer still carries a plain host FixedLayout.
 Padding before stickification means the padded buffer is laid out and, if
 needed, restickified like any user-written F.pad: propagate_spyre_tensor_layouts
 chooses its device layout and finalize_layouts plans a restickify when the
-matmul reads it through a view whose stick dim does not match (a transposed
-nn.Linear weight, issue #4208).  Padding after insert_restickify would instead
-have to grow a restickify output, whose device layout and index expressions
-cannot be reconciled with a larger host extent.
+matmul reads it through a view whose stick dim does not match.  Padding after
+insert_restickify would instead have to grow a restickify output, whose device
+layout and index expressions cannot be reconciled with a larger host extent.
+
+K is never padded inside the stick.  When K is y's innermost host dim (a
+transposed nn.Linear weight, issue #4208), the pass pads a row-major
+``[.., K, N]`` copy of what the matmul reads, so K pads by whole rows and the
+matmul reads the copy with N in the stick.  Padding K in place would put it in
+the padded buffer's stick, and the copy of y's K elements would round up to
+whole sticks, writing y's own padding lanes (garbage when y is restickified
+or computed) over the zero fill: NaN in every output.
 
 Only y is padded; x is left untouched.
 
@@ -68,33 +75,87 @@ present in the output but absent from x (N).  This handles M==K==N and
 M=1 (decode phase) correctly.
 """
 
+import dataclasses
+import functools
+import itertools
+import math
+import operator
+import struct
+import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from typing import Any, Callable, Union
 
 import sympy
+from sympy import EmptySet, Expr, FiniteSet, Interval, S, Set, Symbol, oo
 import torch
-from sympy import Expr, Symbol
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
+from torch._inductor.dependencies import StarDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.utils import ceildiv
 from torch._inductor.ir import (
     Buffer,
     ComputedBuffer,
+    DeviceCopy,
+    FallbackKernel,
     FixedLayout,
+    IRNode,
+    InputBuffer,
+    InputsKernel,
+    Layout,
+    MultiOutput,
+    MutableBox,
+    FlexibleLayout,
     MutationLayoutSHOULDREMOVE,
     Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scan,
+    TorchBindObject,
 )
-from torch._inductor.ops_handler import WrapperHandler
+from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
+from torch._inductor.utils import ceildiv, sympy_product
 from torch._inductor.virtualized import V
+from torch.utils._ordered_set import OrderedSet
 
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    get_elem_in_stick,
+)
+
+from . import config
+from .constants import (
+    BATCH_MATMUL_FP8_OP,
+    BATCH_MATMUL_OP,
+    DEVICE_NAME,
+    FP16_MAX,
+    FP16_MIN,
+    STAGGERED_EAS,
+)
 from .errors import Unsupported
-from .ir import FixedTiledLayout
+from .ir import (
+    FixedTiledLayout,
+    SpyreArangeFallback,
+    SpyreCollectiveKernel,
+    SpyreConstantFallback,
+    SpyreEmptyFallback,
+    WaitKernel,
+)
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
-from .loop_node import move_before, record_member
+from .loop_node import (
+    LoopNode,
+    OpsView,
+    all_ops,
+    flat_view,
+    is_loop_carry_storage,
+    move_after,
+    move_before,
+    record_member,
+    top_level_entry,
+)
 from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
@@ -105,7 +166,10 @@ from .pass_utils import (
     forward_valid_elements,
     host_coordinates,
     identify_matmul_inputs,
+    insert_dim_valid_elements,
+    invalidate_op_read_writes,
     is_restickify_coords,
+    join_consumer_loops,
     loop_induction_symbols,
     lower_pad_sequence,
     op_read_writes,
@@ -116,12 +180,7 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .views import compute_coordinates, matching_dim
-from torch_spyre._C import (
-    DataFormats,
-    ElementArrangement,
-    SpyreTensorLayout,
-    get_elem_in_stick,
-)
+
 
 logger = get_inductor_logger("padding")
 
@@ -234,7 +293,6 @@ def _pad_iteration_space(
 
 
 def pad_iteration_space(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     output_coords: Sequence[Expr],
     output_valid_elements: Mapping[tuple[int, ...], int],
@@ -256,7 +314,6 @@ def pad_iteration_space(
     extents.
 
     Args:
-        op: The operation whose iteration space we're padding.
         it_space: Extent of each iteration var, in elements.
         output_coords: The output's device coordinates, one per device dim; the
             last is the in-stick coordinate.
@@ -268,22 +325,135 @@ def pad_iteration_space(
     Returns:
         A new dict with the same keys, in the same order.
     """
-    # Inside a tile loop, _resize_device_layout has shrunk each tiled dim to the
-    # tile, which drops its padding, but an untiled padded dim keeps its padded
-    # device extent (#6824). This guard keeps that dim at its valid extent
-    # instead of growing it, so a padded dim is not split across cores inside a
-    # tile loop. Growing it would stay inside the device extent; lifting the
-    # guard is #741 work and needs a test where the split matters.
-    if enclosing_loops(op):
-        return dict(it_space)
-
+    # An op in a tile loop pads like any other. _resize_device_layout has shrunk
+    # each tiled dim to the tile, which drops its padding, so a tiled dim does
+    # not grow; an untiled padded dim keeps its padded device extent (#6824)
+    # and grows within it.
     return _pad_iteration_space(
         it_space, output_coords, output_valid_elements, accesses
     )
 
 
+def carry_input_padding(
+    op: Operation | None,
+    out_stl: SpyreTensorLayout,
+    output_dep: MemoryDep,
+    reads: Iterable[tuple[SpyreTensorLayout, MemoryDep]],
+) -> SpyreTensorLayout:
+    """Return ``out_stl`` with each non-stick dim padded as the op's inputs pad
+    it.
+
+    A layout rule that builds its output STL from the host size (a reduction, or
+    a pointwise op whose output is not laid out like an input) drops an input's
+    padding: the output's dim keeps the host extent, so :func:`pad_iteration_space`
+    finds it unpadded and does not grow the op. This grows such a dim to the
+    padded extent the inputs agree on, so the op can split it as a pointwise op
+    on the padded input itself does. ``valid_elements`` keeps the host extent, so
+    the rows beyond it are padding.
+
+    A device dim of the output is grown only if
+
+    - it is not the stick dim, and its coordinate is a bare iteration var of
+      concrete extent that no other output coordinate mentions;
+    - its device size is that extent: a dim already larger is padded, or holds
+      a slice, and is left alone;
+    - ``valid_elements`` has a key for that dim alone;
+    - :func:`_padded_extent` grows the var over ``reads``: every read of it is a
+      bare non-stick coordinate whose device size is the same padded extent.
+      A read that does not mention it (a broadcast) does not constrain it, and
+      a var no read mentions is not grown;
+    - every such read holds exactly the var's extent in ``valid_elements`` on
+      that dim, so what lies beyond it is padding. A read of a slice of a
+      larger live buffer (the first 61 of 64 rows) carries nothing: padding the
+      output then would be the compiler's choice, not the input's.
+
+    Nothing is grown when a read cannot be coordinatized on its layout (it would
+    be restickified, and the layout it gets then is not this one), or when any
+    read's index holds a symbol that is not one of its iteration vars, such as
+    an indirect index, as :func:`_pad_iteration_space` refuses an indirect
+    access.
+
+    Nothing is grown either for an op whose output layout is tied to another
+    op's, or that :func:`pad_iteration_space` would not grow:
+
+    - an op inside a loop: :func:`pad_iteration_space` keeps a looped op at its
+      valid extent, so it would not write the padding rows;
+    - a mutation (``MutationLayoutSHOULDREMOVE``): every op that writes a
+      buffer in place must commit the same layout, and only some of them would
+      grow, as the reads each one sees differ;
+    - a loop carry's storage (:func:`is_loop_carry_storage`): the loop body
+      writes it in place, at the storage's layout, from inside the loop.
+
+    Args:
+        op: The op the layout is for, or None when the caller has none. None
+            skips only the checks above.
+        out_stl: The candidate output layout.
+        output_dep: The op's write of the output.
+        reads: ``(layout, dep)`` for each input read, one per candidate layout
+            when an input has several: a var grows only if every candidate
+            agrees.
+
+    Returns:
+        ``out_stl`` itself if no dim grows, else a new layout.
+    """
+    if op is not None and (
+        enclosing_loops(op)
+        or isinstance(getattr(op, "layout", None), MutationLayoutSHOULDREMOVE)
+        or is_loop_carry_storage(op)
+    ):
+        return out_stl
+    out_coords = try_device_coordinates(out_stl, output_dep, None)
+    if out_coords is None:
+        return out_stl
+
+    accesses: list[tuple[list[Expr], list[int]]] = []
+    read_valid_elements = []
+    for stl, dep in reads:
+        # A symbol in the index that is not an iteration var is an indirect
+        # index (or a size): the coordinates below drop it, so check here.
+        if not dep.index.free_symbols <= dep.ranges.keys():
+            return out_stl
+        coords = try_device_coordinates(stl, dep, None)
+        if coords is None or any(coord.has(IndirectAccess) for coord in coords):
+            return out_stl
+        accesses.append((coords, list(stl.device_size)))
+        read_valid_elements.append(stl.valid_elements)
+
+    device_size = list(out_stl.device_size)
+    valid_elements = forward_valid_elements(out_stl)
+    for dim, coord in enumerate(out_coords[:-1]):
+        if not isinstance(coord, Symbol) or coord not in output_dep.ranges:
+            continue
+        extent = sympy.sympify(output_dep.ranges[coord])
+        if not extent.is_Integer or device_size[dim] != extent:
+            continue
+        if (dim,) not in valid_elements:
+            continue
+        if any(c.has(coord) for d, c in enumerate(out_coords) if d != dim):
+            continue
+        grown = _padded_extent(coord, extent, accesses)
+        if grown != extent and all(
+            valid.get((d,)) == extent
+            for (coords, _), valid in zip(accesses, read_valid_elements, strict=True)
+            for d, c in enumerate(coords)
+            if c == coord
+        ):
+            device_size[dim] = int(grown)
+            valid_elements[(dim,)] = int(extent)
+
+    if device_size == list(out_stl.device_size):
+        return out_stl
+    return SpyreTensorLayout(
+        device_size,
+        list(out_stl.stride_map),
+        out_stl.device_dtype,
+        valid_elements,
+        out_stl.element_arrangement,
+    )
+
+
 def _move_ops_before(
-    operations: list[Operation], new_ops: list[Operation], anchor: Operation
+    operations: list[Operation] | OpsView, new_ops: list[Operation], anchor: Operation
 ) -> None:
     """Relocate *new_ops* to sit immediately before *anchor* in *operations*.
 
@@ -411,7 +581,7 @@ def _rebuild_matmul(
     op: ComputedBuffer,
     y_buf: Buffer | ReinterpretView,
     y_padded_buf: Buffer,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> ComputedBuffer:
     """Rebuild the matmul ComputedBuffer so y's loader reads from the padded buffer.
 
@@ -514,7 +684,12 @@ def _read_advances_per_trip(op: ComputedBuffer, dep: MemoryDep) -> bool:
 
 
 def _y_read_view(
-    op: ComputedBuffer, y_buf: Buffer, y_dep: MemoryDep, reduction_var, k_val: int
+    op: ComputedBuffer,
+    y_buf: Buffer,
+    y_dep: MemoryDep,
+    reduction_var,
+    k_val: int,
+    k_off_stick: bool = False,
 ) -> tuple[ReinterpretView, int]:
     """The elements of ``y_buf`` the matmul reads, as a view of it, and its K dim.
 
@@ -558,6 +733,13 @@ def _y_read_view(
         if st < reach:
             raise unsupported("whose dims overlap")
         reach += st * (n - 1)
+    if k_off_stick and len(dims) > 1 and dims[-1] == reduction_var:
+        # Keep K out of the innermost dim, where the padded buffer's stick
+        # goes, so K pads by whole rows (see insert_bmm_padding).
+        perm = list(range(len(dims) - 2)) + [len(dims) - 1, len(dims) - 2]
+        dims = [dims[i] for i in perm]
+        size = [size[i] for i in perm]
+        stride = [stride[i] for i in perm]
     layout = FixedLayout(
         y_buf.get_device(),
         y_buf.get_dtype(),
@@ -593,7 +775,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     for op in list(operations):
         if not isinstance(op, ComputedBuffer):
             continue
@@ -650,9 +832,25 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # in-place padding.
         y_read: ReinterpretView | None = None
         y_read_k_dim = 0
+        k_off_stick = False
         if y_host_k_dim is not None and not _read_advances_per_trip(op, y_dep):
             assert y_buf_tmp is not None
-            if not _k_owns_host_dim(
+            if y_host_k_dim == len(y_h_coords) - 1 and len(y_h_coords) > 1:
+                # K is y's innermost host dim (an nn.Linear weight read as
+                # w.t()), so padding y in place would pad K inside the
+                # stick: the copy of y's K elements rounds up to whole
+                # sticks and carries y's own padding lanes (garbage, for a
+                # restickified or computed y) over the zero fill. Pad a
+                # row-major [.., K, N] copy instead, so K pads by whole rows
+                # and the matmul reads it with N in the stick, as it wants.
+                try:
+                    y_read, y_read_k_dim = _y_read_view(
+                        op, y_buf_tmp, y_dep, reduction_var, k_val, k_off_stick=True
+                    )
+                    k_off_stick = True
+                except Unsupported as e:
+                    logger.debug("insert_bmm_padding: padding y in place: %s", e)
+            if not k_off_stick and not _k_owns_host_dim(
                 y_h_coords[y_host_k_dim],
                 concretize_expr(y_buf_tmp.get_layout().size[y_host_k_dim]),
                 reduction_var,
@@ -722,6 +920,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
             dim=y_k_dim,
             insert_before=matmul_fx_node,
             arg_buf=y_src if y_fx_node is None else None,
+            row_major=k_off_stick,
         )
 
         # --- Relocate new ops before the matmul ---
@@ -854,35 +1053,45 @@ def _stick_symbol(stl: SpyreTensorLayout, dep) -> object | None:
     return next(iter(syms))
 
 
-def _raise_if_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
-    """Raise ``Unsupported`` for a restickify written straight into a slice of
-    another buffer (the pieces of a ``torch.cat``).
+def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
+    """Split a restickify written straight into a slice of another buffer (the
+    pieces of a ``torch.cat``) into a restickify into a fresh buffer, then a
+    plain copy of that buffer into the slice (#6163).
 
     ``is_restickify_op`` needs a ``FixedTiledLayout`` output, and a write into a
     slice has a ``MutationLayoutSHOULDREMOVE`` one, so the padding pass would skip
     it.  Codegen still sees a restickify (``is_restickify_coords``) and asserts in
     ``_restickify_restore_elided_dim`` that the padding pass added the gap dim,
-    which it never did.
+    which it never did.  Nor can the padding be added: the write covers part of a
+    buffer whose layout belongs to the other slices.
 
-    Two shapes of restickify reach the raise.  One operand elided (exactly one
+    Two shapes of restickify are split.  One operand elided (exactly one
     within-stick coordinate is symbol-free) is the case the codegen assert covers,
-    and it raises wherever it appears, as on main.  The two coordinates on
-    different dims is what a dense stick relocation produces, and it raises only
-    when the write really is into a sub-range of the target: a cat operand covers
+    and it is split wherever it appears.  The two coordinates on different dims is
+    what a dense stick relocation produces, and it is split only when the write
+    really is into a sub-range of the target: a cat operand covers
     ``[1, 80, 6400]`` of a ``[1, 80, 8400]`` buffer, where the old-stick dim
-    cannot be padded in place.
+    cannot be padded in place.  Left in place, codegen emits wrong addresses for
+    it rather than raising.
 
-    A write that covers the whole target is not a slice and compiles, even with
-    the two coordinates on different dims -- a copy-back into a mutated graph
-    input whose target layout is transposed covers ``[64, 64]`` of ``[64, 64]``.
-    Raising unconditionally instead broke exactly that
-    (``test_infeasible_target_layout_preserves_copy_back``), while narrowing it to
-    the elided case let a relocated write into a cat slice through, where codegen
-    emitted wrong addresses rather than raising.
+    A write that covers the whole target is not a slice and compiles as it is,
+    even with the two coordinates on different dims -- a copy-back into a mutated
+    graph input whose target layout is transposed covers ``[64, 64]`` of
+    ``[64, 64]`` (``test_infeasible_target_layout_preserves_copy_back``).
 
-    TODO(#6163): restickify into a fresh buffer sized to a stick multiple, then
-    copy it into the slice (see the TODO in ``_pad_restickify_output``); then
-    this check goes away.
+    The split keeps ``op``'s body and moves only its output: ``op`` now writes a
+    fresh buffer of its own iteration shape, laid out with its stick on the host
+    dim the slice's stick is on.  That is an ordinary restickify into a buffer
+    the pass owns, which the caller then pads like any other.  A new copy op reads
+    the fresh buffer and writes the slice with ``op``'s old mutation layout; both
+    sides of it have the stick on the same dim, so it is a plain copy, like a cat
+    of operands that need no restickify.
+
+    Raises ``Unsupported`` for what cannot be split this way: a write into a
+    buffer other than a fresh allocation (the copy-back of a ``scatter_`` into
+    its destination, #6730), an indirect write (a scatter whose index tensor is
+    its only named read, so the "restickify" is not a copy of one tensor into
+    another), and an op inside a loop.
     """
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Pointwise):
         return
@@ -909,11 +1118,197 @@ def _raise_if_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     elided = bool(in_coords[-1].free_symbols) != bool(out_coords[-1].free_symbols)
     if not elided and _covers_whole_target(layout, real):
         return
-    raise Unsupported(
-        f"insert_restickify_padding: restickify written into a slice of "
-        f"another buffer on {op.get_name()} (for example torch.cat of "
-        f"tensors that need a restickify) cannot be padded in place"
+    if (
+        not _writes_a_fresh_allocation(layout)
+        or _written_indirectly(layout.get_buffer().get_name(), graph)
+        or _written_indirectly(in_dep.name, graph)
+        or _writes_indirectly(write_dep)
+        or is_looped(op)
+    ):
+        # TODO(#6730): only a piece of a torch.cat or constant_pad_nd is split:
+        # a copy into a fresh allocation, neither filled nor read through an
+        # index.  A scatter's copy-back -- into its destination, or into an
+        # ``empty`` it fills (``inv[perm] = arange``) -- gets a fresh buffer and
+        # copy that the passes after this one do not support; and an indirect
+        # write has no iteration shape of its own to restickify into.  Both keep
+        # the error they had before #6163.
+        raise Unsupported(
+            f"insert_restickify_padding: restickify written into a slice of "
+            f"another buffer on {op.get_name()} (for example torch.cat of "
+            f"tensors that need a restickify) cannot be padded in place"
+        )
+    stick = _new_stick_device_dims(in_coords, out_coords)
+    if stick is not None and not _is_one_dense_run(in_coords, *stick):
+        # TODO(#6558): a sliced restickify whose new stick spans two input dims
+        # that are not one dense run (a cat that mixes a sparse piece with a dense
+        # one on a non-stick dim); it needs a restickify that writes a stick
+        # coordinate spanning two host dims.
+        raise Unsupported(
+            f"insert_restickify_padding: {op.get_name()} writes a restickify into "
+            f"a slice of another buffer whose new stick comes from input device "
+            f"dims {stick[1]}, which are not one dense run; it needs a re-base "
+            f"copy (for example torch.cat of a reshaped tensor and a plain one)"
+        )
+    fresh_layout = _fresh_restickify_layout(op, write_dep, out_coords)
+    if fresh_layout is None:
+        raise Unsupported(
+            f"insert_restickify_padding: restickify written into a slice of "
+            f"another buffer on {op.get_name()} (for example torch.cat of "
+            f"tensors that need a restickify) cannot be padded in place"
+        )
+
+    copy = _copy_into_mutation_target(op, layout, graph)
+    op.layout = fresh_layout
+    # The write index comes from the layout's indexer, so both caches built from
+    # the slice's indexer (the memoized read/writes and the loop body) are stale:
+    # they would keep writing the fresh buffer at the slice's offset and strides.
+    invalidate_op_read_writes(op)
+    ComputedBuffer.get_default_sizes_body.clear_cache(op)
+    logger.debug(
+        "insert_restickify_padding: %s restickifies into fresh %s; %s copies it "
+        "into %s",
+        op.get_name(),
+        list(fresh_layout.size),
+        copy.get_name(),
+        layout.get_buffer().get_name(),
     )
+
+
+def _writes_a_fresh_allocation(layout: MutationLayoutSHOULDREMOVE) -> bool:
+    """Whether ``layout``'s target is a no-op allocation, the ``empty`` that the
+    pieces of a ``torch.cat`` or ``constant_pad_nd`` are copied into."""
+    target = layout.get_buffer()
+    return isinstance(target, Operation) and target.is_no_op()
+
+
+def _written_indirectly(name: str, graph: GraphLowering) -> bool:
+    """Whether an operation writes buffer ``name`` (its own output, or through
+    a mutation layout) at an indirect index, or at an index the dependency
+    analysis cannot state (a ``StarDep``): ``name`` is filled by a scatter."""
+    for op in all_ops(graph.operations):
+        if not isinstance(op, ComputedBuffer):
+            continue
+        layout = op.get_layout()
+        target = (
+            layout.get_buffer().get_name()
+            if isinstance(layout, MutationLayoutSHOULDREMOVE)
+            else op.get_name()
+        )
+        if target != name:
+            continue
+        if any(
+            isinstance(w, StarDep)
+            or (isinstance(w, MemoryDep) and _writes_indirectly(w))
+            for w in op_read_writes(op).writes
+        ):
+            return True
+    return False
+
+
+def _writes_indirectly(write_dep: MemoryDep) -> bool:
+    """Whether ``write_dep`` indexes through a symbol that is not one of its own
+    loop variables: a scatter's indirect index."""
+    return not write_dep.index.free_symbols <= set(write_dep.ranges.keys())
+
+
+def _new_stick_device_dims(
+    in_coords: list[Expr], out_coords: list[Expr]
+) -> tuple[sympy.Symbol, list[int]] | None:
+    """The output's stick variable and the input device dims whose coordinate
+    holds it, or ``None`` when the output stick is not a single variable."""
+    syms = out_coords[-1].free_symbols
+    if len(syms) != 1:
+        return None
+    var = next(iter(syms))
+    return var, [d for d, c in enumerate(in_coords) if var in c.free_symbols]
+
+
+def _is_one_dense_run(
+    in_coords: list[Expr], var: sympy.Symbol, dims: list[int]
+) -> bool:
+    """Whether the new stick reaches the input through adjacent device dims, its
+    innermost digit innermost, so the restickify reads one dense run.
+
+    A cat on the stick dim of a reshape and a plain tensor (#6163):
+    ``floor(d0/4)`` on device dim 1 and ``Mod(d0, 4)`` on dim 2 is one run.  A
+    cat off the stick dim of a sparse reshape and a plain tensor: ``Mod(d1, 7)``
+    on dim 0 and ``floor(d1/7)`` on dim 3 is not; the backend has no dimension
+    mapping for it.  The innermost digit is the one that changes when the
+    variable goes from 0 to 1.
+    """
+    if len(dims) <= 1:
+        return True
+    if dims != list(range(dims[0], dims[-1] + 1)):
+        return False
+    moves = [
+        d
+        for d in dims
+        if in_coords[d].xreplace({var: sympy.Integer(1)})
+        != in_coords[d].xreplace({var: sympy.Integer(0)})
+    ]
+    return moves == [dims[-1]]
+
+
+def _fresh_restickify_layout(
+    op: ComputedBuffer, write_dep: MemoryDep, out_coords: list[Expr]
+) -> FixedTiledLayout | None:
+    """Layout of the fresh buffer a sliced restickify ``op`` is redirected to.
+
+    The host layout is contiguous over ``op``'s iteration ranges, so ``op``'s
+    write and the copy's read index it the same way.  The stick is on the
+    range whose variable is on the slice's stick (``out_coords[-1]``), so the
+    copy into the slice keeps its stick in place.  ``None`` when the write is
+    not over ``op``'s own loop variables (an indirect write).
+    """
+    stick_syms = out_coords[-1].free_symbols
+    loop_vars = list(write_dep.ranges.keys())
+    if len(stick_syms) != 1 or not write_dep.index.free_symbols <= set(loop_vars):
+        return None
+    stick_var = next(iter(stick_syms))
+    if stick_var not in loop_vars:
+        return None
+    # ``write_dep`` names one variable per range of size > 1, in order (the
+    # dependency extraction squeezes size-1 ranges out).
+    sizes = [concretize_expr(s) for s in op.data.get_size()]
+    kept = [d for d, s in enumerate(sizes) if s != 1]
+    if len(kept) != len(loop_vars):
+        return None
+    stick_dim = kept[loop_vars.index(stick_var)]
+    strides = FlexibleLayout.contiguous_strides(sizes)
+    dim_order = [d for d in range(len(sizes)) if d != stick_dim] + [stick_dim]
+    dtype = op.get_dtype()
+    stl = SpyreTensorLayout(sizes, [int(s) for s in strides], dtype, dim_order)
+    return FixedTiledLayout(op.get_device(), dtype, sizes, list(strides), stl)
+
+
+def _copy_into_mutation_target(
+    op: ComputedBuffer, layout: MutationLayoutSHOULDREMOVE, graph: GraphLowering
+) -> ComputedBuffer:
+    """Add, right after ``op``, a copy of ``op``'s output into ``layout``'s target.
+
+    The copy is built from a loader of ``op``'s buffer, as ``lower_restickify``
+    builds a restickify, so no existing body is rebuilt.  The loader indexes
+    ``op`` through the layout ``op`` has when the body runs, so it is made inside
+    ``inner_fn``: by then ``op`` writes the fresh buffer.  ``Buffer.make_loader``
+    always loads by name; ``ComputedBuffer``'s may inline a body instead.
+    """
+
+    def inner_fn(index):
+        return Buffer.make_loader(op)(index)
+
+    data = Pointwise(
+        device=op.get_device(),
+        dtype=op.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=list(op.data.get_size()),
+    )
+    copy = ComputedBuffer(name=None, layout=layout, data=data)
+    copy.name = graph.register_buffer(copy)
+    copy.operation_name = graph.register_operation(copy)
+    copy.origins = OrderedSet(op.origins)
+    copy.origin_node = op.origin_node
+    move_after(graph.operations, op, copy)
+    return copy
 
 
 def _covers_whole_target(
@@ -987,8 +1382,13 @@ def is_restickify_op(op: Operation, graph: GraphLowering) -> bool:
     if in_dep is None:
         return False
 
-    in_coords = device_coordinates(in_layout.device_layout, in_dep)
-    out_coords = device_coordinates(out_layout.device_layout, _write_dep(op))
+    # Probe rather than raise: before insert_restickify runs (track_padding_value
+    # calls this), an op whose read its input layout cannot serve (the flatten of
+    # [8, 65], whose stick coordinate is Mod(Mod(d0, 65), 64)) still reads that
+    # input directly; the restickify that serves it is only in
+    # graph.restickify_plan. Such an op is not itself a restickify.
+    in_coords = try_device_coordinates(in_layout.device_layout, in_dep, None)
+    out_coords = try_device_coordinates(out_layout.device_layout, _write_dep(op), None)
     # A scalar / zero-dim layout has no coordinates, so it can't be a restickify.
     if not in_coords or not out_coords:
         return False
@@ -1030,8 +1430,8 @@ def _pad_device_dim(
 
 
 def _pad_elided_dim(buf: ComputedBuffer) -> None:
-    """Pad ``buf``'s allocation by prepending an outermost size-64 gap dim, for a
-    restickify whose transposed dim was elided to a size-1 device dim.
+    """Pad ``buf``'s allocation with a size-64 gap dim, for a restickify whose
+    transposed dim was elided to a size-1 device dim.
 
     The transposed dim is a non-stick dim here -- the new stick on the input side,
     the old stick on the output side -- that pairs with the stick on the other
@@ -1039,20 +1439,24 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     a size-1 dim with ``stride_map == 0``, and its allocation holds one plane, but
     the paired stick needs 64.
 
-    Prepending a size-64 gap dim makes the allocation cover all 64 planes.  This
-    only bumps the dim size; a later pass, ``_restickify_restore_elided_dim``,
-    creates the shared iteration variable that pairs this dim with the stick on the
-    other operand.
+    The gap dim makes the allocation cover all 64 planes.  It goes just outside the
+    stick dim, so its 64 slices are one stick apart and each core's sweep stays
+    inside its own share of the dims work division splits.  Outermost, every core
+    would sweep the whole tensor, and the backend's 21-bit stick offset would cap
+    the restickify at 256 MiB.  This only bumps the dim size; a later pass,
+    ``_restickify_restore_elided_dim``, creates the shared iteration variable that
+    pairs this dim with the stick on the other operand.
     """
     layout = buf.get_layout()
     assert isinstance(layout, FixedTiledLayout)
     stl = layout.device_layout
     stick = stl.elems_per_stick()
+    at = len(stl.device_size) - 1
     grown_stl = SpyreTensorLayout(
-        [stick, *stl.device_size],
-        [0, *stl.stride_map],
+        [*stl.device_size[:at], stick, *stl.device_size[at:]],
+        [*stl.stride_map[:at], 0, *stl.stride_map[at:]],
         stl.device_dtype,
-        prepend_dim_valid_elements(stl, 1),
+        insert_dim_valid_elements(stl, at, 1),
         stl.element_arrangement,
     )
     host_size = [concretize_expr(s) for s in layout.size]
@@ -1076,7 +1480,8 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
 
     Raises ``Unsupported`` for a sliced output: it writes only part of the
     old-stick device dim of a base tensor whose layout we do not own, so there is
-    no room to widen the dim (see the TODO below for how it could be supported).
+    no room to widen the dim. ``_split_sliced_restickify`` handles the sliced
+    outputs it can before this runs.
     """
     assert isinstance(op, ComputedBuffer)
     in_dep, _in_buf, in_layout = _restickify_input(op, graph)
@@ -1105,8 +1510,11 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
     # rows around them belong to other slice positions.  We cannot pad such an output
     # -- growing the dim would overwrite a neighbour's rows.
     #
-    # TODO: support this by restickifying into a fresh temp buffer sized to a stick
-    # multiple, then cloning that buffer into the slice.
+    # ``_split_sliced_restickify`` runs first: it restickifies such an output into
+    # a fresh buffer and copies that into the slice, and refuses the copy-backs it
+    # cannot split (#6730). What still reaches here is a sliced output it leaves
+    # alone, one whose coordinates it cannot probe or that it does not take for a
+    # restickify into a slice.
     host_dim_size = _written_extent(stl, write_dep, device_dim, old_sym)
     if host_dim_size < unpadded_dim_size:
         raise Unsupported(
@@ -1403,7 +1811,27 @@ def _clone_input_for_padding(
         orig_stl=in_layout.device_layout,
         insert_before=next(iter(op.origins)),
     )
-    _move_ops_before(graph.operations, new_ops, op)
+    # The clone's value is loop-invariant, so run it once before op's loop
+    # instead of letting it become an unmembered body op (#6484).
+    anchor = top_level_entry(graph.operations, op)
+    hoisting = isinstance(anchor, LoopNode)
+    if hoisting:
+        # Unsound if the loop writes in_buf in place (e.g. a carry update):
+        # fall back to a per-trip copy beside op, registered with it.
+        loop_rw = anchor.get_read_writes()
+        loop_writes = {d.name for d in loop_rw.writes} | {
+            buf.get_name() for buf in anchor.get_outputs()
+        }
+        if in_dep.name in loop_writes:
+            anchor = op
+            hoisting = False
+    # The same moves _move_ops_before makes, named as loop_node edits: the read
+    # check counts graph.operations handed to a non-loop_node helper.
+    for new_op in new_ops:
+        move_before(graph.operations, anchor, new_op)
+    if not hoisting:
+        # No-op if op is in no loop; else registers the fallback above.
+        join_consumer_loops(clone_buf, op, tiled=False)
     # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
     clone_read = next(
         r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
@@ -1419,7 +1847,7 @@ def _clone_input_for_padding(
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
-        graph.operations,
+        flat_view(graph.operations),
         pass_name=pass_name,
         reason="redirect consumer to padded input",
         index_shift=index_shift,
@@ -1482,6 +1910,14 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         padded_dim_size = _restickify_input_required_extent(
             coord, in_dep.ranges, out_stick_sym, dtype
         )
+        # Also validate the physical (device) coordinate: a flattened device
+        # axis can need its own re-base copy even when the host one doesn't.
+        device_coord = device_coordinates(in_layout.device_layout, in_dep, op=op)[
+            device_dim
+        ]
+        _restickify_input_required_extent(
+            device_coord, in_dep.ranges, out_stick_sym, dtype
+        )
         if padded_dim_size <= dim_size:
             return
 
@@ -1498,8 +1934,8 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
 
     # --- Pad the input. ---
     if size1:
-        # Prepend an outermost size-64 gap dim so the elided size-1 dim's
-        # allocation covers the full stick the restickify sweeps.
+        # Add a size-64 gap dim so the elided size-1 dim's allocation covers the
+        # full stick the restickify sweeps.
         _pad_elided_dim(in_buf)
     else:
         assert new_stick_dim is not None  # set in the size>1 gate above
@@ -1557,12 +1993,1591 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
 
     The restore asserts the prepended gap dim is present before binding the
     symbol, so swapping the pass order fails loudly rather than silently.
+
+    A restickify written into a slice of another buffer (a ``torch.cat`` piece)
+    is first split into a restickify into a fresh buffer, padded here, and a
+    plain copy into the slice (``_split_sliced_restickify``).
     """
-    for op in list(graph.operations):
-        _raise_if_sliced_restickify(op, graph)
+    for op in list(all_ops(graph.operations)):
+        _split_sliced_restickify(op, graph)
         if is_restickify_op(op, graph):
             _pad_restickify_output(op, graph)
             _pad_restickify_input(op, graph)
+
+
+class InvalidDomain(Exception):
+    def __init__(self, domain: Set, func: str, arg_index: int = 0):
+        self.domain = domain
+        self.func = func
+        self.arg_index = arg_index
+
+
+def _sigmoid(x: float) -> float:
+    # Written so neither branch overflows: math.exp(-x) overflows for x < -709.
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    return math.exp(x) / (1.0 + math.exp(x))
+
+
+def _log(x: float) -> float:
+    # log(0) is -inf and log(inf) is inf, as on the device; math.log raises.
+    if x == 0:
+        return -math.inf
+    return math.log(x)
+
+
+def _reciprocal(x: float) -> float:
+    # 1/(+-0) is +-inf and 1/(+-inf) is 0, as on the device.
+    if x == 0:
+        return math.copysign(math.inf, x)
+    return 1.0 / x
+
+
+def _evaluate(op, *args) -> Expr:
+    try:
+        value = op(*(float(a) for a in args))
+    except OverflowError:
+        return oo
+    except (ValueError, ZeroDivisionError):
+        return _NAN
+    if math.isnan(value):
+        return _NAN
+    if math.isinf(value):
+        return oo if value > 0 else -oo
+    return sympy.Float(value)
+
+
+# The sign of a padding value: the piece of the extended reals it lies in.
+# sympy intervals exclude +-oo, so the infinities are pieces of their own.
+_SIGN_PIECES: dict[str, Set] = {
+    "-oo": FiniteSet(-oo),
+    "-": Interval.open(-oo, 0),
+    "0": FiniteSet(0),
+    "+": Interval.open(0, oo),
+    "+oo": FiniteSet(oo),
+}
+
+# Values standing for each sign: the extremes and 1. Every sign an op can
+# give on a piece is given on one of these, since the op is monotonic on each
+# piece and a result past them underflows or overflows. The signs are the
+# same in every float dtype, so float64's extremes serve for all.
+_TINY = 5e-324  # smallest float64 subnormal
+_HUGE = sys.float_info.max
+_SIGN_SAMPLES: dict[str, tuple[float, ...]] = {
+    "-oo": (-math.inf,),
+    "-": (-_HUGE, -1.0, -_TINY),
+    "0": (0.0,),
+    "+": (_TINY, 1.0, _HUGE),
+    "+oo": (math.inf,),
+}
+
+
+def _signs(s: Set) -> list[str]:
+    """The signs of the values in s. An undecidable piece counts (safe)."""
+    return [
+        k
+        for k, piece in _SIGN_PIECES.items()
+        if s.intersect(piece).is_empty is not True
+    ]
+
+
+def _sign_of(value: float) -> str | None:
+    """The sign of value, or None for NaN."""
+    if math.isnan(value):
+        return None
+    if math.isinf(value):
+        return "+oo" if value > 0 else "-oo"
+    return "0" if value == 0 else ("+" if value > 0 else "-")
+
+
+def _sign_image(op, *sets: Set) -> Set:
+    """The values op can give on sets, known only up to their signs.
+
+    op is evaluated on the samples of every combination of the inputs' signs,
+    and the result is the union of the pieces of the signs it gives. A NaN
+    result (0 * oo) adds NaN.
+    """
+    signs = set()
+    for combination in itertools.product(*(_signs(s) for s in sets)):
+        for values in itertools.product(*(_SIGN_SAMPLES[k] for k in combination)):
+            try:
+                signs.add(_sign_of(op(*values)))
+            except OverflowError:
+                signs.add("+oo")
+            except (ValueError, ZeroDivisionError):
+                signs.add(None)
+    pieces = [_SIGN_PIECES[k] for k in signs if k is not None]
+    if None in signs:
+        pieces.append(FiniteSet(_NAN))
+    return sympy.Union(*pieces)
+
+
+# Placeholder returned by the tracers' indirect_indexing. A load whose index
+# contains it is an indirect (gather) load.
+_INDIRECT_INDEX_SYM = sympy.Symbol("indirect_index")
+
+
+# NaN as a set element. sympy's S.NaN cannot be in a set with numbers: sets
+# sort their elements, and NaN is not comparable. A non-extended-real symbol
+# can, and it is in no domain, so every domain check rejects it: _requires
+# checks the raw argument, before _propagates_nan strips NaN for the image
+# computation. Ops with no domain pass NaN through to their result. It must be
+# non-extended-real, not just non-real: +-oo are extended reals, so with
+# real=False sympy cannot decide Eq(NaN, oo) and a Union that merges into an
+# interval ending at +-oo raises "did not evaluate to a bool".
+_NAN = sympy.Symbol("NaN", extended_real=False)
+
+
+def _value_set(value: Union[bool, float, int]) -> Set:
+    """The set holding one constant value, with NaN as _NAN, not S.NaN, and a
+    bool as 0 or 1, like the booleans comparisons give, not S.true or S.false."""
+    if isinstance(value, bool):
+        return FiniteSet(int(value))
+    if isinstance(value, float) and math.isnan(value):
+        return FiniteSet(_NAN)
+    return FiniteSet(value)
+
+
+def _without_nan(s: Any) -> tuple[Any, bool]:
+    """s without _NAN, and whether s held it. Non-sets pass through."""
+    if not isinstance(s, Set) or not s.has(_NAN):
+        return s, False
+    if isinstance(s, FiniteSet):
+        return FiniteSet(*(e for e in s if e != _NAN)), True
+    if isinstance(s, sympy.Union):
+        return sympy.Union(*(_without_nan(a)[0] for a in s.args)), True
+    raise TypeError(f"Cannot split NaN from {s}")
+
+
+def _nan_args(args, kwargs):
+    """args and kwargs without _NAN, and whether any of them held it."""
+    split_args = [_without_nan(a) for a in args]
+    split_kwargs = {k: _without_nan(v) for k, v in kwargs.items()}
+    had_nan = any(n for _, n in split_args) or any(n for _, n in split_kwargs.values())
+    real_args = [a for a, _ in split_args]
+    real_kwargs = {k: v for k, (v, _) in split_kwargs.items()}
+    return real_args, real_kwargs, had_nan
+
+
+def _propagates_nan(op):
+    """op(..., NaN, ...) is NaN: the IEEE-754 rule for arithmetic, and on
+    Spyre also for max and min (see _FP16_MAX). op sees only the real values,
+    and NaN is added to its result when an argument held it."""
+
+    @functools.wraps(op)
+    def wrapper(self, *args, **kwargs):
+        real_args, real_kwargs, had_nan = _nan_args(args, kwargs)
+        # A NaN-only argument has no real values, and neither has the result.
+        if any(a is S.EmptySet for a in real_args):
+            result = S.EmptySet
+        else:
+            result = op(self, *real_args, **real_kwargs)
+        return result.union(FiniteSet(_NAN)) if had_nan else result
+
+    return wrapper
+
+
+def _requires(domain: str, func: str, arg_index: int = 0):
+    """Raise InvalidDomain unless argument arg_index lies in the solver's
+    attribute domain. Apply it outside _propagates_nan, so the check sees
+    NaN, which is in no domain, rather than the real values alone."""
+
+    def decorator(op):
+        @functools.wraps(op)
+        def wrapper(self, *args, **kwargs):
+            required = getattr(self, domain)
+            if not args[arg_index].is_subset(required):
+                raise InvalidDomain(required, func, arg_index=arg_index)
+            return op(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+def _nan_gives_any_boolean(op):
+    """A comparison or logical op with a NaN argument may give either value
+    (IEEE-754 gives False except for ne, but the device is not guaranteed)."""
+
+    @functools.wraps(op)
+    def wrapper(self, *args, **kwargs):
+        real_args, real_kwargs, had_nan = _nan_args(args, kwargs)
+        if had_nan:
+            return self.booleans
+        return op(self, *real_args, **real_kwargs)
+
+    return wrapper
+
+
+def _user_values():
+    values = S.Reals
+    if config.padding_strict_mode:
+        values = values.union(FiniteSet(_NAN))
+    return values
+
+
+class DomainRangeSolver(DefaultHandler):
+    """
+    Validates input set and propagate to image.
+
+    Each function receives as input a sympy Set for each argument, which stands
+    for the possible values that can be in the tensor's padding, if any. This input
+    set has to be a subset of the Domain or else an InvalidDomain exception is
+    raised. This exception is a signal that we must set a specific padding value.
+
+    The functions are free to return the codomain of the function, e.g. the real numbers,
+    but we want to narrow it down at the very least to the range of the function, e.g.
+    positive real numbers. Where possible, for example for some unary or binary
+    operations on FiniteSets or Intervals, we might be able to return the image.
+    For example FiniteSet(0) represents the default zero-padding and for most
+    functions it's trivial to return the image of {0}.
+    """
+
+    def __init__(self):
+        # indirect_indexing calls made so far in the body being traced: the
+        # InvalidDomain one raises names its call by this ordinal, which is how
+        # ArgNameToIndexTracer.indirect_operands is indexed. Reset it before
+        # each trace of a body.
+        self.indirect_calls = 0
+        self.non_zero_reals = S.Reals - FiniteSet(0)
+        self.positive_numbers = Interval(0, sympy.oo)
+        self.booleans = FiniteSet(0, 1)
+        self.strictly_positive_numbers = Interval(0, sympy.oo, left_open=True)
+        # -oo and oo are always the open-ended limits of an interval in sympy
+        self.extended_non_zero_reals = self.non_zero_reals.union(FiniteSet(-oo, oo))
+        self.extended_strictly_positive_numbers = self.strictly_positive_numbers.union(
+            FiniteSet(oo)
+        )
+        self.extended_positive_numbers = self.positive_numbers.union(FiniteSet(oo))
+
+    def constant(self, value: Union[bool, float, int], dtype: torch.dtype) -> Set:
+        return _value_set(value)
+
+    def indirect_indexing(
+        self,
+        x: Any,
+        size: Any,
+        check: bool = True,
+        wrap_neg: bool = True,
+    ) -> sympy.Symbol:
+        zero = FiniteSet(0)
+        call = self.indirect_calls
+        self.indirect_calls += 1
+        # Due to the risk of invalid memory access we only admit 0 as padding.
+        # is_subset compares by value: a computed zero is Float(0.0), which
+        # sympy does not compare equal to Integer(0).
+        if not x.is_subset(zero):
+            # arg_index is the call's ordinal, not an operand position: a body
+            # can index with several tensors (index_put with three indices).
+            raise InvalidDomain(zero, "indirect_indexing", arg_index=call)
+        return _INDIRECT_INDEX_SYM
+
+    def scan(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Any,
+        values: tuple[Set, ...],
+    ) -> tuple[Set, ...]:
+        # The combine_fn is opaque here, so nothing is required of the inputs'
+        # padding and nothing is known about the outputs'. A padding lane
+        # holds the scan of the lanes before it along the scan dim, which
+        # may mix padding with valid values.
+        return tuple(_user_values() for _ in values)
+
+    def reduction(
+        self,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        reduction_type,
+        value: Set | tuple[Set, ...],
+    ) -> Set:
+        if not isinstance(value, tuple):
+            value = (value,)
+        required_padding = FiniteSet(0)
+        if reduction_type.startswith("batchmatmul"):
+            assert isinstance(value, tuple) and len(value) == 2
+
+            # The padding lanes of one operand meet the other operand's
+            # padding, or, along a K that insert_bmm_padding extended with
+            # zero rows, its real zeros (an unpadded operand, EmptySet). The
+            # product is 0 only when one side is 0 and the other is finite:
+            # 0 * inf and 0 * NaN are NaN.
+            for i, v in enumerate(value):
+                if v.is_subset(required_padding) and value[1 - i].is_subset(S.Reals):
+                    return FiniteSet(0)
+            # Mask the operand that can hold inf or NaN, else the first one.
+            # TODO: verify which choice is optimal.
+            arg_index = next(
+                (i for i, v in enumerate(value) if not v.is_subset(S.Reals)), 0
+            )
+            raise InvalidDomain(required_padding, reduction_type, arg_index=arg_index)
+        else:
+            if (pad := get_pad_value(reduction_type, dtype)) is not None:
+                required_padding = FiniteSet(pad)
+            for arg_index, v in enumerate(value):
+                if not v.is_subset(required_padding):
+                    raise InvalidDomain(required_padding, reduction_type, arg_index)
+            # Other reductions can leave anything in the output padding, NaN
+            # included in strict mode.
+            return _user_values()
+
+    def _unary_op(self, op, x0, image) -> Set:
+        if isinstance(x0, FiniteSet):
+            return FiniteSet(*(_evaluate(op, e) for e in x0))
+        return _sign_image(op, x0).intersect(image)
+
+    def _binary_op(self, op, x0, x1, image=None) -> Set:
+        if isinstance(x0, FiniteSet) and isinstance(x1, FiniteSet):
+            return FiniteSet(*(_evaluate(op, a, b) for a in x0 for b in x1))
+        result = _sign_image(op, x0, x1)
+        return result if image is None else result.intersect(image)
+
+    def _compare(self, op, x0, x1) -> Set:
+        if isinstance(x0, FiniteSet) and isinstance(x1, FiniteSet):
+            # Compare as floats: sympy's == is structural, so Float(1.0) != 1.
+            return FiniteSet(
+                *(int(bool(op(float(a), float(b)))) for a in x0 for b in x1)
+            )
+        return self.booleans
+
+    @_propagates_nan
+    def abs(self, x0):
+        return self._unary_op(abs, x0, self.positive_numbers)
+
+    @_propagates_nan
+    def add(self, x0, x1):
+        return self._binary_op(operator.add, x0, x1)
+
+    @_propagates_nan
+    def clamp(self, x, min=None, max=None):
+        if min is not None:
+            x = self.maximum(x, FiniteSet(min))
+        if max is not None:
+            x = self.minimum(x, FiniteSet(max))
+        return x
+
+    @_nan_gives_any_boolean
+    def eq(self, x0, x1):
+        return self._compare(operator.eq, x0, x1)
+
+    @_propagates_nan
+    def exp(self, x0):
+        return self._unary_op(math.exp, x0, self.extended_positive_numbers)
+
+    @_propagates_nan
+    def exx2(self, x, scale, useZeroMean):
+        return self.positive_numbers
+
+    @_propagates_nan
+    def floor(self, x0):
+        # floor maps each value to an integer, not necessarily one in x0
+        # (floor(0.5) = 0), so x0 cannot simply be intersected with the
+        # integers. +-oo map to themselves.
+        if isinstance(x0, FiniteSet):
+            return FiniteSet(*(e if e.is_infinite else sympy.floor(e) for e in x0))
+        if x0.is_empty:
+            return S.EmptySet
+        # floor is monotonic, so the image of the finite values lies in the
+        # integers between floor(inf) and floor(sup). Every integer there is
+        # attained when x0 is an interval; for other sets this over-
+        # approximates, which is safe.
+        low = x0.inf if x0.inf.is_infinite else sympy.floor(x0.inf)
+        high = x0.sup if x0.sup.is_infinite else sympy.floor(x0.sup)
+        finite = S.Integers.intersect(Interval(low, high))
+        return finite.union(x0.intersect(FiniteSet(-oo, oo)))
+
+    @_nan_gives_any_boolean
+    def ge(self, x0, x1):
+        return self._compare(operator.ge, x0, x1)
+
+    @_propagates_nan
+    def gelu(self, x):
+        return Interval(-0.17, sympy.oo)
+
+    @_nan_gives_any_boolean
+    def gt(self, x0, x1):
+        return self._compare(operator.gt, x0, x1)
+
+    def keep_by_index(self, x, indices):
+        return x
+
+    @_propagates_nan
+    def layernormnorm(self, x, mean, norm_mean, weight, bias):
+        return S.Reals
+
+    @_propagates_nan
+    def layernormscale(self, x, eps):
+        # 1 / sqrt(x + eps) is NaN for a negative variance, which a padding
+        # that holds any real value can be.
+        if x.is_subset(self.positive_numbers):
+            return self.positive_numbers
+        return self.positive_numbers.union(FiniteSet(_NAN))
+
+    @_requires("extended_strictly_positive_numbers", "log")
+    @_propagates_nan
+    def log(self, x0):
+        return self._unary_op(_log, x0, S.Reals)
+
+    @_nan_gives_any_boolean
+    def le(self, x0, x1):
+        return self._compare(operator.le, x0, x1)
+
+    @_nan_gives_any_boolean
+    def logical_and(self, x0, x1):
+        return self._compare(lambda a, b: a and b, x0, x1)
+
+    @_nan_gives_any_boolean
+    def logical_or(self, x0, x1):
+        return self._compare(lambda a, b: a or b, x0, x1)
+
+    @_nan_gives_any_boolean
+    def lt(self, x0, x1):
+        return self._compare(operator.lt, x0, x1)
+
+    # max and min are constant where one argument dominates, so a bound from
+    # an open corner can still be attained (max(x, 0) = 0 for every x <= 0).
+    # Their exact image is set algebra instead: max(a, b) = a exactly when
+    # some b <= a, so max(x0, x1) = (x0 & {v >= some b}) | (x1 & {v >= some a}).
+
+    @staticmethod
+    def _at_or_above(s: Set) -> Set:
+        """The values, including oo, at or above some element of s."""
+        attained = s.contains(s.inf) is S.true
+        # sympy intervals exclude +-oo, so s.inf (if it is -oo) and oo, which
+        # is above every element, are added as points.
+        bound = FiniteSet(s.inf) if attained else S.EmptySet
+        return sympy.Union(
+            Interval(s.inf, oo, left_open=not attained), bound, FiniteSet(oo)
+        )
+
+    @staticmethod
+    def _at_or_below(s: Set) -> Set:
+        """The values, including -oo, at or below some element of s."""
+        attained = s.contains(s.sup) is S.true
+        bound = FiniteSet(s.sup) if attained else S.EmptySet
+        return sympy.Union(
+            Interval(-oo, s.sup, right_open=not attained), bound, FiniteSet(-oo)
+        )
+
+    @_propagates_nan
+    def maximum(self, x0, x1):
+        if x0 is S.EmptySet or x1 is S.EmptySet:
+            return S.EmptySet
+        return x0.intersect(self._at_or_above(x1)).union(
+            x1.intersect(self._at_or_above(x0))
+        )
+
+    @_propagates_nan
+    def minimum(self, x0, x1):
+        if x0 is S.EmptySet or x1 is S.EmptySet:
+            return S.EmptySet
+        return x0.intersect(self._at_or_below(x1)).union(
+            x1.intersect(self._at_or_below(x0))
+        )
+
+    @_propagates_nan
+    def mul(self, x0, x1):
+        return self._binary_op(operator.mul, x0, x1)
+
+    @_nan_gives_any_boolean
+    def ne(self, x0, x1):
+        return self._compare(operator.ne, x0, x1)
+
+    @_propagates_nan
+    def neg(self, x0: Set):
+        return self._unary_op(operator.neg, x0, S.Reals)
+
+    @_requires("extended_non_zero_reals", "reciprocal")
+    @_propagates_nan
+    def reciprocal(self, x0):
+        return self._unary_op(_reciprocal, x0, self.extended_non_zero_reals)
+
+    def qfp8ch(self, x):
+        return x
+
+    def qfp8wt(self, x):
+        return x
+
+    @_propagates_nan
+    def quantscalepertokenfp8(self, x, scale_ub):
+        return self.positive_numbers
+
+    @_propagates_nan
+    def relu(self, x0):
+        # relu(x) = max(x, 0) is constant for x <= 0, so 0 is attained even
+        # when x0 is open below it; maximum gets that right.
+        return self.maximum(x0, FiniteSet(0))
+
+    @_requires("extended_strictly_positive_numbers", "rsqrt")
+    @_propagates_nan
+    def rsqrt(self, x0):
+        return self._unary_op(
+            lambda x: _reciprocal(math.sqrt(x)),
+            x0,
+            self.extended_strictly_positive_numbers,
+        )
+
+    @_propagates_nan
+    def sigmoid(self, x0):
+        # Saturates to exactly 0 and 1 on the device (sigmoid(-20) == 0).
+        return self._unary_op(_sigmoid, x0, Interval(0, 1))
+
+    @_propagates_nan
+    def softplus(self, x, beta, threshold):
+        def sp(v):
+            return v if beta * v > threshold else math.log1p(math.exp(beta * v)) / beta
+
+        return self._unary_op(sp, x, self.positive_numbers)
+
+    @_requires("positive_numbers", "sqrt")
+    @_propagates_nan
+    def sqrt(self, x0):
+        return self._unary_op(math.sqrt, x0, self.positive_numbers)
+
+    @_propagates_nan
+    def square(self, x0):
+        return self._unary_op(lambda x: x * x, x0, self.extended_positive_numbers)
+
+    @_propagates_nan
+    def sub(self, x0, x1):
+        return self._binary_op(operator.sub, x0, x1)
+
+    @_propagates_nan
+    def tanh(self, x0):
+        # Saturates to exactly -1 and 1 on the device.
+        return self._unary_op(math.tanh, x0, Interval(-1, 1))
+
+    def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=False):
+        return x
+
+    # realdiv is the correct key in _PADDING_MASK_VALUES
+    @_requires("extended_non_zero_reals", "realdiv", arg_index=1)
+    @_propagates_nan
+    def truediv(self, x0, x1):
+        return self._binary_op(operator.truediv, x0, x1)
+
+    @_propagates_nan
+    def silu(self, x0):
+        # silu's minimum is ~-0.2785 (-0.27856 in fp16).
+        return self._unary_op(lambda x: x * _sigmoid(x), x0, Interval(-0.279, oo))
+
+    def where(self, condition, input, other):
+        # A selection, not arithmetic: the result holds what either branch
+        # holds, NaN included, whatever the condition holds. _propagates_nan
+        # would make it NaN-only when one branch or the condition is.
+        return input.union(other)
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        logger.warning(
+            "Operation %s has not been enabled in padding propagation. "
+            "No inferences can be made about its padding state.",
+            name,
+        )
+        return _user_values()
+
+
+@dataclasses.dataclass(frozen=True)
+class PaddingDecision:
+    # True if the op supports masking and the input needs fixing
+    do_mask: bool
+    # True if the op doesn't support masking and the input needs fixing
+    do_overwrite: bool
+    # The value to set the input padding to with masking or overwriting
+    input_vals: dict[str, float]
+    # True if an input needs fixing but the op cannot be masked and its
+    # inputs cannot be overwritten (see _has_non_standard_arrangement)
+    unsafe: bool = False
+
+
+class DomainRangeTracer(DomainRangeSolver):
+    """
+    Traces through a graph to infer and correct the state of padding.
+
+    Each graph node has to be fed to the tracer in topological order.
+    For each node, it will validate the operands, verify if they
+    need padding correction and compute output padding if any.
+    """
+
+    name = "DomainRangeTracer"
+
+    def __init__(self, graph: GraphLowering):
+        super().__init__()
+        self.current_op: ComputedBuffer | None = None
+        # buffer name -> output set
+        self.buffer_range = dict[str, Set]()
+        # Same as buffer_range, but reset for each op to account
+        # for slicing
+        self.current_reads = dict[str, Set]()
+        # op name -> (arg name -> adjusted )
+        self.buffer_input = dict[str, dict[str, Set]]()
+        self.graph = graph
+        # op name -> (input name -> arrangement insert_ea_shuffle gives it)
+        self.shuffle_plan: dict[str, dict[str, ElementArrangement]] = {}
+
+    def start_op(self, op):
+        self.current_op = op
+        self.current_reads = {}
+
+    def load(self, name: str, index: sympy.Expr) -> Set:
+        assert self.current_op is not None
+
+        padding_range = None
+        if (overwrites := self.buffer_input.get(self.current_op.name)) is not None:
+            if (val := overwrites.get(name)) is not None:
+                padding_range = val
+        else:
+            self.buffer_input[self.current_op.name] = {}
+
+        if padding_range is None:
+            padding_range = self.current_reads.get(name)
+            if padding_range is not None and _INDIRECT_INDEX_SYM in getattr(
+                index, "free_symbols", ()
+            ):
+                # An indirect load does not read the source's padding: in the
+                # output's padding lanes it reads source[i], where i is the
+                # index's padding, which indirect_indexing restricts to 0. So
+                # the lanes hold valid source elements, i.e. user values.
+                padding_range = _user_values()
+        if padding_range is None:
+            current_op_name = (
+                self.current_op.name if self.current_op is not None else None
+            )
+            raise ValueError(
+                f"Expected range of buffer {name} to be known. Current op is {current_op_name}"
+            )
+        return padding_range
+
+    def store(
+        self,
+        name: str,
+        index: sympy.Expr,
+        value: Set,
+        mode=None,
+    ) -> None:
+        self.buffer_range[name] = value
+
+    def store_reduction(self, name: str, index: sympy.Expr, value: Set) -> None:
+        self.buffer_range[name] = value
+
+    def run_node(self, op: Operation) -> PaddingDecision:
+        self.start_op(op)
+        padded = is_padded(self.graph, op)
+
+        input_buffers, any_input_padded = self.handle_operands(op, padded)
+
+        if isinstance(op, InputsKernel):
+            self.handle_graph_input(op, padded)
+            return PaddingDecision(False, False, {})
+
+        if _is_allocation(op):
+            # An empty() allocation writes nothing: its memory, padding
+            # included, holds whatever was there. Tracing it would load
+            # Inductor's zero-element placeholder, a NaN constant.
+            self.buffer_range[op.name] = _user_values() if padded else EmptySet
+            return PaddingDecision(False, False, {})
+
+        if padded or any_input_padded:
+            # Even if the output of this op is not padded, we need to run
+            # the input validation if there are padded inputs
+            do_coord_mask, do_pad = self.trace_op(op, input_buffers)
+        else:
+            do_coord_mask = do_pad = False
+
+        if do_coord_mask and _drops_pointwise_mask(op, self.graph):
+            # Codegen will not mask this op, so its inputs keep the padding
+            # that made the trace ask for a mask, and the output padding is
+            # whatever the op computes from it.
+            do_coord_mask, do_pad = False, True
+            self.buffer_range[op.name] = _user_values()
+
+        unsafe = False
+        if (do_coord_mask or do_pad) and _has_non_standard_arrangement(
+            op, self.graph, self.shuffle_plan.get(op.name, {})
+        ):
+            # Neither fix is available: the inputs keep the padding that made
+            # the trace ask for one, and the output padding is whatever the op
+            # computes from it.
+            do_coord_mask = do_pad = False
+            unsafe = True
+            self.buffer_range[op.name] = _user_values()
+
+        if not padded:
+            self.buffer_range[op.name] = EmptySet
+        elif is_restickify_op(op, self.graph):
+            # The output's stick is a non-stick dim of the input, so its padding
+            # lanes come from input rows past that dim's valid extent, not from
+            # the input's padding. insert_restickify_padding (which runs later)
+            # grows the input allocation to cover them, and nothing writes the
+            # new rows, so their content is unknown. Mark that on the output and
+            # leave the input's range alone.
+            self.buffer_range[op.name] = self.buffer_range[op.name].union(
+                _user_values()
+            )
+
+        overwrites = {}
+
+        if do_coord_mask or do_pad:
+            for arg_name, pad_set in self.buffer_input[op.name].items():
+                overwrites[arg_name] = float(pick_element(pad_set))
+
+            if do_pad and len(set(overwrites.values())) > 1:
+                raise ValueError(
+                    f"Op {op.name} needs padding but its arguments were assigned "
+                    f"different padding values: {overwrites}"
+                )
+
+        return PaddingDecision(do_coord_mask, do_pad, overwrites, unsafe=unsafe)
+
+    def handle_graph_input(self, op, padded):
+        if not padded:
+            self.buffer_range[op.name] = EmptySet
+            return
+        if isinstance(op, SpyreConstantFallback):
+            self.buffer_range[op.name] = _value_set(op.constant_args[0])
+            return
+
+        for _class, assumed in _ASSUMED_PADDING.items():
+            if isinstance(op, _class):
+                self.buffer_range[op.name] = assumed()
+                break
+        else:
+            # Nothing is known about what an unlisted kernel leaves in the
+            # padding, so assume anything a user value can be.
+            logger.warning(
+                "%s (%s) has no entry in _ASSUMED_PADDING; assuming its padding "
+                "can hold any value.",
+                op.get_name(),
+                type(op).__name__,
+            )
+            self.buffer_range[op.name] = _user_values()
+
+    def handle_operands(
+        self, op: Operation, padded: bool
+    ) -> tuple[dict[str, Buffer], bool]:
+        reads = op.get_read_writes().reads
+        input_buffers = dict[str, Buffer]()
+        any_input_padded = False
+        for dep in reads:
+            buf = self.graph.get_buffer(dep.name)
+            while isinstance(buf, MutableBox):
+                buf = buf.data
+            if isinstance(buf, TorchBindObject):
+                # An opaque script object (e.g. a process group passed to a
+                # collective) holds no tensor data, so it has no padding.
+                continue
+            stl = _get_stl(self.graph, buf)
+            buf_is_padded = is_padded(self.graph, buf) if stl is not None else False
+            if isinstance(buf, InputBuffer):
+                if dep.name not in self.buffer_range:
+                    if is_spyre_layout(buf.layout):
+                        assert stl is not None
+                        # Seed from the padding the input held before the graph,
+                        # once: after a mutation the range is what that left.
+                        self.buffer_range[dep.name] = (
+                            _input_padding_range(stl) if buf_is_padded else EmptySet
+                        )
+                    else:
+                        # other device buffers are not padded
+                        self.buffer_range[dep.name] = EmptySet
+            else:
+                assert dep.name in self.buffer_range, (
+                    f"Nodes seen out of order, expected {dep.name} "
+                    f"({type(buf).__name__}) to have been visited"
+                )
+            self.current_reads[dep.name] = self.buffer_range[dep.name]
+            input_buffers[dep.name] = buf
+            if stl is None:
+                continue
+
+            # The read is a slice when it touches fewer elements than the
+            # buffer holds. Compare host numels, both in the graph's size
+            # symbols (valid_elements is concrete even when the sizes are
+            # dynamic, so it cannot be compared with a symbolic read). A
+            # read not proven to cover the buffer counts as a slice.
+            is_sliced = not V.graph.sizevars.statically_known_geq(
+                dep.get_numel(), V.graph.get_numel(dep.name)
+            )
+
+            # If the output is padded and there is slicing on the input it means
+            # that the if there is slicing along the stick dim, valid values
+            # from the input can end up in the output padding
+            # TODO: refine analysis to exclude non-stick slicing cases
+            # An input with no padding cannot supply the output's padding lanes
+            # from its own padding: they read valid input elements instead
+            # (a broadcast, a transpose, or a restickify that also reads
+            # another buffer and so is not recognised by is_restickify_op).
+            reads_valid_into_padding = is_sliced or (
+                self.buffer_range[dep.name] is EmptySet
+            )
+            if padded and reads_valid_into_padding:
+                self.current_reads[dep.name] = self.current_reads[dep.name].union(
+                    _user_values()
+                )
+                buf_is_padded = True
+            any_input_padded = any_input_padded or buf_is_padded
+        return input_buffers, any_input_padded
+
+    def trace_op(self, op, input_buffers: dict[str, Buffer]) -> tuple[bool, bool]:
+        # Built on the first violation only: an op that violates no domain
+        # never needs to map an operand back to its buffer.
+        index2arg: OperandMap | None = None
+        do_coord_mask = False
+        do_pad = False
+        # Fixed point loop until we can either allow the inputs to pass unmodified or
+        # find a suitable padding. So the max iteration count is 1 for the
+        # first try and 1 retry for each argument
+        for i in range(1 + len(input_buffers)):
+            try:
+                self.indirect_calls = 0
+                _call_inner(op)
+                break
+            except InvalidDomain as inv_domain:
+                if index2arg is None:
+                    index2arg = inx2arg(op)
+                name = _blamed_input(op, inv_domain, index2arg, input_buffers)
+                buf = input_buffers[name]
+                do_coord_mask = can_coord_mask(inv_domain.func, buf.layout.dtype)
+                do_pad = not do_coord_mask
+
+                try:
+                    pad_value = get_or_pick_pad_value(inv_domain, buf.layout.dtype)
+                    self.buffer_input[op.name][name] = FiniteSet(pad_value)
+                except ValueError:
+                    raise ValueError(
+                        f"Could not find legal pad for input {name} of {op.name}:{inv_domain.func}"
+                    )
+        else:
+            raise ValueError(f"Could not find an input padding that op {op.name}")
+        return do_coord_mask, do_pad
+
+    def handle_mutation_output(self, op):
+        if isinstance(op, ComputedBuffer) and isinstance(
+            op.layout, MutationLayoutSHOULDREMOVE
+        ):
+            target = op.layout.target
+            while isinstance(target, (MutableBox, ReinterpretView)):
+                target = target.data
+            target_name = target.maybe_get_name()
+            if target_name is not None:
+                target_is_padded = is_padded(self.graph, target)
+                # Seed a mutated input with its padding from before the graph,
+                # unless an earlier mutation already set what it holds now.
+                if (
+                    isinstance(target, InputBuffer)
+                    and target_name not in self.buffer_range
+                ):
+                    self.buffer_range[target_name] = (
+                        _input_padding_range(_get_stl(self.graph, target))
+                        if target_is_padded
+                        else EmptySet
+                    )
+
+                assert target_name in self.buffer_range, (
+                    f"Mutation buffer {op} seen before the buffer it mutates {target_name}"
+                )
+
+                if not target_is_padded:
+                    self.buffer_range[target_name] = EmptySet
+                    return
+
+                # If we're here it means that the target is padded.
+                # Without deeper analysis we don't know if the values written into the
+                # destination padding come from source padding or valid elements.
+                # Set the resulting padding to all possible inputs united with
+                # what could be in the mutation source buffer padding.
+                user_data = _user_values()
+                pad_set = self.buffer_range[op.name]
+                self.buffer_range[target_name] = user_data.union(pad_set)
+
+
+@dataclasses.dataclass(frozen=True)
+class SetDtype:
+    set: Set
+    dtype: torch.dtype | None
+
+
+class SetDtypeTracer(DefaultHandler):
+    """Run DomainRangeTracer and DtypePropagationOpsHandler side by side.
+
+    Some operations like exp() can have special limitations depending on
+    the Dtype. This handler wraps the DomainRangeTracer which operates on
+    a purely mathematical level of abstraction.
+    """
+
+    name = "SetDtypeTracer"
+
+    def __init__(self, tracer: DomainRangeTracer):
+        super().__init__()
+        self.tracer = tracer
+        self.dtype_rules = DtypePropagationOpsHandler()
+
+    @staticmethod
+    def _sets(x):
+        if isinstance(x, SetDtype):
+            return x.set
+        if isinstance(x, (tuple, list)):
+            return type(x)(SetDtypeTracer._sets(e) for e in x)
+        return x
+
+    def _dtype(self, name: str, args, kwargs) -> Any:
+        values = [*args, *kwargs.values()]
+        if any(isinstance(v, SetDtype) and v.dtype is None for v in values):
+            return None
+        rule = getattr(self.dtype_rules, name, None)
+        if rule is None:
+            return None
+        try:
+            return rule(*args, **kwargs)
+        except (AssertionError, AttributeError, TypeError):
+            # A rule that cannot handle these args (e.g. a list of indices
+            # passed to promote_types) leaves the dtype unknown; only
+            # dtype-dependent domains need it.
+            return None
+
+    @staticmethod
+    def _wrap(r, dtype):
+        if isinstance(r, Set):
+            return SetDtype(r, dtype)
+        if isinstance(r, tuple):
+            dtypes = dtype if isinstance(dtype, tuple) else (dtype,) * len(r)
+            return tuple(SetDtypeTracer._wrap(e, d) for e, d in zip(r, dtypes))
+        return r
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]):
+        r = getattr(self.tracer, name)(
+            *self._sets(args), **{k: self._sets(v) for k, v in kwargs.items()}
+        )
+        if not isinstance(r, (Set, tuple)):
+            return r
+        return self._wrap(r, self._dtype(name, args, kwargs))
+
+    def load(self, name: str, index: sympy.Expr) -> SetDtype:
+        return SetDtype(self.tracer.load(name, index), V.graph.get_dtype(name))
+
+    def constant(self, value: Union[bool, float, int], dtype: torch.dtype) -> Set:
+        return self._wrap(self.tracer.constant(value, dtype), dtype)
+
+    def exp(self, x0) -> SetDtype:
+        # exp overflows above log(max finite value): ~11.09 for fp16, ~88.72
+        # for fp32. An unknown dtype gets the narrower fp16 domain.
+        upper = 88.7 if x0.dtype == torch.float32 else 11.05
+        domain = Interval(-sympy.oo, upper)
+        if not x0.set.is_subset(domain):
+            raise InvalidDomain(domain, "exp")
+        return self._default("exp", args=(x0,), kwargs={})
+
+    def to_dtype(
+        self,
+        x: SetDtype,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype | None = None,
+        use_compute_types: bool = True,
+    ) -> SetDtype:
+        return SetDtype(
+            self.tracer.to_dtype(x.set, dtype, src_dtype, use_compute_types), dtype
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ArgName:
+    name: str
+
+
+class _OpResult:
+    """The value of an op that consumed operands: not a buffer of its own."""
+
+
+_OP_RESULT = _OpResult()
+
+
+class ArgNameToIndexTracer(DefaultHandler):
+    """Helper to map argument names to operand indices
+
+    For an operation like x * y, op.read_wites().reads will contain
+    2 dependencies which means that we should be able to match the argument
+    index to the argument name. But for example, x * x has only one read
+    dependency. This tracer is meant to build this mapping.
+
+    InvalidDomain.arg_index is a position among the operands of the op that
+    raised it, so the mapping is only sound for a body with one op that takes
+    operands, each a load or a leaf (a constant, an index_expr). That is the
+    shape split_multi_ops leaves, and it runs before track_padding_value. A
+    body it left fused, where an operand is another op's result (to_dtype(b))
+    or two ops take operands, is refused with Unsupported rather than blaming
+    the wrong buffer.
+
+    indirect_indexing is not counted as such an op. Its InvalidDomain names the
+    call by its ordinal in the body, so its operands are kept apart, in
+    indirect_operands, in call order: a body may index with several tensors
+    (index_put with three index tensors) next to the op that takes operands.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.name2inx = dict[str, list[int]]()
+        self.constant_counter = 0
+        self.leaf_counter = 0
+        # Names of the ops that took operands, in call order.
+        self.consumers = list[str]()
+        # The operand of each indirect_indexing call, in call order.
+        self.indirect_operands = list[str]()
+
+    @staticmethod
+    def _refuse(reason: str) -> Unsupported:
+        return Unsupported(
+            f"padding inference on a body {reason}; split_multi_ops should "
+            "have split it into one op per buffer"
+        )
+
+    def _check_operand(self, name: str, arg: Any) -> None:
+        if isinstance(arg, _OpResult):
+            raise self._refuse(f"where {name} reads the result of another op")
+        if isinstance(arg, (tuple, list)):
+            for a in arg:
+                self._check_operand(name, a)
+
+    def get_inx2arg(self) -> list[str]:
+        for name, indices in self.name2inx.items():
+            assert len(indices) > 0, f"Could not resolve index of arg {name}"
+
+        index_entries = [
+            (index, name)
+            for name, indices in self.name2inx.items()
+            for index in indices
+        ]
+        index_entries.sort(key=lambda pair: pair[0])
+
+        if len(self.consumers) > 1:
+            raise self._refuse(
+                f"with more than one op taking operands ({', '.join(self.consumers)})"
+            )
+
+        inx2arg = []
+
+        for i, (index, name) in enumerate(index_entries):
+            if i > 0:
+                assert index_entries[i - 1][0] in [index, index - 1], "Skipped argument"
+            inx2arg.append(name)
+
+        return inx2arg
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]):
+        if name in ("store", "store_reduction"):
+            return
+        if name == "indirect_indexing":
+            index = args[0] if args else kwargs.get("x")
+            self._check_operand(name, index)
+            assert isinstance(index, ArgName), (
+                f"indirect_indexing operand is not a load or a leaf: {index!r}"
+            )
+            self.indirect_operands.append(index.name)
+            return _INDIRECT_INDEX_SYM
+        for argname, arg in kwargs.items():
+            assert not isinstance(arg, ArgName), (
+                f"Can't determine order of kwargs. Found kwarg {argname}"
+            )
+            self._check_operand(name, arg)
+        for arg in args:
+            self._check_operand(name, arg)
+
+        counter = 0
+        for arg in args:
+            if isinstance(arg, ArgName):
+                self.name2inx.setdefault(arg.name, [])
+                self.name2inx[arg.name].append(counter)
+                counter = counter + 1
+
+        if counter == 0:
+            # A leaf such as index_expr: an operand slot of its own, like a
+            # constant.
+            leaf = f"__leaf_{self.leaf_counter}"
+            self.leaf_counter += 1
+            return ArgName(leaf)
+        self.consumers.append(name)
+        return _OP_RESULT
+
+    def load(self, name: str, index: sympy.Expr) -> ArgName:
+        return ArgName(name)
+
+    def reduction(
+        self,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        reduction_type,
+        value: Set | tuple[Set, ...],
+    ) -> _OpResult:
+        if not isinstance(value, tuple):
+            value = (value,)
+        self._check_operand(reduction_type, value)
+        for i, v in enumerate(value):
+            assert isinstance(v, ArgName)
+            # Append, as _default and scan do: batchmatmul(x, x) is x twice.
+            self.name2inx.setdefault(v.name, []).append(i)
+        self.consumers.append(reduction_type)
+        return _OP_RESULT
+
+    def scan(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Any,
+        values: tuple[ArgName, ...],
+    ) -> tuple[_OpResult, ...]:
+        self._check_operand("scan", values)
+        for i, v in enumerate(values):
+            assert isinstance(v, ArgName)
+            self.name2inx.setdefault(v.name, []).append(i)
+        self.consumers.append("scan")
+        return tuple(_OP_RESULT for _ in values)
+
+    def constant(self, value: Union[bool, float, int], dtype: torch.dtype):
+        name = f"__const_{self.constant_counter}"
+        self.constant_counter += 1
+        return ArgName(name)
+
+
+@dataclasses.dataclass(frozen=True)
+class OperandMap:
+    """The names InvalidDomain.arg_index resolves to, from inx2arg."""
+
+    # The operands of the body's op, by position.
+    operands: list[str]
+    # The operand of each indirect_indexing call, by call ordinal.
+    indirect_operands: list[str]
+
+
+def inx2arg(op: ComputedBuffer) -> OperandMap:
+    arg_pos_tracer = ArgNameToIndexTracer()
+    with V.set_ops_handler(arg_pos_tracer):
+        _call_inner(op)
+    return OperandMap(
+        arg_pos_tracer.get_inx2arg(), list(arg_pos_tracer.indirect_operands)
+    )
+
+
+def _blamed_input(
+    op: ComputedBuffer,
+    inv_domain: InvalidDomain,
+    operand_map: OperandMap,
+    input_buffers: dict[str, Buffer],
+) -> str:
+    """The input buffer that inv_domain blames, which padding can fix."""
+    if inv_domain.func == "indirect_indexing":
+        index2arg = operand_map.indirect_operands
+        what = "indirect_indexing calls"
+    else:
+        index2arg = operand_map.operands
+        what = "operands"
+    if inv_domain.arg_index >= len(index2arg):
+        raise Unsupported(
+            f"padding inference on {op.get_name()}: {inv_domain.func} blames "
+            f"operand {inv_domain.arg_index}, but the body has "
+            f"{len(index2arg)} {what}"
+        )
+    name = index2arg[inv_domain.arg_index]
+    if name not in input_buffers:
+        # A constant or an index_expr: its value is not padding.
+        raise Unsupported(
+            f"padding inference on {op.get_name()}: {inv_domain.func} rejects "
+            f"operand {inv_domain.arg_index}, which is not an input buffer"
+        )
+    return name
+
+
+# NOTE: the mask value is a large finite negative, not -inf. encode_constant()
+# (module.cpp -> deeptools::FloatToFp16Bin) mis-encodes IEEE +-inf as a NaN bit
+# pattern instead of the fp16 infinity encoding (confirmed empirically: -inf
+# round-trips to NaN, not 0xFC00), so exp(-inf) never reaches the runtime as
+# exp(-inf) -- it reaches it as exp(NaN), which poisons the output instead of
+# masking it to 0. -1e4 is finite (encodes correctly) and still underflows
+# exp() to exactly 0 in fp16 (fp16's smallest positive value is ~6e-8; anything
+# below about -12 already underflows), so it produces the same masking effect
+# without going through the broken infinity path.
+#
+# The max/min reduction identities below have the same encode_constant bug:
+# _get_mask_value("max") fed float("-inf") through the same broken path, so a
+# max-reduction's padded lanes were seeded with NaN instead of -inf. Unlike
+# exp's poisoned-but-locally-contained NaN, max(x, NaN) == NaN -- the identity
+# failure propagates through the whole reduction result, not just the padded
+# lanes, which would poison any block_max = torch.amax(scores, dim=-1) whose
+# padded lanes get reduced over. _FP16_MAX/_FP16_MIN are the most extreme
+# finite fp16 values, so they lose (max)/win (min) against any real fp16 score
+# while still encoding correctly.
+_FP16_MAX = FP16_MAX
+_FP16_MIN = FP16_MIN
+
+# 32-bit coordinate masking uses a repeating 16-bit pattern for the mask
+# value. 0.0 (used for sum/mean) already satisfies this requirement.
+# For max and min, the largest finite values with matching upper and lower
+# 16-bit halves are constructed directly from their bit patterns.
+_FP32_MIN = struct.unpack("<f", struct.pack("<I", 0xFF7FFF7F))[0]  # -3.40279751e38
+_FP32_MAX = struct.unpack("<f", struct.pack("<I", 0x7F7F7F7F))[0]  # 3.39617752e38
+_FP32_ALMOST_1 = struct.unpack("<f", struct.pack("<I", 0x3F803F80))[
+    0
+]  # 1.0019378662109375
+
+_PADDING_MASK_VALUES: dict[str, dict[DataFormats, float]] = {
+    "max": {
+        DataFormats.SEN169_FP16: _FP16_MIN,
+        DataFormats.IEEE_FP32: _FP32_MIN,
+    },
+    "min": {
+        DataFormats.SEN169_FP16: _FP16_MAX,
+        DataFormats.IEEE_FP32: _FP32_MAX,
+    },
+    "exp": {
+        DataFormats.SEN169_FP16: -1e4,  # exp(-1e4) underflows to 0 in fp16; see NOTE above.
+        DataFormats.IEEE_FP32: _FP32_MIN,
+    },
+    "reciprocal": {
+        DataFormats.SEN169_FP16: float("inf"),
+        DataFormats.IEEE_FP32: _FP32_MAX,
+    },
+    "rsqrt": {
+        DataFormats.SEN169_FP16: float("inf"),
+        DataFormats.IEEE_FP32: _FP32_MAX,
+    },
+    "log": {
+        DataFormats.SEN169_FP16: 1,
+        DataFormats.IEEE_FP32: _FP32_ALMOST_1,
+    },
+    "realdiv": {
+        DataFormats.SEN169_FP16: float("inf"),
+        DataFormats.IEEE_FP32: _FP32_MAX,
+    },
+    "sum": {
+        DataFormats.SEN169_FP16: 0,
+        DataFormats.IEEE_FP32: 0,
+    },
+    "mean": {
+        DataFormats.SEN169_FP16: 0,
+        DataFormats.IEEE_FP32: 0,
+    },
+    "batchmatmul": {
+        DataFormats.SEN169_FP16: 0,
+        DataFormats.IEEE_FP32: 0,
+    },
+}
+
+_POINTWISE_PADDING_OPS: set[str] = {"exp", "reciprocal", "rsqrt", "log", "realdiv"}
+
+
+def pick_element(s: Set):
+    """Return a valid real element of s, or raise ValueError.
+
+    NaN is never picked: the element is a padding value to write.
+    """
+    s, _ = _without_nan(s)
+
+    # Prefer zero, then one.
+    for x in (0, 1):
+        if s.contains(x) is S.true:
+            return x
+
+    if isinstance(s, FiniteSet):
+        if not s:
+            raise ValueError("Empty set")
+        return min(s)
+
+    if isinstance(s, Interval):
+        a, b = s.start, s.end
+
+        if not s.left_open:
+            x = a
+        elif a == -oo:
+            x = b - 1
+        elif b == oo:
+            x = a + 1
+        else:
+            x = (a + b) / 2
+
+        if s.contains(x):
+            return x
+
+    raise ValueError(f"Cannot select an element from {s}")
+
+
+def get_pad_value(func, dtype) -> float | None:
+    if func.startswith("batchmatmul"):
+        return 0
+    if func == "indirect_indexing":
+        return 0
+    # bfloat16 is stored on device as SEN169_FP16, like float16.
+    if dtype in (torch.float16, torch.bfloat16):
+        data_format = DataFormats.SEN169_FP16
+    elif dtype == torch.float32:
+        data_format = DataFormats.IEEE_FP32
+    else:
+        return None
+    return _PADDING_MASK_VALUES.get(func, {}).get(data_format, None)
+
+
+def can_coord_mask(func_name, dtype) -> bool:
+    if func_name in _PADDING_MASK_VALUES:
+        return get_pad_value(func_name, dtype) is not None
+    return False
+
+
+def _index_syms(n: int) -> tuple[sympy.Symbol, ...]:
+    """The index symbols _trace_inner_fn passes to a traced inner_fn."""
+    return tuple(sympy.Symbol(f"_i{k}") for k in range(n))
+
+
+def _is_allocation(op: Operation) -> bool:
+    """Whether op is an empty() allocation, which writes nothing.
+
+    Inductor's empty_strided realizes a zero-filled Pointwise and then sets its
+    ranges to zeros, so the scheduler emits no kernel for it, and make_loader
+    swaps its body for nop_loader_fn: a NaN constant for floating dtypes.
+    """
+    return (
+        isinstance(op, ComputedBuffer)
+        and isinstance(op.data, Pointwise)
+        and op.data.is_zero_elements()
+        and not isinstance(op.layout, MutationLayoutSHOULDREMOVE)
+    )
+
+
+def _call_inner(op):
+    ranges = op.data.ranges
+    syms = _index_syms(len(ranges))
+    store_fn = op.get_store_function()
+    if isinstance(op.data, Reduction):
+        r_ranges = op.data.reduction_ranges
+        r_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(r_ranges)))
+        store_fn(syms, r_syms)
+    elif isinstance(op.data, Scan):
+        scan_ranges = op.data.scan_ranges
+        scan_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(scan_ranges)))
+        store_fn(syms, scan_syms)
+    else:
+        store_fn(syms)
+
+
+def _drops_pointwise_mask(op: Operation, graph: GraphLowering) -> bool:
+    """Whether codegen leaves pointwise op unmasked even if it asks for a mask.
+
+    _get_coordinate_mask in codegen/superdsc.py skips the pointwise mask when
+    an input does not iterate a padded dim, i.e. is broadcast along it (as in
+    x / x.sum(-1, keepdim=True)): SAMV would substitute the mask value only
+    into the other inputs. A padded dim is a stick dim of one of the op's
+    tensors whose extent is not a whole number of sticks, and an input does
+    not iterate it when the dim's symbol is missing from its index.
+
+    It also skips it for an op with a staggered arrangement (an operand in
+    STAGGERED_EAS, or a typecast between element widths): _adjust_for_staggered_ea
+    in spyre_kernel rounds its stick var up to whole write groups, so the
+    iteration space has no partial stick left for the mask to cover.
+
+    This errs towards True (e.g. for a dynamic extent), which only gives up
+    the mask.
+    """
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Pointwise):
+        return False
+    write = _write_dep(op)
+    reads = [d for d in op_read_writes(op).reads if isinstance(d, MemoryDep)]
+    if len(reads) == 1 and (
+        graph.get_dtype(reads[0].name).itemsize != graph.get_dtype(write.name).itemsize
+    ):
+        return True
+    padded_syms = set()
+    for dep in (write, *reads):
+        buf = graph.get_buffer(dep.name)
+        stl = _get_stl(graph, buf) if buf is not None else None
+        if stl is not None and stl.element_arrangement in STAGGERED_EAS:
+            return True
+        if stl is None or (sym := _stick_symbol(stl, dep)) is None:
+            continue
+        extent = dep.ranges.get(sym)
+        if extent is None:
+            continue
+        if not extent.is_Integer or compute_padding(
+            int(extent), graph.get_dtype(dep.name)
+        ):
+            padded_syms.add(sym)
+    return any(
+        sym not in dep.index.free_symbols for dep in reads for sym in padded_syms
+    )
+
+
+def _has_non_standard_arrangement(
+    op: Operation,
+    graph: GraphLowering,
+    shuffled: Mapping[str, ElementArrangement],
+) -> bool:
+    """Whether an input of op is in an arrangement its padding cannot be fixed in.
+
+    Coordinate masking, which the backend compiler applies, keeps one interval
+    at the end of the innermost dim (the stick), so it needs the live elements
+    of the op's inputs at the start of their last stick, as in STANDARD order.
+    The output's arrangement does not matter: an op reading such inputs can be
+    masked whatever it writes. Nothing overwrites the padding of a
+    non-STANDARD input yet either.
+
+    A staggered arrangement permutes the elements of a write group, but its
+    live elements still form one interval when the read's stick extent leaves
+    at most one run of them in the last group, or lacks only its last run
+    (stick_reduction_reads_padding); insert_ea_shuffle relies on the mask
+    then. Any other staggered extent, or one that is not a known integer, and
+    every other arrangement, is reported.
+
+    shuffled maps an input to the arrangement insert_ea_shuffle, which runs
+    after this analysis, will make the op read it in instead.
+    """
+    for dep in op_read_writes(op).reads:
+        buf = graph.get_buffer(dep.name)
+        if buf is None or isinstance(buf, TorchBindObject):
+            continue
+        stl = _get_stl(graph, buf)
+        if stl is None:
+            continue
+        ea = shuffled.get(dep.name, stl.element_arrangement)
+        if ea == ElementArrangement.STANDARD:
+            continue
+        if ea not in STAGGERED_EAS or not isinstance(dep, MemoryDep):
+            return True
+        sym = _stick_symbol(stl, dep)
+        extent = dep.ranges.get(sym) if sym is not None else None
+        if extent is None or not extent.is_Integer:
+            return True
+        if stick_reduction_reads_padding(ea, stl.device_size[-1], int(extent)):
+            return True
+    return False
+
+
+def is_spyre_layout(layout: Layout):
+    return layout.device.type == DEVICE_NAME
+
+
+def _get_stl(
+    graph: GraphLowering, node: IRNode | Layout | SpyreTensorLayout
+) -> SpyreTensorLayout | None:
+    if isinstance(node, ComputedBuffer) and isinstance(
+        node.layout, MutationLayoutSHOULDREMOVE
+    ):
+        target = node.layout.target
+        while isinstance(target, ReinterpretView):
+            target = target.data
+        target_name = target.get_name()
+        node = graph.get_buffer(target_name)
+    if isinstance(node, IRNode):
+        layout = node.maybe_get_layout()
+        if layout is None:
+            # FallbackKernels and others
+            return None
+        node = layout
+    if isinstance(node, Layout):
+        assert isinstance(node, FixedLayout), f"Expected finalized layout, got {node}"
+        if not isinstance(node, FixedTiledLayout):
+            assert not is_spyre_layout(node)
+            return None
+        node = node.device_layout
+    return node
+
+
+def is_padded(graph: GraphLowering, node: IRNode | Layout | SpyreTensorLayout) -> bool:
+    stl = _get_stl(graph, node)
+    if stl is None:
+        return False
+
+    total_size = math.prod(stl.device_size)
+    if not stl.valid_elements:
+        # TODO: the constructor that creates empty valid_elements is
+        # being deprecated. Remove this if afterwards.
+        numel = _host_numel(node)
+        return numel is None or numel < total_size
+
+    total_valid_elems = math.prod(stl.valid_elements.values())
+    return total_valid_elems < total_size
+
+
+def _host_numel(node: IRNode | Layout) -> int | None:
+    size = node.size if isinstance(node, Layout) else node.get_size()
+    numel = sympy_product(size)
+    return int(numel) if numel.is_Integer else None
+
+
+def _input_padding_range(layout: SpyreTensorLayout) -> Set:
+    """Possible values in the padding of a padded graph input.
+
+    A graph input may have been DMA'd from the host or written by an earlier
+    graph or eager kernel, so its padding can hold any value.
+    """
+    return _user_values()
+
+
+# The padding each kind of graph-input producer leaves, as a function so the
+# set is built per lookup: it depends on config.padding_strict_mode, which can
+# change after import.
+_ASSUMED_PADDING: dict[type, Callable[[], Set]] = {
+    # Graph inputs (InputBuffer) are handled by _input_padding_range.
+    # Each collective behaves a bit differently wrt. to padding,
+    # but the fact is that we don't know what is being read from
+    # other processes, so for now it's better to be conservative.
+    SpyreCollectiveKernel: _user_values,
+    WaitKernel: _user_values,
+    SpyreEmptyFallback: _user_values,
+    # spyre_arange_tensor returns a slice of a longer cached buffer, so a ramp
+    # whose length is not a whole number of sticks carries the ramp's next
+    # values in its padding, and the column's padding is whatever the H2D copy
+    # left there. Neither is a contract of that function.
+    SpyreArangeFallback: _user_values,
+    MultiOutput: _user_values,
+    FallbackKernel: _user_values,
+    # A host-to-device copy writes the host elements; the padding lanes hold
+    # whatever the copy left there.
+    DeviceCopy: _user_values,
+}
+
+
+def get_or_pick_pad_value(inv_domain: InvalidDomain, dtype: torch.dtype):
+    pad_value = get_pad_value(inv_domain.func, dtype)
+    if pad_value is None or not inv_domain.domain.contains(pad_value):
+        pad_value = pick_element(inv_domain.domain)
+    return pad_value
+
+
+def track_padding_value(graph: GraphLowering) -> None:
+    """Infer the padding of every buffer and decide which inputs to mask.
+
+    Runs after split_multi_ops, so each op is a single SDSC op and a mask
+    value applies to that op alone.
+
+    TODO: the passes that run after this one (insert_restickify,
+    insert_post_mutation_restickify, insert_restickify_padding) are assumed to
+    either copy a buffer's padding unchanged or fill it with 0. They do not
+    re-run the analysis, so a pass that breaks that assumption must update the
+    padding it changes.
+    """
+    from .element_arrangement import shuffle_plan
+
+    operations = flat_view(graph.operations)
+    tracer = DomainRangeTracer(graph)
+    tracer.shuffle_plan = shuffle_plan(graph)
+
+    with V.set_ops_handler(SetDtypeTracer(tracer)):
+        for op in list(operations):
+            decision = tracer.run_node(op)
+            if decision.do_mask:
+                op.input_mask_values = decision.input_vals
+            elif decision.unsafe:
+                # TODO: no mechanism masks or overwrites the padding of a
+                # non-STANDARD element arrangement yet.
+                logger.warning(
+                    "Operation input buffer may contain incompatible values in the "
+                    "padding, and its element arrangement cannot be masked or "
+                    "overwritten. op=%s",
+                    op.get_operation_name(),
+                )
+            elif decision.do_overwrite:
+                # TODO: if coord masking is not available, the padding must be overwritten.
+                # For now there are no passes to do that, so we log a warning
+                logger.warning(
+                    "Operation input buffer may contain incompatible values in the padding. "
+                    "op=%s",
+                    op.get_operation_name(),
+                )
+
+            tracer.handle_mutation_output(op)
 
 
 # --------------------------------------------------------------------------- #
@@ -1589,6 +3604,30 @@ def write_group_elems(
     return group_elems
 
 
+# Elements a staggered arrangement keeps together: it interleaves runs of this many
+# across the sticks of a write group.
+STAGGER_RUN_ELEMS = 4
+
+
+def stick_reduction_reads_padding(
+    element_arrangement: ElementArrangement, elems_per_stick: int, extent: int
+) -> bool:
+    """Whether reducing ``extent`` elements of a stick dim reads padding lanes.
+
+    Coordinate masking keeps one interval at the start of the last stick. A
+    staggered write group (``write_group_elems``) interleaves runs of
+    ``STAGGER_RUN_ELEMS`` elements across its sticks, so the live elements of the
+    last group form one interval only when they are at most its first run, or when
+    only its last run is missing (that run takes the last slots). Otherwise live
+    and padding lanes alternate and a reduction would mix them.
+    """
+    if element_arrangement not in STAGGERED_EAS:
+        return False
+    group_elems = write_group_elems((element_arrangement,), (elems_per_stick,))
+    rem = extent % group_elems
+    return min(rem, group_elems - rem) > STAGGER_RUN_ELEMS
+
+
 def _pad_num_sticks(
     layout: FixedTiledLayout, num_sticks_dim: int, new_num_sticks: int
 ) -> FixedTiledLayout:
@@ -1596,9 +3635,8 @@ def _pad_num_sticks(
 
     A dim holding several sticks is sized up in place.  A single stick has no dim
     of its own to grow, as it may share a host step with the dim outside it, so an
-    outermost gap dim with ``stride_map`` 0 is prepended instead, as in
-    ``_pad_elided_dim``.  Codegen binds the stick index to that gap dim
-    (``_adjust_for_staggered_ea`` in spyre_kernel).
+    outermost gap dim with ``stride_map`` 0 is prepended instead.  Codegen binds
+    the stick index to that gap dim (``_adjust_for_staggered_ea`` in spyre_kernel).
     """
     stl = layout.device_layout
     if stl.device_size[num_sticks_dim] != 1:
@@ -1762,6 +3800,40 @@ def _pad_upcast_output(
     )
 
 
+def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) -> None:
+    """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
+
+    A copy into ``DL16_TO_FP32`` (the shuffle ``insert_ea_shuffle`` inserts) writes
+    a whole FP32 stick pair, so it reads as many input elements as the pair holds.
+    An input of one stick has neither a gap dim nor a num-sticks dim for
+    ``_adjust_for_staggered_ea`` to bind the stick index to, as its output has
+    after ``_pad_upcast_output``; so it is padded to a pair the same way.  An input
+    of several sticks has a num-sticks dim and is left as it is.
+    """
+    if not isinstance(op.data, Pointwise):
+        return
+    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+    if len(reads) != 1:
+        return
+    in_dep = reads[0]
+    in_buf = graph.get_buffer(in_dep.name)
+    if in_buf is None:
+        return
+    in_layout = in_buf.get_layout()
+    if not isinstance(in_layout, FixedTiledLayout):
+        return
+    in_stl = in_layout.device_layout
+    if in_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
+        return
+    num_sticks_dim = _num_sticks_dim(in_layout, in_dep)
+    if num_sticks_dim is None or in_stl.device_size[num_sticks_dim] != 1:
+        return
+    out_layout = op.get_layout()
+    if not isinstance(out_layout, FixedTiledLayout):
+        return
+    _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
+
+
 def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
@@ -1790,7 +3862,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         out_layout = op.get_layout()
@@ -1802,6 +3874,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
+            _pad_single_stick_shuffle_input(op, graph)
             continue
 
         # Single-input ops: typecasts and copies out of DL16_TO_FP32.

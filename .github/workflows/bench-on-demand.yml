@@ -6,6 +6,7 @@ run-name: ${{ inputs.pr_number != '' && format('bench-on-demand pr={0} by={1}', 
 # this is the manual route. Never a required check: the job is continue-on-error and every stage after validation is advisory.
 # Rows go to the dev instance unless the run explicitly selects prod (the clickhouse_env input). Results are never uploaded as workflow artifacts.
 # `smoke` swaps in a card-free stub engine on a hosted runner and ingests nothing.
+# `sendnn` additionally measures the SAME selection on the old stack, for a ratio between the two; the new stack runs either way.
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +64,25 @@ on:
         required: false
         type: boolean
         default: true
+      sendnn:
+        description: >-
+          Additionally measure the same selection on the old (sendnn) stack, for a ratio between
+          the two. The new stack runs either way; this only adds a second backend's rows.
+        required: false
+        type: boolean
+        default: false
+      route:
+        description: >-
+          Which ingest records this run, as hf-adapters spells it. xml hands the case reports to the
+          unchanged XML ingest (the legacy rows, per-kernel breakdowns included); native seals the
+          engine's own Results as a bench bundle instead, the only thing that records cleanliness,
+          placement and CPU bandwidth. Exclusive, because one leg has one derived run id: running
+          both would write two rows under the same (run, benchmark) key. native drops the per-kernel
+          breakdown rows, so it is for testing the bundle path, not yet for the nightly.
+        required: false
+        type: choice
+        options: [xml, native]
+        default: xml
       smoke:
         description: Card-free dry run with the stub engine on a hosted runner; nothing is measured or ingested
         required: false
@@ -231,7 +251,7 @@ jobs:
           set -euo pipefail
           [[ "${PINNED_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full commit sha for a pull request run"; exit 1; }
           printf '%s' "${REQUEST_JSON}" | jq -e 'type == "object"' > /dev/null
-          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET'
+          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN'
           echo "BENCH_SELECTION=" >> "$GITHUB_ENV"
           for key in ${allowed}; do
             value=$(printf '%s' "${REQUEST_JSON}" | jq -r --arg k "${key}" 'if has($k) then .[$k] else empty end | select(type == "string" and test("\\A[A-Za-z0-9._,=#@+-]{0,300}\\z"))')
@@ -320,6 +340,18 @@ jobs:
           fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
+          # Shared runner: cleanliness `none` is a value, not a gap.
+          python3 - "${BENCH_RESULTS_DIR}/bench-env.json" <<'PY'
+          import json, os, socket, sys
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+          PY
+          # Exported: the engine reads it from the environment.
+          export BENCH_ENV_FILE="${BENCH_RESULTS_DIR}/bench-env.json"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
@@ -371,7 +403,7 @@ jobs:
       # Same ingest implementation the perf job uses, run inline: the rows never pass through a workflow artifact.
       - name: Ingest into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
         id: ingest
-        if: ${{ steps.collect.outputs.ready == 'true' }}
+        if: ${{ inputs.route != 'native' && steps.collect.outputs.ready == 'true' }}
         continue-on-error: true
         uses: ./.github/actions/ingest-xml-to-clickhouse
         with:
@@ -394,10 +426,44 @@ jobs:
           clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
-          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
-            }}
+
+      # Records how the run was EXECUTED: cleanliness, placement,
+      # CPU bandwidth, validity, purpose. Advisory, as every stage here.
+      # Instead of the XML ingest, never beside it: one leg derives one
+      # run id, so both would collide on benchmark_runs' sort key.
+      - name: Ingest the Results as a bench bundle (${{ env.BENCH_CLICKHOUSE_ENV }})
+        id: ingest_bundle
+        if: ${{ inputs.route == 'native' && steps.collect.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          bench-dir: ${{ env.BENCH_RESULTS_DIR }}
+          # ci is accepted only on push, schedule and workflow_dispatch, which this is; it is what
+          # lets the engine's own purpose, validity and clean claims be kept rather than downgraded.
+          channel-trust: ci
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No `purpose:` here. The ingest accepts it for the report.xml kind only and errors rather
+          # than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE when the case ran.
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
 
@@ -436,9 +502,11 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          # A prediction is a perf record whatever asked for the run, and the
-          # bundle kinds take test_type from here: 'bench' is not one of its
-          # values, and the whole ingest is rejected for it.
+          # A prediction is a perf record whatever asked for the run: it is a cost-model output,
+          # not a timing of this selection, so it stays on the perf tier even when a bench leg
+          # asked for it. (The bundle kinds now admit 'bench' too -- see BENCHMARK_TEST_TYPES in
+          # the ingest's offline.py -- so this is a choice about what the rows mean, no longer a
+          # workaround for a tier the ingest would reject.)
           trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
@@ -448,10 +516,9 @@ jobs:
           clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
-            }}
-          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
-            }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
 
@@ -503,27 +570,38 @@ jobs:
         run: |
           {
             echo "### bench-on-demand (advisory)"
-            echo "- target: ${BENCH_CLICKHOUSE_ENV}; selection: ${BENCH_SELECTION}; smoke: ${{ inputs.smoke || false }}"
+            echo "- target: ${BENCH_CLICKHOUSE_ENV}; selection: ${BENCH_SELECTION}; smoke: ${{ inputs.smoke || false }}; sendnn: ${{ inputs.sendnn || false }}"
             echo "- validate: ${VALIDATE_OUTCOME:-n/a}; collect: ${COLLECT_OUTCOME:-n/a}; ingest requested: ${DO_INGEST}"
             echo "- plan: ${PLAN_OUTCOME:-n/a}; run: ${RUN_OUTCOME:-n/a}; ingest: ${INGEST_OUTCOME:-n/a}; verdict: ${VERDICT_OUTCOME:-n/a}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The old (sendnn) stack's half of the comparison.
+  # The old (sendnn) stack's half of the comparison, measuring THE SAME selection.
   #
-  # Keyed off a `sendnn-*` selection name rather than a new input, since the
-  # dispatch list is already long. The name is a routing label here: this leg
-  # runs the perf suite directly and resolves no catalog. Needs no card --
-  # the benchmark runs in a sendnn pod that holds its own.
+  # Additive: `sendnn: true` adds this leg beside the job above, which runs either way. The leg
+  # resolves the selection through the same engine the plan uses and filters its report to those
+  # cases, so a ratio between the two halves is a ratio of one set of benchmarks.
+  #
+  # A `sendnn-*` selection name is the legacy route and still works: there the name is a routing
+  # label, nothing resolves it, and the job above skips so the old stack runs alone.
+  #
+  # Needs no card -- the benchmark runs in sendnn pods that hold their own.
   sendnn:
     name: sendnn-stack benchmarks (advisory)
     needs: [artifact_identity]
     # `smoke` stubs the torch-spyre path and has no sendnn meaning.
-    if: ${{ !cancelled() && !inputs.smoke && startsWith(inputs.selection, 'sendnn') }}
+    if: ${{ !cancelled() && !inputs.smoke && (inputs.sendnn || startsWith(inputs.selection, 'sendnn')) }}
     uses: ./.github/workflows/_bench_sendnn.yaml
     secrets: inherit
     with:
       selection: ${{ inputs.selection }}
-      scope: ${{ inputs.selection == 'sendnn-models' && 'models' || 'ops' }}
+      # This run's own code, both halves: the leg checks the engine
+      # out itself, so without these it would measure main's.
+      engine_ref: ${{ inputs.ref || github.sha }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
+      # Empty for a real Selection: the leg derives ops/models from the cases it resolves, so the
+      # scope cannot fall out of step with what was asked for. The legacy labels carry no cases.
+      scope: ${{ startsWith(inputs.selection, 'sendnn') && (inputs.selection == 'sendnn-models' && 'models' || 'ops') || '' }}
       clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
       ingest: ${{ inputs.ingest }}
       purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -534,7 +612,9 @@ jobs:
   # Counts-only answer on the pull request. Trusted code only: nothing from the PR head is checked out here.
   report:
     name: Answer on the pull request
-    needs: [bench]
+    # Both halves, so a comment that asked for sendnn says how that half went rather than
+    # reporting only the new stack and leaving the other to be found in the run.
+    needs: [bench, sendnn]
     if: ${{ !cancelled() && inputs.pr_number != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -547,6 +627,8 @@ jobs:
       RUN: ${{ needs.bench.outputs.run }}
       INGEST: ${{ needs.bench.outputs.ingest }}
       VERDICT: ${{ needs.bench.outputs.verdict }}
+      # skipped when it was not asked for; the result of the whole called workflow otherwise.
+      SENDNN: ${{ needs.sendnn.result }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Comment
@@ -557,6 +639,10 @@ jobs:
             echo "### Benchmark run finished"
             echo
             echo "plan: ${PLAN:-n/a} · run: ${RUN:-n/a} · stored: ${INGEST:-n/a} · verdict: ${VERDICT:-n/a}"
+            if [ "${SENDNN}" != skipped ]; then
+              echo
+              echo "sendnn stack: ${SENDNN:-n/a} — the same cases on the old stack, for the ratio."
+            fi
             echo
             echo "[Workflow run](${RUN_URL})"
           } > body.md

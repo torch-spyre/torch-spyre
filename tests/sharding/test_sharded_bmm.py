@@ -340,9 +340,10 @@ def test_column_sharded_mm_reads_only_its_own_weight_shard(launched):
     for c in range(n):
         # One distinct NONZERO value per shard (c - n/2 + 1/2: a zero at
         # shard n/2 would hide a missing write, since the reference result
-        # is zero there too). The values are quarter-integers in
-        # [-7.5, 7.5] at 16 shards, times x's +/-1/2 entries, so every
-        # partial sum over d is a quarter-integer of magnitude <= 240 --
+        # is zero there too). The w values are half-integers in
+        # [-7.5, 7.5] at 16 shards; their products with x's +/-1/2 entries
+        # are quarter-integers, so every partial sum over d is a
+        # quarter-integer of magnitude <= 240 --
         # exact on the device, which accumulates in DL16 (spacing 1/4
         # there), and in fp16 on the host.
         w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = c - n // 2 + 0.5
@@ -439,10 +440,16 @@ def test_column_sharded_bmm_with_plain_input_matches_cpu(launched, batch_dims):
 def test_column_sharded_matmul_rank_5_fails_at_the_read_check():
     """A 5-D matmul with the weight sharded on its last dim (per-core
     columns whole sticks) fails closed at the per-read dim analysis
-    (_reduced_input_dims), a different, earlier check than the
-    output-dim gate: it cannot identify the sharded read's input dims in
-    the 5-D iteration space. 2-D through 4-D are the measured, tested
-    range (the parametrized test above); this pins the rank-5 boundary."""
+    (_reduced_input_dims): Inductor flattens the 5-D matmul's batch dims
+    into a 3-D bmm before the planner, so the sharded weight is read
+    through a merged-batch reshape that is not a plain contiguous walk of
+    its own 5-D shape, and the read check rejects it. The planner's
+    reduction node is 3-D, so the output-rank gate
+    (_check_mixed_matmul_output_rank, which names the 2-D-through-4-D
+    boundary) never sees this shape -- it is defense in depth, pinned by
+    the host-side unit test below. 2-D through 4-D are the measured,
+    tested range (the parametrized test above); this pins the rank-5
+    boundary."""
     n = num_shards()
     x_cpu = _small_ints((2, 2, 2, 16, 64))
     w_cpu = _small_ints((2, 2, 2, 64, 64 * n), seed=3)
@@ -725,6 +732,51 @@ def test_row_parallel_bmm_matches_cpu(launched):
 
 
 @requires_emulation
+def test_row_parallel_mm_with_a_replicated_weight_matches_cpu(launched):
+    """The row-parallel shape with the other operand Replicate()d instead
+    of sharded on the contraction: mm(x [M, K] Shard(1), W [K, N]
+    Replicate()d). Each core multiplies its K slice of x against its K
+    slice of the one unified replica copy (a replica has no per-core
+    shard boundaries, so slicing it is ordinary unified addressing), the
+    ring combines the partials, and the result is ordinary -- the same
+    combination as the both-sharded form, with the weight read from one
+    copy instead of per-core shards. Bit-exact at 8 and 16 shards."""
+    n = num_shards()
+    m, k, out = 64, 64 * n, 64
+    x_cpu = _small_ints((m, k))
+    w_cpu = _small_ints((k, out), seed=1)
+    x = _sharded(x_cpu, 1, n)
+    w = torch.spyre.to_sharded(w_cpu, Replicate())
+
+    y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+@requires_emulation
+def test_row_parallel_bmm_with_a_replicated_operand_matches_cpu(launched):
+    """The same row-parallel-with-replica shape in 3-D: bmm(A [B, M, K]
+    Replicate()d, y [B, K, N] Shard(1)) -- the contraction dim is sharded
+    within each batch, the replicated operand is sliced per core on it,
+    the ring combines, and the result is ordinary. Bit-exact at 8 and 16
+    shards."""
+    n = num_shards()
+    b, m, k, out = 4, 64, 64 * n, 64
+    a_cpu = _small_ints((b, m, k))
+    y_cpu = _small_ints((b, k, out), seed=1)
+    a = torch.spyre.to_sharded(a_cpu, Replicate())
+    y = _sharded(y_cpu, 1, n)
+
+    r = torch.compile(lambda p, q: torch.bmm(p, q), dynamic=False)(a, y)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(r)
+    assert torch.equal(r.cpu(), torch.bmm(a_cpu, y_cpu))
+
+
+@requires_emulation
 @expects_raise
 def test_row_parallel_mm_rejects_sub_stick_k():
     """A per-core K slice that is not whole sticks cannot be chunk-addressed
@@ -746,16 +798,22 @@ def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
     """F.linear(x, w) with w stored [N, K] (nn.Linear's convention) reads
     the weight through its in-graph transpose. The matched-contraction rule
     keys structurally, so the planner admits the pair -- both shard dims
-    are the contraction dim and coincide numerically -- but the transpose
-    materializes as a pointwise copy of the sharded weight with a permuted
-    device layout, and a permuted layout is not chunk-addressable: each
-    core's chunk start is defined in the default layout. Fail closed at
-    that gate.
-    TODO(#7017): an in-graph pre-transpose of the sharded weight (a
-    sharded restickify) or a backend transposed-B read would make the
-    nn.Linear form work, and this test must then become a positive one;
-    until then, store the weight [K, N] and call torch.mm -- transpose it
-    on the host before to_sharded."""
+    are the contraction dim and coincide numerically. The transpose
+    materializes as a pointwise copy of the sharded weight whose committed
+    layout is a byte-equivalent RE-FACTORIZATION of the default, not a
+    permutation of it: measured at 8 shards on [64, 512], the copy's
+    device dims are [1, 512, 64]@[32768, 1, 512] where the default's are
+    [8, 64, 64]@[64, 512, 1] -- the stick-count dim and the 64-wide inner
+    dim are merged into one 512-wide stride-1 dim. Same address function,
+    same span and footprint, but not the default's dims reordered, so the
+    chunk-addressing predicate admits only permutations of the default,
+    so it rejects this and the nn.Linear form fails closed at that gate.
+    TODO(#7017): either the predicate should admit any layout with the
+    default's address function and no larger a span (this copy qualifies:
+    it was bit-exact at 8 and 16 shards when the predicate compared
+    through the host strides alone), or the copy should be planned as a
+    true permutation. Until then, store the weight [K, N] and call
+    torch.mm -- transpose it on the host before to_sharded."""
     n = num_shards()
     x = _sharded(_small_ints((64, 64 * n)), 1, n)
     w = _sharded(_small_ints((64, 64 * n), seed=3), 1, n)
@@ -914,6 +972,17 @@ def test_mixed_matmul_output_dim_gate_messages():
         Unsupported, match="first dim.*last dim.*only.*shards output dim 1"
     ):
         _check_mixed_matmul_output_dim("buf0", 1, 3)
+    # Ranks outside 2 through 4 fail closed at the rank gate (for (0, 5)
+    # and (0, 1) the position check alone would pass: 0 is a valid
+    # first/last dim). The rank-1 case is 2-D @ 1-D (W @ v), not 1-D @
+    # 2-D — and it is already rejected earlier, with "non-unified
+    # reductions over the stick dim": a rank-1 output would shard its
+    # only dim, which is the stick dim. The gate still enforces the
+    # documented 2-D-through-4-D bound on both sides.
+    with pytest.raises(Unsupported, match="2-D through 4-D outputs only.*got rank 5"):
+        _check_mixed_matmul_output_dim("buf0", 0, 5)
+    with pytest.raises(Unsupported, match="2-D through 4-D outputs only.*got rank 1"):
+        _check_mixed_matmul_output_dim("buf0", 0, 1)
 
 
 @requires_emulation
@@ -937,11 +1006,13 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
     and fails there."""
     n = num_shards()
     x_cpu = _small_ints((3, 4 * n, 64))
-    w_cpu = _small_ints((64, 8 * n), seed=9)
+    # 64 columns per core: whole sticks, so the weight passes the shard
+    # layout check and the failure is pinned to the remap check itself.
+    w_cpu = _small_ints((64, 64 * n), seed=9)
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 1, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 1 at 2, expected 0"):
         torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
 
 
@@ -965,7 +1036,7 @@ def test_column_sharded_linear_weight_fails_at_the_shard_dim_remap():
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 0, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 0 at 1, expected 0"):
         torch.compile(lambda a, b: F.linear(a, b), dynamic=False)(x, w)
 
 
@@ -997,7 +1068,9 @@ def test_mixed_bmm_middle_output_dim_fails():
 # device needed). The rule is structural -- every sharded read's shard dim
 # is its own contraction dim, walking one shared symbol -- so the shard
 # dims may differ numerically (the mm form) or coincide (the nn.Linear
-# form, whose e2e shape fails later at the layout gate; see
+# form, whose e2e transpose copy is a byte-equivalent re-factorization,
+# not a permutation, of the default layout and so fails closed at the
+# layout gate; see
 # test_row_parallel_linear_with_stored_transposed_weight_fails_closed).
 # ---------------------------------------------------------------------------
 

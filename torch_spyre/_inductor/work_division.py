@@ -20,7 +20,7 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
@@ -43,8 +43,10 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
+from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME, POOL_OPS
+from .core_mapping import CompletedReduction
 from .errors import Unsupported
+from .loop_node import all_ops, flat_view
 from .ir import (
     FixedTiledLayout,
     SpyreConstantFallback,
@@ -64,14 +66,19 @@ from .pass_utils import (
     SchedNodeArg,
     concretize_expr,
     device_coordinates,
+    indirect_index_entry_syms,
     get_mem_deps_from_rw,
+    indirect_store_entry_syms,
     input_layout_for_operation,
     invert_per_core_view,
     is_restickify_coords,
     iteration_space_from_op,
     commit_iteration_space_ownership,
+    completed_reduction_for_splits,
+    completed_reduction_op_supported,
     op_out_coords,
     op_read_writes,
+    stick_dims,
     unrepresentable_splits_by_index_coeff,
     work_division_transport_indexes,
     restickify_sweep_dim,
@@ -80,7 +87,7 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .scratchpad.plan_solver import CoreDivision, TileAxis, TileSpec
+from .scratchpad.plan_solver import CoreDivisionAndTiling, TileAxis, TileSpec
 from .work_division_constraints import (
     ConstraintResult,
     WorkDivConstraintContext,
@@ -360,6 +367,7 @@ def _qfp8wt_stick_coords(td: TensorDep) -> list[Expr]:
 def adjust_it_space_for_sticks(
     it_space: dict[Symbol, Expr],
     tensor_deps: list[TensorDep],
+    entry_vars: frozenset[Symbol] = frozenset(),
 ) -> tuple[dict[Symbol, Expr], dict[Symbol, int]]:
     """
     Return a copy of it_space with stick variables converted from elements to
@@ -383,6 +391,10 @@ def adjust_it_space_for_sticks(
     ``elems_per_stick`` for the stick-count conversion to stay coherent; that
     is out of scope here. Raises ``Unsupported`` if any tensor's stick dim
     maps to a symbolic iteration variable.
+
+    ``entry_vars`` are an indirect index's stick variables (see
+    :func:`indirect_index_entry_syms`). They keep their element count: each entry
+    is an atomic unit, so a core may own fewer than one stick of the index.
 
     The original it_space is not mutated.
     """
@@ -412,6 +424,20 @@ def adjust_it_space_for_sticks(
                     max_elems[stick_var] = fp8_stick_elems
             continue
 
+        # A stick can span several device dims: each stick dim's variable is
+        # atomic at the full stick size.
+        stick_coords = [
+            td.device_coords[d] for d in stick_dims(td.layout.device_layout)
+        ]
+        if len(stick_coords) > 1:
+            for coord in stick_coords:
+                if len(coord.free_symbols) == 1:
+                    stick_var = next(iter(coord.free_symbols))
+                    if stick_var in adjusted_space:
+                        elems = td.layout.device_layout.elems_per_stick()
+                        max_elems[stick_var] = max(max_elems.get(stick_var, 0), elems)
+            continue
+
         stick_expr = td.device_coords[-1]
         if len(stick_expr.free_symbols) != 1:
             continue
@@ -428,7 +454,10 @@ def adjust_it_space_for_sticks(
             max_elems[stick_var] = elems_per_stick
 
     # Pass 2: adjust each variable once using the maximum.
-    for stick_var, elems_per_stick in max_elems.items():
+    for stick_var, elems_per_stick in list(max_elems.items()):
+        if stick_var in entry_vars:
+            max_elems[stick_var] = 1
+            continue
         # FIXME: here we assume padding to a full stick. It may not always be
         #        the case and we should use a more robust way of computing the
         #        number of sticks
@@ -440,7 +469,6 @@ def adjust_it_space_for_sticks(
 
 
 def adjust_it_space_for_padding(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     input_tds: list[TensorDep],
     output_td: TensorDep,
@@ -451,7 +479,6 @@ def adjust_it_space_for_padding(
         for td in input_tds + [output_td]
     ]
     return pad_iteration_space(
-        op,
         it_space,
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
@@ -473,6 +500,8 @@ class OpIterationSpace:
             instead of elements (see :func:`adjust_it_space_for_sticks`).
         stick_vars: Maps each stick var to its largest elements-per-stick
             count across the tensor deps.
+        coord_vars: The iteration vars that index output rows (see
+            :func:`output_coord_vars`); the rest are reductions.
     """
 
     input_tds: list[TensorDep]
@@ -480,19 +509,11 @@ class OpIterationSpace:
     it_space: dict[Symbol, Expr]
     it_space_adjusted: dict[Symbol, Expr]
     stick_vars: dict[Symbol, int]
+    coord_vars: frozenset[Symbol]
 
     @property
     def tensor_deps(self) -> list[TensorDep]:
         return self.input_tds + [self.output_td]
-
-    @functools.cached_property
-    def coord_vars(self) -> set[Symbol]:
-        return {
-            v
-            for e in self.output_td.device_coords[:-1]
-            for v in e.free_symbols
-            if isinstance(v, Symbol)
-        }
 
     @functools.cached_property
     def reduction_vars(self) -> list[Symbol]:
@@ -520,10 +541,13 @@ def make_op_iteration_space(
     if it_space is None:
         it_space = iteration_space_from_op(op)
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
-        it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+        it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
+    entry_vars = indirect_index_entry_syms(op)
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, input_tds + [output_td]
+        it_space,
+        input_tds + [output_td],
+        entry_vars=entry_vars,
     )
 
     return OpIterationSpace(
@@ -532,7 +556,26 @@ def make_op_iteration_space(
         it_space=it_space,
         it_space_adjusted=it_space_adjusted,
         stick_vars=stick_vars,
+        coord_vars=frozenset(output_coord_vars(op, output_td)),
     )
+
+
+def output_coord_vars(op: ComputedBuffer, output_td: TensorDep) -> set[Symbol]:
+    """The iteration vars of ``op`` that index output rows, not reductions.
+
+    These are the vars in the output's non-stick device coordinates, plus a
+    scatter's index-entry vars (#6719). Each entry writes its own row, chosen at
+    runtime, so its var is missing from the output coordinates but is not a
+    reduction. This assumes an overwrite scatter's indices are unique, as
+    PyTorch does (duplicates with accumulate=False are undefined); with
+    duplicates, cores splitting an entry dim would race on the same row.
+    """
+    return {
+        v
+        for e in output_td.device_coords[:-1]
+        for v in e.free_symbols
+        if isinstance(v, Symbol)
+    } | indirect_store_entry_syms(op)
 
 
 def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
@@ -541,7 +584,7 @@ def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     input_tds, output_td = collect_tensor_deps(op, args)
     return adjust_it_space_for_padding(
-        op, iteration_space_from_op(op), input_tds, output_td
+        iteration_space_from_op(op), input_tds, output_td
     )
 
 
@@ -943,8 +986,73 @@ def _mark_restickify_sweep_dim(
     )
 
 
-def apply_splits(op: ComputedBuffer, splits: dict) -> None:
-    """Commit symbol-keyed work division; scheduler transport is finalized later.
+@dataclasses.dataclass(frozen=True)
+class Axis:
+    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
+    extent; padding is derived from it, the core division and the tiling."""
+
+    symbol: Symbol
+    extent: Expr
+    reduction: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CoreDivision:
+    """How an op's work divides across cores (parallelism only): a factor above 1
+    per split axis, in the op's axis order (:func:`op_axes`). Tiling is a separate
+    choice; the solver's candidate pairs the two as ``CoreDivisionAndTiling``."""
+
+    factors: tuple[tuple[Axis, int], ...] = ()
+
+    @classmethod
+    def over(
+        cls, axes: Iterable[Axis], factors: Mapping[Symbol, int]
+    ) -> "CoreDivision":
+        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
+        A symbol with no factor, or a factor of 1, stays whole. Raises
+        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
+        1, since that split would otherwise be lost."""
+        axes = tuple(axes)
+        symbols = {axis.symbol for axis in axes}
+        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
+        if unknown:
+            raise ValueError(
+                f"core division over unknown axes: {sorted(map(str, unknown))}"
+            )
+        return cls(
+            tuple(
+                (axis, int(factors[axis.symbol]))
+                for axis in axes
+                if int(factors.get(axis.symbol, 1)) > 1
+            )
+        )
+
+    def by_symbol(self) -> dict[Symbol, int]:
+        """The factor of each split axis, keyed by its iteration symbol: the form
+        the work-division transport and the ownership commit read."""
+        return {axis.symbol: factor for axis, factor in self.factors}
+
+
+def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
+    """``op``'s iteration variables as axes, in iteration-space order.
+
+    The reduction axes are those :func:`_reduction_syms` names, as in the solver's
+    :class:`CoreDivisionAndTiling`.
+    """
+    space = iteration_space_from_op(op)
+    reductions = _reduction_syms(op, space)
+    return tuple(
+        Axis(sym, extent, reduction=sym in reductions) for sym, extent in space.items()
+    )
+
+
+def op_core_division(op: ComputedBuffer, splits: dict[Symbol, int]) -> CoreDivision:
+    """The :class:`CoreDivision` that symbol-keyed ``splits`` makes of ``op``."""
+    return CoreDivision.over(op_axes(op), splits)
+
+
+def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
+    """Commit ``op``'s work division; scheduler transport is finalized later.
 
     The gate the default greedy distributor, the cost-model matmul
     re-pricer, and user hints all commit a split through -- so none of
@@ -961,6 +1069,7 @@ def apply_splits(op: ComputedBuffer, splits: dict) -> None:
     ``WorkDivisionContext.is_legal`` -- the same representability check --
     before the solver ever sees them.
     """
+    splits = split.by_symbol()
     work_division_transport_indexes(
         op, op_read_writes(op), iteration_space_from_op(op), splits
     )
@@ -1221,7 +1330,7 @@ def enumerate_work_division_candidates(
     max_cores: int,
     tiling: "TileSpec | None" = None,
 ) -> list[dict[Symbol, int]]:
-    """Every split (``dict[Symbol, int]``, as :func:`apply_splits` takes) that
+    """Every split (``dict[Symbol, int]``, as :func:`op_core_division` takes) that
     :meth:`WorkDivisionContext.is_legal` admits under ``max_cores``, drawn from
     each axis's :meth:`~WorkDivisionContext.factor_domain`. A factor of ``1``
     leaves its dim unsplit. Both halves are the context's, leaving only
@@ -1278,15 +1387,24 @@ UNTILED = TileSpec()
 
 
 def _reduction_syms(
-    op: Operation, splits: dict[sympy.Symbol, int]
+    op: Operation, syms: Iterable[sympy.Symbol]
 ) -> frozenset[sympy.Symbol]:
-    """Get reduction symbols for an operation."""
+    """Those of ``syms`` that are reduction axes of ``op``: the ones absent from its
+    write index, so that a split on them does not slice the output.
+
+    This is the one rule for a reduction axis. :func:`op_axes`,
+    :func:`_core_division` and :class:`OpSplitSpace` all ask it, and
+    ``splits_by_index_coeff`` divides the scheduler transport the same way. It
+    reads the index, not the op type or the write's ranges: a scatter's entry dim,
+    hidden by its indirect store, is a reduction axis here, and so is an output
+    symbol the write ranges over but whose stride is 0. An op with no indexed write
+    has none.
+    """
     rw = op_read_writes(op)
     write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
     if write is None:
         return frozenset()
-    index_syms = write.index.free_symbols
-    return frozenset(set(splits) - index_syms)
+    return frozenset(set(syms) - write.index.free_symbols)
 
 
 def _core_division(
@@ -1294,7 +1412,7 @@ def _core_division(
     splits: dict[sympy.Symbol, int],
     tiling: "TileSpec | None" = None,
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = (),
-) -> CoreDivision:
+) -> CoreDivisionAndTiling:
     """Classify one symbol-keyed candidate for its producing operation.
 
     ``tiling`` is the coarse tiling the candidate was enumerated under, carried
@@ -1305,7 +1423,7 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivision(
+    return CoreDivisionAndTiling(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
         tiling=tiling if tiling is not None else TileSpec(),
@@ -1317,7 +1435,7 @@ def _view_for_div(
     op: Operation,
     dep: MemoryDep,
     buf_name: str,
-    division: CoreDivision,
+    division: CoreDivisionAndTiling,
     prep_cache: dict,
 ):
     """One candidate division's per-core view of ``buf_name``, through
@@ -1347,6 +1465,25 @@ def _prep_for(op: Operation, dep: MemoryDep, buf_name: str, prep_cache: dict):
     return prep_cache[key]
 
 
+def _completed_reduction_for_div(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+    division: CoreDivisionAndTiling,
+    prep_cache: dict,
+) -> CompletedReduction | None:
+    """The split reduction ``division`` gives ``op``, or ``None`` when it has
+    none, the reduction is not one whose finished value is certified, or the
+    geometry is not certified. See :func:`completed_reduction_for_splits`."""
+    if not completed_reduction_op_supported(op):
+        return None
+    return completed_reduction_for_splits(
+        _prep_for(op, dep, buf_name, prep_cache),
+        division.splits,
+        division.cores_used,
+    )
+
+
 @dataclasses.dataclass
 class OpSplitSpace:
     """One op's legal core divisions as a space to move in, not a list.
@@ -1365,7 +1502,7 @@ class OpSplitSpace:
     **The coarse tiling rides on the same candidate**, and is the one part of
     the space the menu does not carry. Tiling rewrites index expressions and
     ``splits_by_index_coeff`` keys the output splits by each symbol's
-    coefficient in the write index, so a :class:`CoreDivision` carried across
+    coefficient in the write index, so a :class:`CoreDivisionAndTiling` carried across
     tilings is uninterpretable rather than merely illegal -- the two have to be
     chosen together. That makes the space two-level and ragged: each tiling
     is judged in its own per-tile frame (:func:`work_division_context_for_op`
@@ -1408,20 +1545,20 @@ class OpSplitSpace:
     def axes(self) -> list[sympy.Symbol]:
         return self.context.axes
 
-    def splits(self, division: CoreDivision) -> dict[sympy.Symbol, int]:
+    def splits(self, division: CoreDivisionAndTiling) -> dict[sympy.Symbol, int]:
         """``division`` as a complete factor per axis -- what this space moves
-        in, where a :class:`CoreDivision` keeps only the factors above 1."""
+        in, where a :class:`CoreDivisionAndTiling` keeps only the factors above 1."""
         return {axis: int(division.splits.get(axis, 1)) for axis in self.axes}
 
     def division(
         self, splits: dict[sympy.Symbol, int], tiling: TileSpec = UNTILED
-    ) -> CoreDivision:
-        """``splits`` and ``tiling`` as one :class:`CoreDivision`, without
+    ) -> CoreDivisionAndTiling:
+        """``splits`` and ``tiling`` as one :class:`CoreDivisionAndTiling`, without
         re-deriving the roles per call. Owes the same answer as
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivision(
+        return CoreDivisionAndTiling(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes
@@ -1482,7 +1619,9 @@ class OpSplitSpace:
         about tilings."""
         return [] if self.tiling is None else self.tiling.neighbours(tiling)
 
-    def neighbours(self, division: CoreDivision) -> list[CoreDivision]:
+    def neighbours(
+        self, division: CoreDivisionAndTiling
+    ) -> list[CoreDivisionAndTiling]:
         """The divisions one step from ``division``: for each axis, every other
         factor its domain admits at this tiling, then every tiling one level
         away at these splits.
@@ -1564,9 +1703,8 @@ def build_op_split_space(
         context = work_division_context_for_op(op, max_cores)
     except Unsupported:
         return None
-    rw = op_read_writes(op)
-    write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-    if write is None or context is None:
+    has_indexed_write = any(isinstance(d, MemoryDep) for d in op_read_writes(op).writes)
+    if not has_indexed_write or context is None:
         return None
     axes = context.axes
     if tiling is not None:
@@ -1581,7 +1719,7 @@ def build_op_split_space(
     return OpSplitSpace(
         op=op,
         context=context,
-        output_axes=frozenset(a for a in axes if a in write.index.free_symbols),
+        output_axes=frozenset(axes) - _reduction_syms(op, axes),
         factor_domains={axis: context.factor_domain(axis) for axis in axes},
         tiling=tiling,
     )
@@ -1594,7 +1732,7 @@ def _tile_view_for_div(
     op: Operation,
     dep: MemoryDep,
     buf_name: str,
-    division: CoreDivision,
+    division: CoreDivisionAndTiling,
     prep_cache: dict,
 ) -> Optional[PerCoreView]:
     """How ``division``'s coarse tiling owns ``buf_name``, tile by tile.
@@ -1651,7 +1789,7 @@ class ResidencyEdge:
     prep_cache: dict
     local_read_geometry: LocalReadGeometry | None = None
 
-    def parent_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def parent_view(self, division: CoreDivisionAndTiling) -> Optional[PerCoreView]:
         """The producer's write-view under ``division``, or ``None`` when that
         candidate cannot host a readable residency: a partial-reduction write
         (output not final) or an unrepresentable slicing. Matching compares
@@ -1675,7 +1813,7 @@ class ResidencyEdge:
             return None
         return first
 
-    def consumer_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def consumer_view(self, division: CoreDivisionAndTiling) -> Optional[PerCoreView]:
         """The consumer's read-view under ``division``, or ``None`` when its
         slicing of the buffer is unrepresentable -- we never pin on a slicing
         we cannot verify -- or differs from one read of the buffer to another."""
@@ -1688,7 +1826,9 @@ class ResidencyEdge:
 
         return self._common_read_view(core_view)
 
-    def consumer_tile_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def consumer_tile_view(
+        self, division: CoreDivisionAndTiling
+    ) -> Optional[PerCoreView]:
         """How the consumer's reads walk the buffer tile by tile under
         ``division``, or ``None`` when that cannot be represented or differs
         from one read to another (see :func:`_tile_view_for_div`)."""
@@ -1699,7 +1839,7 @@ class ResidencyEdge:
         )
 
     @staticmethod
-    def _cores_used(division: CoreDivision) -> int:
+    def _cores_used(division: CoreDivisionAndTiling) -> int:
         return math.prod(division.splits.values())
 
     def compatible(
@@ -1749,8 +1889,8 @@ class ResidencyEdge:
         )
 
     def consumer_division_for(
-        self, parent_division: CoreDivision, consumer_space: OpSplitSpace
-    ) -> Optional[CoreDivision]:
+        self, parent_division: CoreDivisionAndTiling, consumer_space: OpSplitSpace
+    ) -> Optional[CoreDivisionAndTiling]:
         """The consumer division that reads this buffer exactly the way
         ``parent_division`` writes it, or ``None`` if the consumer cannot read
         it that way at all.
@@ -1772,8 +1912,8 @@ class ResidencyEdge:
         )
 
     def parent_division_for(
-        self, consumer_division: CoreDivision, parent_space: OpSplitSpace
-    ) -> Optional[CoreDivision]:
+        self, consumer_division: CoreDivisionAndTiling, parent_space: OpSplitSpace
+    ) -> Optional[CoreDivisionAndTiling]:
         """The producer division that writes this buffer the way
         ``consumer_division`` reads it, or ``None``.
 
@@ -1796,8 +1936,8 @@ class ResidencyEdge:
         dep: MemoryDep,
         target: PerCoreView,
         space: OpSplitSpace,
-        other: CoreDivision,
-    ) -> Optional[CoreDivision]:
+        other: CoreDivisionAndTiling,
+    ) -> Optional[CoreDivisionAndTiling]:
         """Invert ``target`` on ``op``'s side of this edge, then confirm the
         pair through :meth:`compatible`.
 
@@ -1863,8 +2003,8 @@ class ResidencyEdge:
 
     def match_pairs(
         self,
-        parent_divisions: Sequence[CoreDivision],
-        consumer_divisions: Sequence[CoreDivision],
+        parent_divisions: Sequence[CoreDivisionAndTiling],
+        consumer_divisions: Sequence[CoreDivisionAndTiling],
     ) -> list[tuple[int, int]]:
         """Compatible ``(parent index, consumer index)`` pairs, with each side's
         view computed once per candidate rather than once per pair.
@@ -2079,12 +2219,7 @@ def _apply_user_hint(
         splits[sym] = split
         cores_used = next_cores
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars_to_split = {
         sym for sym, split in splits.items() if split > 1 and sym not in coord_vars
     }
@@ -2122,7 +2257,7 @@ def _apply_user_hint(
 
 
 def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
 
 
 def _compute_span_floors(
@@ -2162,12 +2297,7 @@ def _compute_span_floors(
             dataclasses.replace(ctx, committed_splits=min_splits)
         )
 
-    coord_vars = {
-        v
-        for e in ctx.output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2212,12 +2342,7 @@ def _default_split(
 
     # If the span floors already split a reduction dimension, grow only that
     # dimension; backend supports one reduction dimension split per op.
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     committed_reduction_vars = {v for v in committed_splits if v not in coord_vars}
     if committed_reduction_vars:
         reduction_dims = [v for v in reduction_dims if v in committed_reduction_vars]
@@ -2239,6 +2364,89 @@ def _default_split(
         allowed_splits,
     )
     return splits, output_dims, reduction_dims
+
+
+def _pool_batch_first_planner(
+    op: ComputedBuffer,
+    splits: dict[Symbol, int],
+    output_dims: list[Symbol],
+    reduction_dims: list[Symbol],
+    it_space_adjusted: dict[Symbol, Expr],
+    committed_splits: dict[Symbol, int],
+    max_cores: int,
+    allowed_splits: dict[Symbol, frozenset[int]],
+) -> tuple[dict[Symbol, int], list[Symbol]]:
+    """Override the default split for a pool to split the batch first.
+
+    A pool keeps several images per core when the largest-dim-first policy
+    spends the cores on output rows first; the backend scheduler then cannot
+    fit its initial chunk in LX (8x64x128x128 k8 s8: i 16 x mb 2 leaves 4
+    images per core and fails, mb 8 x i 4 compiles and is exact).
+
+    Returns ``(splits, output_dims)`` unchanged for non-pools, a batch of 1, a
+    batch that is already the first priority, or a batch-first split that would
+    use fewer cores than the default. Modeled on _cost_model_matmul_planner:
+    _default_split stays free of op-specific rules.
+
+    Blocked dims need no separate argument: ``output_dims`` and
+    ``reduction_dims`` are the lists _default_split returns, which it has
+    already filtered against ``blocked``, so the planner only reorders dims that
+    may be split.  A blocked batch is absent from ``output_dims``, and
+    _pool_batch_var then returns None (no reorder).  ``committed_splits`` and
+    ``allowed_splits`` are passed through unchanged, so span floors and split
+    domains (e.g. padded_pool_spatial_blocked_vars) still hold.
+    """
+    batch = _pool_batch_var(op, output_dims, it_space_adjusted)
+    if batch is None or output_dims[0] is batch:
+        return splits, output_dims
+    batch_first = [batch] + [v for v in output_dims if v is not batch]
+    alt_splits = multi_dim_iteration_space_split(
+        it_space_adjusted,
+        max_cores,
+        batch_first,
+        reduction_dims,
+        committed_splits,
+        allowed_splits,
+    )
+    if math.prod(alt_splits.values()) < math.prod(splits.values()):
+        return splits, output_dims
+    return alt_splits, batch_first
+
+
+def _pool_batch_var(
+    op: ComputedBuffer,
+    output_dims: list[Symbol],
+    it_space: dict[Symbol, Expr],
+) -> Symbol | None:
+    """The batch loop var of a pool reduction, or None.
+
+    A pool's ranges are ``[N, C, H_out, W_out]`` (see ``_lower_pool2d``), so the
+    batch is the first var of the output write -- the same positional reading
+    ``conv_spatial_blocked_vars`` uses for the spatial dims.  A size-1 batch
+    has no var, so the first var must also match ``N`` in size.
+    """
+    data = getattr(op, "data", None)
+    if not isinstance(data, Reduction) or data.reduction_type not in POOL_OPS:
+        return None
+    writes = list(op_read_writes(op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        return None
+    write_vars = list(writes[0].ranges)
+    if not write_vars:
+        return None
+    first = write_vars[0]
+    if first not in output_dims:
+        return None
+    try:
+        # A dynamic batch may not concretize; keep the default split then (the
+        # removed wrong-batch guard handled the same call the same way).
+        n_batch = int(concretize_expr(data.ranges[0]))
+        first_size = int(concretize_expr(it_space[first]))
+    except (TypeError, ValueError):
+        return None
+    if n_batch <= 1 or first_size != n_batch:
+        return None
+    return first
 
 
 def work_distribution_pass(
@@ -2320,8 +2528,18 @@ def work_distribution_pass(
         blocked,
         allowed_splits,
     )
+    splits, output_dims = _pool_batch_first_planner(
+        op,
+        splits,
+        output_dims,
+        reduction_dims,
+        oi_space.it_space_adjusted,
+        committed_splits,
+        max_cores,
+        allowed_splits,
+    )
 
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -2991,7 +3209,7 @@ def _validate_max_cores() -> int:
     return max_cores
 
 
-def _iter_computed_buffers(operations: list[Operation]):
+def _iter_computed_buffers(operations: Iterable[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
         if op.is_no_op():
@@ -3062,7 +3280,7 @@ def work_distribution(
     Ops in `preassigned_ops` were already divided by cost_model_matmul_division;
     they are left untouched so every op is divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     preassigned_ops = preassigned_ops or []
     max_cores = _validate_max_cores()
     for op in _iter_computed_buffers(operations):
@@ -3106,6 +3324,14 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         # axes instead (measured twice: a row-parallel mm with a two-stick
         # output re-divided to {mb: 4, in: 2}, and a column-parallel pin of
         # {out: 8} came back as {mb: 2, out: 4}; the guard rejected both).
+        #
+        # Only matmuls reach this branch (everything else returns early
+        # above), but the same holds for every shard-pinned op the cost
+        # model could ever see: the pin consumes the whole machine
+        # (to_sharded requires num_shards == SENCORES; the guard requires
+        # exactly num_shards on the shard dim alone), so no valid division
+        # with extra splits exists to re-price -- re-pricing can only
+        # produce a rejected plan.
         return False
 
     rw = op_read_writes(op)
@@ -3114,20 +3340,18 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     all_tds = input_tds + [output_td]
 
     it_space = iteration_space_from_op(op)
-    it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+    it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
+    entry_vars = indirect_index_entry_syms(op)
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        it_space, all_tds, entry_vars=entry_vars
+    )
 
     # The floors come from the op's own context: unlike the tensor deps above,
     # they see the input layout overrides.
     committed_splits = {s: v for s, v in span_floors(op).items() if v > 1}
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_result = collect_work_division_constraints(
         WorkDivConstraintContext(
@@ -3167,7 +3391,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if splits == default_splits:
         return False
 
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):
@@ -3187,7 +3411,7 @@ def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
     re-split so passes.py can exclude them from work_distribution — every op is
     divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     max_cores = _validate_max_cores()
     cost_model_ops: list[Operation] = []
     for op in _iter_computed_buffers(operations):
@@ -3218,7 +3442,7 @@ def defer_work_division(graph: GraphLowering) -> None:
         _DEFERRED_WORK_DIVISION,
         {
             op.get_name()
-            for op in _iter_computed_buffers(graph.operations)
+            for op in _iter_computed_buffers(all_ops(graph.operations))
             if isinstance(op.data, (Pointwise, Scan, Reduction))
         },
     )
@@ -3251,5 +3475,5 @@ def divide_deferred_ops(graph: GraphLowering) -> None:
     order: the ones the solve neither pinned nor committed."""
     if not deferred_work_division(graph):
         return
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         divide_deferred_op(graph, op)

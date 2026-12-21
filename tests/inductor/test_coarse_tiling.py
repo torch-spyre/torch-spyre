@@ -113,7 +113,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     TileAxis,
     TileSpec,
@@ -4974,6 +4974,174 @@ class TestReadCopyElisionProof(unittest.TestCase):
 
         self.assertEqual(_affine_bounds(dep), (0, 4095))
 
+    def test_local_bounds_measure_trip_zero_of_the_enclosing_loops(self):
+        # A direct read of an enclosing loop's tile keeps the loop term in its
+        # index; one invocation is measured at trip 0, the advance separately.
+        from torch._inductor.dependencies import MemoryDep
+        from torch_spyre._inductor.read_copy_elision import _affine_bounds
+
+        d1, d2 = sympy.symbols("d1 d2", integer=True)
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        dep = MemoryDep(
+            name="weight",
+            index=4096 * u0 + 64 * d1 + d2,
+            var_names=(d1, d2),
+            size=(Integer(64), Integer(64)),
+        )
+
+        self.assertIsNone(_affine_bounds(dep))
+        self.assertEqual(_affine_bounds(dep, frozenset({u0})), (0, 4095))
+
+    def test_loop_bound_ignores_a_level_the_read_does_not_move_at(self):
+        # Nested for_each_tile: an expert tile advances with the outer loop, and
+        # the inner loop's trip count is read from the device (active_count), so
+        # it has no bound. The read does not move with the inner loop, so the
+        # inner level adds nothing and the outer advance alone bounds it.
+        from torch._inductor.dependencies import MemoryDep
+        from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
+
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        u1 = sympy.Symbol("u1", integer=True, nonnegative=True)
+        unbounded = sympy.Symbol("n_tiles", integer=True, positive=True)
+        dep = MemoryDep(name="weight", index=4096 * u0, var_names=(), size=())
+        info = LoopMember(
+            loop_group_id=(0, 1),
+            loop_count=[Integer(3), unbounded],
+            loop_tiled_dims=[[], []],
+        )
+        op = SimpleNamespace(
+            loop_member=info,
+            dim_hints=[
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=var,
+                    is_reduction=False,
+                    loop_var_range=trips,
+                )
+                for var, trips in ((u0, Integer(3)), (u1, unbounded))
+            ],
+            get_read_writes=lambda: SimpleNamespace(
+                reads=OrderedSet([dep]), writes=OrderedSet()
+            ),
+        )
+
+        self.assertEqual(_loop_advance_bound(op, dep), (0, 8192))
+
+    # Device layouts of the reads the post-layout proof sees, as recorded on Spyre.
+    # A [T=128, E=4] fp16 route: one stick per token holds every expert.
+    _ROUTE_2D = ([1, 128, 64], [4, 4, 1], {(0, 2): 4, (1,): 128})
+    # The same route uploaded as [T, E, 1]: each weight starts its own stick.
+    _ROUTE_3D = ([4, 1, 128, 64], [1, 0, 4, 0], {(0,): 4, (1, 3): 1, (2,): 128})
+    # A [E=4, K=128, N=128] expert pool from dma_moe_expert_weight_to_spyre.
+    _EXPERT_POOL = (
+        [4, 128, 2, 64],
+        [16384, 128, 64, 1],
+        {(0,): 4, (1,): 128, (2, 3): 128},
+    )
+
+    # The fp32 [2, 128, 128, 64] input of test_mm_fp32_matmul_4d_2d_tiled: its
+    # batch is a device dim laid out apart from the rows it is merged with.
+    _MERGED_BATCH = (
+        [128, 128, 2, 2, 32],
+        [8192, 64, 32, 1048576, 1],
+        {(0,): 128, (1,): 128, (2, 4): 64, (3,): 2},
+    )
+
+    @staticmethod
+    def _layout(device_size, stride_map, valid, dtype=DataFormats.SEN169_FP16):
+        from torch_spyre._C import SpyreTensorLayout
+
+        return SpyreTensorLayout(device_size, stride_map, dtype, valid)
+
+    def test_loop_advance_overrunning_its_device_dim_is_rejected(self):
+        # 16 trips of 131072 elements walk the merged rows of the fp32 matmul's
+        # input past device dim 0 (128 x 8192) into its batch dim, which codegen
+        # cannot carry into (spyre_kernel._check_tile_advance_is_expressible).
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 131072 * u + 64 * d0 + d2,
+            Integer(16),
+            var_names=(d0, d1, d2),
+            size=(Integer(2048), Integer(64), Integer(64)),
+        )
+        layout = self._layout(*self._MERGED_BATCH, dtype=DataFormats.IEEE_FP32)
+
+        self.assertIsNotNone(_direct_read_advance_refusal(op, dep, layout))
+
+    def test_unpairable_loop_variables_decline_the_direct_read(self):
+        # An op listing more loop variables than it has levels cannot have its
+        # advances read; the proof declines the elision instead of failing the
+        # compile with the pairing error.
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0 = sympy.Symbol("d0", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4096 * u + d0, Integer(3), var_names=(d0,), size=(Integer(64),)
+        )
+        op.dim_hints.append(
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=sympy.Symbol("u1", integer=True, nonnegative=True),
+                is_reduction=False,
+                loop_var_range=Integer(2),
+            )
+        )
+
+        self.assertIsNotNone(
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_2D))
+        )
+
+    def test_sub_stick_loop_advance_is_rejected(self):
+        # Each expert trip reads the next column of the route, one element along
+        # its stick. Codegen applies a loop advance in whole sticks only (a stick
+        # dim is never coarse-tiled), so every trip would read expert 0 (#7339).
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0 = sympy.Symbol("d0", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4 * d0 + u, Integer(4), var_names=(d0,), size=(Integer(128),)
+        )
+
+        self.assertIsNotNone(
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_2D))
+        )
+
+    def test_whole_stick_loop_advances_are_accepted(self):
+        # The same host index advances whole sticks when each weight has its own
+        # stick, and an expert-pool slice advances whole experts: both stay
+        # elidable (the RFC48 sparse-MoE expert weights).
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0, d1 = sympy.symbols("d0 d1", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4 * d0 + u, Integer(4), var_names=(d0,), size=(Integer(128),)
+        )
+        self.assertIsNone(
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_3D))
+        )
+
+        op, dep, _ = self._looped_read(
+            lambda u: 16384 * u + 128 * d0 + d1,
+            Integer(4),
+            var_names=(d0, d1),
+            size=(Integer(128), Integer(128)),
+        )
+        self.assertIsNone(
+            _direct_read_advance_refusal(op, dep, self._layout(*self._EXPERT_POOL))
+        )
+
     @staticmethod
     def _looped_read(index, trips, *, var_names=(), size=()):
         """A stub op in a one-level loop (variable ``u0``) and its read of ``weight``
@@ -6284,6 +6452,58 @@ class TestSymbolKind(unittest.TestCase):
         self.assertEqual(kinds[1].base_sym_idx, 0)  # base is symbols[0]
         self.assertEqual(kinds[1].offset, symbols[1] - symbols[0])
 
+    def test_generate_sdsc_derived_symbols_not_shared_across_tensors(self):
+        """Two kernel tensors whose arg_index differs by one core's byte offset
+        (64) give the same bare-int c>0 address (0 + 128 == 64 + 64); their c>0
+        startAddressCoreCorelet_ entries must still get different symbol ids."""
+        s = Symbol("s")
+        core_id = Symbol("core_id")
+
+        def tensor(arg_index):
+            return SDSCArgs(
+                layout="A",
+                dim_order=[s],
+                data_format=_FP16,
+                scales={s: 1},
+                strides={s: 128},
+                offsets={s: 0},
+                max_dim_sizes={s: -1},
+                allocation={"hbm": arg_index},
+                start_address=arg_index,
+                backGap={},
+                arg_index=arg_index,
+            )
+
+        sdsc_spec = SDSCSpec(
+            opfunc="add",
+            execution_unit="sfp",
+            data_format=_FP16,
+            num_inputs=1,
+            iteration_space={s: 64},
+            num_cores=4,
+            work_slices={s: 4},
+            core_id_to_work_slice={s: Mod(core_id, 4)},
+            padding={},
+            layouts={
+                "A": {"dim_order": [s], "stick_dim_order": [s], "stick_size": [64]}
+            },
+            args=[tensor(0), tensor(64)],
+            constants={},
+            conv_params={},
+            coordinate_masking={},
+        )
+        sdsc_json, _, _, _ = generate_sdsc(0, sdsc_spec, [])
+        nodes = next(iter(sdsc_json.values()))["dscs_"][0]["add"]["scheduleTree_"]
+        a_ids, b_ids = (
+            {
+                v
+                for k, v in n["startAddressCoreCorelet_"]["data_"].items()
+                if k != "[0, 0, 0]"
+            }
+            for n in nodes
+        )
+        self.assertFalse(a_ids & b_ids)
+
     def test_bundle_kernel_derived_no_backward_scan(self):
         """bundle.py uses SymbolKind.base_sym_idx directly — no backward scan needed.
         Two ops, same kernel arg but different per-core offsets share one param."""
@@ -7010,7 +7230,7 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_tile_sizes,
         )
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
+            CoreDivisionAndTiling,
             CoreDivisionBuffer,
         )
 
@@ -7021,9 +7241,9 @@ class TestPredictFrame(unittest.TestCase):
             10 * 64 * 2,
             [0, 1],
             core_divisions=[
-                CoreDivision(),
-                CoreDivision(tiling=even),
-                CoreDivision(tiling=uneven),
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(tiling=even),
+                CoreDivisionAndTiling(tiling=uneven),
             ],
         )
         buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
@@ -7763,7 +7983,7 @@ def _is_clean(spec: TileSpec) -> bool:
 
 
 class TestTileSpecRepresentation(unittest.TestCase):
-    """TileAxis/TileSpec/CoreDivision.tiling and the min_footprint win."""
+    """TileAxis/TileSpec/CoreDivisionAndTiling.tiling and the min_footprint win."""
 
     def test_empty_spec_is_untiled_and_inert(self):
         u = TileSpec()
@@ -7802,18 +8022,18 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertEqual(r.label, "d0:4/~d2:3")
 
     def test_core_division_tiling_defaults_untiled_and_inert(self):
-        cd = CoreDivision(splits={0: 2})
+        cd = CoreDivisionAndTiling(splits={0: 2})
         self.assertEqual(cd.tiling, TileSpec())
         self.assertTrue(cd.tiling.is_untiled)
         # Distinct CoreDivisions do not share one mutable default.
-        self.assertIsNot(CoreDivision().tiling, CoreDivision().tiling)
+        self.assertIsNot(CoreDivisionAndTiling().tiling, CoreDivisionAndTiling().tiling)
 
     def test_min_footprint_inert_when_untiled(self):
         buf = CoreDivisionBuffer(
             name="x",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2})],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2})],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2))
 
@@ -7823,7 +8043,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="y",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -7834,7 +8054,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="z",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -8816,7 +9036,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
+            CoreDivisionAndTiling,
             _check_in_place_relationships,
         )
 
@@ -8858,7 +9078,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
-        divisions = {op.name: [CoreDivision(splits={})] for op in ops}
+        divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -9393,7 +9613,8 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from legacy_loop_lifetimes import calculate_liveness
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad.utils import liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -9439,7 +9660,9 @@ class TestDrainedCollective(unittest.TestCase):
             self.assertEqual(
                 {dep.name for dep in op_read_writes(overwrite).writes}, {"overwrite"}
             )
-            self.assertEqual(calculate_liveness(V.graph)["result"], [0, 2])
+            # The scratchpad's liveness, from the graph's loop program, sees
+            # ``result`` at the collective and its producer only.
+            self.assertEqual(liveness(LoopProgram(V.graph))["result"], [0, 2])
             self.assertFalse(
                 _collective_stage_storage_is_private(V.graph, result, collective)
             )
@@ -9702,7 +9925,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 [90],
                 address=0,
                 core_divisions=[
-                    CoreDivision(
+                    CoreDivisionAndTiling(
                         splits={out: 2, reduction: 4},
                         reduction_syms=frozenset({reduction}),
                     )
@@ -9714,7 +9937,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 128,
                 [91],
                 address=384,
-                core_divisions=[CoreDivision()],
+                core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
             LifetimeBoundBuffer("late", 256, [92], address=768),
@@ -10410,7 +10633,7 @@ class TestHoistedInputClone(unittest.TestCase):
             size=0x4000,
             uses=[3],
             in_place_parents=["x"],
-            core_divisions=[CoreDivision(splits={0: 16})],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
             address=0x5000,
         )
         reader.chosen_division = 0
@@ -10784,7 +11007,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
         dep = namedtuple("dep", ["name"])
 
-        def ns(*names):  # dep sets, unioned by calculate_liveness
+        def ns(*names):  # dep sets, unioned by the program's read_writes
             return {dep(n) for n in names}
 
         layout = object()

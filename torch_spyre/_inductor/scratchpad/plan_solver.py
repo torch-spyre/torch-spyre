@@ -121,6 +121,11 @@ class LifetimeBoundBuffer:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
+    # The reads residency would serve, loop trips included
+    # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
+    # ``None`` (a buffer not built by the allocator) falls back to the flat count;
+    # see :attr:`residency_reads`.
+    served_reads: Optional[int] = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         # Not also asserted non-empty: buffers are sometimes registered before
@@ -154,13 +159,23 @@ class LifetimeBoundBuffer:
         (a graph input) every use is a read.  Exact because ``uses`` holds one
         distinct index per accessing op.
 
-        This counts the buffer's reads, not the reads residency would save: an
-        input's first read is the clone-in that pinning cannot avoid, so a cost
-        model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
-        the transient empty-``uses`` state described in :meth:`__post_init__`.
+        This counts the accessing ops, not the reads residency would save: it
+        counts an input's clone-in, and a read inside a loop once however many
+        trips it runs. The cost models price :attr:`residency_reads` instead.
+        The ``max`` only guards the transient empty-``uses`` state described in
+        :meth:`__post_init__`.
         """
         return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
+
+    @property
+    def residency_reads(self) -> int:
+        """The reads residency would serve from LX: :attr:`served_reads` when the
+        allocator set it (a read inside a loop counts each trip it re-reads the
+        same data), else :attr:`read_count` less an input's clone-in, which
+        pinning cannot avoid."""
+        if self.served_reads is not None:
+            return self.served_reads
+        return max(0, self.read_count - (1 if self.first_use_is_read else 0))
 
     @property
     def start_time(self) -> int:
@@ -221,7 +236,7 @@ class TileSpec:
     Ordered -- where the core-division splits are dicts and so order-free --
     because tile levels *nest*: swapping two levels is a different plan. Frozen
     and hashable. The empty spec is *untiled*, and is the inert default every
-    :class:`CoreDivision` carries unless a solver chose otherwise.
+    :class:`CoreDivisionAndTiling` carries unless a solver chose otherwise.
     """
 
     axes: tuple[TileAxis, ...] = ()
@@ -274,12 +289,19 @@ class TileSpec:
     def is_clean(self) -> bool:
         """True when no reduction axis is tiled, so every tile produces a
         finished slice of the output rather than a partial accumulation.
+        ``not is_clean`` is how the CP-SAT solve tells a reduction (K) tiling
+        apart (``_k_tiled_literal``, ``_k_tile_traffic_terms``,
+        ``_tiling_refusal``).
 
-        Landed with stage 1 and removed again by #4519 as unused; the
-        solver-driven tiling path in ``CoOptimizingAllocator._tiling_candidates``
-        is the caller that makes it live, and it is the single filter that keeps
-        reduction tilings (numerically fragile on e.g. softmax's max/sum) out of
-        the candidate menu."""
+        A K tiling adds up partial results tile by tile, which is numerically
+        fragile on some ops, such as softmax's max and sum. So auto coarse
+        tiling (``CoOptimizingAllocator._tiling_candidates``) offers only clean
+        tilings. A span-overflow menu also offers K tilings, but only where
+        ``_reduction_range_tiling_active`` holds. That is the gate the planner
+        uses before it tiles an op's reduction range itself, so the solve gets
+        a K tiling only where the pass could already apply one. The gate also
+        honours the ``config.enable_reduction_tiling`` kill switch (BMM aside;
+        for BMM, ``enumerate_tile_options`` emits no K tiling without it)."""
         return not any(a.is_reduction for a in self.axes)
 
     @property
@@ -292,7 +314,7 @@ class TileSpec:
 
 
 @dataclass
-class CoreDivision:
+class CoreDivisionAndTiling:
     """One permissible core-division of a buffer's producing op.
 
     ``splits`` is keyed by the producer's iteration symbols -- one entry per
@@ -353,7 +375,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     fields, so they stay on this subclass rather than the shared base.
     """
 
-    core_divisions: list[CoreDivision] = field(default_factory=list)
+    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
     # Producer buffer names; defines the producer->consumer edges for matching.
     parents: list[str] = field(default_factory=list[str])
     # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
@@ -395,7 +417,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     op_position: Optional[int] = None
     # Parent name -> whether this buffer's op reads that computed parent tile
     # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
+    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
+    # off its split space or off the menu.
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
@@ -688,7 +711,8 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
-    ``tile_tiebreak`` is its extra-tile term, recorded the same way.
+    ``tile_tiebreak`` is its two tiling terms (extra tiles, then the tiling
+    first on the menu), recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -996,7 +1020,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivision(
+            CoreDivisionAndTiling(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],

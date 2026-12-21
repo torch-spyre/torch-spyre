@@ -45,7 +45,7 @@ from torch._inductor.lowering import clone as clone_lowering
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
-from torch_spyre._inductor.loop_node import move_after, move_before
+from torch_spyre._inductor.loop_node import all_ops, move_after, move_before
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     copy_op_metadata,
@@ -156,7 +156,7 @@ def _select_bracket_targets(
     program = LoopProgram(graph)
     targets: list[tuple[FallbackKernel, list[Buffer]]] = []
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, FallbackKernel):
             continue
         if isinstance(op, _CollectiveKernel):

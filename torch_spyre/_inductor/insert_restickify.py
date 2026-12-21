@@ -24,13 +24,15 @@ import torch
 
 from .constants import ELIDED_COPY_BACK_ATTR
 from .errors import Unsupported
-from .ir import FixedTiledLayout, SpyreEmptyFallback
-from .loop_facts import enclosing_loops, is_looped
+from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
+from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_after, move_before
+from .views import tile_step_device_dim
+from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
 from .pass_utils import (
+    declared_max_or_none,
     drop_moved_term,
     invalidate_op_read_writes,
     patch_env,
@@ -45,18 +47,20 @@ from torch._inductor.ir import (
     Buffer,
     ComputedBuffer,
     FixedLayout,
+    FlexibleLayout,
     InputBuffer,
     IRNode,
     MutableBox,
     MutationLayoutSHOULDREMOVE,
     Operation,
+    Pointwise,
     ReinterpretView,
     Scan,
     StorageBox,
     TensorBox,
 )
 from torch_spyre._C import SpyreTensorLayout
-from torch._inductor.virtualized import V
+from torch._inductor.virtualized import ops, V
 
 from torch.utils._ordered_set import OrderedSet
 
@@ -379,10 +383,156 @@ def make_per_edge_inner_fn(orig_fn, swaps, name_map, canonical_args, moved_terms
     return inner
 
 
+@dataclass(frozen=True)
+class _PerTripSlice:
+    """The slice of a loop-invariant source one trip of a consumer's loops reads."""
+
+    size: list[int]
+    term: sympy.Expr
+
+
+def _reserved_size(size) -> list[sympy.Integer] | None:
+    """``size`` with each symbolic extent at its declared maximum, the extent a
+    buffer's device layout is reserved at; None when an extent has none."""
+    reserved = []
+    for d in size:
+        d = sympy.sympify(d)
+        if not d.is_Integer:
+            at_max = declared_max_or_none(d)
+            if at_max is None:
+                return None
+            d = sympy.Integer(at_max)
+        reserved.append(d)
+    return reserved
+
+
+def _per_trip_slice(
+    op: ComputedBuffer,
+    read: MemoryDep | None,
+    source_name: str,
+    target_layout: FixedTiledLayout,
+) -> _PerTripSlice | None:
+    """The per-trip slice to restickify, when a whole-operand copy cannot serve.
+
+    A restickify of a source outside the consumer's loops is a whole-operand copy
+    that the consumer reads at its per-trip advance. When the target layout puts
+    the advancing dim inside the stick, that advance lands mid-stick and cannot be
+    addressed, while the source's own layout may advance by whole sticks. Copying
+    only the slice the trip reads, at the advance in the source, keeps every
+    address whole-stick. Returns None (the whole-operand copy) unless:
+
+    - the consumer is in a loop, ``source_name`` is a buffer no loop tiles, and the
+      read advances with the consumer's loops (``loop_facts.loop_term``);
+    - apart from that advance, the read is the box ``read.size`` of the source,
+      dim for dim from its origin, so the copy iterates what the consumer does;
+    - the box keeps the source's strides (only the outermost dims shrink);
+    - the advance lands inside the target's stick but not inside the source's.
+    """
+    if read is None or not enclosing_loops(op):
+        return None
+    source = V.graph.try_get_buffer(source_name)
+    if source is None or is_looped(source):
+        return None
+    source_layout = source.get_layout()
+    if not isinstance(source_layout, FixedTiledLayout) or source_layout.offset != 0:
+        return None
+    try:
+        term = loop_term(op, read)
+    except (Unsupported, RuntimeError):
+        return None
+    if term == 0:
+        return None
+    rest = sympy.expand(sympy.sympify(read.index) - term)
+    src_size = _reserved_size(source_layout.size)
+    src_stride = [sympy.sympify(d) for d in source_layout.stride]
+    size = [sympy.sympify(d) for d in read.size]
+    if (
+        src_size is None
+        or len(size) != len(src_size)
+        or not all(d.is_Integer for d in (*size, *src_stride))
+    ):
+        return None
+    box = sum(
+        (st * var for st, var, n in zip(src_stride, read.var_names, size) if n != 1),
+        sympy.S.Zero,
+    )
+    if sympy.expand(rest - box) != 0:
+        return None
+    if any(n > m for n, m in zip(size, src_size)) or size == src_size:
+        return None
+    if list(FlexibleLayout.contiguous_strides(size)) != src_stride:
+        return None
+    for var in term.free_symbols:
+        step = term.coeff(var)
+        if not (step.is_Integer and step > 0):
+            return None
+        in_target = target_layout.device_layout
+        in_source = source_layout.device_layout
+        target_dim = tile_step_device_dim(
+            list(in_target.device_size), list(in_target.stride_map), step
+        )
+        source_dim = tile_step_device_dim(
+            list(in_source.device_size), list(in_source.stride_map), step
+        )
+        if target_dim != len(in_target.device_size) - 1:
+            return None
+        if source_dim in (-1, len(in_source.device_size) - 1):
+            return None
+    return _PerTripSlice([int(d) for d in size], term)
+
+
+def _create_per_trip_restickify_node(
+    restick_arg_info: RestickifyArgInfo, op: ComputedBuffer, piece: _PerTripSlice
+) -> ComputedBuffer:
+    """A restickify of the origin box ``piece.size`` of the source, in the target
+    layout shrunk to that box; the caller adds the per-trip advance to its read.
+    """
+    graph_lowering = V.graph
+    fx_graph = graph_lowering.graph
+    patch_env(graph_lowering)
+    source_name = restick_arg_info.arg_name
+    source = graph_lowering.get_buffer(source_name)
+    indexer = source.get_layout().make_indexer()
+    target = restick_arg_info.target_layout
+    first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
+    with fx_graph.inserting_before(first_compute_node):
+        fx_node = fx_graph.create_node(
+            "call_function", torch.ops.spyre.restickify.default, ()
+        )
+
+    def inner_fn(index, _name=source_name, _indexer=indexer):
+        return ops.load(_name, _indexer(index))
+
+    with IRNode.current_origins(OrderedSet([fx_node])), V.set_current_node(fx_node):
+        tile = Pointwise.create(
+            device=source.get_device(),
+            dtype=source.get_dtype(),
+            inner_fn=inner_fn,
+            ranges=list(piece.size),
+        )
+        tile.realize()
+    copy = tile.data.data
+    assert isinstance(copy, ComputedBuffer)
+    copy.origins = OrderedSet([fx_node])
+    graph_lowering.env[fx_node] = tile
+    copy.layout = FixedTiledLayout(
+        target.device,
+        target.dtype,
+        list(piece.size),
+        list(FlexibleLayout.contiguous_strides(piece.size)),
+        _resize_device_layout(
+            target.device_layout,
+            [int(d) for d in cast(list, _reserved_size(target.size))],
+            list(piece.size),
+        ),
+    )
+    return copy
+
+
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
     resticks_needed: list[RestickifyArgInfo],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> None:
     """Insert restickify nodes before op for each incompatible input, and patch
     op's inner_fn in place to read the new buffer names. op stays the same
@@ -393,7 +543,19 @@ def insert_restickify_on_node_inputs(
     name_map: dict[str, str] = {}
     moved_terms: dict[str, sympy.Expr] = {}
     for restick_arg_info in resticks_needed:
-        old_name, restick_buff = _create_restickify_node(restick_arg_info, op)
+        read = None
+        if enclosing_loops(op):
+            deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
+            dep_idx = _restickify_dep_index(deps, restick_arg_info)
+            read = deps[dep_idx] if dep_idx is not None else None
+        piece = _per_trip_slice(
+            op, read, restick_arg_info.arg_name, restick_arg_info.target_layout
+        )
+        if piece is None:
+            old_name, restick_buff = _create_restickify_node(restick_arg_info, op)
+        else:
+            old_name = restick_arg_info.arg_name
+            restick_buff = _create_per_trip_restickify_node(restick_arg_info, op, piece)
         old_name_buf = V.graph.try_get_buffer(old_name)
         source_record = getattr(old_name_buf, "_read_copy_elision_record", None)
         new_name = restick_buff.get_name()
@@ -415,12 +577,13 @@ def insert_restickify_on_node_inputs(
         # the consumer is a node.
         move_before(operations, op, restick_buff)
 
-        read = None
-        if enclosing_loops(op):
-            deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
-            dep_idx = _restickify_dep_index(deps, restick_arg_info)
-            read = deps[dep_idx] if dep_idx is not None else None
-        moved = place_copy_in_consumer_loops(restick_buff, old_name, op, read)
+        moved = place_copy_in_consumer_loops(
+            restick_buff,
+            old_name,
+            op,
+            read,
+            per_trip_term=None if piece is None else piece.term,
+        )
         if moved is not None:
             if old_name in moved_terms:
                 # The handler drops a moved term from every load that resolves to
@@ -506,7 +669,7 @@ def insert_restickify(graph: GraphLowering) -> None:
     if not hasattr(graph, "restickify_plan"):
         return
     restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
-    operations = graph.operations
+    operations = flat_view(graph.operations)
 
     for op in list(
         operations
@@ -528,7 +691,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
     - Schedule restickifies: for each input edge where the committed input STL is
       incompatible with what the op requires, record a restickify in the plan.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -843,7 +1006,7 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
 
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     tagged_ops = [op for op in operations if hasattr(op, "_restickify_plan")]
     if not tagged_ops:
         return
@@ -952,7 +1115,7 @@ def validate_no_restickify_on_mutation_targets(graph: GraphLowering) -> None:
         "validate_no_restickify_on_mutation_targets must run after insert_restickify"
     )
     restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         layout = op.get_layout()

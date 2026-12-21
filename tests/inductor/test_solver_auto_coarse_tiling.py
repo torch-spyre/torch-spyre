@@ -66,15 +66,17 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
+    SolveError,
     TileAxis,
     TileSpec,
     relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
@@ -638,6 +640,84 @@ class AutomatedCoarseTilingTests(
             self, factory(self), params["solver_method"]
         )
 
+    # ------------------------------------------------------------------
+    # Parallel SA restarts
+    # ------------------------------------------------------------------
+    def _compile_recording_sa_plans(self, case: "_TilingCase", parallel: bool):
+        """Compile ``case`` with the SA's auto tiling at four restarts, in
+        forked children or in sequence, and return the device result, the
+        tiling, and per solve what it wrote back."""
+        plans = []
+        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+
+        def plan(solver, cost_expr=None):
+            out = real(solver, cost_expr)
+            stats = dict(solver.last_solve_stats)
+            plans.append(
+                SimpleNamespace(
+                    view=[
+                        (
+                            b.name,
+                            b.chosen_division,
+                            str(b.core_divisions[b.chosen_division]),
+                            b.address,
+                            b.spill_reason,
+                        )
+                        for b in out
+                    ],
+                    workers=(stats.pop("workers"), stats.pop("failed_workers")),
+                    stats={k: v for k, v in stats.items() if k != "wall_s"},
+                    # Buffers whose winning division is generated and tiled.
+                    generated_tiled=[
+                        b.name
+                        for b, config in zip(out, solver.chosen)
+                        if config.menu_index is None and not config.tiling.is_untiled
+                    ],
+                )
+            )
+            return out
+
+        with (
+            patch.object(
+                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
+            ),
+            ts_inductor_config.patch(
+                sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
+            ),
+        ):
+            _, device, tiling = self._compile_and_collect(
+                case, (), layout_solver="simulated_annealing", auto_tiling=True
+            )
+        return device, tiling, plans
+
+    def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
+        """A forked restart sends its divisions back pickled, and a generated
+        tiled ``CoreDivisionAndTiling`` carries Inductor index symbols; the card-free
+        corpus has no generated divisions at all. Parallel and sequential
+        restarts must give the same plan, tiling and kernel results."""
+        case = self._mlp_case()
+        seq_device, seq_tiling, seq_plans = self._compile_recording_sa_plans(
+            case, parallel=False
+        )
+        torch.compiler.reset()
+        par_device, par_tiling, par_plans = self._compile_recording_sa_plans(
+            case, parallel=True
+        )
+        self.assertTrue(par_plans, "the SA solved nothing")
+        self.assertEqual(len(par_plans), len(seq_plans))
+        for seq, par in zip(seq_plans, par_plans):
+            self.assertEqual(seq.workers, (1, 0))
+            self.assertEqual(par.workers, (2, 0), "the restarts did not fork")
+            self.assertEqual(par.view, seq.view)
+            self.assertEqual(par.stats, seq.stats)
+            self.assertEqual(par.generated_tiled, seq.generated_tiled)
+        self.assertTrue(
+            any(p.generated_tiled for p in par_plans),
+            "no winning division is both generated and tiled, so none crossed the pipe",
+        )
+        self.assertEqual(_describe(par_tiling), _describe(seq_tiling))
+        self.assertTrue(torch.equal(par_device, seq_device))
+
 
 # ---------------------------------------------------------------------------
 # Read-distance (span-limit) enforcement on the discovery path
@@ -881,6 +961,28 @@ def _reads_graph_inputs_only(op) -> bool:
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
 
 
+@contextlib.contextmanager
+def _solve_errors():
+    """The ``SolveError`` each joint LX solve inside the block raises.
+
+    ``scratchpad_planning`` catches it and plans the graph again with first-fit
+    placement, so the compile succeeds and the results match CPU either way:
+    a case about the solve has to look here to fail.
+    """
+    errors: list[SolveError] = []
+    plan_allocation = CoOptimizingAllocator.plan_allocation
+
+    def recording(allocator, *args, **kwargs):
+        try:
+            return plan_allocation(allocator, *args, **kwargs)
+        except SolveError as error:
+            errors.append(error)
+            raise
+
+    with patch.object(CoOptimizingAllocator, "plan_allocation", recording):
+        yield errors
+
+
 def _hold_division_along_tiled_dim(cores: int):
     """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
 
@@ -995,7 +1097,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D0_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1037,7 +1139,9 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         original = ts_passes._hand_off_loop_nodes
 
         def spy(graph):
-            nodes = [op for op in graph.operations if isinstance(op, LoopNode)]
+            nodes = [
+                op for op in top_level(graph.operations) if isinstance(op, LoopNode)
+            ]
             seen["nodes"] = [
                 (
                     n.get_name(),
@@ -1046,7 +1150,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 )
                 for n in nodes
             ]
-            seen["violations"] = find_violations(list(graph.operations))
+            seen["violations"] = find_violations(list(top_level(graph.operations)))
             return original(graph)
 
         with patch.object(ts_passes, "_hand_off_loop_nodes", spy):
@@ -1073,7 +1177,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
@@ -1101,7 +1205,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): nested
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1379,12 +1483,17 @@ class TileOwnershipGroupingTests(unittest.TestCase):
     def test_narrowing_consumer_stays_out_of_its_producers_nest(self):
         # The consumer takes half the producer's rows, and the only tiling on
         # offer for either would walk them in one nest. A buffer read in part
-        # gets no pairs, so the solve may not pick that.
+        # gets no pairs, so the solve may not pick that: the nest breaks at the
+        # consumer, as derive_tiling_groups breaks it. The CP-SAT model once
+        # joined the two anyway, found no plan (INFEASIBLE), and the first-fit
+        # re-plan hid it.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        cpu, device, tiling = self._compile(
-            lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
-        )
+        with _solve_errors() as errors:
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
+            )
+        self.assertEqual(errors, [], "the CP-SAT solve found no plan")
         self._assert_close(device, cpu)
         for nest in _nests(tiling).values():
             self.assertLess(len(self._model_ops(nest)), 2, _describe(tiling))
@@ -1564,7 +1673,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): spec
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1636,9 +1745,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
         # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
         # split of the rows. Codegen narrows the split to one that divides the
         # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
-        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
-        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
-        # all) would split 4/4.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split:
+        # a tile of 4 rows (16 in all) would split 4/4.
         _, codes = run_and_get_code(
             self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
         )
@@ -1833,7 +1941,7 @@ class CommitLxViewsTests(unittest.TestCase):
     @staticmethod
     def _buf(name, address=None):
         return CoreDivisionBuffer(
-            name, 128, [0, 1], core_divisions=[CoreDivision()], address=address
+            name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
@@ -1859,7 +1967,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_copy_name("a", 0),
             128,
             [1, 2],
-            core_divisions=[CoreDivision()],
+            core_divisions=[CoreDivisionAndTiling()],
             address=256,
             relayout_parent="a",
             group=0,

@@ -236,6 +236,10 @@ def generate_constant_info(
                 encoded_value = 0x7FFE
             elif data_format == DataFormats.SEN169_FP16 and value == -DLFLOAT16_MAX:
                 encoded_value = 0xFFFE
+            elif data_format == DataFormats.SENINT16:
+                # encode_constant has no integer path; an int16 constant is its
+                # 16-bit pattern.
+                encoded_value = int(value) & 0xFFFF
             else:
                 encoded_value = encode_constant(value, data_format)
         except (ValueError, TypeError) as e:
@@ -722,16 +726,18 @@ def generate_sdsc(
 ):
     """Generate SDSC JSON for one OpSpec.
 
-    Returns a 4-tuple ``(sdsc_json, base_symbol_values, affine_strides, symbol_kinds)``:
+    Returns a 4-tuple ``(sdsc_json, symbol_keys, affine_strides, symbol_kinds)``:
     - ``sdsc_json``: the JSON dict to write to ``sdsc_N.json``
-    - ``base_symbol_values``: list of HBM byte offsets registered in ``symbols``
+    - ``symbol_keys``: the dedup key (a tuple, see ``local_symbols``) of each
+      address symbol this SDSC registered, in registration order; its length is
+      the number of values appended to ``symbols``
     - ``affine_strides``: list (parallel to ``sdsc_spec.args``) of per-level
       stride lists.  Each element is a list of dicts, one per loop-nesting level
       (outermost first), where each dict maps ``tiled_sym -> stride_bytes`` for
       that level's tiled symbols.  Used by ``bundle.py`` to emit ``affine.apply``
       ops inside ``scf.for`` loops, with one stride per level mapped to the
       correct loop variable.
-    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``base_symbol_values``.
+    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``symbol_keys``.
       Classifies each symbol as a kernel base address, per-core derived
       address, or pool-allocated address.
 
@@ -775,20 +781,22 @@ def generate_sdsc(
     # Keys use explicit namespacing to prevent any possibility of collision:
     #   ("kernel", arg_index)       — raw HBM base for kernel tensor arg_index
     #   ("kernel_slice", arg_index) — sliced base (raw + compile-time offset)
-    #   int addr                    — per-core derived address (c>0 kernel tensors,
-    #                                 always large HBM byte addresses)
+    #   ("kernel_derived", arg_index, addr)
+    #                               — per-core derived address (c>0 kernel tensors)
     #   ("pool", int offset)        — pool-allocated tensor compile-time offset
     #
-    # On the symbolic path, kernel sentinels are arg_index integers (0, 1, 2...).
-    # Keying by ("kernel", arg_index) rather than the sentinel value itself ensures
-    # no collision with pool offset 0 or any future sentinel scheme.
+    # On the symbolic path, kernel sentinels are arg_index integers (0, 1, 2...),
+    # so a per-core address is arg_index + byte offset and two tensors can share
+    # the same integer (e.g. 0 + 1024 == 128 + 896).  Every kernel key therefore
+    # carries arg_index; keying by the bare value would bind one tensor's cores to
+    # another tensor's buffer.
     #
     # NOTE: no cross-SDSC deduplication — each call to offset_as_symbol within
     # this SDSC gets its own sequential ID and appends to symbols.  Two SDSCs
     # that happen to share a base address will emit two separate arith.constant
     # declarations in bundle.mlir.  This keeps symbol IDs contiguous with the
     # symbols list indices: symbols[abs(id)-1] is always the value for id.
-    local_symbols: dict[tuple | int, int] = {}
+    local_symbols: dict[tuple, int] = {}
     # Parallel to local_symbols (insertion order): one SymbolKind per registered symbol.
     local_symbol_kind: list[SymbolKind] = []
 
@@ -810,20 +818,20 @@ def generate_sdsc(
             arg_index=arg_index,
         )
 
-    def offset_as_symbol(s, kind: SymbolKind):
-        key: tuple | int
-        if kind.is_pool:
-            key = ("pool", s)
-        elif kind.kind == "kernel":
-            key = ("kernel", kind.arg_index)
-        elif kind.kind == "kernel_slice":
-            key = ("kernel_slice", kind.arg_index, kind.offset)
-        elif kind.is_shard_kernel:
-            key = ("shard_kernel", kind.arg_index, kind.core_idx)
-        else:
-            # kernel_derived: s is a large per-core HBM byte address,
-            # distinct from pool offsets and sentinel values.
-            key = s
+    def offset_as_symbol(s, kind: SymbolKind, key: tuple | None = None):
+        # ``key`` overrides the default lookup key: a derived symbol whose
+        # value ``s`` is a placeholder, not an address (a shard box address).
+        if key is None:
+            if kind.is_pool:
+                key = ("pool", s)
+            elif kind.kind == "kernel":
+                key = ("kernel", kind.arg_index)
+            elif kind.kind == "kernel_slice":
+                key = ("kernel_slice", kind.arg_index, kind.offset)
+            elif kind.is_shard_kernel:
+                key = ("shard_kernel", kind.arg_index, kind.core_idx)
+            else:
+                key = ("kernel_derived", kind.arg_index, s)
         if key not in local_symbols:
             local_symbols[key] = -(symbol_id_offset + len(local_symbols) + 1)
             symbols.append(s)
@@ -874,8 +882,9 @@ def generate_sdsc(
                     f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
                 )
             shard_bytes = tensor.non_unified_shard_bytes
+            box_offset = tensor.non_unified_offset_bytes
             for c in range(sdsc_spec.num_cores):
-                offset_as_symbol(
+                shard_sym = offset_as_symbol(
                     tensor.arg_index,
                     SymbolKind.shard_kernel(
                         arg_index=tensor.arg_index,
@@ -884,6 +893,26 @@ def generate_sdsc(
                         shard_bytes=shard_bytes,
                     ),
                 )
+                if box_offset:
+                    # A box read (an in-graph slice on non-shard dims) starts
+                    # box_offset bytes into each core's own chunk. The shard
+                    # address stays the bundle parameter (shared by every
+                    # read of the tensor); this core's read address is
+                    # derived from it, which bundle.py emits as an
+                    # arith.addi on the parameter and kernel_cache hashes
+                    # by its offset. The value is a placeholder: a derived
+                    # symbol is always resolved through its base.
+                    offset_as_symbol(
+                        box_offset,
+                        SymbolKind.kernel_derived(
+                            # Bundle-global symbols index (symbol_id_offset
+                            # included), as for kernel_slice below.
+                            base_sym_idx=abs(shard_sym) - 1,
+                            offset=box_offset,
+                            arg_index=tensor.arg_index,
+                        ),
+                        key=("shard_box", tensor.arg_index, c, box_offset),
+                    )
             affine_strides.append([{} for _ in tiled_symbols])
             continue
         if "lx" in tensor.allocation:
@@ -1052,9 +1081,14 @@ def generate_sdsc(
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
         if tensor.non_unified:
+            box_offset = tensor.non_unified_offset_bytes
             return {
                 f"[{c}, 0, 0]": str(
-                    local_symbols[("shard_kernel", tensor.arg_index, c)]
+                    local_symbols[
+                        ("shard_box", tensor.arg_index, c, box_offset)
+                        if box_offset
+                        else ("shard_kernel", tensor.arg_index, c)
+                    ]
                 )
                 for c in range(sdsc_spec.num_cores)
             }
@@ -1071,7 +1105,7 @@ def generate_sdsc(
             slice_offset_bytes = sum(tensor.offsets.values()) * nb
             tile_offset_bytes = tensor.start_address - tensor.arg_index
             total_slice_offset = tile_offset_bytes + slice_offset_bytes
-            c0_slice_key: tuple | int = (
+            c0_slice_key: tuple = (
                 ("kernel_slice", tensor.arg_index, total_slice_offset)
                 if total_slice_offset > 0
                 else ("kernel", tensor.arg_index)
@@ -1093,7 +1127,7 @@ def generate_sdsc(
                 * nb
             )
             if is_pool_tensor:
-                key: tuple | int = ("pool", addr)
+                key: tuple = ("pool", addr)
             elif c == 0:
                 key = c0_slice_key
             elif addr == core0_addr_lookup:
@@ -1101,8 +1135,7 @@ def generate_sdsc(
                 # derived symbol was registered, reuse the sliced-base key.
                 key = c0_slice_key
             else:
-                # c>0 concrete per-core derived address (bare int key).
-                key = addr
+                key = ("kernel_derived", tensor.arg_index, addr)
             result[f"[{c}, 0, 0]"] = str(local_symbols[key])
         return result
 
@@ -1269,6 +1302,10 @@ def generate_sdsc(
             declared = int(ps.get("totalSize_", span))
             if nsplits == 1:
                 return max(span, declared)
+            if _coord_padding(str(dim), is_input) == "padded_nozeropad":
+                # A padded split axis reads exactly its halo-inclusive span per
+                # core: e.g. 7 outputs per core, k9 s1 -> (7-1)*1 + 9 = 15.
+                return span
             return max(span, span + int(ps.get("unneededPad_", 0)))
         return (
             _coord_size(str(dim), sdsc_spec.iteration_space[dim], is_input) // nsplits
@@ -1301,13 +1338,31 @@ def generate_sdsc(
             return sdsc_spec.input_coord_padding.get(str(dim), "nopad")
         return "nopad"
 
-    def _memorg_extra(is_input: bool) -> dict:
+    # Any windowed spatial dim with a real (non-zero) requested pad; the emitted
+    # padFront_/padBack_ are post-absorption residuals, so add the unneeded parts
+    # back.  The HBM input stays unpadded; the backend fills the LX pad lanes
+    # from the padval constant (default 0) only when the input's lx memOrg_
+    # says isZeroPadded.  Pools and the depthwise conv2d both set
+    # emit_memorg_padding; the depthwise conv's pad lanes are filled on chip
+    # too (the DSC resolves the shifted start address of a core slice that
+    # starts after the front pad), so both take isZeroPadded=1 on the windowed
+    # input.  The forward conv2d (CONV2D_FWD_OP) never carries padding (the
+    # decomposition routes pad>0 dense convs to im2col+matmul).
+    has_window_pad = (
+        sdsc_spec.opfunc in POOL_OPS or sdsc_spec.opfunc == DEPTHWISE_CONV2D_OP
+    ) and any(
+        int(ps.get("padFront_", 0)) + int(ps.get("unneededPadFront_", 0)) > 0
+        or int(ps.get("padBack_", 0)) + int(ps.get("unneededPadBack_", 0)) > 0
+        for ps in sdsc_spec.padding_sizes.values()
+    )
+
+    def _memorg_extra(is_input: bool, zero_pad_lx: bool = False) -> dict:
         """Extra memOrg_ padding fields, emitted only when the op needs them."""
         if not sdsc_spec.emit_memorg_padding:
             return {}
         return {
             "isPadded": 1 if is_input else 0,
-            "isZeroPadded": 0,
+            "isZeroPadded": 1 if (zero_pad_lx and has_window_pad) else 0,
         }
 
     active_core_ids = sdsc_spec.completed_producer_cores or tuple(
@@ -1592,7 +1647,11 @@ def generate_sdsc(
                                         "lx": {
                                             "isPresent": 1,
                                             **(
-                                                _memorg_extra(i < sdsc_spec.num_inputs)
+                                                _memorg_extra(
+                                                    i < sdsc_spec.num_inputs,
+                                                    # windowed activation only
+                                                    zero_pad_lx=i == 0,
+                                                )
                                                 if sdsc_spec.opfunc
                                                 != DEPTHWISE_CONV2D_OP
                                                 or i == 0

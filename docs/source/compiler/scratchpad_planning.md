@@ -207,17 +207,20 @@ work. It runs the planner, which decides which ops tile and groups them into
 loop nests. Each op of a group then gets a menu of the tilings the solve can
 take (`_span_overflow_menu`), in three steps:
 
-1. Check the op. The solve takes no tiling of a restickify, of an op it pins
-   to a fixed core split, or of an op in a `for_each_tile` region.
+1. Check the op. The solve takes no tiling of an op it pins to a fixed core
+   split, of an op in a `for_each_tile` region, or of a restickify it may still
+   pin untiled (`_read_copy_elision_record`).
 2. Generate the candidates (`_span_overflow_candidates`): the planner's tiling
-   first, then the output tilings auto tiling offers the op, with auto
-   tiling's span filter (`_spec_within_read_distance`). Untiled is never a
-   candidate. The planner's tiling stands alone when the filter cannot rank
-   tilings: the op's spans cannot be evaluated, or the untiled op is not shown
-   to overflow.
-3. Drop each candidate the solve cannot take: a reduction-range (K) axis, an
-   axis that lowers to no loop, a tiling the solver's tiling space does not
-   admit (the stick dim), and one that leaves no legal core split per tile.
+   first, then the tilings auto tiling offers the op, with auto tiling's span
+   filter (`_spec_within_read_distance`). Those are output tilings, and K
+   tilings where the planner itself may tile the op's reduction range
+   (`_reduction_range_tiling_active`). Untiled is never a candidate. The
+   planner's tiling stands alone when the filter cannot rank tilings: the op's
+   spans cannot be evaluated, or the untiled op is not shown to overflow.
+3. Drop each candidate the solve cannot take: an axis that lowers to no loop,
+   an output tiling the solver's tiling space does not admit, and one that
+   leaves no legal core split per tile. The planner's own tiling need not be in
+   the space, so a 2-D op's stick-dim tiling is on its menu.
 
 The per-tile split check is what keeps every choice legal: work division checks
 each split in the tile's frame against the full buffers, including the output
@@ -238,9 +241,20 @@ model is flat in the tile count where every input follows the tiled dim, so
 tilings that differ only in their count tie. The allocator adds a tie-break term
 to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
 first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
-fewest tiles. Like the idle-core term (see
-[co_optimizer.md](co_optimizer.md)), it is too small to outweigh a difference
+fewest tiles. A second, smaller term (`_planner_tiling_tiebreak`) sends the ties
+left after that to the tiling first on the menu: the planner's, unless the solve
+refused it. Like the idle-core term (see
+[co_optimizer.md](co_optimizer.md)), both are too small to outweigh a difference
 the model prices.
+
+A K tiling is a cut that no reader may share a loop with, since a reader in the
+loop would read a partial result. The lowering adds an accumulator the size of
+the output, a fill op that writes the reduction's identity into it once before
+the loop, and a combine op in the loop that adds each trip's partial result to
+it. The solver prices that traffic per trip
+(`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
+the split of the op it drains, as a copy op does (`planned_splits`), and the
+fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
@@ -250,14 +264,17 @@ groups left to it with the planner's tilings before first-fit placement.
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work
 division only records the ops to divide later, and the ops tiling adds join
-that record. A graph with sharded placements keeps the pass, because the shard
-plan must see every op that reads a sharded buffer, and tiling adds such ops.
+that record.
+
+A graph with sharded placements is planned the same way. The shard plan
+(`plan_sharded_hbm`) runs before any tiling and checks every reader of sharded
+storage. So a span-overflow group with an op on sharded storage is refused with
+`Unsupported`, and the tiling adds no reader the shard plan has not checked.
 
 The planner decides which ops tile; the solve decides how, and its nests need
-not be the planner's groups (`derive_tiling_groups`). An op the planner tiles
-on its stick dim (a 2-D op) or on K goes to the solve only when a tiling of
-another dim (M) fits. The solve tiles M, with a copy-out, without comparing it
-with the planner's tiling, which is not on the menu.
+not be the planner's groups (`derive_tiling_groups`). The solve compares the
+planner's tiling (a 2-D op's stick dim, or K) by cost with the other tilings on
+the menu (of M, say).
 
 ## Optimizations on softmax
 
@@ -465,12 +482,13 @@ The checks, in evaluation order (the first failure is the reason reported):
 | `read by restickify` | A transposed or uncertified local read may cross cores. The joint solver checks each candidate division, so the committed-division barrier can reject a valid candidate (#4655). | fixed divisions agree or exact local-read proof | None | `test_buffer_residency_adapter_rejection_strings` |
 | `extern kernel user or live across extern kernel` | Extern kernels read HBM. PR #3683 added this guard; enable_lx_context_switching uses LxContextSwitchingPass to dump and restore LX around the call. | extern boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `live across multi-output extern kernel` | Multi-output extern calls need HBM under either flag setting. LxContextSwitchingPass does not bracket them; the earlier extern guard handles the disabled case. | multi-output boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
+| `read by a collective` | Collectives read and reduce their operand in HBM. LxContextSwitchingPass does not bracket them, and the extern guard handles the disabled case (#6563). | collective reads HBM | Drained loop carry: `validated_drain_plans` (collective repointed at the drain) | `test_buffer_residency_adapter_rejection_strings`; `test_a_returned_carry_reduced_in_place_drains_with_its_collective` |
 | `index tensor or indirectly accessed` | Data-dependent indices and the values they address resolve through HBM. | direct addressing | None | `test_buffer_residency_adapter_rejection_strings` |
 | `graph output is a ReinterpretView` | A boundary output clone cannot rewrap a ReinterpretView. | rewritable output clone | None | `test_buffer_residency_adapter_rejection_strings` |
 | `graph output mutated after production` | An output clone placed after its producer would copy a stale value before a later mutation. Only a validated drain plan moves that clone after the counted loop. | output clone sees final value | Validated output drain: `validated_drain_plans` (clone follows counted loop) | `TestLoopCarryLxEligibility` |
 | `partial/offset read` | Sliced or multi-offset LX reads can address the wrong data. A certified zero-offset prefix needs a served full-backing gather. | complete read | Zero-offset linear prefix: `prefix_lx_gather_source` (one reader and one writer, full-backing served copy, physical stride preserved, unsplit K, disjoint LX spans); Contained local read: `local_lx_subrange_source` (rollout enabled, compact materializer or certified cache scatter, storage and lifetime permission, exact local byte coverage) | `test_buffer_residency_adapter_rejection_strings`; `test_prefix_lx_contraction_requires_exact_backing_stride`; `test_prefix_linear_reads_a_separate_full_backing_lx_gather`; `test_prefix_linear_without_served_copy_spills_the_source`; `test_prefix_linear_scheduler_demotion_retains_valid_hbm_clone`; `test_prefix_lx_contraction_requires_exact_backing_stride[second_reader]`; `test_registry_exception_keeps_later_guards` |
 | `core div mismatch: ...` | Fixed divisions must agree across users. The joint solver chooses compatible divisions instead of rejecting a provisional mismatch. | compatible fixed division | None | `test_buffer_residency_adapter_rejection_strings` |
-| `graph output (no clone); no consumer reads it from LX` | Without a boundary clone, a graph output must land in HBM. Residency also saves no reads when the producer has no LX consumer. | untiled reuse or boundary clone | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
+| `graph output (no clone); no consumer reads it from LX` | Without a boundary clone, a graph output must land in HBM. Residency also saves no reads when no read would be served from LX. With the division fixed first, a read counts once per loop trip that re-reads the same data and once if it walks the buffer (served_reads_by_buffer); the co-optimizing planner counts one read per use (#7373). | untiled reuse or boundary clone | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
 | `lx back gap` | A generic LX back gap can misaddress a read. The prefix exception needs a full-backing copy, an unsplit-K reader and a uniform per-core gap. | no unsupported LX gap | Zero-offset linear prefix: `prefix_lx_gather_source` (one reader and one writer, full-backing served copy, physical stride preserved, unsplit K, disjoint LX spans) | `test_prefix_linear_reads_a_separate_full_backing_lx_gather`; `test_buffer_residency_adapter_rejection_strings`; `test_prefix_lx_contraction_requires_exact_backing_stride`; `test_prefix_linear_without_served_copy_spills_the_source`; `test_prefix_linear_scheduler_demotion_retains_valid_hbm_clone`; `test_prefix_lx_contraction_requires_exact_backing_stride[second_reader]` |
 <!-- END GENERATED BUFFER RESIDENCY RULES -->
 
@@ -484,7 +502,13 @@ The adapter tests check the returned strings; the table does not replace them.
 
 Graph inputs use `_input_residency_reason`. They also require boundary cloning,
 rewritable uses, complete reads and useful LX reuse, and must not be written in
-place.
+place. Useful reuse means at least one read served after the clone-in. On the
+placement path, where each op's core division is fixed before LX planning, the
+reads are counted by `served_reads_by_buffer`: an input read at the same
+addresses on each trip of a loop is served on every trip after the first. The
+co-optimizing planner counts one read per use after the first
+(`flat_served_reads`). It chooses divisions together with residency, and its
+cost model under-prices the cores that residency can cost (#7373).
 
 A narrow exception permits an untiled matmul to read a zero-offset prefix made
 of complete storage sticks. It requires one private, full-width producer and a
@@ -548,9 +572,11 @@ table below. It is separate from `SLICE_OWNERSHIP_PROOFS`.
 | Floor-affine rectangle containment; floor-only recovery | `project_floor_affine_slice_axis` | one ascending affine floor, complete physical read rectangle, unchanged coordinates and caller admission | `test_floor_slice_projection_rejects_unproven_access`; `test_attention_output_repack_handoff`; `test_ownership_callers_keep_their_admission_policy` |
 <!-- END GENERATED OWNERSHIP PROOFS -->
 
-The following rows describe transfer checks and shortlist selection. They do
-not change admission order or authorize storage reuse. A reserved shortlist
-slot is a search heuristic, not an ownership proof or a performance guarantee.
+The following rows describe transfer-route checks, materializers and shortlist
+selection. A route certificate is one admission gate, not permission by itself:
+source eligibility, storage, lifetime, capacity and emission checks still apply.
+A reserved shortlist slot is a search heuristic, not an ownership proof or a
+performance guarantee.
 
 <!-- BEGIN GENERATED TRANSFER CERTIFICATES -->
 | Certificate | Function | Requires | Predicate tests | Integration tests |
@@ -559,8 +585,9 @@ slot is a search heuristic, not an ownership proof or a performance guarantee.
 | Full-replica shortlist reservation | `torch_spyre._inductor.scratchpad.allocator.CoOptimizingAllocator._cap_relayout_groups` | ownership flag ON; cheapest priced full replica; an existing unpinned slot; sibling pins, prices and cap preserved; solver may decline the copy | `test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Updated-input cache snapshot | `torch_spyre._inductor.scratchpad.lx_relayout._is_activation_source` | earlier direct cache mutation; immutable restickified snapshot; original cache load and dependencies preserved | `test_work_division_hint.py::test_lx_relayout_activation_policy_is_source_wide` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Fewer-core complete partitions | `torch_spyre._inductor.scratchpad.lx_relayout.core_domain_rejection` | integral core ratio; complete disjoint partitions; larger domain uses every compute core; physical spans stay separate | `test_solver_relayout_candidates.py::test_consumer_rules_are_shared_with_the_committed_collector` | `test_solver_relayout_e2e.py::test_k_projection_rope_complete_contraction` |
+| Completed-reduction transfer routes | `torch_spyre._inductor.scratchpad.lx_relayout.derive_completed_reduction_routes` | one supported split reduction; every output group has each reduction position once; the last-position cores alone supply finished values; complete destination coverage and an integral core-count ratio; the committed plan retains the candidate's finishing cores | `test_work_division_hint.py::test_completed_reduction_finisher_is_the_last_position_not_the_last_core`; `test_work_division_hint.py::test_completed_reduction_serves_any_destination_that_divides_the_source`; `test_work_division_hint.py::test_completed_reduction_serves_uneven_fan_in_and_fan_out` | `test_work_division_hint.py::test_split_k_result_reaches_a_consumer_on_other_cores`; `test_work_division_hint.py::test_split_reduction_result_reaches_a_consumer_with_the_same_ownership`; `test_work_division_hint.py::test_completed_result_serves_two_pointwise_consumers` |
 | Persistent external cache scatter | `torch_spyre._inductor.scratchpad.lx_relayout._persistent_scatter_consumer` | fresh immutable matmul source; one external indirect overwrite; no source alias or cache read; mutation order and lifetime preserved | `test_solver_relayout_candidates.py::test_persistent_scatter_requires_independent_immutable_source` | `test_solver_relayout_e2e.py::test_v_projection_cache_handoff_preserves_persistent_alias` |
-| Post-loop sum of a loop carry | `torch_spyre._inductor.scratchpad.lx_relayout._relayout_consumer_kind_supported` | co-optimizing solve that decides relayouts; carry storage with an FX origin and no writer after its loop; a sum outside every loop; in-loop accesses keep the carry's own ownership; movement, capacity and price gates unchanged | `test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry`; `test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends` | `test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry` |
+| Post-loop sum of a loop carry | `torch_spyre._inductor.scratchpad.lx_relayout._relayout_consumer_kind_supported` | co-optimizing solve that decides relayouts; carry storage with an FX origin and no writer after its loop; a sum outside every loop; in-loop accesses keep the carry's own ownership; movement, capacity and price gates unchanged | `test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry`; `test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends`; `test_solver_relayout_candidates.py::test_a_sum_the_program_puts_in_a_loop_takes_no_relayout`; `test_solver_relayout_candidates.py::test_a_post_loop_sum_of_a_carry_is_a_supported_consumer` | `test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry` |
 | Contained local LX read | `torch_spyre._inductor.scratchpad.lx_relayout.local_lx_emission_contract` | ownership flag ON; shared graph and compact-read geometry gate; same-core byte certificate; fresh final access; disjoint live allocations | `test_lx_read_contracts.py::test_stale_or_unsafe_final_facts_are_rejected`; `test_work_division_hint.py::test_local_read_rollout_declines_before_graph_access` | `test_solver_relayout_e2e.py::test_gate_up_full_parent_repartition`; `test_solver_relayout_e2e.py::test_gate_up_halves_read_the_matmul_output_in_place` |
 | Full-parent copy for local subranges | `torch_spyre._inductor.scratchpad.lx_relayout.materialize_lx_relayouts` | complete parent copied once per destination group; every partial reader re-certified against the destination view; positive disjoint LX spans | `test_subrange_transfer.py::test_gate_up_siblings_have_distinct_copy_identity`; `test_solver_relayout_decision.py::test_copy_is_sized_by_the_destination_span_not_the_source_share` | `test_solver_relayout_e2e.py::test_gate_up_full_parent_repartition` |
 | Pointwise persistent-scatter materializer | `torch_spyre._inductor.scratchpad.lx_relayout._pointwise_scatter_materializer` | ownership flag ON; one certified compact parent subrange; complete scatter read; persistent-scatter storage, alias and ordering checks | `test_solver_relayout_candidates.py::test_pointwise_scatter_materializer_admission` | None |
@@ -596,10 +623,12 @@ each buffer and is the gate for whether a buffer is even eligible.
   `pass_utils.py`), which device dim each core's slice occupies, and the
   core→slice mapping, matches. A genuine single-core "owns the whole
   buffer" access is encoded distinctly from a multi-core broadcast that
-  also touches the whole buffer, so the two never compare equal by
-  accident. A writer/reader core-count disagreement, a partial-sum
-  (K-split-reduction) writer, or any unrepresentable geometry yields
-  `core_div_mismatch` (`-1`) and disqualifies the buffer from LX.
+  accident. Without a planned copy, a writer/reader core-count disagreement,
+  a partial-sum (K-split-reduction) writer, or any unrepresentable geometry
+  yields `core_div_mismatch` (`-1`) and disqualifies the buffer from direct LX
+  residency. A completed-reduction copy names only the cores that hold finished
+  values as its source; it does not make unfinished partial values readable.
+  See [Split-K results in LX](work_division_planning.md#split-k-results-in-lx).
 
 :::{figure} ../_static/images/lx/core-div-mismatch-spill.svg
 :alt: When writer and reader agree on the per-core split the buffer stays on LX at no off-chip cost; when they disagree it is written to HBM and read back, costing twice its size in off-chip traffic.
@@ -676,11 +705,14 @@ Those two modes minimize two different objectives:
   core usage, (4) prefer a balanced division (minimize the summed squared
   split factors), (5) minimize the summed tile count. The traffic term is
   *differential*: a resident buffer contributes 0, and a spill is charged
-  what it adds over residency -- `(consumers + 1) × size` for an
-  intermediate (one re-read each, plus the producer write residency would
-  have kept on-chip), `consumers × size` for a graph output, and
-  `(consumers - 1) × size` for a graph input, which pays a clone-in read
-  either way. With no candidate divisions or tilings to choose, levels
+  what it adds over residency -- `(served + 1) × size` for an
+  intermediate (each served read, plus the producer write residency would
+  have kept on-chip), `served × size` for a graph output, and
+  `served × size` for a graph input, whose clone-in read is not served. The
+  served reads come from `served_reads_by_buffer`: each reader counts once
+  per time its loop nest transfers the buffer, so a read at the same
+  addresses on every trip counts every trip and a read that walks the buffer
+  counts once. With no candidate divisions or tilings to choose, levels
   2--5 have nothing left to decide and the solve reduces to that traffic
   term.
 - **Co-optimizing** (`co_optimizing_lx_planning`, the default): the
@@ -694,8 +726,9 @@ Those two modes minimize two different objectives:
   floating point before the solve, and CP-SAT works out which entry of a
   table applies. With span-overflow menus (see
   [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
-  the cuts' copy traffic is added, and a tie-break term sends ties between
-  tilings to the fewest tiles. An expression the tables cannot lower raises
+  the cuts' copy traffic and the K accumulators' traffic are added, and two
+  tie-break terms send ties between tilings to the fewest tiles, then to the
+  planner's tiling. An expression the tables cannot lower raises
   `TableLoweringError`, which fails the compile unless
   `config.cpsat_table_lowering_fallback` (`CPSAT_TABLE_LOWERING_FALLBACK=1`)
   is on. When there is no usable expression -- symbolic shapes, a

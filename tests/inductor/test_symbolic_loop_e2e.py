@@ -481,6 +481,132 @@ class TestAStartOffsetOnTheDeclaredDim(unittest.TestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
+def _gram(x):
+    """``x.T @ x`` summed tile by tile, with ``x`` passed as both operands."""
+    _bounded(x.shape[0])
+
+    def body(acc, tiles):
+        left, right = tiles
+        return acc + left.transpose(0, 1) @ right, None
+
+    acc, _ = for_each_tile(
+        body, (x, x), dims=(0, 0), tile_size=TILE, init=x.new_zeros((COLS, COLS))
+    )
+    return acc
+
+
+# Column slices of one declared tensor run from two tiles up. At one tile a
+# column slice adds a guard that splits the declared range, and the second
+# compile is refused, the same for one slice alone: a gap of its own.
+VIEW_SPEC = {"min": 2 * TILE, "max": MAX_ROWS, "granularity": TILE}
+VIEW_SIZES = [ROWS, 2 * TILE, MAX_ROWS, 448, 192]
+
+
+def _bounded_from_two_tiles(rows):
+    torch._check(rows >= VIEW_SPEC["min"])
+    torch._check(rows <= MAX_ROWS)
+    torch._check(rows % TILE == 0)
+
+
+def _square(x):
+    """``x * x`` tile by tile, with ``x`` passed as both operands."""
+    _bounded(x.shape[0])
+
+    def body(_carry, tiles):
+        return None, tiles[0] * tiles[1]
+
+    _carry, out = for_each_tile(body, (x, x), dims=(0, 0), tile_size=TILE, out_dim=0)
+    return out
+
+
+def _halves(kv):
+    """``k.T @ v`` for the two column halves of one tensor."""
+    _bounded_from_two_tiles(kv.shape[0])
+    k, v = kv[:, :COLS], kv[:, COLS:]
+
+    def body(acc, tiles):
+        k_tile, v_tile = tiles
+        return acc + k_tile.transpose(0, 1) @ v_tile, None
+
+    acc, _ = for_each_tile(
+        body, (k, v), dims=(0, 0), tile_size=TILE, init=kv.new_zeros((COLS, COLS))
+    )
+    return acc
+
+
+def _chunks(qkv):
+    """``(q * k).T @ v`` for the three column chunks of one tensor."""
+    _bounded_from_two_tiles(qkv.shape[0])
+    q, k, v = qkv.chunk(3, dim=-1)
+
+    def body(acc, tiles):
+        q_tile, k_tile, v_tile = tiles
+        return acc + (q_tile * k_tile).transpose(0, 1) @ v_tile, None
+
+    acc, _ = for_each_tile(
+        body,
+        (q, k, v),
+        dims=(0, 0, 0),
+        tile_size=TILE,
+        init=qkv.new_zeros((COLS, COLS)),
+    )
+    return acc
+
+
+class TestOperandsOnOneBuffer(unittest.TestCase):
+    """Two sliced operands of one loop that sit on one declared buffer (#7198).
+
+    torch copies the second of two loop inputs on one buffer, in full, before
+    the loop. Under a declared size that copy runs over the declared size
+    outside any loop. ``for_each_tile`` passes the same tensor to the loop
+    once, and the Spyre compile leaves different views of one buffer uncopied
+    (``patches._share_read_only_loop_inputs``). The data is 0/1, so every sum
+    is an integer of at most MAX_ROWS and the comparison is exact.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+
+    def _serves_the_range(self, fn, width, reference, spec=SPEC, sizes=SIZES):
+        counters.clear()
+        host = torch.randint(0, 2, (MAX_ROWS, width)).to(torch.float16)
+        x = host.to(DEVICE_NAME, dynamic={0: spec})
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        for rows in sizes:
+            x.resize_((rows, width))
+            torch.testing.assert_close(
+                compiled(x).cpu().float(),
+                reference(host[:rows].float()),
+                msg=f"at {rows} rows",
+            )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    def test_the_same_tensor_as_two_operands(self):
+        self._serves_the_range(_gram, COLS, lambda a: a.T @ a)
+
+    def test_the_same_tensor_read_at_one_position(self):
+        """A pointwise body: both operands read the same element."""
+        self._serves_the_range(_square, COLS, lambda a: a * a)
+
+    def test_two_halves_of_one_tensor(self):
+        self._serves_the_range(
+            _halves,
+            2 * COLS,
+            lambda a: a[:, :COLS].T @ a[:, COLS:],
+            VIEW_SPEC,
+            VIEW_SIZES,
+        )
+
+    def test_three_chunks_of_one_tensor(self):
+        def reference(a):
+            q, k, v = a.chunk(3, dim=-1)
+            return (q * k).T @ v
+
+        self._serves_the_range(_chunks, 3 * COLS, reference, VIEW_SPEC, VIEW_SIZES)
+
+
 def _tiled_gelu_rows_last(x, out_dim):
     _bounded(x.shape[0])
 

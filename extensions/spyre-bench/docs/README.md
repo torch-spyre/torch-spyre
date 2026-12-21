@@ -278,12 +278,19 @@ spyre-bench plan --catalog benchmarks --central shared --purpose nightly --subje
 Flags (each with its `BENCH_*` env twin): `--catalog` (`BENCH_DIR`), `--central` (`BENCH_CENTRAL`), `--pack`
 (`BENCH_PACK`), `--purpose` (`BENCH_PURPOSE`), `--environment` (`BENCH_ENVIRONMENT`), `--select`/`--selection`
 (`BENCH_SELECTION`), `--cases` (`BENCH_CASES`), `--tier` (`BENCH_TIER`), `--suite` (`BENCH_SUITES`), `--type`
-(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--reuse` (`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
+(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--subject-attr` (`BENCH_SUBJECT_ATTRS`), `--reuse`
+(`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
 (`BENCH_MAX_AGE`), `--set` (`BENCH_SET`), `--budget` (`BENCH_BUDGET`), `--arch` (`BENCH_ARCH`), `--devices`
 (`BENCH_DEVICES`), `--nodes` (`BENCH_NODES`), `--reference-node` (`BENCH_REFERENCE_NODE`), `--env-id`
 (`BENCH_ENV_ID`), `--store` (`BENCH_STORE`), `--request` (`BENCH_REQUEST`), `--out` (`BENCH_PLAN_OUT`), `--json`.
 Precedence: flag, env twin, request file (`--request`, the engine request shape), default. `--select` and `--cases`
 work as a pair: a flag of either beats both env twins, which are not merged with it.
+
+- **The subject** is the artifact under test. `--subject-id` is its id; `--subject-attr subject.dep.<name>=<version>`
+  (repeatable) records what was *in* it. The id alone does not say which versions a store should attribute a change to,
+  and attrs reach one only as run props: they are written under the class's own root (`subject.id`,
+  `subject.dep.<name>`, `subject.lineage`), carried into the Result's `run_props`, and kept there by the ingest, which
+  preserves the `subject.` namespace. A key outside that root belongs to another class and is refused.
 
 - **Reuse** needs the same subject artifact, the same `env_id` (or the Selection's label keys), the same pinning label,
   validity at least the purpose floor, enough repeats and an age within `--max-age`. A stored row that lacks `env.id` or
@@ -416,10 +423,15 @@ results/bench/
   `setsid` can still write where it knows the path: the isolation is against the benchmark's files, not a hostile
   same-user process. Logs: `ingest/ingest-<n>.log` (stdout) and `.stderr.log`, capped.
   Resolution: `--ingest-cmd`, else the case's `run.ingest`, else the profile default (`python -I -m
-  spyre_clickhouse_ingest results ...`): `perf-kernel` uses `--xml-dir` and threads `--run-id <the engine's run id>`;
-  `vllm`/`vllm-sweep` use `--vllm-results-dir` and `generic`/engine mode `--benchmarks-dir --component <plan
-  component>`, both with `--trigger-type perf` and `--jenkins-run-key
-  manual:spyre-bench:<engine run id>-<16 hex of the case name>`. **Every case gets its own run key** (the ingest
+  spyre_clickhouse_ingest results ...`): `kernel`/`perf-kernel` use `--xml-dir` and thread `--run-id <the engine's run id>`;
+  `serve`/`vllm` and their `-sweep` twins use `--vllm-results-dir`, and `generic`/engine mode uses `--benchmarks-dir
+  --component <plan component>`, both with `--trigger-type perf` and `--jenkins-run-key
+  manual:spyre-bench:<engine run id>-<16 hex of the case name>`. The default vLLM argv also passes the case's
+  dataset (its workload's `input.*.dataset`) and its environment name as `--bundle-prop dataset=... --bundle-prop
+  machine_config=...`; the ingest records them as unhashed props on the benchmark and its run rows, so they are
+  filterable without re-keying any stored id. A custom `run.ingest` can take the same values as `{dataset}` and
+  `{machine_config}`. Because they are not hash inputs, the case name stays what separates one series from another:
+  keep the dataset (or trace) in the case name, as the shipped `llm-serving` bundle does. **Every case gets its own run key** (the ingest
   refuses a second bundle under one key), so N ok bundle cases mean N invocations and N stored run ids. **The stored
   run_id is not the engine's:** the bundle profiles derive it from the run key and ignore `--run-id`, so the engine
   reads the ingest's report (the last stdout line that is a JSON object, with a string `run_id` and status
