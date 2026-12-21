@@ -18,15 +18,21 @@
 
 Reads the SQL verdict view, and beside the rolling verdict the anchored one (against the accepted baseline of the
 series); the engine never decides a verdict itself. Output and exit codes: docs/README.md.
+
+What the view cannot judge, this reader caps: a `regressed` standing on fewer than three repeats, on noisy
+repeats, or on a run whose validity is below `unqualified_env` is lowered to `suspected` and names its reason
+(`spyre_bench.verdict_caps`). The view's own word is kept beside it as `view_status`, so a capped row shows both.
+A store that cannot report the evidence (no schema 81-84) leaves the verdict as the view gave it, and says so.
 """
 
 import argparse
 import json
 import sys
 import uuid
+from collections import Counter
 from pathlib import Path
 
-from spyre_bench import cliutil, engine, store as stores
+from spyre_bench import cliutil, engine, store as stores, verdict_caps
 from spyre_bench.cliutil import UsageError
 
 VERDICT_SCHEMA = "bench.verdict/1"
@@ -61,6 +67,45 @@ def normal(row, quiet):
         for k in VALUE_FIELDS:
             out.pop(k)
     return out
+
+
+def evidence_of(raw, context):
+    """The evidence behind one verdict row, or None when the store could not report any for its run."""
+    ctx = (context or {}).get(raw.get("run_key", raw.get("run_id")))
+    if ctx is None:
+        return None
+    key = (raw.get("benchmark_key", raw.get("benchmark_id")), raw.get("backend"), raw.get("metric"))
+    return {**ctx, "noise": (ctx.get("noise") or {}).get(key)}
+
+
+def apply_caps(v, raw, context, evidence=False, min_repeats=verdict_caps.MIN_REPEATS):
+    """Lower a `regressed` the evidence cannot support, keeping the view's own word as `view_status`.
+
+    Without evidence the verdict is left exactly as the view gave it: a store that cannot say how many repeats
+    there were must not be read as saying there were enough. `evidence` also records what the cap was judged on.
+    """
+    v["view_status"] = v["status"]
+    ev = evidence_of(raw, context)
+    if ev is None:
+        return
+    noise = ev.get("noise")
+    n_repeats = None if noise is None or noise.get("n_repeats") is None else int(noise["n_repeats"])
+    v["status"], v["reason"] = verdict_caps.cap(
+        v["status"],
+        v["reason"],
+        metric=raw.get("metric") or "",
+        validity_states=ev.get("validity") or [],
+        trust=ev.get("trust") or "",
+        n_repeats=n_repeats,
+        suspect_data=bool(ev.get("suspect_data")),
+        suspect_repeats=bool(noise and noise.get("is_suspect")),
+        min_repeats=min_repeats,
+    )
+    if evidence:
+        v["n_repeats"] = n_repeats
+        v["validity"] = verdict_caps.worst_validity(ev.get("validity") or [])
+        v["trust"] = ev.get("trust") or ""
+        v["purpose"] = ev.get("purpose") or ""
 
 
 ANCHORED_FIELDS = (
@@ -112,8 +157,12 @@ def match_anchored(by, raw):
     return scoped[0] if len(scoped) == 1 else None
 
 
-def attach_anchored(pairs, anchored_rows, quiet):
-    """Put each metric's anchored verdict on its rolling row; the summary counts, or None when the store has no view."""
+def attach_anchored(pairs, anchored_rows, quiet, context=None):
+    """Put each metric's anchored verdict on its rolling row; the summary counts, or None when the store has no view.
+
+    The anchored verdict takes the same evidence caps as the rolling one: `--fail-on-anchored regressed` must not
+    fail on evidence that could not support a rolling `regressed` either.
+    """
     if anchored_rows is None:
         for v, _ in pairs:
             v["anchored"] = None
@@ -121,7 +170,10 @@ def attach_anchored(pairs, anchored_rows, quiet):
     by = anchored_index(anchored_rows)
     for v, raw in pairs:
         row = match_anchored(by, raw)
-        v["anchored"] = anchored_of(row, quiet) if row else None
+        a = anchored_of(row, quiet) if row else None
+        if a is not None:
+            apply_caps(a, raw, context)
+        v["anchored"] = a
     return {s: sum(bool(v["anchored"]) and v["anchored"]["status"] == s for v, _ in pairs) for s in ANCHORED_STATUSES}
 
 
@@ -129,15 +181,21 @@ def worst(statuses):
     return min(statuses, key=SEVERITY.index) if statuses else None
 
 
-def build(rows, run_ids, artifact_id, store_name, quiet, anchored_rows=None):
+def build(rows, run_ids, artifact_id, store_name, quiet, anchored_rows=None, context=None):
     pairs = sorted(((normal(r, quiet), r) for r in rows), key=lambda p: (p[0]["name"] or "", p[0]["metric"] or ""))
     verdicts = [v for v, _ in pairs]
-    anchored = attach_anchored(pairs, anchored_rows, quiet)
+    for v, raw in pairs:
+        apply_caps(v, raw, context, evidence=True)
+    anchored = attach_anchored(pairs, anchored_rows, quiet, context)
     per = {}
     for v in verdicts:
         per.setdefault((v["benchmark_id"], v["name"]), []).append(v["status"])
     summary = {"total": len(verdicts), **{s: sum(v["status"] == s for v in verdicts) for s in engine.VERDICTS}}
     summary["worst"] = worst([v["status"] for v in verdicts])
+    # Why the suspected ones are suspected, so a caller reporting counts can say more than "3 suspected".
+    summary["reasons"] = dict(
+        sorted(Counter(v["reason"] for v in verdicts if v["status"] == "suspected" and v["reason"]).items())
+    )
     if anchored is not None:
         summary["anchored"] = anchored
     return {
@@ -167,9 +225,20 @@ def text(doc):
         lines.append(f"no verdict rows for {', '.join(doc['empty_run_ids'])}")
     for v in doc["verdicts"]:
         lines.append(
-            f"{v['status']:<11} {v['name']}  {v['metric']}  [{v['tier']}]  {v['reason']}".rstrip() + anchor_text(v)
+            f"{v['status']:<11} {v['name']}  {v['metric']}  [{v['tier']}]  {v['reason']}".rstrip()
+            + cap_text(v)
+            + anchor_text(v)
         )
     return "\n".join(lines)
+
+
+def cap_text(v):
+    """Names the view's own word when this reader lowered it, so a capped row is never mistaken for the view's."""
+    shown = v.get("view_status")
+    if not shown or shown == v["status"]:
+        return ""
+    repeats = f", {v['n_repeats']} repeat(s)" if v.get("n_repeats") is not None else ""
+    return f"  | view said {shown}{repeats}"
 
 
 def anchor_text(v):
@@ -263,6 +332,7 @@ def execute(a, st=None):
             run_ids = [latest]
         by_id = {rid: st.verdict_rows(rid) for rid in run_ids}
         rows = [r for rid in run_ids for r in by_id[rid]]
+        context = {rid: c for rid in run_ids if (c := st.verdict_context(rid)) is not None}
         got = None if a.no_anchor else [st.anchored_rows(rid) for rid in run_ids]
         anchored = None if got is None or all(g is None for g in got) else [x for g in got for x in (g or [])]
         if a.fail_on_anchored and anchored is None:
@@ -271,7 +341,7 @@ def execute(a, st=None):
                 file=sys.stderr,
             )
             return cliutil.EXIT_INVALID
-        doc = build(rows, run_ids, artifact, store_name, cliutil.flag_on(a.quiet, "BENCH_QUIET"), anchored)
+        doc = build(rows, run_ids, artifact, store_name, cliutil.flag_on(a.quiet, "BENCH_QUIET"), anchored, context)
         unjudged = [v for v in doc["verdicts"] if v.get("anchored") is None]
         if a.fail_on_anchored and unjudged:
             names = ", ".join(sorted({f"{v['name']} {v['metric']}" for v in unjudged})[:5])
@@ -285,6 +355,12 @@ def execute(a, st=None):
         return cliutil.EXIT_INVALID
     if note:
         print(f"note: {note}", file=sys.stderr)
+    if rows and not context:
+        print(
+            "note: the store reports no repeat or validity evidence (apply schema 81-84); verdicts are the view's "
+            "own, with no evidence cap applied",
+            file=sys.stderr,
+        )
     print(json.dumps(doc, indent=1) if a.json else text(doc))
     for rid in doc["empty_run_ids"]:
         print(f"warning: no verdict rows for {rid}", file=sys.stderr)

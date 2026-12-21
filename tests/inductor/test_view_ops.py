@@ -2712,7 +2712,7 @@ class TestUnalignedChunkIntoCatCompiled:
 class TestSize1RestickifyOfALaterStick:
     """``[8, 130][:, 97:].unsqueeze(-1)`` reads 33 elements of each row's second
     stick through a size-1 restickify (``compute_size1_restickify_layout``), whose
-    stick group's outer coordinate is the constant 1 (``_zero_outer_dim_for_stick``).
+    stick group's outer coordinate is the constant 1 (``_const_outer_dim_for_stick``).
     """
 
     def test_add_size1_dim(self, dtype):

@@ -54,8 +54,9 @@ The transpose / permute / strided cases below deliberately exercise
 NON-contiguous views (see TestCopyFromD2DStridedViews). permute / select at
 stick-aligned offsets are carried by the offset fix; a stepped slice is the
 same strided-coordinate shape as the column narrow above and passes since
-issue #4050; transpose still fails in the restickify layout pass (a
-pre-existing backend limitation, not a regression from this fix).
+issue #4050; transpose of a whole tensor, or of a narrow of more than one
+column, still fails in the restickify layout pass (a pre-existing backend
+limitation, not a regression from this fix).
 """
 
 import unittest
@@ -214,14 +215,17 @@ class TestCopyFromD2DStridedViews(unittest.TestCase):
 
     permute and select work (the offset fix carries them), and so does a
     stepped slice since issue #4050 fixed strided stick-tile coordinates.
-    Two transpose cases are marked expectedFailure: they fail in the Spyre
-    restickify layout pass ("no mechanism to resolve stick incompatibility" /
-    "scatter elements from one stick to multiple sticks"), NOT in offset
-    handling. Verified to fail identically on the pre-fix baseline (offset==0
-    transpose reduces lower_spyre_from_d2d to the original mutate_to), so these
-    are pre-existing backend limitations, not regressions from this fix, and
-    reconstructing size+stride explicitly (Option 1) would not resolve them.
-    Tracked for the follow-up PR.
+    A one-column narrow of a transposed view at several offsets
+    (test_transpose_varying_offsets_loop) works since a restickify of a slice
+    on a stick boundary is planned (issue #6239).
+    The other transpose cases are marked expectedFailure: they fail in the
+    Spyre restickify layout pass ("no mechanism to resolve stick
+    incompatibility" / "scatter elements from one stick to multiple sticks"),
+    NOT in offset handling. Verified to fail identically on the pre-fix baseline
+    (offset==0 transpose reduces lower_spyre_from_d2d to the original
+    mutate_to), so these are pre-existing backend limitations, not regressions
+    from this fix, and reconstructing size+stride explicitly (Option 1) would
+    not resolve them. Tracked for the follow-up PR.
     """
 
     @unittest.expectedFailure

@@ -452,6 +452,12 @@ def _spread_small_gather_index(
     lanes padding the gather never reads) lets the entry dim split per entry, at the
     cost of moving the index's few sticks.
 
+    Runs only for an op in a counted loop. Outside a loop work division already
+    counts the entry dim in entries (``indirect_index_entry_syms``), so the packed
+    index splits per entry and needs no copy. Inside a loop the per-trip index
+    advance must stay stick-aligned, which rules out entry splits, so the padded
+    copy is the only way to spread the entries.
+
     Applied only where the per-entry split uses more cores than the packed one
     (``_spread_index_layout``). Every index of the gather whose entries share
     sticks is spread, or none is: one left packed would still cap the entry dim.
@@ -467,6 +473,10 @@ def _spread_small_gather_index(
     from . import config
 
     looped = is_looped(op)
+    if not looped:
+        # Outside a counted loop the entry dim divides by entries
+        # (``indirect_index_entry_syms``), so no padded copy is needed.
+        return op
     index_names = indirect_info_from_op(op).load.names
     spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:

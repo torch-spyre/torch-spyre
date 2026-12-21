@@ -582,6 +582,46 @@ class TestGatherBoundaryNumericsAndAPIForms:
         compare_mode(execution_mode, lambda x, i: x[i], x, idx, atol=0, rtol=0)
 
     # ------------------------------------------------------------------
+    # A 2-D index flattened to 1-D before the gather splits the index's stick,
+    # so the index has to be restickified and must not constrain the layout of
+    # the gathered output (compute_restickify_needed, _multi_arg_pointwise_layouts).
+
+    def test_flattened_2d_index_int32(self, execution_mode):
+        """int32 [4, 2] index flattened to [8]; rows gathered from [8, 32, 64]."""
+        x = cached_randn((8, 32, 64), differentiation="flat01x", dtype=torch.float16)
+        idx = torch.randint(0, 8, (4, 2), dtype=torch.int32)
+        compare_mode(
+            execution_mode, lambda x, i: x[i.flatten()], x, idx, atol=0, rtol=0
+        )
+
+    def test_flattened_2d_index_int64(self, execution_mode):
+        """int64 [4, 2] index flattened to [8]; the order topk's index takes."""
+        x = cached_randn((8, 32, 64), differentiation="flat02x", dtype=torch.float16)
+        idx = torch.randint(0, 8, (4, 2), dtype=torch.int64)
+        compare_mode(
+            execution_mode, lambda x, i: x[i.flatten()], x, idx, atol=0, rtol=0
+        )
+
+    def test_flattened_2d_index_computed_on_device(self, execution_mode):
+        """The flattened index is produced by a device op, not passed in."""
+        x = cached_randn((8, 32, 64), differentiation="flat03x", dtype=torch.float16)
+        idx = torch.randint(0, 7, (4, 2), dtype=torch.int32)
+        compare_mode(
+            execution_mode,
+            lambda x, i: x[(i + 1).to(torch.int64).flatten()],
+            x,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_unflattened_2d_index_slice_still_gathers(self, execution_mode):
+        """One column of a 2-D index, no flatten: unchanged by the flatten fix."""
+        x = cached_randn((8, 32, 64), differentiation="flat04x", dtype=torch.float16)
+        idx = torch.randint(0, 8, (4, 2), dtype=torch.int64)
+        compare_mode(execution_mode, lambda x, i: x[i[:, 0]], x, idx, atol=0, rtol=0)
+
+    # ------------------------------------------------------------------
 
     def test_gather_then_matmul_downstream_correct(self, execution_mode):
         """Gather rows then matmul in one compiled graph; downstream op matches CPU."""
