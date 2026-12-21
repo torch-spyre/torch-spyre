@@ -533,10 +533,11 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     with config.patch({**on, "layout_solver": "cpsat"}):
         solver = configured_solver()
         with (
-            mock.patch.multiple(
-                optimizer_module,
-                generate=mock.DEFAULT,
-                tiling_menus=mock.Mock(side_effect=RuntimeError("asked for menus")),
+            mock.patch.object(optimizer_module.Generate, "_run_impl"),
+            mock.patch.object(
+                optimizer_module.TilingMenus,
+                "_run_impl",
+                side_effect=RuntimeError("asked for menus"),
             ),
             pytest.raises(RuntimeError, match="asked for menus"),
         ):
@@ -940,7 +941,7 @@ _OPTIMIZER_STEPS = (
 def test_the_optimizer_pins_what_the_solve_does_not_decide(
     solver, generated, planned_first
 ):
-    """``generate`` pins the tilings and the divisions unless the solve decides
+    """``Generate`` pins the tilings and the divisions unless the solve decides
     them. The planning after it starts with the menus of tilings where the solve
     picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
@@ -953,9 +954,13 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
             configured_solver=lambda: solver,
             optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
             anchor_lx_relayout_ownership=mock.DEFAULT,
-            tiling_menus=calls.tiling_menus,
-            build_options=calls.build_options,
             **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
+        ),
+        mock.patch.object(
+            optimizer_module.TilingMenus, "_run_impl", calls.tiling_menus
+        ),
+        mock.patch.object(
+            optimizer_module.BuildOptions, "_run_impl", calls.build_options
         ),
         pytest.raises(RuntimeError, match=str(stop)),
     ):
@@ -976,7 +981,7 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
     before = pins.optimization_graph(lowering)
     planned_on = []
 
-    def plan(lowering, *args):
+    def plan(self, lowering, *args):
         planned_on.append(pins.built_graph(lowering))
         if error is not None:
             raise error
@@ -991,11 +996,11 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
             configured_solver=lambda: solver,
             plan_sharded_hbm=lambda graph: None,
             report_output_layouts=lambda graph: None,
-            tiling_menus=lambda graph: {},
             anchor_lx_relayout_ownership=lambda graph: None,
-            build_options=plan,
             apply_plan=lambda graph, lowering: None,
         ),
+        mock.patch.object(optimizer_module.TilingMenus, "_run_impl", return_value={}),
+        mock.patch.object(optimizer_module.BuildOptions, "_run_impl", plan),
         raises if error is not None else contextlib.nullcontext(),
     ):
         optimizer_module.optimize(lowering)
@@ -1049,11 +1054,11 @@ def _cpsat_solver():
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT the plan starts with ``tiling_menus``, which runs the
+    """Under CP-SAT the plan starts with ``TilingMenus``, which runs the
     span-overflow planner. It tiles the kept groups with the planner's tilings
-    and passes the menus of the others on. If the solve fails, ``replan`` tiles
+    and passes the menus of the others on. If the solve fails, ``Replan`` tiles
     those groups too, then plans the graph with the simulated annealing solver.
-    Without ``tiling_menus`` the solve gets no menus."""
+    Without ``TilingMenus`` the solve gets no menus."""
     graph = SimpleNamespace(operations=[])
     solver = _cpsat_solver()
     tilings = coarse_tiling.SpanOverflowTilings(
@@ -1064,7 +1069,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         calls = MagicMock()
         calls.solve.side_effect = error
 
-        def build_options(lowering, hardware, solver, menus):
+        def build_options(self, lowering, hardware, solver, menus):
             annealing = solver.family is SAFamily
             record = calls.fallback if annealing else calls.solve
             record(lowering, solver.family, menus=menus)
@@ -1076,10 +1081,12 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 optimizer_module,
                 span_overflow_tilings=lambda g: tilings,
                 apply_pinned_tilings=calls.tile,
-                generate=mock.DEFAULT,
                 anchor_lx_relayout_ownership=mock.DEFAULT,
-                build_options=build_options,
                 apply_plan=mock.DEFAULT,
+            ),
+            mock.patch.object(optimizer_module.Generate, "_run_impl"),
+            mock.patch.object(
+                optimizer_module.BuildOptions, "_run_impl", build_options
             ),
             mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
         ):
