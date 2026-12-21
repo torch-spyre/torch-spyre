@@ -774,6 +774,9 @@ Environment Variables
    * - ``SPYRE_K_FAST_CONV2D``
      - Give direct conv2d and conv1d (``SPYRE_CONV2D_DIRECT=1``) the same order
        when they split their in-channel loop (default ``1``)
+   * - ``SPYRE_K_FAST_TOPK``
+     - Give topk and the index-masking ops (keep_by_index, mask_by_index) the
+       same order when they split k (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
@@ -854,6 +857,17 @@ Environment Variables
      - Wall-clock limit on one backend-compiler (``dbo-opt``) invocation,
        on both the SDSC bundle and KTIR paths (default ``60``;
        non-positive values disable the limit)
+   * - ``SPYRE_BACKEND_PASS_TIMING``
+     - Record each ``dbo-opt`` run in ``<temp
+       dir>/spyre-pass-timing-<uid>/<pid>-<ns>/<kernel>/<bundle dir name>/``,
+       one ``<pid>-<ns>`` directory per process: its start, end,
+       duration and exit status as ``dbo-opt.span.rank<RANK>.json`` and,
+       through ``dbo-opt``'s ``--dbo-pass-trace-to`` (newer deeptools only),
+       each pass execution with its start, duration and thread as
+       ``dbo-opt.passes.rank<RANK>.json``; a profiler trace exported with
+       ``export_chrome_trace`` gets the runs of its process that it overlaps.
+       Debug aid; ``1``/``true``/``yes`` or ``0``/``false``/``no`` (default
+       ``0``), and not part of the cache key
    * - ``ENABLE_LX_CONTEXT_SWITCHING``
      - Bracket opaque ``FallbackKernel`` calls that have no native Spyre
        lowering with per-buffer LX dump and restore clones, so LX-resident
@@ -878,8 +892,9 @@ Environment Variables
      - For unpriced CP-SAT solves, skip presolve above this many relayout
        copies (default ``0``, which disables the threshold)
    * - ``SPYRE_READ_COPY_ELISION``
-     - Remove a proven-redundant read copy after LX planning; a failed proof
-       leaves the graph unchanged (default ``1``; set ``0`` to disable)
+     - Remove a proven-redundant read copy after LX planning, including a
+       nested ``for_each_tile``'s per-trip tile copy of a graph input; a failed
+       proof leaves the graph unchanged (default ``1``; set ``0`` to disable)
    * - ``SPYRE_DUMP_COST_EXPR_FILE``
      - Append one JSON record per co-optimized graph with the symbolic cost
        objective, the chosen symbol values, each term evaluated under them,

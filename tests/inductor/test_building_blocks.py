@@ -407,7 +407,8 @@ class TestBuildingBlocks(unittest.TestCase):
         The chain names the first one's unread logsumexp and other seed buffers,
         which deadcode_elimination removed; the scheduler then raised KeyError.
         A direct F.scaled_dot_product_attention is decomposed during AOT tracing
-        and never takes this path.
+        and never takes this path. The fusion is off in Spyre compiles (#7185), so
+        this test turns it back on to keep covering the chain.
         """
 
         def attn(q, k, v):
@@ -429,7 +430,13 @@ class TestBuildingBlocks(unittest.TestCase):
         # start cold so the pattern match (and the chain) always happen.
         torch._dynamo.reset()
         counters.clear()
-        with fresh_cache():
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch_spyre._inductor.patches._attention_fusion_disabled",
+                return_value=False,
+            ),
+        ):
             actual = torch.compile(fn, dynamic=False)(
                 q.to(DEVICE), k.to(DEVICE), v.to(DEVICE)
             )
