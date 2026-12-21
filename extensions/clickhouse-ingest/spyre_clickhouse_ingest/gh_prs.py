@@ -53,7 +53,7 @@ from typing import Any, Protocol
 
 import regex as re
 
-from .schema import GhPrFetchStatus, GhPullRequests
+from .schema import Table
 
 EXIT_UNREADABLE = 2
 EXIT_BUDGET = 4
@@ -87,6 +87,68 @@ query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { id }
 }
 """
+
+
+class GhPullRequests(Table):
+    """One PR per (host, repo, number); the newest updated_at wins. Written by gh_prs."""
+
+    idempotent = True
+    name = "gh_pull_requests"
+    columns = (
+        "host",
+        "repo",
+        "number",
+        "author_kind",
+        "author_key",
+        "state",
+        "is_draft",
+        "base_ref",
+        "head_ref_kind",
+        "created_at",
+        "merged_at",
+        "closed_at",
+        "first_review_at",
+        "additions",
+        "deletions",
+        "is_revert",
+        "is_cross_repo",
+        "review_count",
+        "updated_at",
+        "fetched_at",
+        "rules_version",
+        "props",
+    )
+    required = ("host", "repo", "number", "rules_version")
+    enums = (
+        ("author_kind", frozenset({"human", "bot", "agent"})),
+        ("state", frozenset({"open", "closed", "merged"})),
+        (
+            "head_ref_kind",
+            frozenset({"promotion", "backport", "feature", "other"}),
+        ),
+    )
+
+
+class GhPrFetchStatus(Table):
+    """What one collector run saw of one repo; an unreadable repo is readable=0, never a zero count."""
+
+    name = "gh_pr_fetch_status"
+    columns = (
+        "host",
+        "repo",
+        "fetched_at",
+        "mode",
+        "readable",
+        "http_status",
+        "issue_count",
+        "rows_written",
+        "window_from",
+        "window_to",
+        "error_class",
+        "props",
+    )
+    required = ("host", "repo")
+    enums = (("mode", frozenset({"poll", "reconcile", "backfill"})),)
 
 
 class GraphQLError(Exception):
