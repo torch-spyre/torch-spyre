@@ -5478,7 +5478,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if isinstance(op, ComputedBuffer):
                 buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
                 buffer.padded_extents = _uneven_padded_extents(op, buffer)
-            if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
+            if isinstance(op, ComputedBuffer) and (
+                self._solver_chooses_tilings or self._tilings_from_menu
+            ):
+                # Where a run of one nest breaks, for a solver that picks
+                # tilings off its split space or off the menu.
                 buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
             buffers.append(buffer)
         buffers.extend(self._relayout_copy_buffers(buffers, self.size))

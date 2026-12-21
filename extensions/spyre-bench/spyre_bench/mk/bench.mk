@@ -35,6 +35,10 @@ BENCH_CLEAN ?=
 BENCH_MAX_WAIT ?=
 BENCH_MAX_HOLD ?=
 BENCH_LEASE_FILE ?=
+# The probe's env.json (node, qualified, cleanliness, fingerprint). Exported like the rest: the
+# engine reads it from the environment, so a caller setting it as a make variable alone is silently
+# ignored and the run records cleanliness `unknown`.
+BENCH_ENV_FILE ?=
 BENCH_RUN_ID ?=
 BENCH_PREFIX ?=
 # The pinning request; the engine applies it when it runs the plan.
@@ -54,6 +58,7 @@ CASE ?=
 export BENCH_PURPOSE BENCH_ENVIRONMENT BENCH_SELECTION BENCH_CASES BENCH_TIER BENCH_TYPE BENCH_SUITES \
 	BENCH_SUBJECT BENCH_SUBJECT_ID BENCH_REUSE BENCH_PLAN BENCH_SET BENCH_INGEST BENCH_INVOKER \
 	BENCH_ARCH BENCH_CARDS BENCH_QUEUE BENCH_CLEAN BENCH_MAX_WAIT BENCH_MAX_HOLD BENCH_LEASE_FILE \
+	BENCH_ENV_FILE \
 	BENCH_RUN_ID BENCH_QUIET BENCH_CPU_PINNING BENCH_CPU_SET BENCH_PIN_OPTS BENCH_REQUIRE_PINNING \
 	BENCH_PASS_ENV
 
