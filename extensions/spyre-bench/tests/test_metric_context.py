@@ -57,7 +57,7 @@ def rec(metric="llm.output_throughput", **over):
 
 
 def test_vocabulary_size_and_lint():
-    assert (len(V.facets), len(V.classes)) == (95, 17)
+    assert (len(V.facets), len(V.classes)) == (98, 17)
     assert V.lint() == []
     assert {f["group"] for f in V.facets.values()} == {
         "workload",
@@ -704,3 +704,11 @@ def test_hostile_length_of_another_type_is_not_a_container_and_core_dir_resolves
     for path in (link, Path(os.path.relpath(engine.CORE_DIR))):
         monkeypatch.setattr(engine, "CORE_DIR", path)
         assert "core.duration" in engine.Registry().builtin_metrics, path
+
+
+def test_serve_shape_facets_are_recorded_not_identity():
+    for fid in ("prefix_caching", "speculative_decoding", "spyre_devices"):
+        assert V.facets[fid]["ident"] == "prop"
+    assert V.facets["prefix_caching"]["values"] == ["true", "false"]
+    assert V.facets["actual_input_len"]["ident"] == "n/a"
+    assert V.facets["actual_output_len"]["ident"] == "n/a"

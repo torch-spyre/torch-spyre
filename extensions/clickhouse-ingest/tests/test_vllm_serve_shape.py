@@ -23,14 +23,13 @@ from spyre_clickhouse_ingest import benchmark_id_for, vllm
 TEST = "serve_granite33-8b_tp4_cics"
 RUN = str(uuid.uuid5(uuid.NAMESPACE_URL, "serve-shape-test"))
 SHAPE = {
-    "tp": 4,
-    "device_count": 4,
+    "tensor_parallel": 4,
+    "spyre_devices": "0,1,2,3",
     "max_model_len": 8192,
-    "precision_flag": "auto",
-    "kv_cache_dtype_flag": "auto",
-    "prefix_caching": "true",
+    "dtype": "bf16",
+    "kv_cache_dtype": "auto",
+    "prefix_caching": True,
     "speculative_decoding": "none",
-    "dataset": "custom",
 }
 
 
@@ -66,10 +65,12 @@ def test_serve_record_yields_the_observed_and_configured_shape(tmp_path):
     props = _run_props(_entries(tmp_path, _record(serve_shape=SHAPE)))
     assert props["num_prompts"] == "50"
     assert props["concurrency"] == "4"
-    assert props["input_tokens"] == "250.0"
-    assert props["output_tokens"] == "128.0"
+    assert props["actual_input_len"] == "250.0"
+    assert props["actual_output_len"] == "128.0"
+    assert props["prefix_caching"] == "true"
     for key, value in SHAPE.items():
-        assert props[key] == str(value)
+        if key != "prefix_caching":
+            assert props[key] == str(value)
 
 
 def test_old_record_without_shape_adds_no_shape_props_beyond_the_observed(tmp_path):
@@ -81,35 +82,67 @@ def test_old_record_without_shape_adds_no_shape_props_beyond_the_observed(tmp_pa
 def test_unbounded_concurrency_and_no_completions_are_left_out(tmp_path):
     props = _run_props(
         _entries(
-            tmp_path, _record(max_concurrency=None, completed=0, serve_shape={"tp": 1})
+            tmp_path,
+            _record(
+                max_concurrency=None, completed=0, serve_shape={"tensor_parallel": 1}
+            ),
         )
     )
     assert "concurrency" not in props
-    assert "input_tokens" not in props and "output_tokens" not in props
-    assert props["tp"] == "1"
+    assert "actual_input_len" not in props and "actual_output_len" not in props
+    assert props["tensor_parallel"] == "1"
 
 
 def test_unknown_shape_keys_are_dropped(tmp_path):
     props = _run_props(
-        _entries(tmp_path, _record(serve_shape={"tp": 2, "hostname": "x"}))
+        _entries(tmp_path, _record(serve_shape={"tensor_parallel": 2, "hostname": "x"}))
     )
     assert "hostname" not in props
 
 
-def test_only_short_scalars_survive_through_the_bundle_path(tmp_path):
+def test_only_valid_short_scalars_survive_through_the_bundle_path(tmp_path):
     from spyre_clickhouse_ingest import bundle
 
     results = tmp_path / "results"
     results.mkdir()
-    shape = {"tp": 4, "dataset": "x" * 10_000, "max_model_len": {"a": 1}, "precision_flag": ["f16"],
-             "prefix_caching": True, "kv_cache_dtype_flag": ""}  # fmt: skip
+    shape = {
+        "tensor_parallel": 4,
+        "speculative_decoding": "x" * 10_000,
+        "max_model_len": {"a": 1},
+        "dtype": "float16",
+        "kv_cache_dtype": ["auto"],
+        "prefix_caching": True,
+        "spyre_devices": "0,1; rm -rf",
+    }
     (results / f"{TEST}.json").write_text(json.dumps(_record(serve_shape=shape)))
     rows = bundle.vllm_rows(tmp_path, {"arch": "x86_64"})
     props = _run_props(vllm.bench_entries(rows))
-    assert props["dataset"] == "x" * vllm.SHAPE_VALUE_MAX
-    assert props["prefix_caching"] == "true" and props["tp"] == "4"
-    assert not {"max_model_len", "precision_flag", "kv_cache_dtype_flag"} & set(props)
+    assert props["speculative_decoding"] == "x" * vllm.SHAPE_VALUE_MAX
+    assert props["prefix_caching"] == "true" and props["tensor_parallel"] == "4"
+    # nested values, enum misses (float16 is spelled fp16) and a malformed device list are dropped
+    assert not {"max_model_len", "dtype", "kv_cache_dtype", "spyre_devices"} & set(
+        props
+    )
     assert all(len(v) <= vllm.SHAPE_VALUE_MAX for v in props.values())
+
+
+def test_a_valid_device_list_is_kept(tmp_path):
+    props = _run_props(
+        _entries(tmp_path, _record(serve_shape={"spyre_devices": "0,1,2,3"}))
+    )
+    assert props["spyre_devices"] == "0,1,2,3"
+
+
+def test_measured_means_never_alias_into_identity(tmp_path):
+    entries = _entries(tmp_path, _record(serve_shape=SHAPE))
+    keys = set(vllm.SWEEP_ID_KEYS)
+    for e in entries:
+        assert "actual_input_len" in e["run_props"]
+        assert not {"actual_input_len", "actual_output_len"} & (
+            set(e["props"]) | set(e["disc"])
+        )
+        assert "input_len" not in e["props"] and "output_len" not in e["props"]
+    assert not {"actual_input_len", "actual_output_len"} & keys
 
 
 def test_latency_record_carries_no_shape(tmp_path):
@@ -117,7 +150,10 @@ def test_latency_record_carries_no_shape(tmp_path):
         json.dumps({"avg_latency": 1.0, "num_prompts": 5, "serve_shape": SHAPE})
     )
     rows = vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
-    assert not set(_run_props(vllm.bench_entries(rows))) & {"num_prompts", "tp"}
+    assert not set(_run_props(vllm.bench_entries(rows))) & {
+        "num_prompts",
+        "tensor_parallel",
+    }
 
 
 def test_benchmark_identity_is_unchanged_by_the_shape(tmp_path):
@@ -142,59 +178,69 @@ def test_benchmark_identity_is_unchanged_by_the_shape(tmp_path):
             for e in _entries(d, record)
         }
 
-    before = ids(
-        plain,
-        {
-            k: v
-            for k, v in _record().items()
-            if k not in ("num_prompts", "max_concurrency")
-        },
-    )
+    before = ids(plain, _record())
     after = ids(shaped, _record(serve_shape=SHAPE))
     assert before == after and before
 
 
-chdb = pytest.importorskip("chdb.session")
+def _chdb_client():
+    pytest.importorskip("chdb.session")
+    from bench_chdb import ChdbClient, Db
+
+    class Client(ChdbClient):
+        def insert(self, table, rows, column_names=None, database=None, **kw):
+            super().insert(table, rows, column_names)
+
+    db = Db()
+    return db, Client(db)
 
 
 def test_shape_reaches_benchmark_runs_and_not_benchmarks_on_chdb(tmp_path):
-    from bench_chdb import ChdbClient, Db
     from spyre_clickhouse_ingest import insert_benchmarks
 
-    class Client(ChdbClient):
-        def insert(self, table, rows, column_names=None, database=None, **kw):
-            super().insert(table, rows, column_names)
-
-    db = Db()
+    db, client = _chdb_client()
     entries = _entries(tmp_path, _record(serve_shape=SHAPE))
     insert_benchmarks(
-        Client(db), "default", vllm.BENCH_COMPONENT, RUN, entries, report_kind="vllm"
+        client, "default", vllm.BENCH_COMPONENT, RUN, entries, report_kind="vllm"
     )
-    (run_props,) = db.rows("SELECT props FROM benchmark_runs")
-    (bench_props,) = db.rows("SELECT props FROM benchmarks")
-    assert run_props["props"]["tp"] == "4"
-    assert run_props["props"]["input_tokens"] == "250.0"
-    assert run_props["props"]["precision_flag"] == "auto"
-    assert (
-        "input_tokens" not in bench_props["props"]
-        and "precision_flag" not in bench_props["props"]
-    )
+    (run,) = db.rows("SELECT props FROM benchmark_runs")
+    (bench,) = db.rows("SELECT props FROM benchmarks")
+    assert run["props"]["tensor_parallel"] == "4"
+    assert run["props"]["actual_input_len"] == "250.0"
+    assert run["props"]["dtype"] == "bf16"
+    for key in ("actual_input_len", "actual_output_len", "dtype", "spyre_devices"):
+        assert key not in bench["props"]
 
 
-def test_a_bundles_own_dataset_wins_over_the_runners_on_chdb(tmp_path):
-    from bench_chdb import ChdbClient, Db
+def test_a_reader_falls_back_with_if_not_with_coalesce_on_chdb(tmp_path):
     from spyre_clickhouse_ingest import insert_benchmarks
 
-    class Client(ChdbClient):
-        def insert(self, table, rows, column_names=None, database=None, **kw):
-            super().insert(table, rows, column_names)
+    db, client = _chdb_client()
+    entries = _entries(tmp_path, _record(max_concurrency=None))
+    for e in entries:
+        e["props"] = {**e["props"], "concurrency": "5"}
+    insert_benchmarks(
+        client, "default", vllm.BENCH_COMPONENT, RUN, entries, report_kind="vllm"
+    )
+    (row,) = db.rows(
+        "SELECT r.props['concurrency'] AS run_value,"
+        " coalesce(r.props['concurrency'], b.props['concurrency']) AS coalesced,"
+        " if(r.props['concurrency'] != '', r.props['concurrency'], b.props['concurrency']) AS fell_back"
+        " FROM benchmark_runs r JOIN benchmarks b ON b.benchmark_id = r.benchmark_id"
+    )
+    assert row["run_value"] == "" and row["coalesced"] == ""
+    assert row["fell_back"] == "5"
 
-    db = Db()
+
+def test_a_bundles_case_dataset_lands_in_run_props_on_chdb(tmp_path):
+    from spyre_clickhouse_ingest import insert_benchmarks
+
+    db, client = _chdb_client()
     entries = _entries(tmp_path, _record(serve_shape=SHAPE))
     insert_benchmarks(
-        Client(db), "default", vllm.BENCH_COMPONENT, RUN, entries,
+        client, "default", vllm.BENCH_COMPONENT, RUN, entries,
         report_kind="vllm", row_props=vllm.case_props({"dataset": "trace-synthetic"}),
     )  # fmt: skip
     (row,) = db.rows("SELECT props FROM benchmark_runs")
     assert row["props"]["dataset"] == "trace-synthetic"
-    assert row["props"]["tp"] == "4"
+    assert row["props"]["tensor_parallel"] == "4"

@@ -31,6 +31,8 @@ import time
 from json import JSONDecodeError
 from typing import Any
 
+import regex as re
+
 from .client import tables_present
 from .writer import benchmarks_already_ingested, insert_benchmarks
 from . import schema
@@ -70,31 +72,41 @@ def case_props(props) -> dict:
 
 
 # Serving shape, recorded as run props only: never hash inputs, so no benchmark is re-keyed.
-# The runner writes SHAPE_CONFIG_KEYS under `serve_shape`; the rest is read off vLLM's own record.
-# A bundle's own `dataset` (case_props) is applied after these and wins over the runner's.
-# Readers take COALESCE(run.props[k], benchmark.props[k]); every value is a string.
+# Names are the registered ones (metric-context.yaml facets; tensor_parallel is the stored spelling
+# of the `tp` facet). The runner writes SHAPE_CONFIG_KEYS under `serve_shape`; the rest is read off
+# vLLM's own record, the measured token means as actual_*_len, never as the hashed input_len/output_len.
+# A reader takes if(run.props[k] != '', run.props[k], bench.props[k]): a missing Map key is '', not NULL.
 SHAPE_CONFIG_KEYS = (
-    "tp",
-    "device_count",
+    "tensor_parallel",
+    "spyre_devices",
     "max_model_len",
-    "precision_flag",
-    "kv_cache_dtype_flag",
+    "dtype",
+    "kv_cache_dtype",
     "prefix_caching",
     "speculative_decoding",
-    "dataset",
 )
-
-
 SHAPE_VALUE_MAX = 64
+_SHAPE_ENUMS = {
+    "dtype": {"fp32", "bf16", "fp16", "fp8", "fp4", "int8", "int4"},
+    "kv_cache_dtype": {"auto", "fp16", "bf16", "fp8"},
+    "prefix_caching": {"true", "false"},
+}
+_DEVICE_LIST = re.compile(r"[0-9]+(,[0-9]+)*")
 
 
-def _scalar(value: Any) -> str | None:
-    """A config value as a short string; None for anything but a plain scalar."""
+def _scalar(key: str, value: Any) -> str | None:
+    """A runner config value as a short string; None unless a plain scalar the key accepts."""
     if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, (str, int, float)) and str(value) != "":
-        return str(value)[:SHAPE_VALUE_MAX]
-    return None
+        text = str(value).lower()
+    elif isinstance(value, (str, int, float)):
+        text = str(value)[:SHAPE_VALUE_MAX]
+    else:
+        return None
+    if not text or (key in _SHAPE_ENUMS and text not in _SHAPE_ENUMS[key]):
+        return None
+    if key == "spyre_devices" and not _DEVICE_LIST.fullmatch(text):
+        return None
+    return text
 
 
 def _count(value: Any) -> int | None:
@@ -111,7 +123,7 @@ def shape_props(record: dict[str, Any]) -> dict[str, str]:
     shape = {
         k: text
         for k, v in (given if isinstance(given, dict) else {}).items()
-        if k in SHAPE_CONFIG_KEYS and (text := _scalar(v)) is not None
+        if k in SHAPE_CONFIG_KEYS and (text := _scalar(k, v)) is not None
     }
     for key, field in (
         ("num_prompts", "num_prompts"),
@@ -121,8 +133,8 @@ def shape_props(record: dict[str, Any]) -> dict[str, str]:
             shape[key] = str(n)
     done = _count(record.get("completed"))
     for key, field in (
-        ("input_tokens", "total_input_tokens"),
-        ("output_tokens", "total_output_tokens"),
+        ("actual_input_len", "total_input_tokens"),
+        ("actual_output_len", "total_output_tokens"),
     ):
         total = record.get(field)
         if done and isinstance(total, (int, float)) and not isinstance(total, bool):
