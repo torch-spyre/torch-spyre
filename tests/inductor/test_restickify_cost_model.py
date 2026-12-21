@@ -502,7 +502,7 @@ def test_real_layout_extraction_uses_device_order_and_invocation_extent(monkeypa
 
 
 @pytest.fixture
-def staged_transport_graph(monkeypatch):
+def staged_transport_graph():
     from torch import fx
     from torch._inductor.graph import GraphLowering
     from torch._inductor.ir import ComputedBuffer, InputBuffer, Pointwise
@@ -513,24 +513,8 @@ def staged_transport_graph(monkeypatch):
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
     from torch_spyre._inductor.propagate_hints import DimHint
 
-    from torch_spyre._inductor import read_copy_elision as rce
-
     u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
 
-    # TODO(#6509): the proof's local bound (``_affine_bounds``) does not tolerate a loop
-    # variable in the index, so on a real looped graph, where the direct read
-    # carries its loop term (stage 7.2b), it declines ("source element range is
-    # not statically provable") even though the advance bound is right. This
-    # fixture models the intended behaviour: the local bound is the index at
-    # loop trip zero.
-    local_bounds = rce._affine_bounds
-
-    def loop_aware_bounds(dep):
-        index = dep.index.xreplace({u0: sympy.S.Zero})
-        return local_bounds(MemoryDep(dep.name, index, dep.var_names, dep.size))
-
-    monkeypatch.setattr(rce, "_affine_bounds", loop_aware_bounds)
-    original_affine_bounds = local_bounds
     graph = GraphLowering(fx.symbolic_trace(lambda: None))
     device = torch.device("spyre")
 
@@ -624,27 +608,24 @@ def staged_transport_graph(monkeypatch):
                 "input", 1024 * i[2] + 128 * i[0] + i[1] + 1048576 * u0
             ),
         )
-        graph.original_affine_bounds = original_affine_bounds
         yield graph, stage, consumer
 
 
-def test_a_looped_direct_read_is_declined_while_the_local_bound_ignores_the_loop_term(
-    staged_transport_graph, monkeypatch
+def test_a_looped_direct_read_measures_one_invocation_at_trip_zero(
+    staged_transport_graph,
 ):
-    """Pins today's behaviour (#6509): with the production ``_affine_bounds`` the
-    direct read of a looped consumer, which carries its loop term in the index, is
-    declined, although its advance bound is right. The fixture patches the local bound
-    so the other tests can reach the pricing; fixing #6509 turns this test into the
-    positive one."""
+    """The direct read of a looped consumer carries its loop term in the index.
+    Its local bound is one invocation at trip zero, and the loop term is the
+    advance, bounded separately, so the read is proved (#6509)."""
     from torch_spyre._inductor import read_copy_elision as rce
 
-    graph, stage, consumer = staged_transport_graph
-    monkeypatch.setattr(rce, "_affine_bounds", graph.original_affine_bounds)
+    _graph, stage, consumer = staged_transport_graph
     direct, reason = rce._prove_matmul_direct_read(
         consumer, stage, consumer._read_copy_elision_record
     )
-    assert direct is None
-    assert reason == "source element range is not statically provable"
+    assert reason == "proved"
+    assert direct is not None
+    assert next(iter(direct.get_read_writes().reads)).name == "input"
 
 
 def test_proven_direct_read_is_priced_with_consumer_splits(staged_transport_graph):
@@ -899,7 +880,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
-                CoreDivision,
+                CoreDivisionAndTiling,
                 CoreDivisionBuffer,
                 RelayoutCopyBuffer,
             )
@@ -912,14 +893,14 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
                     extra = CoreDivisionBuffer(
-                        "input", 128, [0, 1], core_divisions=[CoreDivision()]
+                        "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:
                     extra = RelayoutCopyBuffer(
                         "shuffle",
                         128,
                         [0, 1],
-                        core_divisions=[CoreDivision()],
+                        core_divisions=[CoreDivisionAndTiling()],
                         relayout_parent=stage.name,
                     )
                 return [*buffers, extra]

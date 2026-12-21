@@ -87,11 +87,81 @@ nothing here reports how long a kernel takes on device.
 |---|---|
 | `TORCH_SPYRE_TIMING=1` | Record structured frontend compile timings (default off) |
 | `TORCH_SPYRE_TIMING_OUT=path/rec.json` | Write the record to `path/rec.<pid>.json` at process exit. Empty keeps events in memory only |
+| `TORCH_SPYRE_TIMING_TRACE=1` | Also show each timed region as a span in a `torch.profiler` trace (default off). Independent of `TORCH_SPYRE_TIMING` |
 
 ```bash
 TORCH_SPYRE_TIMING=1 TORCH_SPYRE_TIMING_OUT=/tmp/rec.json python3 my_model.py
 # -> /tmp/rec.<pid>.json
 ```
+
+### Compile timings in a profiler trace
+
+With `TORCH_SPYRE_TIMING_TRACE=1`, the regions in the tables below are also
+spans in a running `torch.profiler` trace, apart from the two exceptions
+listed after the example. A span has the same name as its
+region (`pipeline:...`, `pass:...`, `stage:...`), uses category `cpu_op`, and
+sits on the row of the thread that compiles. It nests under PyTorch's own
+`... (dynamo_timed)` compile spans, so one trace shows the compile and the
+kernels it produced:
+
+```python
+import os
+os.environ["TORCH_SPYRE_TIMING_TRACE"] = "1"  # or set it in the shell
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+model = torch.nn.Sequential(
+    torch.nn.Linear(128, 256), torch.nn.ReLU(), torch.nn.Linear(256, 128)
+).half().to("spyre").eval()
+x = torch.randn(2, 128, dtype=torch.float16, device="spyre")
+compiled = torch.compile(model)
+
+activities = [ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]
+with torch.no_grad(), profile(activities=activities) as prof:
+    compiled(x)  # the first call compiles; profile it
+prof.export_chrome_trace("trace.json")
+```
+
+- Spans appear only for compiles that run while the profiler records. A
+  `schedule` that skips the first steps misses the compile, and a warm cache
+  skips the passes entirely, so profile the first call of a cold compile
+  (`TORCHINDUCTOR_FORCE_DISABLE_CACHES=1`).
+- This does not need `TORCH_SPYRE_TIMING`. Set both to get the trace and the
+  JSON record from one run.
+- The metadata a region starts with, such as `kernel` on per-kernel stages and
+  `input_operations` / `input_nodes` on passes, becomes span `args` only with
+  `profile(record_shapes=True)`, as the profiler requires. What a region adds
+  when it ends (`output_operations`, `output_nodes`, the analysis-call counts)
+  is in the JSON record only. Values the profiler cannot hold (an int wider
+  than 64 bits, `nan`, `inf`, a sympy expression) are passed as strings, and
+  `None` is left out. In strings, control characters become spaces, `"`
+  becomes `'` and `\` becomes `/`, because the profiler writes string args
+  into the trace without escaping them.
+- By default only the thread that started the profiler records spans, as for
+  every `torch.profiler` span: a region timed on another thread is in the JSON
+  record but not in the trace, unless the profiler was started with
+  `experimental_config=torch._C._profiler._ExperimentalConfig(profile_all_threads=True)`.
+  Compiles run on the calling thread.
+- Work in Inductor's compile worker processes is not in the trace, because the
+  profiler records this process only. With Inductor's default in-process
+  compile, the frontend passes all run in this process.
+- `stage:torch:*` regions are not repeated as Spyre spans. Each mirrors a
+  PyTorch phase that already has a span while a profiler records, named after
+  the phase without the prefix: `stage:torch:entire_frame_compile` is the span
+  `entire_frame_compile`. Many phases also have a `<key> (dynamo_timed)` span,
+  such as `_compile.compile_inner (dynamo_timed)`.
+- `stage:SpyreAsyncCompile:backend_compile` is not a span either. When the
+  backend runs in this process (one compile thread, or the KTIR path), its
+  call already has a `dbo-opt:<kernel>` span, with or without this setting.
+  With more than one compile thread, Inductor's worker processes run the
+  backend, so neither is in the trace; the time the compile spends waiting
+  for them is PyTorch's `async_compile.wait` span.
+- With no profiler recording, the setting adds nothing measurable to a
+  compile. While one records, each span's open and close is counted in the
+  enclosing region's `inclusive_ns` and `self_ns`, so compare a JSON record
+  taken with spans only against another taken with spans; for a baseline,
+  record without a profiler.
 
 Each event carries `inclusive_ns` and `self_ns` (inclusive minus direct
 children), so a pipeline total and its per-pass breakdown can be read from
@@ -233,6 +303,16 @@ did not move is omitted rather than recorded as zero.
 | `read_writes.extract_ns` | Nanoseconds spent inside those extractions, so a count can be sized rather than guessed |
 | `device_coordinates` | Device-space coordinate constructions |
 | `host_coordinates` | Host-space coordinate constructions |
+| `cpsat.solves` | CP-SAT solves in LX planning: one per graph with the cost objective, one per stage with the ladder objective it falls back to |
+| `cpsat.variables` | Variables of those solves' models, summed |
+| `cpsat.constraints` | Constraints of those solves' models, summed |
+| `cpsat.table_entries` | Entries of those models' look-up constraints, summed: each element constraint's list and each table constraint's rows. `cpsat.constraints` counts each such constraint once, however long its list |
+| `cpsat.division_candidates` | Candidate core divisions the joint solve chooses from, over all its buffers |
+
+The `cpsat.*` counters measure the size of the LX-planning solve rather than
+analysis calls. `tests/inductor/test_solver_size_bounds.py` bounds them per
+graph operation, and bounds how much they grow per operation when the graph
+grows.
 
 `read_writes.extractions` and `read_writes.extract_ns` cover
 `ComputedBuffer.get_read_writes` only. The
@@ -252,6 +332,72 @@ at once (a multi-threaded server such as vLLM, say), each pass's counts include
 the other compile's work, and a negative delta means another compile reset the
 store mid-pass. Profile with a single compiling thread to get per-compile
 figures.
+
+### Timing the backend's passes
+
+`dbo-opt` compiles each kernel in Inductor's compile-pool workers, which the
+PyTorch profiler cannot see: a cold compile's trace shows the process waiting in
+`async_compile.wait`, not what the backend spent that time on. To see it, set
+`SPYRE_BACKEND_PASS_TIMING=1` (`1`/`true`/`yes` or `0`/`false`/`no`; anything
+else is an error): each `dbo-opt` run is then recorded in
+
+```text
+<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/<kernel>/<bundle dir name>/
+    dbo-opt.span.rank<RANK>.json      when the dbo-opt process ran
+    dbo-opt.passes.rank<RANK>.json    when each of its passes ran
+```
+
+where `<temp dir>` is Python's `tempfile.gettempdir()` (`$TMPDIR`, usually
+`/tmp`), and `<pid>-<ns>` is one directory per process, the one that compiled:
+its pid and the time of its first backend compile. `spyre-pass-timing-<uid>` is
+made readable by its user only; if another user made it first, the runs go to a
+new `spyre-pass-timing-<pid>-<ns>-*` directory instead, with a warning.
+
+`dbo-opt.span.rank<RANK>.json` is written by torch-spyre for every run,
+whatever its outcome: `start_ns` and `end_ns` in nanoseconds since the epoch
+(wall clock), `duration_ns` (monotonic clock), `returncode` (`null` when
+`dbo-opt` did not finish), `timed_out`, the kernel name, and the pid of the
+process that ran `dbo-opt`. It covers what the pass trace cannot: the start-up
+before the first pass and the exit after the last.
+
+`dbo-opt.passes.rank<RANK>.json` is written by `dbo-opt` itself, through its
+`--dbo-pass-trace-to` option, when it exits. It is Chrome-trace JSON: one event
+per pass execution, with its start in microseconds since the epoch (wall
+clock), its duration in microseconds, and the thread it ran on, including the
+threads the programs of a bundle are compiled on.
+
+Both are on the wall clock a profiler trace is on (`baseTimeNanoseconds`, plus
+each event's `ts` in microseconds), so a trace exported with
+`torch.profiler`'s `export_chrome_trace` (which `tensorboard_trace_handler`
+also uses) gets them added as it is written: every run of this process's rank
+that overlaps the trace becomes a process `dbo-opt: <kernel> (rank N)`, after
+the trace's own, with a `dbo-opt run` row and one row per `dbo-opt` thread
+(`main`, then `worker 1`, `worker 2`, … for the programs compiled in
+parallel). A run that failed or timed out says so in its name. Adding them
+never fails the export; a malformed record is skipped with a warning.
+
+The option is in newer deeptools only. Whether the `dbo-opt` on `PATH` has it
+is checked once per process, from its `--help`; when it does not, a warning is
+logged and only the spans are recorded.
+
+Each compile has its own bundle dir, so every run gets its own record, even
+when ranks race to compile the same kernel or a kernel is compiled again.
+`RANK` is the variable `torchrun` sets (`0` when unset). Records are kept
+outside the Inductor and Spyre kernel caches, so cache entries are never
+changed, and wherever Inductor puts its cache for a compile (with
+`TORCHINDUCTOR_FORCE_DISABLE_CACHES`, a new directory each time). A trace gets
+only the runs of the process that exports it, however many processes share the
+machine (a forked child records apart from its parent). Records are never
+removed: delete a `<pid>-<ns>` directory once its process has exited, or all of
+`<temp dir>/spyre-pass-timing-<uid>` when no process of yours is recording.
+
+A kernel found in the Spyre kernel cache (`SPYRE_KERNEL_CACHE=1`) runs no
+`dbo-opt` and records nothing; an Inductor FX graph cache hit still runs
+`dbo-opt` unless the Spyre kernel cache is on. To measure every kernel with the
+Spyre kernel cache on, point `TORCHINDUCTOR_CACHE_DIR` at a new directory for the
+run. When an exported trace gets no run, a warning, once per process, says where
+the runs are recorded. The setting does not change the compiled code and is not part
+of the cache key.
 
 ## Kernel cost sidecar
 

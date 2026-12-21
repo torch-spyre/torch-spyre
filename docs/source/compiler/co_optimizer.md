@@ -318,7 +318,7 @@ the residency the tiling makes possible. Either way there is one solve: once it 
 the graph is physically rewritten to apply it, the divisions the solve chose are committed onto
 the tiled graph's ops, and the placement stands.
 
-**Status: landed for both solvers, off by default.** `CoreDivision.tiling`
+**Status: landed for both solvers, off by default.** `CoreDivisionAndTiling.tiling`
 / `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
@@ -327,7 +327,10 @@ the tiled graph's ops, and the placement stands.
   output-axis tilings, each with its own division menu; a producer/consumer pair is only
   compatible if they agree on which slice of the shared buffer each tile and core owns.
   Consecutive ops sharing a loop nest form a loop group, and every producer/consumer edge
-  inside one must be compatible. The solve ranks plans with the lexicographic ladder described
+  inside one must be compatible. As in `derive_tiling_groups`, a group also ends before an
+  op that does not read some earlier op on the same nest tile by tile
+  (`coarse_tiling.TileReads`), so such an op starts a group of its own. The solve ranks
+  plans with the lexicographic ladder described
   above, not `cost_expr`. It places the graph its tilings produce: a *cut* (a tiled op whose
   value must leave its nest) gets a copy op that drains each tile into a full-sized HBM
   buffer, and the first ladder stage charges that copy's traffic. The tile itself stays an LX
@@ -587,8 +590,8 @@ Open items from drafting this page that are worth resolving before calling it do
   against it: `test_solver_auto_coarse_tiling.py`'s MLP stays untiled under simulated annealing
   (`sa_may_stay_untiled`). How closely the tile-count symbols track the device is not covered
   by the sweep plan (see the sweep-coverage item above).
-- The existing docs use "tiling" for two different things — `CoreDivision.tiling` (coarse
-  tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
+- The existing docs use "tiling" for two different things —
+  `CoreDivisionAndTiling.tiling` (coarse tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
   core-division splits for matmuls "the matmuls' tilings." The code no longer does:
   `sa_cooptimizer.py`'s `_flood_region`, whose division-menu index parameter was named `tiling`,
   now takes a `DivisionConfig`. Worth a terminology pass across the documents, so

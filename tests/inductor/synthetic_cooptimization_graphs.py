@@ -54,7 +54,7 @@ from __future__ import annotations
 from cooptimization_capture_loader import CapturedGraph
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
 )
 
@@ -62,19 +62,19 @@ _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 
 
 # --- menu helpers ----------------------------------------------------------- #
-def _trivial() -> CoreDivision:
+def _trivial() -> CoreDivisionAndTiling:
     """Index-0 committed/seed division: whole-buffer, undivided."""
-    return CoreDivision()
+    return CoreDivisionAndTiling()
 
 
-def _osplit(k: int) -> CoreDivision:
+def _osplit(k: int) -> CoreDivisionAndTiling:
     """An output split by ``k`` on dim 1 (output_partition == k)."""
-    return CoreDivision(splits={1: k})
+    return CoreDivisionAndTiling(splits={1: k})
 
 
-def _rsplit(k: int) -> CoreDivision:
+def _rsplit(k: int) -> CoreDivisionAndTiling:
     """A reduction (K) split by ``k`` -- output_partition stays 1."""
-    return CoreDivision(splits={1: k}, reduction_syms=frozenset({1}))
+    return CoreDivisionAndTiling(splits={1: k}, reduction_syms=frozenset({1}))
 
 
 # The standard three-entry output menu shared by most synthetic ops: index 0
@@ -89,7 +89,7 @@ def _buf(
     matches: dict[str, list[tuple[int, int]]],
     *,
     lifetime: tuple[int, int],
-    menu: list[CoreDivision] | None = None,
+    menu: list[CoreDivisionAndTiling] | None = None,
     size: int = _SIZE,
     residency_reason: str | None = None,
     in_place_parents: list[str] | None = None,
