@@ -22,9 +22,10 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._dynamo.utils import counters
 
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch_spyre._C import SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import spyre_hint  # noqa: F401
 from torch_spyre._inductor import config
@@ -397,6 +398,57 @@ class TestBuildingBlocks(unittest.TestCase):
         self.assertEqual(sum(source.count("LoopSpec(") for source in sources), 1)
         self.assertNotIn("while_loop_carry_snapshot", "\n".join(sources))
 
+    def test_chained_matched_attention_compiles(self):
+        """Two attentions fused post-grad compile and match CPU (#6418).
+
+        Upstream fuse_attention rewrites each bmm -> softmax -> bmm into
+        _scaled_dot_product_fused_attention_overrideable after AOT decomposition,
+        and fallback_random chains the second behind the first with control_deps.
+        The chain names the first one's unread logsumexp and other seed buffers,
+        which deadcode_elimination removed; the scheduler then raised KeyError.
+        A direct F.scaled_dot_product_attention is decomposed during AOT tracing
+        and never takes this path. The fusion is off in Spyre compiles (#7185), so
+        this test turns it back on to keep covering the chain.
+        """
+
+        def attn(q, k, v):
+            return torch.bmm(torch.bmm(q, k.transpose(1, 2)).softmax(-1), v)
+
+        def fn(q, k, v):
+            a1 = attn(q, k, v)
+            return a1, attn(a1, k, v)
+
+        # Only q is scaled, by 1/sqrt(64).
+        # logits are ~N(0, 1), so neither softmax is near uniform and
+        # a wrong first attention moves both outputs by up to ~|a1| ~ 1,
+        # far above the tolerance.
+        q = torch.randn(2, 64, 64, dtype=torch.float16) * 0.125
+        k = torch.randn(2, 64, 64, dtype=torch.float16)
+        v = torch.randn(2, 64, 64, dtype=torch.float16)
+        expected = fn(q.float(), k.float(), v.float())
+        # fuse_attention runs in the joint graph, which a warm AOT/FX cache skips.
+        # start cold so the pattern match (and the chain) always happen.
+        torch._dynamo.reset()
+        counters.clear()
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch_spyre._inductor.patches._attention_fusion_disabled",
+                return_value=False,
+            ),
+        ):
+            actual = torch.compile(fn, dynamic=False)(
+                q.to(DEVICE), k.to(DEVICE), v.to(DEVICE)
+            )
+        # Both must be pattern-matched, or the test no longer covers the chain.
+        self.assertEqual(counters["inductor"]["fuse_attention"], 2)
+        # fp32 reference on the same fp16 values. The second attention's
+        # logits (a1 . k) reach ~15, where fp16 spacing is 2**-7, which moves
+        # its softmax weights by ~0.8%, ~2e-2 on outputs up to ~3 (max 2.1e-2
+        # measured on x86_64 over 5 seeds; the first attention, 6.6e-3).
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got.cpu().float(), ref, atol=3e-2, rtol=1e-2)
+
     def test_causal_sdpa_unpadded_kv_no_inf(self):
         """Regression: causal SDPA must not produce inf when seqlen_kv % 64 != 0.
 
@@ -653,6 +705,57 @@ class TestBuildingBlocks(unittest.TestCase):
             (1, 64, 1, 8, 128),
             copy_sizes,
             "the fallback was not the contracted one-Lk-tile staging buffer",
+        )
+
+    @mock.patch(
+        "torch_spyre._inductor.decompositions._sdpa_kv_block_sizes",
+        new=lambda _: [64],
+    )
+    # patch the cpsat time to bypass the CI job stall timeout
+    @config.patch(
+        {
+            "cpsat_time_limit_seconds": 30,
+        }
+    )
+    def test_noncontiguous_kv_prefix_direct_read_respects_span_limit(self):
+        """A direct read held past the per-core span limit keeps its staging copy.
+
+        Work division checks the limit against the copy; the direct read addresses
+        the source, which can sweep further per core. A 1-byte limit forces the
+        proof's span check to decline, and the result is still correct.
+        """
+        from torch_spyre._inductor import read_copy_elision
+
+        torch._dynamo.reset_code_caches()
+        torch._inductor.codecache.FxGraphCache.clear()
+        prove = read_copy_elision._prove_matmul_direct_read
+        details = []
+
+        def record_detail(consumer, copy_op, record):
+            direct_op, detail = prove(consumer, copy_op, record)
+            details.append(detail)
+            return direct_op, detail
+
+        with (
+            mock.patch.object(
+                read_copy_elision, "_direct_read_span_limit", return_value=1
+            ),
+            mock.patch.object(
+                read_copy_elision,
+                "_prove_matmul_direct_read",
+                side_effect=record_detail,
+            ),
+        ):
+            self._run_granite_gqa_with_finite_broadcast_mask(
+                LQ=128,
+                LK=128,
+                kv_padding=64,
+            )
+
+        self.assertTrue(details, "expected a direct-read proof attempt")
+        self.assertTrue(
+            any("per-core span" in detail for detail in details),
+            f"the span check did not decline the direct read: {details}",
         )
 
     @mock.patch(

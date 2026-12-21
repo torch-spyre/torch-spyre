@@ -13,11 +13,18 @@
 # limitations under the License.
 
 import torch
-from torch_spyre._C import fill_tensor, copy_tensor, SpyreTensorLayout
+from torch.utils import _pytree as pytree
+from torch_spyre._C import (
+    fill_tensor,
+    copy_tensor,
+    get_elem_in_stick,
+    SpyreTensorLayout,
+)
 import torch_spyre.ops.fallbacks  # noqa: F401
-from .fallbacks import _get_op_overloads
-from .warning_types import RetileWarning
+from .fallbacks import _get_op_overloads, warn_fallback
+from .warning_types import HostStagedCopyWarning, RetileWarning
 import warnings
+import collections
 import contextlib
 import functools
 import inspect
@@ -93,6 +100,156 @@ def _guard_reentry(op):
         active.discard(op)
 
 
+# Attributes dynamo reads off a tensor to decide that a dim must be symbolic
+# (``mark_dynamic``, ``maybe_mark_dynamic``, ``mark_unbacked``, and
+# ``_dynamo_dynamic_range`` which carries the bounds for ``mark_dynamic``).
+# Dynamo itself sets ``_dynamo_propagated_dynamic_indices`` on the outputs of
+# a compiled graph with a dynamic dim, such as a for_each_tile output (#6729).
+# These are private torch names: ``test_mark_attributes_are_all_known`` and
+# ``test_compiled_output_marks_are_all_known`` fail if a torch upgrade adds or
+# renames one. ``detach()`` drops every Python attribute of a tensor, not only
+# these, so the twin is unmarked whatever the list holds; the list only decides
+# which tensors get a twin.
+_DYNAMO_DYNAMIC_MARKS = (
+    "_dynamo_dynamic_indices",
+    "_dynamo_dynamic_range",
+    "_dynamo_weak_dynamic_indices",
+    "_dynamo_unbacked_indices",
+    "_dynamo_strict_unbacked_indices",
+    "_dynamo_propagated_dynamic_indices",
+)
+
+
+def _has_dynamo_marks(t):
+    # The marks are plain instance attributes, so one ``__dict__`` read replaces
+    # five ``getattr`` calls; most tensors have an empty one.
+    attrs = t.__dict__
+    return bool(attrs) and any(attrs.get(name) for name in _DYNAMO_DYNAMIC_MARKS)
+
+
+def _any_marked(values):
+    """Whether any tensor in ``values`` carries a mark, looking inside lists,
+    tuples and dicts, which is every container an op's arguments use. This runs
+    on every eager op, so it avoids a pytree flatten; ``_strip_dynamo_marks``
+    uses pytree and so sees a superset of what this finds.
+    """
+    for v in values:
+        if isinstance(v, torch.Tensor):
+            if _has_dynamo_marks(v):
+                return True
+        elif isinstance(v, (list, tuple)):
+            if _any_marked(v):
+                return True
+        elif isinstance(v, dict):
+            if _any_marked(v.values()):
+                return True
+    return False
+
+
+def _strip_dynamo_marks(args, kwargs):
+    """Replace every tensor carrying a dynamo dynamic-dim mark by a ``detach()``.
+
+    The marks are plain Python attributes on one tensor object, and ``detach()``
+    returns a new object that shares storage and layout but not those
+    attributes. Returns ``(args, kwargs, pairs)`` where ``pairs`` is a list of
+    ``(twin, original)``. ``_static_shape_call`` turns it into the
+    ``id(twin) -> original`` map ``_remap_result`` expects, so an op that
+    returns one of its arguments hands back the caller's own tensor. ``pairs``
+    keeps the twins alive until the result has been remapped, so their ids
+    cannot be reused in the meantime.
+    """
+    pairs = []
+
+    def strip(a):
+        if isinstance(a, torch.Tensor) and _has_dynamo_marks(a):
+            twin = a.detach()
+            pairs.append((twin, a))
+            return twin
+        return a
+
+    return pytree.tree_map(strip, args), pytree.tree_map(strip, kwargs), pairs
+
+
+def _metadata(t):
+    return (tuple(t.shape), tuple(t.stride()), t.storage_offset())
+
+
+def _static_shape_call(compiled, *, autograd_handled=True):
+    """Wrap a ``dynamic=False`` compiled kernel so it never sees dynamic marks.
+
+    A tensor declared with ``.to("spyre", dynamic=...)`` carries ``mark_dynamic``,
+    a promise that its dim stays symbolic. ``dynamic=False`` kernels must
+    specialise on the concrete size (a symbolic one is not yet correct, see
+    #3826), and specialising a marked dim makes dynamo raise
+    ``ConstraintViolationError`` (#6030). The promise is about the caller's
+    ``torch.compile`` code, not about this internal kernel, so the kernel gets
+    unmarked twins and the caller's tensors, marks intact, are returned.
+
+    Stripping the marks, rather than telling dynamo to ignore a violated one
+    (``allow_ignore_mark_dynamic``), is deliberate: that knob only silences the
+    error, and a kernel that does not itself specialise the marked dim (``add``,
+    ``gelu``) would still see a symbolic dim the Spyre lowering rejects.
+
+    The twin shares storage, so a write to the data reaches the caller's tensor.
+    A change to its metadata (size, strides, offset, e.g. an ``out=`` that the
+    kernel resizes) would not, so that case raises instead of silently leaving
+    the caller's tensor stale. The kernel has already written its data by then,
+    as with any op that fails part-way.
+
+    ``detach()`` also cuts autograd history. ``autograd_handled`` says whether
+    an autograd kernel above this one has already recorded the op, which is the
+    case for the ``compile_once`` kernels. ``_OPWrapper`` ops have no autograd
+    kernel above them (they fall through, and ``torch.compile`` derives the
+    gradient from the inputs), so a twin would silently return a result with no
+    ``grad_fn``. With ``autograd_handled=False`` a marked tensor that requires
+    grad raises instead.
+    """
+
+    @functools.wraps(compiled)
+    def call(*args, **kwargs):
+        # Common case, nothing marked: a cheap scan, no rebuild of the args.
+        if not (_any_marked(args) or _any_marked(kwargs.values())):
+            return compiled(*args, **kwargs)
+        args, kwargs, pairs = _strip_dynamo_marks(args, kwargs)
+        if (
+            not autograd_handled
+            and torch.is_grad_enabled()
+            and any(original.requires_grad for _, original in pairs)
+        ):
+            raise RuntimeError(
+                "A tensor marked dynamic (mark_dynamic, e.g. through "
+                ".to('spyre', dynamic=...)) requires grad, and this eager op "
+                "cannot track gradients through it. Run it under "
+                "torch.no_grad() or on a tensor that is not marked."
+            )
+        result = compiled(*args, **kwargs)
+        for twin, original in pairs:
+            before, after = _metadata(original), _metadata(twin)
+            if before != after:
+                raise RuntimeError(
+                    "A Spyre eager kernel changed the size, strides or offset of a "
+                    "tensor marked dynamic (mark_dynamic, e.g. through "
+                    ".to('spyre', dynamic=...)): "
+                    f"(size, strides, offset) {before} -> {after}. The change "
+                    "cannot be applied to the caller's tensor (the kernel's data "
+                    "writes already have been); resize it with resize_() first."
+                )
+        return _remap_result(result, {id(t): o for t, o in pairs})
+
+    return call
+
+
+def _static_compile(fn, *, autograd_handled=True, **compile_kwargs):
+    """``torch.compile(fn, dynamic=False)`` for an eager kernel, wrapped so it
+    never sees dynamic marks (``_static_shape_call``). Use this for every
+    static-shape compile on the eager path, so a new one cannot forget the strip.
+    """
+    return _static_shape_call(
+        torch.compile(fn, dynamic=False, **compile_kwargs),
+        autograd_handled=autograd_handled,
+    )
+
+
 # Decorator to keep track of compiled variant
 def compile_once(op, **compile_kwargs):
     def decorator(fn):
@@ -105,7 +262,13 @@ def compile_once(op, **compile_kwargs):
             if compiled is None:
                 if isinstance(op, str):
                     op = operator.attrgetter(op)(torch.ops)
-                compiled = torch.compile(_op_frame(op), **compile_kwargs)
+                if compile_kwargs.get("dynamic") is False:
+                    static_kwargs = {
+                        k: v for k, v in compile_kwargs.items() if k != "dynamic"
+                    }
+                    compiled = _static_compile(_op_frame(op), **static_kwargs)
+                else:
+                    compiled = torch.compile(_op_frame(op), **compile_kwargs)
             with _guard_reentry(op):
                 return fn(*args, compiled=compiled, **kwargs)
 
@@ -141,9 +304,12 @@ def _materialize_offset_view(x):
     silently read the wrong data.
 
     ``clone()`` dispatches ``aten::clone`` -> ``aten::copy_`` ->
-    ``spyre::copy_from_d2d``, i.e. that same offset-honoring path, producing a
-    correct offset-0 buffer. This is a no-op for the overwhelmingly common
-    offset-0 case (fresh buffers, and slices that already forced a copy).
+    ``spyre__copy_from``, which re-injects the offset through
+    ``spyre::copy_from_d2d`` when the kernel can express it (a whole number of
+    sticks) and otherwise stages the view through the host (see
+    ``_d2d_offset_is_stick_aligned``), producing a correct offset-0 buffer
+    either way. This is a no-op for the overwhelmingly common offset-0 case
+    (fresh buffers, and slices that already forced a copy).
 
     ``List[Tensor]`` args (e.g. ``aten.cat``/``aten.stack``) are recursed into
     element-wise so an offset view nested in a list is materialized too;
@@ -156,6 +322,148 @@ def _materialize_offset_view(x):
     if isinstance(x, (list, tuple)):
         return type(x)(_materialize_offset_view(e) for e in x)
     return x
+
+
+# Compiled view rebuilders by (base shape, base dtype, view geometry).  Bounded
+# like ``_layout_serves_view``: a workload with many shapes would otherwise keep
+# one compiled function per geometry forever.
+_VIEW_REBUILDER_CACHE_SIZE = 256
+_view_rebuilders: collections.OrderedDict = collections.OrderedDict()
+
+
+def _rebuild_view_on_device(x):
+    """Copy the Spyre view ``x`` into a fresh tensor with the canonical layout,
+    without leaving the device.
+
+    ``x.clone()``, ``copy_`` and ``contiguous()`` read the view through its base's
+    layout, which is the read that fails, so they cannot be used.  Compiling
+    ``base.as_strided(...)`` followed by a real pointwise op reads the BASE buffer,
+    as the compiled path does.  ``-(-t)`` flips the sign twice: it is exact in any
+    float format (``t * 2 * 0.5`` turns ``inf`` into ``nan`` on the device), and a
+    plain copy such as ``+ 0`` or ``* 1.0`` is folded away and fails like
+    ``clone()``.  ``bool`` has no ``neg``, so it uses ``logical_not`` twice.
+
+    One compiled function per geometry, each with its own code object so dynamo
+    gives it its own cache line (see ``_op_frame``).
+    """
+    base = x._base
+    size, stride, offset = tuple(x.shape), tuple(x.stride()), x.storage_offset()
+    key = (tuple(base.shape), base.dtype, size, stride, offset)
+    rebuild = _view_rebuilders.get(key)
+    if rebuild is not None:
+        _view_rebuilders.move_to_end(key)
+    else:
+        twice = torch.logical_not if x.dtype == torch.bool else torch.neg
+
+        def view_copy(b):
+            return twice(twice(b.as_strided(size, stride, offset)))
+
+        # Not a no-op: ``replace`` mints a distinct code object, so each geometry
+        # gets its own dynamo cache line and recompile budget instead of sharing
+        # one with every other ``view_copy`` closure (see ``_op_frame``). Keep it.
+        view_copy.__code__ = view_copy.__code__.replace(
+            co_varnames=view_copy.__code__.co_varnames
+        )
+        # ``base`` can be a tensor declared with ``.to("spyre", dynamic=...)``,
+        # which carries ``mark_dynamic``; this kernel is ``dynamic=False`` (#6030).
+        rebuild = _static_compile(view_copy)
+        _view_rebuilders[key] = rebuild
+        if len(_view_rebuilders) > _VIEW_REBUILDER_CACHE_SIZE:
+            _view_rebuilders.popitem(last=False)
+    return rebuild(base)
+
+
+def _layout_serves_own_view(x) -> bool:
+    """Whether ``x``'s device layout can express reads of ``x``'s own host view.
+
+    A view shares its base's device layout.  ``x[8, 65].reshape(-1)`` or
+    ``x[1, 2, 4, 8, 7].reshape(1, 8, 56)`` keep a layout whose stick coordinate
+    for the new shape is ``Mod(Mod(c0, 65), 64)`` or ``Mod(d1, 7)``, which the
+    compiler cannot represent, so every op reading the view fails.
+
+    The answer depends only on the layout and the view's geometry, so it is
+    cached on them: a view seen before costs one dict lookup, not a coordinate
+    computation.
+    """
+    from torch_spyre._C import get_spyre_tensor_layout
+
+    return _layout_serves_view(
+        get_spyre_tensor_layout(x),
+        tuple(x.shape),
+        tuple(x.stride()),
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _layout_serves_view(stl, size, stride) -> bool:
+    # Imported here: torch_spyre._inductor imports this module's package.
+    import sympy
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.pass_utils import _check_stick_expr_supported
+    from torch_spyre._inductor.views import compute_coordinates
+
+    syms = [
+        sympy.Symbol(f"d{i}", integer=True, nonnegative=True) for i in range(len(size))
+    ]
+    ranges = {s: n for s, n in zip(syms, size) if n > 1}
+    index = sum((s * st for s, st in zip(syms, stride) if s in ranges), sympy.S.Zero)
+    try:
+        coords = compute_coordinates(
+            list(stl.device_size), list(stl.stride_map), ranges, index
+        )
+        _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+    except Unsupported:
+        return False
+    return True
+
+
+def _materialize_unservable_view(x):
+    """Return a canonical-layout copy of a Spyre view whose inherited device
+    layout cannot serve its own shape; pass everything else through unchanged.
+
+    The eager op gets the view as a graph input with its base's layout, and the
+    restickify that ``insert_restickify`` adds has to read the input through that
+    same view, which ``device_coordinates`` rejects in ``insert_restickify_padding``.
+    The compiled path restickifies the base buffer, so the copy is made the same
+    way, on the device (``_rebuild_view_on_device``).
+
+    Inside a compiled graph's fallback (``_in_compiled_fallback``) the copy goes
+    through the host instead, as in ``_normalize_result_layout``: compiling again
+    from there nests ``torch.compile`` inside the kernel being compiled. That costs
+    a device-to-host and a host-to-device transfer, so it emits a
+    ``FallbackWarning``.
+    """
+    if isinstance(x, torch.Tensor):
+        if (
+            x.device.type == "spyre"
+            and x._base is not None
+            and x.dim() > 0
+            and not _layout_serves_own_view(x)
+        ):
+            if not _in_compiled_fallback():
+                return _rebuild_view_on_device(x)
+            warn_fallback("reading an unaligned view of a Spyre tensor")
+            out = torch.zeros(x.shape, dtype=x.dtype, device=x.device)
+            out.copy_(x.to("cpu"))
+            return out
+        return x
+    if isinstance(x, (list, tuple)):
+        return type(x)(_materialize_unservable_view(e) for e in x)
+    return x
+
+
+def _d2d_offset_is_stick_aligned(offset: int, dtype: torch.dtype) -> bool:
+    """Whether a d2d copy kernel can honor ``offset`` on a tensor of ``dtype``.
+
+    The compiled ``spyre::copy_from_d2d`` re-injects a view's ``storage_offset``
+    into the kernel coordinate, which the backend can only bake as a whole
+    number of sticks; ``_validate_reoffset_supported`` in
+    ``torch_spyre/_inductor/lowering.py`` rejects anything else. This is the
+    same rule, evaluated up front so eager can choose a path that works instead
+    of compiling one that will be rejected (issue #4329).
+    """
+    return offset % get_elem_in_stick(dtype) == 0
 
 
 warnings.simplefilter("once", RetileWarning)
@@ -190,6 +498,9 @@ def _run_compiled_fallback(op, *args, **kwargs):
 
 def _in_compiled_fallback():
     return bool(getattr(_compiled_fallback_state, "depth", 0))
+
+
+warnings.simplefilter("once", HostStagedCopyWarning)
 
 
 def _normalize_result_layout(x):
@@ -403,12 +714,15 @@ def _make_offset_safe_dispatch(op):
                 return type(x)(prep_write(e) for e in x)
             return x
 
+        def prep_read(x):
+            return _materialize_unservable_view(_materialize_offset_view(x))
+
         args = tuple(
-            prep_write(a) if i in write_positions else _materialize_offset_view(a)
+            prep_write(a) if i in write_positions else prep_read(a)
             for i, a in enumerate(args)
         )
         kwargs = {
-            k: (prep_write(v) if k in write_names else _materialize_offset_view(v))
+            k: (prep_write(v) if k in write_names else prep_read(v))
             for k, v in kwargs.items()
         }
 
@@ -457,17 +771,26 @@ COMPILED_OPS = [
     aten.mish.out,
     aten.abs,
     aten.add,
+    aten.bitwise_and,
+    aten.bitwise_left_shift,
     aten.bitwise_not,
+    aten.bitwise_or,
+    aten.bitwise_right_shift,
+    aten.bitwise_xor,
+    aten.__lshift__,
+    aten.__rshift__,
     aten.logical_not,
     aten.bmm,
     aten.cat,
     aten.div,
+    aten.floor_divide,
     aten.exp,
     aten.floor,
     aten.trunc,
     aten.index_select,
     aten.index_copy.out,
     aten.log,
+    aten.log1p,
     aten.mean,
     aten.mul,
     aten.reciprocal,
@@ -499,7 +822,10 @@ COMPILED_OPS = [
     aten.linalg_vector_norm,
     aten.where.self,
     aten.where.self_out,
+    aten.masked_fill,
     aten.clamp,
+    aten.clamp_min,
+    aten.clamp_max,
     aten.constant_pad_nd,
     aten._scaled_mm,
     aten.embedding.default,
@@ -628,6 +954,40 @@ def register_inplace_kernels(ops):
 
 register_inplace_kernels(COMPILED_OPS)
 
+# ``register_inplace_kernels`` cannot derive ``floor_divide_.Tensor``: it pairs
+# overloads by name, but the functional (Tensor, Tensor) overload is
+# ``floor_divide.default``, not ``floor_divide.Tensor``. Register it explicitly
+# so ``x //= tensor`` works (``floor_divide_.Scalar`` is derived normally).
+torch.library.register_kernel("aten::floor_divide_.Tensor", ["spyre"])(
+    _make_inplace_kernel(aten.floor_divide.default)
+)
+
+# fmod and remainder are not in COMPILED_OPS: their functional overloads run the
+# Spyre decomposition eagerly (see ``register_spyre_decompositions``), so
+# ``register_inplace_kernels`` does not derive their in-place siblings. Without
+# these registrations ``x.fmod_(y)``, ``x.remainder_(y)`` and ``x %= y`` reach
+# the ``{fmod,remainder}.Tensor_out`` composite, which has no Spyre kernel.
+for _inplace_op in (
+    aten.fmod_.Tensor,
+    aten.fmod_.Scalar,
+    aten.remainder_.Tensor,
+    aten.remainder_.Scalar,
+):
+    _sibling = _functional_sibling(_inplace_op)
+    assert _sibling is not None, f"{_inplace_op.name()} has no functional sibling"
+    torch.library.register_kernel(_inplace_op.name(), ["spyre"])(
+        _make_inplace_kernel(_sibling)
+    )
+del _inplace_op, _sibling
+# ``masked_scatter`` reaches eager through its Spyre decomposition (see
+# ``spyre_masked_scatter``), not ``COMPILED_OPS``, so ``register_inplace_kernels``
+# does not pick up its in-place sibling. Without this, ``masked_scatter_`` has
+# no Spyre kernel at all and fails at ATen lookup, even for the row-broadcast
+# masks the functional op supports (issue #4437).
+torch.library.register_kernel("aten::masked_scatter_", ["spyre"])(
+    _make_inplace_kernel(aten.masked_scatter.default)
+)
+
 
 # cumsum's decomposition covers only aten.cumsum.default; out= and in-place
 # (cumsum_ reaches cumsum.out) run it and copy_ the result, like
@@ -668,6 +1028,59 @@ def spyre__cumsum_(
         )
     self.copy_(torch.cumsum(self, dim, dtype=self.dtype))
     return self
+
+
+def _triangular_out(op, self: torch.Tensor, diagonal: int, out: torch.Tensor):
+    """``op(self, diagonal, out=out)``; ``out`` may alias ``self``."""
+    _check_same_device([(out, True), (self, False)])
+    if out.dtype != self.dtype:
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {self.dtype}, but got {out.dtype} "
+            "instead"
+        )
+    return _copy_into_out(op(self, diagonal), out)
+
+
+def _copy_into_out(result: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Resize ``out`` to ``result``'s shape, as aten's out= does, and copy it in."""
+    if out.shape != result.shape:
+        out.resize_(result.shape)
+    out.copy_(result)
+    return out
+
+
+# The decompositions of arange, tril and triu cover the functional overloads;
+# out= runs the functional op on device and copies into ``out``, in its dtype.
+def _arange_out(start, end, step, out: torch.Tensor) -> torch.Tensor:
+    """``arange(start, end, step, out=out)`` in ``out``'s dtype."""
+    result = torch.arange(start, end, step, dtype=out.dtype, device=out.device)
+    return _copy_into_out(result, out)
+
+
+@torch.library.register_kernel("aten::arange.out", ["spyre"])  # type:ignore
+def spyre__arange_out(end, *, out: torch.Tensor) -> torch.Tensor:
+    return _arange_out(0, end, 1, out)
+
+
+@torch.library.register_kernel("aten::arange.start_out", ["spyre"])  # type:ignore
+def spyre__arange_start_out(start, end, step=1, *, out: torch.Tensor) -> torch.Tensor:
+    return _arange_out(start, end, step, out)
+
+
+@torch.library.register_kernel("aten::tril.out", ["spyre"])  # type:ignore
+def spyre__tril_out(
+    self: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor
+) -> torch.Tensor:
+    """``tril(self, diagonal, out=out)``."""
+    return _triangular_out(torch.tril, self, diagonal, out)
+
+
+@torch.library.register_kernel("aten::triu.out", ["spyre"])  # type:ignore
+def spyre__triu_out(
+    self: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor
+) -> torch.Tensor:
+    """``triu(self, diagonal, out=out)``."""
+    return _triangular_out(torch.triu, self, diagonal, out)
 
 
 @torch.library.register_kernel("aten::fill_.Scalar", ["spyre"])  # type:ignore
@@ -726,6 +1139,46 @@ def spyre__normal_(self, mean=0.0, std=1.0, *, generator=None):
     cpu_tmp.normal_(mean, std, generator=generator)
     self.copy_(cpu_tmp)
     return self
+
+
+# The generic clone, which every unsharded Spyre tensor still takes.
+_CLONE_GENERIC = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
+
+
+@compile_once(aten.clone.default, dynamic=False)
+def _clone_sharded(x, compiled):
+    return compiled(x)
+
+
+@torch.library.register_kernel("aten::clone", ["spyre"])  # type:ignore
+def spyre__clone(self: torch.Tensor, *, memory_format=None) -> torch.Tensor:
+    """Clone a Spyre tensor; a sharded tensor's clone stays sharded (#5823).
+
+    The generic clone (``empty_like`` + ``copy_``) gives an unsharded tensor,
+    and its ``copy_`` is an in-place write that ``plan_sharded_hbm`` rejects for
+    a sharded source. Compiled, the clone of a sharded input is an identity
+    pointwise op whose result is the graph output, so ``plan_sharded_hbm``
+    allocates it sharded with the input's placement. Box views and other
+    non-whole views of sharded tensors fail closed there, as for any compiled
+    op. Every other tensor takes the generic clone, unchanged.
+    """
+    from torch_spyre import _C
+
+    if _C._spyre_is_sharded(self):
+        if memory_format not in (
+            None,
+            torch.preserve_format,
+            torch.contiguous_format,
+        ):
+            raise RuntimeError(
+                "clone of a sharded Spyre tensor supports only "
+                "memory_format=torch.preserve_format or torch.contiguous_format, "
+                f"got {memory_format}"
+            )
+        return _clone_sharded(self)
+    return torch.ops.aten.clone.default.redispatch(
+        _CLONE_GENERIC, self, memory_format=memory_format
+    )
 
 
 @torch.library.register_kernel("aten::zero_", ["spyre"])  # type:ignore
@@ -790,8 +1243,9 @@ def _row_index(self, indices):
             "int32/int64 index tensor on dim 0"
         )
     if self.dtype == torch.bool:
-        # TODO(#6043): the device copy of a bool tensor drops its values, so a
-        # gather or a broadcast would return wrong rows without an error.
+        # TODO(#7137): a gather cannot yet produce a bool result: its operands mix
+        # the bool source's format with the int index's ("torch.bool result from
+        # operands with device format(s)"). Only one-row broadcasts would work.
         raise NotImplementedError(
             "Spyre aten::index.Tensor does not support bool source tensors"
         )
@@ -854,6 +1308,14 @@ def spyre__local_scalar_dense(self):
     return self.cpu().item()
 
 
+def _is_fp32_held_index(t: torch.Tensor) -> bool:
+    """``t`` is an fp32-held int32 index: see ``is_fp32_held_index``."""
+    # Imported here: torch_spyre._inductor imports this module's package.
+    from torch_spyre._inductor.constants import is_fp32_held_index
+
+    return is_fp32_held_index(t.dtype, t.device_tensor_layout().device_dtype)
+
+
 @torch.library.register_kernel("aten::_copy_from", ["spyre"])
 def spyre__copy_from(self, dst, non_blocking=False):
     if self.numel() == 0:
@@ -887,9 +1349,23 @@ def spyre__copy_from(self, dst, non_blocking=False):
     # Fix: restickify (or apply the reverse conversion) when
     # self.device_tensor_layout().element_arrangement is not STANDARD before
     # calling copy_tensor. The information is already available at this point.
-    if (self.device.type == "cpu" and dst.device.type == "spyre") or (
-        self.device.type == "spyre" and dst.device.type == "cpu"
-    ):
+    if self.device.type == "spyre" and dst.device.type == "cpu":
+        if dst.dtype == torch.int32 and _is_fp32_held_index(self):
+            # An index held in fp32 on the device (host int32, as the result of
+            # spyre::non_zero_pos_to_idx): the D2H conversion table has no
+            # fp32 -> int32 pair, so read it as fp32 and cast on the host.
+            # Remove this host copy once the backend supports the pair:
+            # deeptools#5086
+            # Always blocking, even for non_blocking=True: the cast below reads
+            # tmp on the host at once, so the stream is synchronised here. Slow
+            # in a hot loop: read such an index back once, not per step.
+            tmp = torch.empty(dst.shape, dtype=torch.float32)
+            copy_tensor(self, tmp, False)
+            dst.copy_(tmp.to(torch.int32))
+            return dst
+        copy_tensor(self, dst, non_blocking)
+        return dst
+    if self.device.type == "cpu" and dst.device.type == "spyre":
         copy_tensor(self, dst, non_blocking)
         return dst
     elif self.device.type == "spyre" and self.device == dst.device:
@@ -913,6 +1389,69 @@ def spyre__copy_from(self, dst, non_blocking=False):
         ):
             cpu_tmp = self.to("cpu")
             copy_tensor(cpu_tmp, dst, non_blocking)
+        elif (
+            dst.dtype == torch.int32
+            and _is_fp32_held_index(self)
+            and not _is_fp32_held_index(dst)
+        ):
+            # An index held in fp32 on the device (host int32) copied into an
+            # ordinary int32 tensor: the d2d kernel moves the bits without
+            # converting, so they would be read back as int32 garbage. Convert on
+            # the host (the D2D read above casts fp32 -> int32), as for a view at
+            # an offset below. Remove with the host cast above: deeptools#5086.
+            cpu_tmp = self.to("cpu")
+            if (
+                dst.storage_offset() == 0
+                and dst.is_contiguous()
+                and dst.shape == self.shape
+            ):
+                copy_tensor(cpu_tmp, dst, non_blocking)
+            else:
+                torch.ops.spyre.copy_from_d2d(
+                    cpu_tmp.to(self.device), dst, 0, dst.storage_offset()
+                )
+        elif not _d2d_offset_is_stick_aligned(self.storage_offset(), self.dtype):
+            # The d2d kernel cannot read from an offset inside a stick (e.g.
+            # ``x[1]`` of a 1-D tensor, issue #4329), but the D2H DMA honors
+            # any source offset. Stage the view through the host: straight
+            # into ``dst`` when it is a plain contiguous buffer of the same
+            # shape at its storage base (the H2D DMA writes host order and
+            # ignores strides, offset and broadcasting, so anything else would
+            # land silently wrong or be refused), otherwise via a fresh offset-0
+            # device copy so the kernel path below handles ``dst``'s own offset,
+            # strides and broadcast exactly as for an aligned source.
+            #
+            # Warned like RetileWarning: the copy is correct but costs two DMAs
+            # instead of a kernel, and a deployment should be able to tell when
+            # a hot path is paying for it. The "once" filter keys on the message
+            # text, so the text names only the dtype (one warning per stick
+            # width), not the offset (one per distinct slice would flood a loop
+            # over, e.g., embedding-bag offsets).
+            warnings.warn(
+                f"staging d2d copies of {self.dtype} views through the host: a "
+                f"storage_offset that is not a multiple of elems_per_stick="
+                f"{get_elem_in_stick(self.dtype)} cannot be expressed by the d2d "
+                "kernel; slice on a stick boundary to keep the copy on device",
+                category=HostStagedCopyWarning,
+                stacklevel=2,
+            )
+            cpu_tmp = self.to("cpu")
+            if cpu_tmp.dtype != dst.dtype:
+                # Convert on the host, so neither route below sees two dtypes:
+                # the H2D DMA converts only some pairs (int32 -> float16 is
+                # refused), and the d2d kernel leaves a mixed-dtype destination
+                # unchanged (issue #5568).
+                cpu_tmp = cpu_tmp.to(dst.dtype)
+            if (
+                dst.storage_offset() == 0
+                and dst.is_contiguous()
+                and dst.shape == self.shape
+            ):
+                copy_tensor(cpu_tmp, dst, non_blocking)
+            else:
+                torch.ops.spyre.copy_from_d2d(
+                    cpu_tmp.to(self.device), dst, 0, dst.storage_offset()
+                )
         else:
             # Pass storage_offsets explicitly: a graph input's storage_offset
             # is dropped by Inductor, so the lowering must re-introduce it
@@ -930,6 +1469,69 @@ def spyre__copy_from(self, dst, non_blocking=False):
 
         torch.ops.aten._copy_from.default(self, dst, non_blocking)
         return dst
+
+
+@torch.library.register_kernel("aten::_to_copy", ["spyre"])
+def spyre__to_copy(
+    self,
+    *,
+    dtype=None,
+    layout=None,
+    device=None,
+    pin_memory=None,
+    non_blocking=False,
+    memory_format=None,
+):
+    """``aten::_to_copy`` for Spyre, so ``.float()``/``.half()``/``.bfloat16()``
+    and ``.to(dtype)`` agree on the element arrangement.
+
+    ``Tensor.to`` is patched in Python (``spyre_to``) and sends a same-device
+    dtype change to the compiled ``spyre::to_dtype_d2d``, whose layout
+    propagation stamps the conversion's staggered element arrangement
+    (``DL16_TO_FP32`` / ``FP32_TO_DL16``) on the result. ``.float()`` and friends
+    are C++ methods that never reach ``spyre_to``; they land here. The stock
+    ``_to_copy`` allocates a fresh STANDARD buffer and ``copy_``s into it, which
+    drops the arrangement the compiled path produces, so every later eager op
+    sees STANDARD data where the compiled graph sees a staggered one (e.g. the
+    trailing ``(normed * (1 + w.float())).to(fp16)`` of GemmaRMSNorm).
+
+    Only a plain same-device dtype change is rerouted. Everything else keeps the
+    stock behaviour: allocate with ``empty_like`` and ``copy_``.
+    """
+    target_device = self.device if device is None else torch.device(device)
+    same_device_dtype_change = (
+        dtype is not None
+        and dtype != self.dtype
+        and target_device.type == "spyre"
+        and target_device.index in (None, self.device.index)
+        and layout in (None, torch.strided)
+        and not pin_memory
+        and memory_format in (None, torch.preserve_format)
+        and self.numel() != 0
+        # Like the guard in ``spyre_to``: while tracing, the conversion must stay
+        # a graph op that Inductor lowers, not a nested compiled call. It needs no
+        # ``isinstance(self, FunctionalTensor)`` check: this PrivateUse1 kernel
+        # only sees real Spyre tensors, since a FunctionalTensor unwraps and fake
+        # mode handles the op first. For the same reason the FakeTensor and
+        # functional tensor checks below are only defensive.
+        and not torch.compiler.is_compiling()
+        and not isinstance(self, torch._subclasses.FakeTensor)
+        and not torch._is_functional_tensor(self)
+    )
+    if same_device_dtype_change:
+        return torch.ops.spyre.to_dtype_d2d(self, dtype, self.storage_offset())
+
+    result = torch.empty_like(
+        self,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        memory_format=(
+            torch.preserve_format if memory_format is None else memory_format
+        ),
+    )
+    return result.copy_(self, non_blocking)
 
 
 # INSERT_CODEGEN_HERE

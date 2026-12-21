@@ -22,13 +22,15 @@ Tests the core layout-checking logic in nonstick_dim_order.py:
 """
 
 import unittest
+from unittest import mock
 
 import sympy
 import torch
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.ir import FixedLayout
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
+from torch_spyre._inductor import enforce_indirect_access_layout as eial
 from torch_spyre._inductor.enforce_indirect_access_layout import (
     _dense_scatter_source_stl,
 )
@@ -42,6 +44,7 @@ from torch_spyre._inductor.nonstick_dim_order import (
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.op_spec import IndirectAccess
+from torch_spyre._inductor.views import UnalignedStickSplit
 from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
 
 
@@ -53,7 +56,7 @@ class TestDimOrderCompliance(unittest.TestCase):
         _ds = [8, 2, 1, 64]
         stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[128, 64, -1, 1],
+            stride_map=[128, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 8, (1, 3): 128, (2,): 1},
         )
@@ -66,7 +69,7 @@ class TestDimOrderCompliance(unittest.TestCase):
         _ds = [2, 8, 1, 64]
         stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[512, 64, -1, 1],
+            stride_map=[512, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 2, (1, 3): 512, (2,): 1},
         )
@@ -79,7 +82,7 @@ class TestDimOrderCompliance(unittest.TestCase):
         _ds = [2, 4, 1, 64]
         stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[256, 64, -1, 1],
+            stride_map=[256, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 2, (1, 3): 256, (2,): 1},
         )
@@ -153,7 +156,7 @@ class TestIaRotateStl(unittest.TestCase):
         _ds = [2, 4, 1, 64]
         original_stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[256, 64, -1, 1],
+            stride_map=[256, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 2, (1, 3): 256, (2,): 1},
         )
@@ -170,7 +173,7 @@ class TestIaRotateStl(unittest.TestCase):
         _ds = [8, 2, 1, 64]
         original_stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[128, 64, -1, 1],
+            stride_map=[128, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 8, (1, 3): 128, (2,): 1},
         )
@@ -184,7 +187,7 @@ class TestIaRotateStl(unittest.TestCase):
         _ds = [2, 8, 1, 64]
         original_stl = SpyreTensorLayout(
             device_size=_ds,
-            stride_map=[512, 64, -1, 1],
+            stride_map=[512, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 2, (1, 3): 512, (2,): 1},
         )
@@ -231,20 +234,20 @@ class TestIndirectInsideStick(unittest.TestCase):
         required_stl = self._retile(128)
 
         self.assertEqual(list(required_stl.device_size), [128, 64])
-        self.assertEqual(list(required_stl.stride_map), [1, -1])
+        self.assertEqual(list(required_stl.stride_map), [1, 0])
 
     def test_entries_moved_out_of_a_spare_size1_dim(self):
         """A spare size-1 dim takes the entries, then a reorder puts them first."""
         required_stl = self._retile(
             128,
             device_size=[2, 1, 64],
-            stride_map=[64, -1, 1],
+            stride_map=[64, 0, 1],
             valid_elements={(0, 2): 128, (1,): 1},
         )
 
         # The layout a host [N, 1] input already receives.
         self.assertEqual(list(required_stl.device_size), [128, 1, 64])
-        self.assertEqual(list(required_stl.stride_map), [1, -1, -1])
+        self.assertEqual(list(required_stl.stride_map), [1, 0, 0])
 
     def test_entry_count_comes_from_the_host_extent(self):
         """A 100-entry table keeps its length, not the 128 slots it sits in."""
@@ -267,7 +270,7 @@ class TestIndirectInsideStick(unittest.TestCase):
         """A rotation only reorders dims, so relabelling stays safe."""
         original_stl = SpyreTensorLayout(
             device_size=[2, 8, 1, 64],
-            stride_map=[512, 64, -1, 1],
+            stride_map=[512, 64, 0, 1],
             device_dtype=get_device_dtype(torch.float16),
             valid_elements={(0,): 2, (1, 3): 512, (2,): 1},
         )
@@ -315,6 +318,90 @@ class TestDenseScatterSourceStl(unittest.TestCase):
                 source_stl.element_arrangement,
             ),
         )
+
+
+class TestMaterializeUnalignedScatterSourceSkipsDense(unittest.TestCase):
+    """``_materialize_unaligned_scatter_source`` skips a source that is already
+    dense, judged by geometry alone (#6850).
+
+    ``_dense_scatter_source_stl`` rebuilds the layout from host sizes, so its
+    ``valid_elements`` can differ from the source's.  Alignment does not read
+    ``valid_elements`` today, so with ``==`` the source would be retried with an
+    identical geometry, fail the same way, and still not be materialized.  The
+    only effect of the skip is the alignment attempt it saves, so the test
+    counts those.  If alignment comes to read ``valid_elements`` (e.g. #741),
+    the skip changes the outcome and this should become a test of that.
+    """
+
+    HOST_SIZE = [4, 128]
+    HOST_STRIDE = [128, 1]
+
+    def _source_buf(self, device_layout):
+        layout = FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            self.HOST_SIZE,
+            self.HOST_STRIDE,
+            device_layout,
+        )
+        return mock.Mock(get_layout=mock.Mock(return_value=layout))
+
+    def _alignment_attempts(self, source_stl):
+        """Run the function on a scatter whose one direct read has
+        ``source_stl``; return the number of alignment attempts."""
+        d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+        source = MemoryDep("src", 128 * d0 + d1, (d0, d1), (4, 128))
+        op = mock.Mock(
+            get_read_writes=mock.Mock(return_value=ReadWrites({source}, set(), set()))
+        )
+        graph = mock.Mock(
+            get_buffer=mock.Mock(return_value=self._source_buf(source_stl))
+        )
+        error = UnalignedStickSplit(0, d1, 16, 32)
+        with (
+            mock.patch.object(eial, "_scatter_alignment_inputs", return_value=object()),
+            mock.patch.object(eial, "align_tensors_pure", side_effect=error) as align,
+            mock.patch.object(
+                eial, "_resolve_mutation_target", return_value=("dst", None)
+            ),
+        ):
+            with self.assertRaises(UnalignedStickSplit) as raised:
+                eial._materialize_unaligned_scatter_source(graph, op, set())
+        # Nothing resolves the split, so the original error comes back.
+        self.assertIs(raised.exception, error)
+        return align.call_count
+
+    def test_dense_source_with_other_valid_elements_is_skipped(self):
+        dense = _dense_scatter_source_stl(
+            FixedTiledLayout(
+                torch.device("spyre"),
+                torch.float16,
+                self.HOST_SIZE,
+                self.HOST_STRIDE,
+                SpyreTensorLayout(
+                    self.HOST_SIZE, self.HOST_STRIDE, torch.float16, [0, 1]
+                ),
+            )
+        )
+        padded = SpyreTensorLayout(
+            list(dense.device_size),
+            list(dense.stride_map),
+            dense.device_dtype,
+            {key: extent - 1 for key, extent in dense.valid_elements.items()},
+        )
+        # Without this the test would pass with an == comparison too.
+        self.assertTrue(padded.equals_ignoring_valid_elements(dense))
+        self.assertNotEqual(padded, dense)
+        # One attempt for the scatter as it is; no retry for the dense source.
+        self.assertEqual(self._alignment_attempts(padded), 1)
+
+    def test_non_dense_source_is_retried(self):
+        """Control: the setup above reaches the density check, and a source
+        that is not dense is retried in its dense layout."""
+        transposed = SpyreTensorLayout(
+            self.HOST_SIZE, self.HOST_STRIDE, torch.float16, [1, 0]
+        )
+        self.assertEqual(self._alignment_attempts(transposed), 2)
 
 
 if __name__ == "__main__":

@@ -18,26 +18,30 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-import torch  # noqa: F401
 import sympy
+import torch
 from torch._inductor.ir import ExternKernel
-from torch._inductor.scheduler import SchedulerNode
 
 from torch_spyre._inductor.cost_model_pass import _loop_group_id as cost_gid
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import (
+    LoopVariablePairingError,
+    access_advance,
+    access_transfers,
     counted_loop_path,
     enclosing_loops,
     loop_depth,
-    scheduler_enclosing_loops,
+    loop_variables,
+    repeating_levels,
+    shared_loop_depth,
 )
-from torch_spyre._inductor.loop_info import CoarseTileInfo
-from torch_spyre._inductor.scheduler import _loop_count, _loop_group_id
-from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.propagate_hints import DimHint
 
 
 def _info(gid, counts, tiled=None, tiled_red=None):
     n = len(counts) if hasattr(counts, "__len__") else 0
-    return CoarseTileInfo(
+    return LoopMember(
         loop_group_id=gid,
         loop_count=counts,
         loop_tiled_dims=tiled if tiled is not None else [[] for _ in range(n)],
@@ -48,19 +52,15 @@ def _info(gid, counts, tiled=None, tiled_red=None):
 
 
 def _op(info=None):
-    return SimpleNamespace(loop_info=info) if info is not None else SimpleNamespace()
+    return SimpleNamespace(loop_member=info) if info is not None else SimpleNamespace()
 
 
-def _extern(info):
+def _extern(info, device="spyre"):
     op = MagicMock(spec=ExternKernel)
-    op.loop_info = info
+    op.is_no_op.return_value = False
+    op.get_device.return_value = torch.device(device)
+    op.loop_member = info
     return op
-
-
-def _snode(info):
-    sn = MagicMock(spec=SchedulerNode)
-    sn.node = _op(info)
-    return sn
 
 
 def test_flat_op():
@@ -101,26 +101,48 @@ def test_extern_excluded_by_default():
     assert counted_loop_path(op, include_extern=True) == (0,)
 
 
-def test_scheduler_skips_nodes_without_loop_info():
-    node = MagicMock()
-    node.get_nodes.return_value = [
-        _snode(None),
-        _snode(_info((2,), [sympy.Integer(5)])),
-    ]
-    (lvl,) = scheduler_enclosing_loops(node)
-    assert lvl.group_path == (2,)
-    assert lvl.trip_count == 5
+def test_an_extern_on_another_device_sits_in_its_loop():
+    """A CPU extern kernel is no different from any op: ``runs_once_outside_loops``
+    is Spyre's rule, so ``counted_loop_path`` reports its loop."""
+    op = _extern(_info((0,), [4]), device="cpu")
+    assert counted_loop_path(op) == (0,)
+    assert len(enclosing_loops(op)) == 1
 
 
-def test_scheduler_node_without_scheduler_nodes_yields_empty():
-    node = MagicMock()
-    node.get_nodes.return_value = [MagicMock()]
-    assert scheduler_enclosing_loops(node) == ()
+def test_a_spyre_extern_no_op_sits_in_its_loop():
+    op = _extern(_info((0,), [4]))
+    op.is_no_op.return_value = True
+    assert counted_loop_path(op) == (0,)
+
+
+def test_shared_loop_depth_of_a_graph_input_is_zero():
+    """A source with no ``loop_member`` (a graph input) shares no loop."""
+    assert shared_loop_depth(_op(), _op(_info((0,), [4]))) == 0
+    assert shared_loop_depth(_op(_info((0,), [4])), _op()) == 0
+
+
+def test_loop_variables_are_the_hints_with_a_range_outermost_first():
+    """An ordinary iteration-symbol hint (no ``loop_var_range``) is not a loop
+    variable; the loop variables keep their order."""
+    u0, u1, d0 = sympy.symbols("u0 u1 d0", integer=True)
+
+    def hint(var, trips):
+        return DimHint(
+            dim_names=[],
+            split_count=1,
+            loop_var=var,
+            is_reduction=False,
+            loop_var_range=trips,
+        )
+
+    op = SimpleNamespace(dim_hints=[hint(u0, 4), hint(d0, None), hint(u1, 8)])
+    assert loop_variables(op) == [u0, u1]
+    assert loop_variables(SimpleNamespace()) == []
 
 
 def test_default_tiled_reduction_dims_is_still_a_loop():
     # Like test_restickify_cost_model: loop_tiled_reduction_dims left empty.
-    op = _op(CoarseTileInfo((0,), [32], [[]]))
+    op = _op(LoopMember((0,), [32], [[]]))
     (lvl,) = enclosing_loops(op)
     assert lvl.trip_count == 32
     assert lvl.tiled_dims == () and lvl.tiled_reduction_dims == ()
@@ -137,11 +159,10 @@ def test_agrees_with_existing_readers():
         _op(_info((0,), [4], [[1]], [[]])),
         _op(_info((0, 1), [2, 8], [[0], [1]], [[], [0]])),
         _op(_info((3, 0, 2), [2, 3, 4], [[0], [], [1]], [[], [], []])),
-        _op(CoarseTileInfo((0,), [32], [[]])),
+        _op(LoopMember((0,), [32], [[]])),
     ]
     for op in ops:
-        path = counted_loop_group_path(op)
-        assert counted_loop_path(op) == path
+        path = counted_loop_path(op)
         levels = enclosing_loops(op)
         assert len(levels) == len(path)
         gid = cost_gid(op) or ()
@@ -149,44 +170,11 @@ def test_agrees_with_existing_readers():
             gid[: i + 1] for i in range(len(gid))
         ]
         if levels:
-            info = op.loop_info
+            info = op.loop_member
             assert [lvl.trip_count for lvl in levels] == list(info.loop_count)
             assert [lvl.tiled_dims for lvl in levels] == [
                 tuple(d) for d in info.loop_tiled_dims
             ] + [()] * (len(levels) - len(info.loop_tiled_dims))
-
-
-def _sched_node(info):
-    node = MagicMock()
-    node.get_nodes.return_value = [_snode(info)]
-    node.get_name.return_value = "buf0"
-    return node
-
-
-def test_scheduler_readers_well_formed():
-    node = _sched_node(_info((3, 0), [2, 8]))
-    assert _loop_group_id(node) == (3, 0)
-    assert _loop_count(node, 0) == 2
-    assert _loop_count(node, 1) == 8
-    assert _loop_group_id(_sched_node(None)) is None
-
-
-def test_scheduler_readers_malformed_ids_read_as_no_loop():
-    # A bare-int or empty id used to raise TypeError / return () from
-    # _loop_group_id; it now reads as "no loop", like the other accessors.
-    for gid in (3, ()):
-        assert _loop_group_id(_sched_node(_info(gid, [4]))) is None
-
-
-def test_scheduler_loop_count_missing_depth_is_loud():
-    node = _sched_node(_info((0,), [4]))
-    with pytest.raises(AssertionError, match="no loop_count for depth 1"):
-        _loop_count(node, 1)
-    # A loop_count shorter than the id reads as "no loop" for both readers.
-    short = _sched_node(_info((0, 1), [4]))
-    assert _loop_group_id(short) is None
-    with pytest.raises(AssertionError, match="no loop_count for depth 0"):
-        _loop_count(short, 0)
 
 
 class TestBroadcastBatchVars:
@@ -203,15 +191,15 @@ class TestBroadcastBatchVars:
     """
 
     @staticmethod
-    def _op(loop_info):
+    def _op(loop_member):
         return SimpleNamespace(
-            loop_info=loop_info,
+            loop_member=loop_member,
             data=SimpleNamespace(ranges=[sympy.Integer(8), sympy.Integer(16)]),
         )
 
     @staticmethod
     def _info(tiled):
-        return CoarseTileInfo(
+        return LoopMember(
             loop_group_id=(0,),
             loop_count=[2],
             loop_tiled_dims=[tiled],
@@ -245,3 +233,81 @@ class TestBroadcastBatchVars:
         x, out, _, _ = self._deps([sympy.Symbol("d1")])
         assert broadcast_batch_vars(self._op(self._info([])), x, out) == set()
         assert broadcast_batch_vars(self._op(None), x, out) == set()
+
+
+# ------------------------------------------------------------ access_transfers
+
+_u0, _u1, _d0, _d1, _s70 = sympy.symbols("u0 u1 d0 d1 s70", integer=True)
+
+
+def _hint(var, trip):
+    return SimpleNamespace(loop_var=var, loop_var_range=trip)
+
+
+def _looped_op(counts, hints, tiled=None):
+    op = _op(_info(tuple(range(len(counts))), counts, tiled))
+    op.dim_hints = hints
+    return op
+
+
+def _dep(index):
+    return SimpleNamespace(index=index)
+
+
+def test_an_access_of_an_op_in_no_loop_is_transferred_once():
+    assert access_transfers(_op(), _dep(_d0)) == 1
+
+
+def test_an_access_that_advances_with_the_loop_is_transferred_once():
+    op = _looped_op([4], [_hint(_u0, 4)])
+    assert access_transfers(op, _dep(_d0 + 64 * _u0)) == 1
+
+
+def test_a_per_tile_buffer_is_transferred_every_trip_though_it_carries_a_tiled_dim():
+    """The loop tiles dim 1, but the op's ranges are one tile: its own symbol
+    spans that tile, and only the loop variable moves the address. A body
+    temporary without ``u0`` is the same addresses every trip."""
+    op = _looped_op([4], [_hint(_u0, 4)], tiled=[[1]])
+    assert access_transfers(op, _dep(4096 * _d0 + 64 * _d1)) == 4
+
+
+def test_nested_levels_multiply_only_where_the_access_does_not_advance():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    assert access_transfers(op, _dep(_d0 + 64 * _u0)) == 4
+    assert access_transfers(op, _dep(_d0 + 64 * _u1)) == 2
+    assert access_transfers(op, _dep(_d0 + 64 * _u0 + 8 * _u1)) == 1
+    assert access_transfers(op, _dep(_d0)) == 8
+
+
+def test_a_symbolic_trip_count_pairs_its_variable_and_stays_exact():
+    op = _looped_op([_s70], [_hint(_u0, _s70)])
+    assert access_transfers(op, _dep(_d0 + 32 * _u0)) == 1
+    assert access_transfers(op, _dep(_d0)) == _s70
+
+
+def test_the_advance_of_an_access_is_one_step_per_level():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    assert access_advance(op, _dep(_d0 + 64 * _u0)) == (64, 0)
+    assert access_advance(_op(), _dep(_d0)) == ()
+
+
+def test_a_non_affine_use_of_the_loop_variable_is_refused():
+    from torch.utils._sympy.functions import FloorDiv
+
+    op = _looped_op([8], [_hint(_u0, 8)])
+    with pytest.raises(Unsupported, match="non-affinely"):
+        access_transfers(op, _dep(4096 * FloorDiv(_u0, 2)))
+
+
+def test_loop_variables_that_cannot_be_paired_raise_the_pairing_error():
+    op = _looped_op([4, 4], [_hint(_u0, 4)])
+    with pytest.raises(LoopVariablePairingError, match="2 loop level"):
+        access_transfers(op, _dep(8 * _u0 + _d0))
+
+
+def test_the_repeating_levels_are_those_at_which_the_access_does_not_advance():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    outer, inner = enclosing_loops(op)
+    advances = access_advance(op, _dep(8 * _u1 + _d0))
+    assert repeating_levels(op, advances) == (outer,)
+    assert repeating_levels(op, access_advance(op, _dep(_d0))) == (outer, inner)

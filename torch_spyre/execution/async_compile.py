@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import functools
+import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from torch._inductor.async_compile import AsyncCompile, get_compile_threads
@@ -35,10 +41,12 @@ from torch_spyre._inductor.op_spec import (
     UnimplementedOp,
     find_unimplemented,
 )
+from torch_spyre._inductor.kernel_cost import record_kernel_cost
 from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,
 )
 from torch_spyre._inductor.codegen.bundle import generate_bundle
+from torch_spyre.profiler import _dbo_opt_trace
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_BACKEND, try_collect
 from .kernel_runner import (
     SpyreFrontendOnlyRunner,
@@ -46,6 +54,7 @@ from .kernel_runner import (
     SpyreUnimplementedRunner,
 )
 from .kernel_cache import (
+    PrecomputedKernelKeyMismatch,
     allocate_compile_dir,
     commit_compile_dir,
     compute_specs_hash,
@@ -53,11 +62,14 @@ from .kernel_cache import (
     get_kernel_registry,
     load_symbol_kinds,
     record_kernel_name,
+    register_precomputed_key,
+    resolve_precomputed_key,
     save_symbol_kinds,
     _move_to_failed_dir,
 )
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.codegen.compute_ops import SymbolKind
     from torch_spyre._inductor.kernel_provenance import KernelProvenanceDescriptor
 
 logger = get_inductor_logger("sdsc_compile")
@@ -218,14 +230,7 @@ def _compile_to_dir(
 
     Returns:
         The list of ``SymbolKind`` values produced by ``generate_bundle``,
-        describing the kind (address symbol vs. dimension argument) of each
-        symbol in the compiled bundle.
-
-    Raises:
-        NotImplementedError: if any dimension symbol is present, because the
-            runtime kDimension payload is not yet implemented and submitting
-            such a bundle to the backend compiler would produce a mismatched
-            inputSym_ slot count.
+        describing the kind of each symbol in the compiled bundle.
     """
     with timing_recorder.stage(
         "stage:SpyreAsyncCompile:generate_bundle",
@@ -235,11 +240,259 @@ def _compile_to_dir(
         symbol_kinds = generate_bundle(
             kernel_name, compile_dir, specs, pool_size=pool_size
         )
-    if any(sk.is_dimension for sk in symbol_kinds):
-        raise NotImplementedError(
-            "SDSC bundle dimension symbols require runtime kDimension support"
-        )
     return symbol_kinds
+
+
+# dbo-opt's own pass trace (newer deeptools only): when each pass ran, on which
+# thread, as Chrome-trace JSON written by dbo-opt when it exits. See
+# ``backend_pass_timing`` in _inductor/config.
+_PASS_TRACE_FLAG = "--dbo-pass-trace-to"
+# Outside the Inductor cache dir, which is no fixed place: with
+# TORCHINDUCTOR_FORCE_DISABLE_CACHES Inductor points it at a new temporary dir for
+# each compile, and fresh_cache() deletes its dir on exit. A measurement belongs
+# to the run that made it, not to the reusable kernel, so it is not kept in the
+# Spyre kernel cache either.
+_PASS_TIMING_DIRNAME = "spyre-pass-timing"
+_pass_timing_root: str | None = None
+_pass_timing_root_lock = threading.Lock()
+# Threads whose first compiles race would otherwise each run dbo-opt --help.
+_pass_timing_probe_lock = threading.Lock()
+
+
+def _forget_pass_timing_root() -> None:
+    """In a forked child: it is a process of its own, so it records apart."""
+    global _pass_timing_root, _pass_timing_root_lock
+    _pass_timing_root = None
+    _pass_timing_root_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_forget_pass_timing_root)
+
+
+def _private_dir(path: str) -> bool:
+    """Make ``path`` a directory only this user can enter, or check that it is
+    one: a directory, not a symlink, owned by this user. One of this user's that
+    others can enter is closed to them. False when it is someone else's."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return True
+
+
+def _pass_timing_records_root() -> str:
+    """Where this process records its dbo-opt runs:
+    ``<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>``.
+
+    Chosen once per process, and again in a forked child, so that every compile
+    writes where every export reads, and of its own: an export adds only this
+    process's runs, however many processes share the machine, and reads no more
+    records than this process made. Compile-pool workers write where the parent
+    tells them (``_PassTiming.root``).
+
+    ``spyre-pass-timing-<uid>`` is this user's alone (mode 0700). If another
+    user made it first, or it cannot be made, the runs are recorded in a new
+    ``spyre-pass-timing-<pid>-<ns>-*`` dir from ``mkdtemp`` instead, with a
+    warning.
+    """
+    global _pass_timing_root
+    with _pass_timing_root_lock:
+        if _pass_timing_root is None:
+            name = f"{os.getpid()}-{time.time_ns()}"
+            try:
+                shared = os.path.join(
+                    tempfile.gettempdir(), f"{_PASS_TIMING_DIRNAME}-{os.getuid()}"
+                )
+                if not _private_dir(shared):
+                    raise PermissionError(f"{shared} is not this user's")
+                root = os.path.join(shared, name)
+                os.mkdir(root, 0o700)
+            except OSError as exc:
+                try:
+                    root = tempfile.mkdtemp(prefix=f"{_PASS_TIMING_DIRNAME}-{name}-")
+                except OSError:
+                    # No usable temp dir at all: each run then fails to make its
+                    # record dir, and says so (_pass_timing_record_dir).
+                    root = os.path.join("/tmp", f"{_PASS_TIMING_DIRNAME}-{name}")
+                logger.warning(
+                    "SPYRE_BACKEND_PASS_TIMING: %s; recording the runs in %s", exc, root
+                )
+            _pass_timing_root = root
+        return _pass_timing_root
+
+
+class _PassTiming(NamedTuple):
+    """What ``SPYRE_BACKEND_PASS_TIMING`` asks of one backend compile."""
+
+    root: str  # this process's records root, _pass_timing_records_root()
+    trace: bool  # whether the dbo-opt on PATH can write its pass trace
+
+
+@functools.lru_cache(maxsize=None)
+def _dbo_opt_supports_pass_trace(dbo_opt: str | None) -> bool:
+    """Whether this dbo-opt binary has ``--dbo-pass-trace-to``, from its ``--help``.
+
+    An older deeptools rejects the option as unknown, which would fail every
+    compile. Probed once per binary, in the parent (see ``_backend_pass_timing``).
+    No dbo-opt on PATH counts as no without a word, since the compile reports
+    that itself; an option that is absent, or a probe that fails, counts as no
+    and is warned about once, since only the runs' spans are then recorded.
+    """
+    if not dbo_opt:
+        return False
+    try:
+        proc = subprocess.run(
+            [dbo_opt, "--help"], capture_output=True, text=True, timeout=10
+        )
+    except Exception as exc:  # noqa: BLE001 - a probe must not fail the compile
+        logger.warning(
+            "SPYRE_BACKEND_PASS_TIMING: could not run %s --help to look for %s "
+            "(%s); only each run's span is recorded, no pass trace",
+            dbo_opt,
+            _PASS_TRACE_FLAG,
+            exc,
+        )
+        return False
+    if f"{_PASS_TRACE_FLAG}=" not in proc.stdout:
+        logger.warning(
+            "SPYRE_BACKEND_PASS_TIMING: dbo-opt (%s) has no %s; only each "
+            "run's span is recorded, no pass trace",
+            dbo_opt,
+            _PASS_TRACE_FLAG,
+        )
+        return False
+    return True
+
+
+def _backend_pass_timing() -> _PassTiming | None:
+    """What to record for each backend compile, or None when the setting is off.
+
+    Resolved in the parent and handed to the backend compile, like the other
+    settings, so a pool worker neither reads config nor probes dbo-opt. The
+    worker runs dbo-opt with the parent's PATH, so it is the binary probed here.
+    Also makes the profiler traces this process exports carry the runs (see
+    ``_dbo_opt_trace``).
+    """
+    if not _spyre_config.backend_pass_timing:
+        return None
+    _dbo_opt_trace.install(_trace_records)
+    with _pass_timing_probe_lock:
+        trace = _dbo_opt_supports_pass_trace(shutil.which("dbo-opt"))
+    return _PassTiming(root=_pass_timing_records_root(), trace=trace)
+
+
+def _install_pass_timing_hook() -> None:
+    """With the setting on, make the profiler traces this process exports carry
+    its runs. Done for every kernel, cache hit or not, so that an export from a
+    process whose kernels all came from the Spyre kernel cache still says where
+    runs are recorded (see ``_dbo_opt_trace``)."""
+    if _spyre_config.backend_pass_timing:
+        _dbo_opt_trace.install(_trace_records)
+
+
+def _trace_records() -> tuple[str, str] | None:
+    """Where this process's dbo-opt runs are recorded, and under which rank: what
+    an exported profiler trace is given. None when the setting is off."""
+    if not _spyre_config.backend_pass_timing:
+        return None
+    return _pass_timing_records_root(), os.environ.get("RANK", "0")
+
+
+def _pass_timing_record_dir(
+    pass_timing: _PassTiming, kernel_name: str, bundle_dir: str
+) -> str | None:
+    """Make ``<root>/<kernel name>/<bundle dir name>``, one dbo-opt run's record.
+
+    The kernel name, since the pass trace does not carry it and a kernel-cache
+    bundle dir is named after its cache key; the bundle dir's name, since it is
+    unique per compile (a fresh mkdtemp, or the cache key plus a uuid), so two
+    ranks racing for one key, or a recompile, never overwrite each other's
+    record. Made before dbo-opt runs, since dbo-opt writes its trace there
+    itself. None, with a warning, when it cannot be made: nothing is recorded.
+    """
+    out_dir = os.path.join(
+        pass_timing.root,
+        _safe_kernel_name(kernel_name),
+        os.path.basename(os.path.normpath(bundle_dir)),
+    )
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        logger.warning("dbo-opt run not recorded in %s: %s", out_dir, exc)
+        return None
+    return out_dir
+
+
+def _pass_trace_flags(
+    record_dir: str | None, rank: str, pass_timing: _PassTiming | None
+) -> list[str]:
+    """``[--dbo-pass-trace-to=<record dir>/dbo-opt.passes.rank<rank>.json]``, or
+    nothing when there is no record dir or this dbo-opt has no such option."""
+    if record_dir is None or pass_timing is None or not pass_timing.trace:
+        return []
+    trace = os.path.join(record_dir, f"dbo-opt.passes.rank{rank}.json")
+    return [f"{_PASS_TRACE_FLAG}={trace}"]
+
+
+def _run_recorded(
+    cmd: list[str],
+    record_dir: str | None,
+    rank: str,
+    kernel_name: str,
+    **run_kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """``subprocess.run(cmd, **run_kwargs)``, recording the run's span when
+    ``record_dir`` is given.
+
+    The span, ``<record_dir>/dbo-opt.span.rank<rank>.json``, is written whatever
+    the outcome: ``start_ns``/``end_ns`` on the wall clock (epoch nanoseconds,
+    the clock a profiler trace and dbo-opt's pass trace are on), ``duration_ns``
+    on the monotonic clock, dbo-opt's ``returncode`` (null when it did not
+    finish), ``timed_out``, the kernel, and the pid of the process that ran it
+    (a compile-pool worker, or this process). It covers what the pass trace
+    cannot: dbo-opt's start-up before the first pass and its exit after the
+    last. A failure to write it is logged and otherwise ignored.
+    """
+    start_ns, t0 = time.time_ns(), time.monotonic_ns()
+    returncode: int | None = None
+    timed_out = False
+    try:
+        proc = subprocess.run(cmd, **run_kwargs)
+        returncode = proc.returncode
+        return proc
+    except subprocess.CalledProcessError as exc:
+        returncode = exc.returncode
+        raise
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        raise
+    finally:
+        if record_dir is not None:
+            span = {
+                "start_ns": start_ns,
+                "end_ns": time.time_ns(),
+                "duration_ns": time.monotonic_ns() - t0,
+                "returncode": returncode,
+                "timed_out": timed_out,
+                "kernel": kernel_name,
+                "pid": os.getpid(),
+            }
+            path = os.path.join(record_dir, f"dbo-opt.span.rank{rank}.json")
+            # Through a temporary file, so that an export never reads half a span.
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w") as fh:
+                    json.dump(span, fh)
+                os.replace(tmp, path)
+            except Exception as exc:  # a measurement must never fail a compile
+                logger.warning("dbo-opt run span not saved in %s: %s", path, exc)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
 
 def _run_backend_compiler(
@@ -249,6 +502,7 @@ def _run_backend_compiler(
     backend_loop_unroll: bool,
     ktir_device_mlir: str,
     timeout: float | None,
+    pass_timing: _PassTiming | None = None,
 ) -> str:
     """Compile one materialized bundle with dbo-opt and return its directory.
 
@@ -264,6 +518,9 @@ def _run_backend_compiler(
     ``ktir_device_mlir`` is the same parent-side device override used for the key.
     ``timeout`` is likewise resolved in the parent (``_backend_compile_timeout``)
     so a runtime config change reaches pool workers too.
+    ``pass_timing`` is the parent's ``_backend_pass_timing()``: when not None,
+    the run is recorded (see ``_run_recorded`` and ``_pass_trace_flags``) under
+    the ``RANK`` in ``env`` (default 0).
     """
     _check_backend_compiler_on_path()
 
@@ -277,6 +534,13 @@ def _run_backend_compiler(
     # Always pass the resolved value, including the default, so compilation
     # matches the cache key instead of depending on dbo-opt's own default.
     cmd.append(f"--enable-loop-unroll={int(backend_loop_unroll)}")
+    rank = env.get("RANK", "0")
+    record_dir = (
+        _pass_timing_record_dir(pass_timing, kernel_name, compile_dir)
+        if pass_timing is not None
+        else None
+    )
+    cmd += _pass_trace_flags(record_dir, rank, pass_timing)
     cmd += [
         f"--export-dir={compile_dir}",
         "-kEmitSpyreCode",
@@ -291,8 +555,11 @@ def _run_backend_compiler(
             # before -- left uncaptured, every kernel dumps its whole bundle
             # module into the user's terminal.  Capturing also makes the
             # compiler's own diagnostics available to the error paths below.
-            proc = subprocess.run(
+            proc = _run_recorded(
                 cmd,
+                record_dir,
+                rank,
+                kernel_name,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -355,7 +622,7 @@ def _prepare_kernel(
     kernel_name: str,
     output_dir: str,
     kernel_provenance: "KernelProvenanceDescriptor | None",
-    symbol_kinds: Any = None,
+    symbol_kinds: "list[SymbolKind] | None" = None,
     sdsc_bundle_dir_prefix: str | None = None,
 ) -> SpyreSDSCKernelRunner:
     with timing_recorder.stage(
@@ -479,6 +746,9 @@ class SpyreAsyncCompile(AsyncCompile):
         assert not _spyre_config.frontend_only, (
             "frontend-only must stop before the backend is submitted"
         )
+        # Resolved here, in the parent, like the other settings: workers do not
+        # re-read config.
+        pass_timing = _backend_pass_timing()
         if get_compile_threads() > 1:
             # The first use creates the pool and submits its readiness probe.
             # Waiting for that short probe guarantees the first Spyre kernel is
@@ -493,6 +763,7 @@ class SpyreAsyncCompile(AsyncCompile):
                     backend_loop_unroll,
                     ktir_device_mlir,
                     timeout,
+                    pass_timing,
                 )
 
         with timing_recorder.stage(_BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"):
@@ -503,6 +774,7 @@ class SpyreAsyncCompile(AsyncCompile):
                 backend_loop_unroll,
                 ktir_device_mlir,
                 timeout,
+                pass_timing,
             )
         return None
 
@@ -528,12 +800,82 @@ class SpyreAsyncCompile(AsyncCompile):
         self._pending_spyre_futures.append(future)
         return future
 
+    def _kernel_cache_key(
+        self,
+        kernel_name: str,
+        specs: Sequence[OpSpec | LoopSpec | UnimplementedOp],
+        pool_size: int,
+        backend_loop_unroll: bool,
+        ktir_device_mlir: str,
+        precomputed_key: str | None,
+    ) -> str | None:
+        """Return the kernel-cache key, or None to compile without the cache.
+
+        With config.precomputed_kernel_key == "1" the key codegen stored in the
+        wrapper is used when its fingerprint matches this process; a cache miss
+        then compiles and commits under it exactly as under a computed key,
+        since it is the value compute_specs_hash() returns for these specs.
+        Otherwise the key is computed; with "verify" both are and a difference
+        raises PrecomputedKernelKeyMismatch.
+        """
+        mode = _spyre_config.precomputed_kernel_key
+        trusted_key = None
+        if mode in ("1", "verify"):
+            trusted_key = resolve_precomputed_key(
+                precomputed_key,
+                pool_size,
+                backend_loop_unroll=backend_loop_unroll,
+                ktir_device_mlir=ktir_device_mlir,
+            )
+        if trusted_key is not None and mode == "1":
+            register_precomputed_key(trusted_key, kernel_name, specs)
+            return trusted_key
+        if trusted_key is None and mode == "verify" and precomputed_key:
+            logger.debug(
+                "Precomputed kernel key not verified  kernel=%s: its fingerprint "
+                "does not match this process",
+                kernel_name,
+            )
+
+        cache_key = None
+        try:
+            cache_key = compute_specs_hash(
+                specs,
+                kernel_name=kernel_name,
+                pool_size=pool_size,
+                backend_loop_unroll=backend_loop_unroll,
+                ktir_device_mlir=ktir_device_mlir,
+            )
+        except RuntimeError as e:
+            logger.warning(
+                "Kernel cache disabled for %s: could not compute cache key: %s. "
+                "Set SPYRE_KERNEL_CACHE=0 to suppress this warning.",
+                kernel_name,
+                e,
+            )
+        # A key that could not be computed (warned above) leaves nothing to
+        # compare with; that is not a mismatch.
+        if trusted_key is not None and cache_key is not None:
+            if trusted_key != cache_key:
+                raise PrecomputedKernelKeyMismatch(
+                    f"precomputed kernel key {trusted_key} for {kernel_name} "
+                    f"differs from compute_specs_hash() = {cache_key}"
+                )
+            logger.info(
+                "Precomputed kernel key verified  kernel=%s  key=%s",
+                kernel_name,
+                cache_key,
+            )
+        return cache_key
+
     def sdsc(
         self,
         kernel_name: str,
         specs: Sequence[OpSpec | LoopSpec | UnimplementedOp],
         pool_size: int = 0,
+        precomputed_key: str | None = None,
     ):
+        _install_pass_timing_hook()
         unimp = find_unimplemented(list(specs))
         if unimp is not None:
             logger.warning(
@@ -568,6 +910,9 @@ class SpyreAsyncCompile(AsyncCompile):
                 )
             kernel_provenance = None
 
+        if _spyre_config.kernel_cost_dir:
+            record_kernel_cost(kernel_name, specs, kernel_provenance)
+
         # Keep cache identity and the worker's compiler argument on the same
         # config snapshot, including overrides made with config.patch.
         backend_loop_unroll = _spyre_config.backend_loop_unroll
@@ -588,22 +933,15 @@ class SpyreAsyncCompile(AsyncCompile):
             # Hash the specs in-memory before compiling.  On a cache hit
             # neither generate_bundle nor the backend compiler runs at all
             # (only the kernel_name.txt marker is touched).
-            try:
-                cache_key = compute_specs_hash(
-                    specs,
-                    kernel_name=kernel_name,
-                    pool_size=pool_size,
-                    backend_loop_unroll=backend_loop_unroll,
-                    ktir_device_mlir=ktir_device_mlir,
-                )
-            except RuntimeError as e:
-                logger.warning(
-                    "Kernel cache disabled for %s: could not compute cache key: %s. "
-                    "Set SPYRE_KERNEL_CACHE=0 to suppress this warning.",
-                    kernel_name,
-                    e,
-                )
-            else:
+            cache_key = self._kernel_cache_key(
+                kernel_name,
+                specs,
+                pool_size,
+                backend_loop_unroll,
+                ktir_device_mlir,
+                precomputed_key,
+            )
+            if cache_key is not None:
                 logger.debug("Bundle cache key: %s", cache_key)
 
                 cached_dir = get_cached_kernel_dir(cache_key)
@@ -707,6 +1045,7 @@ class SpyreAsyncCompile(AsyncCompile):
         bundle path produces, so the result is loaded and launched by the same
         ``SpyreSDSCKernelRunner``.
         """
+        _install_pass_timing_hook()
         # Upfront, before anything is emitted: what device execution needs is a
         # matter of configuration, so there is no reason to emit first. Skipped
         # under frontend_only: these are the backend's prerequisites, and a
@@ -791,6 +1130,15 @@ class SpyreAsyncCompile(AsyncCompile):
         cmd = ["dbo-opt", "--from-ktir"]
         if _spyre_config.ktir_device_mlir:
             cmd.append(f"--device={_spyre_config.ktir_device_mlir}")
+        # This path runs in the parent, so the setting is resolved directly.
+        pass_timing = _backend_pass_timing()
+        rank = os.environ.get("RANK", "0")
+        record_dir = (
+            _pass_timing_record_dir(pass_timing, kernel_name, output_dir)
+            if pass_timing is not None
+            else None
+        )
+        cmd += _pass_trace_flags(record_dir, rank, pass_timing)
         cmd += [
             f"--export-dir={output_dir}",
             "--kEmitSpyreCode",
@@ -809,8 +1157,11 @@ class SpyreAsyncCompile(AsyncCompile):
                 with timing_recorder.stage(
                     _BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"
                 ):
-                    proc = subprocess.run(
+                    proc = _run_recorded(
                         cmd,
+                        record_dir,
+                        rank,
+                        kernel_name,
                         capture_output=True,
                         text=True,
                         check=True,

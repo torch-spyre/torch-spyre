@@ -1,0 +1,36 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://schemas.bench.invalid/v1alpha1/packs/kernel/system-op-library.json",
+ "title": "kernel/op-library",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "library": {
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]*$",
+   "description": "the op library under test, named by whoever ships it (torch-spyre, torch-cpu, ...)"
+  },
+  "precision": {
+   "enum": [
+    "fp32",
+    "bf16",
+    "fp16",
+    "fp8"
+   ]
+  },
+  "harness": {
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]*$",
+   "description": "the measuring harness; a runner this pack or the catalog declares"
+  },
+  "flags": {
+   "type": "object",
+   "description": "tool flags verbatim (native names); identity unless listed in non_identity"
+  }
+ },
+ "required": [
+  "library",
+  "precision",
+  "harness"
+ ]
+}

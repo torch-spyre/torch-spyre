@@ -15,7 +15,7 @@
 """Apply each declared loop carry: make its update an in-place write.
 
 ``splice_while_loops`` declares each accumulator carry of a ``for_each_tile``
-loop with a :class:`~torch_spyre._inductor.loop_info.LoopCarryRecord` on the
+loop with a :class:`~torch_spyre._inductor.loop_node.LoopCarryRecord` on the
 carry's storage (its pre-loop initial buffer) and on its update (the body op
 that computes the next trip's value). It leaves the body pure: the update
 writes its own buffer, and the loop's result is that buffer.
@@ -31,16 +31,30 @@ splice made the rewrite itself.
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import replace
+from typing import Any, cast
 
 from torch._inductor import ir
 from torch._inductor.graph import GraphLowering
 
 from .logging_utils import get_inductor_logger
-from .loop_info import LoopCarryRecord
-from .loop_node import OpsView, all_ops, has_loop_nodes
-from .pass_utils import invalidate_op_read_writes, redirect_computed_buffer_reads
+from .loop_node import LoopCarryRecord
+from .loop_node import (
+    OpsView,
+    all_ops,
+    flat_view,
+    has_loop_nodes,
+    remove_op,
+    walk_ops,
+)
+from .loop_queries import LoopProgram
+from .pass_utils import (
+    identity_load,
+    invalidate_op_read_writes,
+    redirect_computed_buffer_reads,
+)
 from .wsr.while_loop_bridge import (
+    _operation_reads_buffer,
     _repoint_refs_to_buffer,
     _substitute_direct_input_refs,
 )
@@ -88,7 +102,7 @@ def _write_target(record: LoopCarryRecord, storage: ir.Buffer) -> Any:
 
     A view reaches its backing buffer through ``.data`` links. When a pass
     rebuilt the storage since the splice, the link still names the old object;
-    point it at the live buffer, as ``pass_utils._repoint_mutation_targets``
+    point it at the live buffer, as ``pass_utils._repoint_direct_references``
     does for a mutation target.
     """
     view = record.storage_view
@@ -122,8 +136,9 @@ def _repoint_mutation_targets_by_name(
 
     By name, not identity: an op the splice repointed at an update (a copy
     back into the loop's result) may hold an object that a later rebuild of
-    the update left behind. Same walk as
-    ``pass_utils._repoint_mutation_targets``.
+    the update left behind. Same mutation-target walk as
+    ``pass_utils._repoint_direct_references``, which also repoints extern
+    kernel inputs and while-loop carries.
     """
 
     def replacement(node: Any) -> Any:
@@ -202,7 +217,7 @@ def apply_loop_carries(graph: GraphLowering) -> None:
     carry has no record (the splice keeps its write in place itself) and is
     not seen here.
 
-    Runs under ``passes._flat_operations``, or on a list holding
+    Runs under the pipeline's guarded ``graph.operations``, or on a list holding
     ``LoopNode``s: a rebuilt op replaces the old one in the list that owns it.
     Every reader of an update is found with one trace of each op per run (the
     names are batched into one ``redirect_computed_buffer_reads`` call); the
@@ -221,11 +236,13 @@ def apply_loop_carries(graph: GraphLowering) -> None:
 
     name_map = {update.get_name(): r.storage_name for r, update, _ in pending}
     updates = {update.get_name() for _r, update, _ in pending}
-    operations = graph.operations
-    if not isinstance(operations, OpsView) and has_loop_nodes(operations):
-        # Called on the real nested list (not through the pipeline's flat
-        # view): edit through a view so a rebuilt op lands in its own body.
-        operations = OpsView(operations)
+    if isinstance(graph.operations, OpsView) or not has_loop_nodes(graph.operations):
+        operations = flat_view(graph.operations)
+    else:
+        # Called on the real nested list (not through the pipeline's
+        # container), which flat_view refuses: edit through a view so a
+        # rebuilt op lands in its own body.
+        operations = OpsView(graph.operations)
     for op in list(all_ops(operations)):
         if not isinstance(op, ir.ComputedBuffer):
             continue
@@ -247,3 +264,110 @@ def apply_loop_carries(graph: GraphLowering) -> None:
     for name, target in targets.items():
         _repoint_refs_to_buffer(graph, name, target, redirect_readers=False)
     logger.debug("%s: applied %d carries: %s", _PASS_NAME, len(pending), name_map)
+
+
+def elide_loop_carry_self_copies(graph: GraphLowering) -> None:
+    """Drop exact identity carry writes after their storage has been bound.
+
+    A functional scatter clones its destination before its selected-row write.
+    After apply_loop_carries that clone can read and write the same addresses in
+    the carry storage. Removing it at this stage preserves the nested splice's
+    shared storage. No old-value reader is redirected, and no ownership rule in
+    the splice is relaxed. The remaining scatter becomes the declared update.
+
+    Require a full-range, same-dtype identity, no live obsolete output alias,
+    and exactly one other mutation of the storage: a following scatter in the
+    same loop iteration. Unknown readers or ambiguous writes retain the copy.
+    """
+    program = LoopProgram(graph)
+    operations = program.ops()
+    planned: list[tuple[ir.ComputedBuffer, ir.ComputedBuffer, LoopCarryRecord]] = []
+    for op in operations:
+        if not isinstance(op, ir.ComputedBuffer) or not isinstance(
+            op.layout, ir.MutationLayoutSHOULDREMOVE
+        ):
+            continue
+        carry = getattr(op, "_loop_carry_record", None)
+        identity = identity_load(op)
+        if not isinstance(carry, LoopCarryRecord) or identity is None:
+            continue
+        record = cast(LoopCarryRecord, carry)
+        storage = op.layout.get_buffer()
+        target_layout = op.layout.target.get_layout()
+        if (
+            record.storage_name != storage.get_name()
+            or record.update_name != op.get_name()
+            or getattr(storage, "_loop_carry_record", None) is not record
+            or not program.loops_of(op)
+            or identity[0] != storage.get_name()
+            or list(op.data.ranges) != list(target_layout.size)
+            or op.get_dtype() != target_layout.dtype
+            or op.data.dtype != target_layout.dtype
+            or identity[1] != op.layout.make_indexer()(identity[2])
+        ):
+            continue
+        if any(
+            _operation_reads_buffer(other, op.get_name()) is not False
+            or (
+                isinstance(
+                    getattr(other, "layout", None), ir.MutationLayoutSHOULDREMOVE
+                )
+                and other.layout.get_buffer().get_name() == op.get_name()
+            )
+            for other in operations
+            if other is not op
+        ) or any(
+            out.has_tensor_output() and out.get_name() == op.get_name()
+            for out in graph.graph_outputs
+        ):
+            continue
+        mutations = [
+            other
+            for other in operations
+            if other is not op
+            and isinstance(
+                getattr(other, "layout", None), ir.MutationLayoutSHOULDREMOVE
+            )
+            and other.layout.get_buffer().get_name() == storage.get_name()
+        ]
+        if len(mutations) != 1:
+            continue
+        scatter = mutations[0]
+        if (
+            not isinstance(scatter, ir.ComputedBuffer)
+            or not isinstance(scatter.data, ir.Scatter)
+            or not program.same_iteration(op, scatter)
+            or program.slot(scatter) <= program.slot(op)
+            or getattr(scatter, "_loop_carry_record", record) is not record
+        ):
+            continue
+        planned.append((op, scatter, record))
+
+    replacements: dict[int, LoopCarryRecord] = {}
+    for op, scatter, record in planned:
+        new_carry = replace(record, update_name=scatter.get_name())
+        replacements[id(record)] = new_carry
+        scatter._loop_carry_record = new_carry
+        remove_op(graph.operations, op)
+        graph.removed_buffers.add(op.get_name())
+        logger.debug(
+            "elide_loop_carry_self_copies: removed %s, storage %s, update %s",
+            op.get_name(),
+            record.storage_name,
+            scatter.get_name(),
+        )
+
+    # Records live on both storage/update ops and enclosing LoopNodes. Preserve
+    # storage_view, origin and sharing by replacing every reference to the exact
+    # record, rather than inventing a new outer carry or changing its lifetime.
+    seen: set[int] = set()
+    for entry, enclosing in walk_ops(graph.operations):
+        carry = getattr(entry, "_loop_carry_record", None)
+        if id(carry) in replacements:
+            entry._loop_carry_record = replacements[id(carry)]
+        # A node that lists a carry encloses that carry's update, so visiting
+        # each node through its leaves reaches every listing.
+        for node in enclosing:
+            if id(node) not in seen:
+                seen.add(id(node))
+                node.carries = tuple(replacements.get(id(c), c) for c in node.carries)

@@ -26,10 +26,11 @@ import pytest
 import sympy
 from sympy import Integer, Symbol
 
-from torch_spyre._C import DataFormats
+from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
+    IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
@@ -132,8 +133,35 @@ class TestValidateOpSpecsHappyPath(unittest.TestCase):
         op.args = [op.args[0], op.args[-1]]
         _mark_as_lx_relayout(op)
         op.completed_producer_cores = (1, 3)
+        op.completed_reduction_positions = (0, 1, 0, 1)
 
         validate_op_specs([op], stage="test")
+
+    @config.patch({"sencores": 4})
+    def test_ordinary_lx_relayout_without_completed_reduction_metadata(self):
+        op = _make_valid_op_spec("identity")
+        op.args = [op.args[0], op.args[-1]]
+        _mark_as_lx_relayout(op)
+
+        validate_op_specs([op], stage="test")
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_route_with_equal_ownership(self):
+        for producers, positions in (
+            ((3, 1), (0, 1, 0, 1)),
+            ((2, 0), (1, 0, 1, 0)),
+        ):
+            with self.subTest(producers=producers, positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.args[-1].work_division = dataclasses.replace(
+                    op.args[0].work_division
+                )
+                op.completed_producer_cores = producers
+                op.completed_reduction_positions = positions
+
+                validate_op_specs([op], stage="test")
 
     def test_empty_list(self):
         validate_op_specs([], stage="test")
@@ -257,11 +285,93 @@ class TestValidateOpSpecsErrors(unittest.TestCase):
         op.args = [op.args[0], op.args[-1]]
         _mark_as_lx_relayout(op)
         op.completed_producer_cores = (1,)
+        op.completed_reduction_positions = (0, 1, 0, 1)
 
         with self.assertRaises(OpSpecValidationError) as ctx:
             validate_op_specs([op], stage="test")
 
-        self.assertIn("cover every terminal owner", str(ctx.exception))
+        self.assertIn("the last core of each group", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_producers(self):
+        for equal_ownership in (False, True):
+            with self.subTest(equal_ownership=equal_ownership):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                if equal_ownership:
+                    op.args[-1].work_division = dataclasses.replace(
+                        op.args[0].work_division
+                    )
+                op.completed_reduction_positions = (0, 1, 0, 1)
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("the last core of each group", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_bool_producer_is_not_a_core_id(self):
+        op = _make_valid_op_spec("identity")
+        op.args = [op.args[0], op.args[-1]]
+        _mark_as_lx_relayout(op)
+        op.completed_producer_cores = (True, 3)
+        op.completed_reduction_positions = (0, 1, 0, 1)
+
+        with self.assertRaises(OpSpecValidationError) as ctx:
+            validate_op_specs([op], stage="test")
+
+        self.assertIn("must name configured cores", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_producers_require_a_sequence(self):
+        for producers in (None, 1, "13"):
+            with self.subTest(producers=producers):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = producers
+                op.completed_reduction_positions = (0, 1, 0, 1)
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("must name configured cores", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_a_sequence(self):
+        for positions in (None, 1, "0101", {0: 0, 1: 1, 2: 0, 3: 1}):
+            with self.subTest(positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = (1, 3)
+                op.completed_reduction_positions = positions
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("one reduction position", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_integers(self):
+        for positions in (
+            (False, True, False, True),
+            (0.0, 1.0, 0.0, 1.0),
+            (0, "1", 0, 1),
+            (0, None, 0, 1),
+        ):
+            with self.subTest(positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = (1, 3)
+                op.completed_reduction_positions = positions
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("positions must be integers", str(ctx.exception))
 
     def test_unexpected_type_in_list(self):
         with self.assertRaises(OpSpecValidationError) as ctx:
@@ -707,6 +817,41 @@ def _make_norm_op_spec(op: str, stick_is_reduction_dim: bool) -> OpSpec:
     )
 
 
+def _make_gather_op_spec(index_ea: ElementArrangement) -> OpSpec:
+    """A gather of rows of ``table`` by the index tensor ``idx``."""
+    table = _make_tensor_arg(is_input=True, arg_index=0)
+    table.device_coordinates = [
+        _C_COL // 64,
+        IndirectAccess(Symbol("idx")),
+        sympy.Mod(_C_COL, 64),
+    ]
+    index = dataclasses.replace(
+        _make_tensor_arg(is_input=True, arg_index=1),
+        name="idx",
+        element_arrangement=index_ea,
+    )
+    spec = _make_valid_op_spec(op="identity")
+    spec.args = [table, index, _make_tensor_arg(is_input=False, arg_index=2)]
+    return spec
+
+
+class TestIndexArrangement(unittest.TestCase):
+    """The index tensor of an indirect access is read in STANDARD order."""
+
+    def test_standard_index_passes(self):
+        validate_op_specs(
+            [_make_gather_op_spec(ElementArrangement.STANDARD)], stage=STICK_STAGE
+        )
+
+    def test_staggered_index_raises(self):
+        for ea in (ElementArrangement.DL16_TO_FP32, ElementArrangement.FP32_TO_DL16):
+            with self.subTest(ea=ea.name):
+                with self.assertRaisesRegex(
+                    OpSpecValidationError, f"index idx is {ea.name}"
+                ):
+                    validate_op_specs([_make_gather_op_spec(ea)], stage=STICK_STAGE)
+
+
 class TestNormStick(unittest.TestCase):
     def test_exx2_stick_is_reduction_dim_passes(self):
         validate_op_specs(
@@ -1003,6 +1148,52 @@ class TestMatmulStick(unittest.TestCase):
             ],
             stage=STICK_STAGE,
         )
+
+
+class TestCountNonZeroStick(unittest.TestCase):
+    """count_non_zero_* use the topk stick rule: the reduction dim and the kept
+    size-1 output dim may not be in the stick."""
+
+    OPS = ("count_non_zero_round_up", "count_non_zero_div_ceil")
+
+    def test_surviving_stick_passes(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                validate_op_specs(
+                    [
+                        _make_topk_op_spec(
+                            op, sympy.Mod(_C_STICK, 64), sympy.Mod(_C_STICK, 64)
+                        )
+                    ],
+                    stage=STICK_STAGE,
+                )
+
+    def test_reduction_dim_in_stick_raises(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs(
+                        [
+                            _make_topk_op_spec(
+                                op, sympy.Mod(_C_FEAT, 64), sympy.Mod(_C_STICK, 64)
+                            )
+                        ],
+                        stage=STICK_STAGE,
+                    )
+                self.assertIn("reduction or k dimension", str(ctx.exception))
+
+    def test_kept_output_dim_in_stick_raises(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                with self.assertRaises(OpSpecValidationError):
+                    validate_op_specs(
+                        [
+                            _make_topk_op_spec(
+                                op, sympy.Mod(_C_STICK, 64), sympy.Mod(_C_K, 64)
+                            )
+                        ],
+                        stage=STICK_STAGE,
+                    )
 
 
 if __name__ == "__main__":

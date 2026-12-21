@@ -74,7 +74,15 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
-from ..loop_info import LoopCarryRecord
+from ..loop_node import (
+    LoopCarryRecord,
+    all_ops,
+    flat_view,
+    insert_before,
+    remove_op,
+    remove_ops,
+    replace_with_ops,
+)
 
 if TYPE_CHECKING:
     from torch._inductor import ir
@@ -316,9 +324,11 @@ def _transplant_buffer_registrations(
     against the spliced ops (e.g. coarse_tile.py's read-copy planning) fails
     with "Failed to find buffer/operation matching name ...".
 
-    Only copies the dict/list entries this bridge and its callers are known
-    to read (name_to_buffer/buffers/name_to_op) -- not a general graph
-    merge.
+    Only copies the entries this bridge and its callers are known to read
+    (name_to_buffer/buffers/name_to_op/mutated_buffers) -- not a general graph
+    merge. make_loader consults mutated_buffers: without it, a buffer written
+    only through mutations (the output of a cat) reads as its placeholder
+    body.
     """
     for op in body_ops:
         op_name = getattr(op, "get_operation_name", lambda: None)()
@@ -330,6 +340,8 @@ def _transplant_buffer_registrations(
                 graph.name_to_buffer[buf_name] = buf
                 if buf not in graph.buffers:
                     graph.buffers.append(buf)
+            if buf_name in body_graph.mutated_buffers:
+                graph.mutated_buffers.add(buf_name)
 
 
 def _substitute_direct_input_refs(
@@ -759,6 +771,13 @@ def _snapshot_carry_placeholder(
             getattr(op, "get_name", lambda: None)(),
         )
     )
+    producer = body_ops[producer_idx]
+    if isinstance(producer, ir.MultiOutput):
+        parent = (getattr(producer, "inputs", None) or [None])[0]
+        if isinstance(parent, ir.WhileLoop):
+            # The output proxy follows execution of the nested loop. Take
+            # the old carry's snapshot before that execution, not after it.
+            producer_idx = body_ops.index(parent)
     body_ops = list(body_ops)
     body_ops.insert(producer_idx, snapshot_buf)
 
@@ -832,7 +851,7 @@ def _carry_real_input_is_private(
         for out in getattr(graph, "graph_outputs", None) or []:
             if _storage_name(out) == update_name:
                 return False
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if op is while_op:
                 continue
             reads = _operation_reads_buffer(op, update_name)
@@ -870,7 +889,7 @@ def _carry_real_input_is_private(
         if _storage_name(out) == name:
             return False
 
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         if op is while_op:
             continue  # this loop's own slots were checked just above
         reads = _operation_reads_buffer(op, name)
@@ -969,8 +988,7 @@ def _materialize_carry_copy(
     # Insertion point: the copy runs once, after the init's pre-loop producer
     # and before the loop -- unlike the in-body WAR snapshot that lands
     # immediately before the carry's producer op.
-    idx = graph.operations.index(while_op)
-    graph.operations.insert(idx, copy_buf)
+    insert_before(graph.operations, while_op, copy_buf)
     if view_layout is not None:
         return ir.ReinterpretView(data=ir.StorageBox(copy_buf), layout=view_layout)
     return copy_buf
@@ -982,7 +1000,7 @@ def _validated_loop_origin(graph: "GraphLowering", while_op: "ir.WhileLoop") -> 
     Called at the splice site, while the live ``ir.WhileLoop`` still exists
     (``splice_while_loop`` deletes it right after ``_rewire_accumulator_output``
     returns) and before its ``MultiOutput`` children are dropped.  The node is
-    retained on :class:`~torch_spyre._inductor.loop_info.LoopCarryRecord` so the
+    retained on :class:`~torch_spyre._inductor.loop_node.LoopCarryRecord` so the
     scratchpad allocator can anchor an output copy after the completed loop.
 
     Why ``origins[0]`` is the right node: Inductor's lowering enters
@@ -1094,14 +1112,14 @@ def _rewire_accumulator_output(
     from torch._inductor import ir
 
     from torch_spyre._inductor.pass_utils import (
-        _repoint_mutation_targets,
+        _repoint_direct_references,
         identity_load,
         redirect_computed_buffer_reads,
     )
 
     while_out = None
     while_out_name = None
-    for child in graph.operations:
+    for child in flat_view(graph.operations):
         if not isinstance(child, ir.MultiOutput):
             continue
         if (getattr(child, "inputs", None) or [None])[0] is not while_op:
@@ -1122,13 +1140,35 @@ def _rewire_accumulator_output(
             producer = op
             break
     if producer is None:
-        logger.debug(
-            "_rewire_accumulator_output: no ComputedBuffer produces carry %d's "
-            "body output %r; leaving the write untouched",
-            binding.carry_index,
-            body_output_name,
+        nested_output = next(
+            (
+                op
+                for op in body_ops
+                if isinstance(op, ir.MultiOutput)
+                and op.get_name() == body_output_name
+                and isinstance((getattr(op, "inputs", None) or [None])[0], ir.WhileLoop)
+            ),
+            None,
         )
-        return body_ops
+        if nested_output is not None:
+            # Preserve the outer update even when the inner carry uses a
+            # private copy. Its read follows the nested output through the
+            # inner splice; a shared-storage handoff is elided afterwards.
+            copy_name = graph.qualify_name(
+                f"while_loop_carry_forward_{binding.scratch_name}"
+            )
+            producer = _make_copying_buffer(graph, nested_output, copy_name)
+            producer._nested_carry_forward = True
+            body_ops = list(body_ops)
+            body_ops.insert(body_ops.index(nested_output) + 1, producer)
+        else:
+            logger.debug(
+                "_rewire_accumulator_output: no ComputedBuffer produces carry %d's "
+                "body output %r; leaving the write untouched",
+                binding.carry_index,
+                body_output_name,
+            )
+            return body_ops
 
     partial_update = False
     updates = [
@@ -1204,7 +1244,7 @@ def _rewire_accumulator_output(
         producer._loop_carry_record = record
         if while_out_name is not None:
             _repoint_refs_to_buffer(graph, while_out_name, producer)
-            _repoint_mutation_targets(graph.operations, while_out, producer)
+            _repoint_direct_references(flat_view(graph.operations), while_out, producer)
         return body_ops
 
     mutation_layout = ir.MutationLayoutSHOULDREMOVE(target)
@@ -1233,8 +1273,65 @@ def _rewire_accumulator_output(
         _repoint_refs_to_buffer(graph, while_out_name, target)
         # A copy-back into the loop result targets the MultiOutput by object; left
         # on the dropped node, DCE removes it and the collective feeding it.
-        _repoint_mutation_targets(graph.operations, while_out, target)
+        _repoint_direct_references(flat_view(graph.operations), while_out, target)
     return body_ops
+
+
+def elide_forwarded_carry_copies(graph: GraphLowering) -> None:
+    """Elide outer handoffs when the nested carry already writes its storage.
+
+    Runs after every nested splice has resolved its output proxies. Copies
+    into different storage remain outer-loop updates, once per outer trip.
+    """
+    from torch_spyre._inductor.pass_utils import (
+        _repoint_direct_references,
+        identity_load,
+    )
+
+    for op in list(flat_view(graph.operations)):
+        if not getattr(op, "_nested_carry_forward", False):
+            continue
+        record = getattr(op, "_loop_carry_record", None)
+        identity = identity_load(op)
+        if not isinstance(record, LoopCarryRecord) or identity is None:
+            continue
+        source = graph.get_buffer(identity[0])
+        source_record = getattr(source, "_loop_carry_record", None)
+        if (
+            not isinstance(source_record, LoopCarryRecord)
+            or source_record.update_name != source.get_name()
+            or source_record.storage_name != record.storage_name
+        ):
+            continue
+        storage = graph.get_buffer(record.storage_name)
+        target = record.storage_view if record.storage_view is not None else storage
+        source_target = (
+            source_record.storage_view
+            if source_record.storage_view is not None
+            else storage
+        )
+        layouts = (
+            op.layout,
+            source.layout,
+            target.get_layout(),
+            source_target.get_layout(),
+        )
+        if any(
+            (layout.size, layout.stride, layout.offset, layout.dtype)
+            != (op.layout.size, op.layout.stride, op.layout.offset, op.layout.dtype)
+            for layout in layouts[1:]
+        ):
+            continue
+        if identity[1] != source.layout.make_indexer()(identity[2]):
+            continue
+        _repoint_refs_to_buffer(graph, op.get_name(), source)
+        _repoint_direct_references(flat_view(graph.operations), op, source)
+        remove_op(graph.operations, op)
+        graph.removed_buffers.add(op.get_name())
+        # Normally the inner declaration already owns this storage. Keep it
+        # that way if a later forwarding declaration was the last writer.
+        if getattr(storage, "_loop_carry_record", None) is record:
+            storage._loop_carry_record = source_record
 
 
 def _repoint_refs_to_buffer(
@@ -1292,7 +1389,9 @@ def _repoint_refs_to_buffer(
 
     new_name = new_buf.get_name()
     name_map = {old_name: new_name}
-    for i, op in enumerate(graph.operations):
+    # all_ops, not flat_view: apply_loop_carries calls this after splicing, and a
+    # caller outside the pass runner hands over the plain nested list.
+    for op in all_ops(graph.operations):
         inputs = getattr(op, "inputs", None)
         if inputs:
             for j, inp in enumerate(inputs):
@@ -1317,10 +1416,11 @@ def _repoint_refs_to_buffer(
         if redirect_readers and isinstance(op, ir.ComputedBuffer):
             reads = {dep.name for dep in op.get_read_writes().reads}
             if old_name in reads:
-                graph.operations[i] = redirect_computed_buffer_reads(
+                # Replaces op in graph.operations with the redirected buffer.
+                redirect_computed_buffer_reads(
                     op,
                     name_map,
-                    graph.operations,
+                    flat_view(graph.operations),
                     pass_name="splice_while_loops",
                     reason="redirect an outside consumer's carry read to "
                     "the carry's real accumulator buffer",
@@ -1621,10 +1721,9 @@ def splice_while_loop(
 
     _transplant_buffer_registrations(graph, while_op.body_subgraph.graph, body_ops)
 
-    idx = graph.operations.index(while_op)
-    graph.operations[idx : idx + 1] = body_ops
+    replace_with_ops(graph.operations, while_op, body_ops)
 
-    # Drop this while_op's MultiOutput children -- they read while_op's own
+    # Remove this while_op's MultiOutput children -- they read while_op's own
     # (now-removed) buffer positionally. Any real outside consumer of a
     # mutated ACCUMULATOR carry was already patched, above in
     # _rewire_accumulator_output, to read the carry's real initial buffer
@@ -1639,10 +1738,20 @@ def splice_while_loop(
     # no `_while_loop_parent` attribute exists anywhere on the real IR.
     # MutationOutput is a Buffer, not an Operation, and so can never appear
     # in graph.operations at all -- only MultiOutput needs handling here.
-    graph.operations = [
-        op
-        for op in graph.operations
-        if op is while_op or while_op not in (getattr(op, "inputs", None) or ())
-    ]
+    # while_op itself is already out of the list, so it is never asked about.
+    remove_ops(
+        graph.operations,
+        lambda op: while_op in (getattr(op, "inputs", None) or ()),
+    )
+
+    # The while_op's MutationOutputs declare its body's writes to inputs, e.g.
+    # for_each_tile(out=...)'s destination. The spliced body op that does the
+    # write now declares it itself, through its MutationLayoutSHOULDREMOVE
+    # target, so drop the buffers that name the removed while_op as producer.
+    dropped = {id(m) for m in getattr(while_op, "mutation_outputs", None) or ()}
+    if dropped:
+        graph.buffers[:] = [b for b in graph.buffers if id(b) not in dropped]
+        for name in [n for n, b in graph.name_to_buffer.items() if id(b) in dropped]:
+            del graph.name_to_buffer[name]
 
     return body_ops

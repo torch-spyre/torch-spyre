@@ -94,6 +94,9 @@ from typing import Any, Optional
 
 from . import config, timing_recorder
 from .logging_utils import get_inductor_logger
+
+# The bridge uses the recorder's private API on purpose: a phase's start and end
+# arrive in separate callbacks, which a stage() block cannot span.
 from .timing_recorder import _Event
 
 
@@ -137,6 +140,12 @@ def _open_phases() -> list[tuple[str, _Event]]:
     return stack
 
 
+# _begin and _end call RECORDER._new_event and _close_event directly, because a
+# phase's start and end arrive in separate callbacks and cannot share one
+# ``with`` block. That also keeps these phases out of the profiler trace, which
+# is intended: while a profiler records, the log_event_start these callbacks
+# wrap already opens a span named after the phase. Moving them onto
+# timing_recorder.stage would add a duplicate Spyre span for each.
 def _begin(event_name: str, metadata: Any) -> None:
     meta = {}
     if isinstance(metadata, dict):

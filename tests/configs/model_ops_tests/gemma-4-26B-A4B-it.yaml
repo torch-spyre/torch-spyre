@@ -18,7 +18,10 @@ test_suite_config:
       - name: bfloat16
         precision:
           atol: 0.005
-          rtol: 0.005
+          # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+          # device results, computed via DLFloat16, can differ from the CPU reference
+          # by one bf16 step.
+          rtol: 0.008
       - name: int8
         precision:
           atol: 0.005
@@ -79,7 +82,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__gemma-4-26B-A4B-it
           edits:
@@ -163,6 +166,10 @@ test_suite_config:
                     - constant
                     - torch.where.1
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [262144, 2816] vocab table needs a per-core span of 704 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1542,9 +1549,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 1024
+                            numel: 24
                       - tensor:
                           shape: [1, 8, 24, 256]
                           stride: [49152, 256, 2048, 1]
@@ -2089,6 +2097,9 @@ test_suite_config:
                     - bf16operation
                     - torch.nn.functional.softmax.1
                 - name: torch.topk
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: topk returns its indices as torch.float32 instead of torch.int64 (#6324)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2275,6 +2286,9 @@ test_suite_config:
                     - constant
                     - torch.reshape.5
                 - name: torch.sort
+                  mode: xfail_strict
+                  raises: NotImplementedError
+                  reason: no spyre kernel for aten::sort.values_stable (#4500)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2409,7 +2423,7 @@ test_suite_config:
                           device: cuda:0
                           init: randint
                           init_args:
-                            high: 1000
+                            high: 128
                     kwargs:
                       bins: 128
                       min: 0
@@ -2811,6 +2825,9 @@ test_suite_config:
                   tags:
                     - torch.empty_like.1
                 - name: torch.setitem
+                  mode: xfail_strict
+                  raises: NotImplementedError
+                  reason: no spyre kernel for aten::_index_put_impl_ (#692)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2828,9 +2845,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 192
+                            numel: 192
                       - tensor:
                           shape: [192]
                           stride: [1]
@@ -3889,9 +3907,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 24
                       - tensor:
                           shape: [1, 2, 24, 512]
                           stride: [24576, 512, 1024, 1]
@@ -5867,6 +5886,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.18
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [262144, 2816] weight needs a per-core span of 704 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -6017,6 +6039,10 @@ test_suite_config:
                     - constant
                     - torch.where.2
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [262144, 2816] vocab table needs a per-core span of 704 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -7191,9 +7217,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 1024
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 256]
                           stride: [2048, 256, 2048, 1]
@@ -7666,6 +7693,9 @@ test_suite_config:
                     - bf16operation
                     - torch.nn.functional.softmax.2
                 - name: torch.topk
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: topk returns its indices as torch.float32 instead of torch.int64 (#6324)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -8883,9 +8913,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 2, 1, 512]
                           stride: [1024, 512, 1024, 1]
@@ -9039,6 +9070,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.29
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [262144, 2816] weight needs a per-core span of 704 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:

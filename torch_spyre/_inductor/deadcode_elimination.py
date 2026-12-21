@@ -12,16 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+
 from torch._inductor.ir import (
     ComputedBuffer,
+    ExternKernel,
     FallbackKernel,
     MutationLayoutSHOULDREMOVE,
     Operation,
 )
+from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
-from .loop_info import LoopCarryRecord
-from .loop_node import LoopNode, all_ops
+from .loop_node import LoopCarryRecord
+from .loop_node import LoopNode, OpsView, all_ops, flat_view, remove_op, top_level
+from .loop_node import _nodes_in as loop_nodes_in
+
+
+def _judged(graph: GraphLowering) -> Sequence[Operation]:
+    """The entries the pass judges, in program order.
+
+    In the pipeline (``graph.operations`` is a ``GuardedOperations``, or a
+    pass's ``OpsView``) the leaf ops: a dead op inside a loop body is removed
+    from that body. Both production callers are there: the pipeline's pass
+    list and ``splice_while_loops`` (which runs before any node is built). On
+    a plain list, which only direct calls in tests hand it, its top-level
+    entries: a ``LoopNode`` is judged by its body's summary, and a dead one
+    goes whole.
+    """
+    if isinstance(graph.operations, OpsView):
+        return flat_view(graph.operations)
+    return top_level(graph.operations)
 
 
 def live_operations(graph: GraphLowering) -> frozenset[str]:
@@ -32,7 +53,7 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     and keeps that target live in turn.  Liveness propagates backwards over
     ``graph.operations``, which is in topological order.
     """
-    operations = graph.operations
+    judged = _judged(graph)
     # A graph input or a constant counts as observable: an ``out=`` destination
     # or a frozen parameter is read again after the call while appearing in no
     # output list. ``mutated_buffers`` is deliberately not consulted -- it
@@ -41,7 +62,16 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     live_bufs: set[str] = set(graph.get_output_names())
     live_bufs |= set(graph.graph_inputs)
     live_bufs |= set(graph.constants)
+    # A loop's read of its device-read trip count is in no op's reads: keep
+    # each count buffer.
+    for node in loop_nodes_in(top_level(graph.operations)):
+        source = getattr(node, "count_source", None)
+        if source is not None:
+            live_bufs.add(source.buffer)
     live_ops: set[str] = set()
+    # Nothing edits an op while liveness is computed, so trace each op once
+    # rather than once per fixed-point iteration.
+    read_writes = [(op, op.get_read_writes()) for op in reversed(judged)]
 
     # A mutation is judged by whether its target is live, and in a spliced
     # while-loop body list order is not execution order: a read at the top of
@@ -51,9 +81,9 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     # such a reader cannot see the write, and keeping it is merely
     # conservative.) Iterate to a fixed point; the sets only grow, so this
     # terminates.
-    for _ in range(len(operations) + 1):
+    for _ in range(len(judged) + 1):
         before = (len(live_bufs), len(live_ops))
-        _walk_once(operations, live_bufs, live_ops)
+        _walk_once(read_writes, live_bufs, live_ops)
         if (len(live_bufs), len(live_ops)) == before:
             break
 
@@ -61,11 +91,16 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
 
 
 def _walk_once(
-    operations: list[Operation], live_bufs: set[str], live_ops: set[str]
+    read_writes: list[tuple[Operation, ReadWrites]],
+    live_bufs: set[str],
+    live_ops: set[str],
 ) -> None:
-    """One reverse liveness pass, accumulating into ``live_bufs``/``live_ops``."""
-    for op in reversed(operations):
-        rw = op.get_read_writes()
+    """One reverse liveness pass, accumulating into ``live_bufs``/``live_ops``.
+
+    ``read_writes`` pairs each operation with its read/writes, in reverse
+    topological order.
+    """
+    for op, rw in read_writes:
         # A side-effecting op is live whenever its write can still be observed.
         # A mutation into a dead target cannot be observed, so it is judged on
         # its own reachability like any pure op.
@@ -108,39 +143,48 @@ def _mutation_targets(op: Operation) -> list[str]:
     if isinstance(op, LoopNode):
         return op.mutation_targets()
     target = _mutation_target(op)
-    return [] if target is None else [target]
+    if target is not None:
+        return [target]
+    if isinstance(op, ExternKernel) and not isinstance(op, FallbackKernel):
+        # An ExternKernel names the buffers it writes in place.  A fallback is
+        # left out: its names do not cover all it does, so has_side_effects
+        # stays the decider.
+        return list(op.get_mutation_names())
+    return []
 
 
 def _mutation_target_is_live(op: Operation, live_bufs: set[str]) -> bool:
     """Whether a side-effecting op's write can still be observed.
 
-    Only a ``MutationLayoutSHOULDREMOVE`` names a target, so anything else
-    side-effecting (an impure ``FallbackKernel``) is assumed observable.  A
-    ``LoopNode`` is observable when any side-effecting op of its body is:
-    one whose mutation target is live, or an impure fallback.
+    An op that names no target (an impure ``FallbackKernel``) is assumed
+    observable.  A ``LoopNode`` is observable when any side-effecting op of
+    its body is: one whose mutation target is live, or an impure fallback.
     """
     if isinstance(op, LoopNode):
         return any(
             _has_side_effects(leaf) and _mutation_target_is_live(leaf, live_bufs)
             for leaf in all_ops(op.body)
         )
-    target = _mutation_target(op)
-    return target is None or target in live_bufs
+    targets = _mutation_targets(op)
+    return not targets or bool(set(targets) & live_bufs)
 
 
 def _has_side_effects(op: Operation) -> bool:
     """Return True if op must not be eliminated regardless of whether its
     outputs are used.
 
-    A mutation writes into a buffer it does not own, so it has side effects;
-    whether that write can still be observed is ``_mutation_target_is_live``'s
-    call.  FallbackKernel delegates to is_impure on the underlying op overload.
-    A ``LoopNode`` has side effects when any op of its body has.  All other op
-    types are pure.
+    An op that writes a buffer it does not own has side effects; whether that
+    write is still observable is ``_mutation_target_is_live``'s call.  A
+    ``FallbackKernel`` delegates to is_impure on its op overload.  A
+    ``LoopNode`` has side effects when any op of its body has.
     """
     if isinstance(op, LoopNode):
         return op.has_side_effects()
-    if _mutation_target(op) is not None:
+    # An active_count marker is nobody's input until the splice records it on
+    # its loop (and removes it); keep it until then.
+    if getattr(op, "active_count_max", None) is not None:
+        return True
+    if _mutation_targets(op):
         return True
     if isinstance(op, FallbackKernel):
         return op.has_side_effects()
@@ -161,15 +205,15 @@ def deadcode_elimination(graph: GraphLowering) -> None:
     modified in-place; the relative order of surviving operations is
     preserved.
     """
-    operations = graph.operations
     live_ops = live_operations(graph)
 
     dead: list[Operation] = []
-    for op in operations:
+    for op in _judged(graph):
         if op.get_operation_name() in live_ops:
             continue
         dead.append(op)
 
+    deleted: set[str] = set()
     for op in dead:
         # A dead LoopNode takes its whole body with it; record each leaf's own
         # writes, as removing those leaves one by one would (the node's
@@ -178,4 +222,26 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             rw = leaf.get_read_writes()
             for dep in rw.writes:
                 graph.removed_buffers.add(dep.name)
-        operations.remove(op)
+                deleted.add(dep.name)
+        remove_op(graph.operations, op)
+
+    _prune_dangling_ordering_deps(graph, deleted)
+
+
+def _prune_dangling_ordering_deps(graph: GraphLowering, deleted: set[str]) -> None:
+    """Forget ordering rules that point at buffers this pass deleted.
+
+    An op can be told to run after every output of an earlier op, unused ones
+    included (eg., an SDPA's logsumexp and philox seeds). Once those unused
+    buffers are deleted, the scheduler can't find them and fails (issue #6418).
+
+    Upstream does the similar cleanup after its own dead-code pass.
+    This ``BaseSchedulerNode.prune_weak_deps`` drops an ordering dep whose producer
+    was deleted. It can only do that because upstream keeps deleted buffers in
+    ``name_to_buf``, ours never get there, so we clean the source table ourself.
+    Like upstream, only names/deps on what this pass deleted are dropped.
+    ``additional_star_deps`` is left untouched.
+    """
+    for deps in graph.additional_buffer_deps.values():
+        for name in [name for name in deps if name in deleted]:
+            deps.discard(name)

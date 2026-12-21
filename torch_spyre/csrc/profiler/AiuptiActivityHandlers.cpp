@@ -13,11 +13,21 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Portions derived from libkineto AIU plugin.
+ * Portions derived from the libkineto AIU plugin, formerly at
+ * libkineto/src/plugin/aiupti in https://github.com/pytorch/kineto
+ * (last present at commit 44196e07; removed in pytorch/kineto#1366):
+ *
+ *     Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Those portions are licensed under the BSD 3-Clause License; see
+ * LICENSE in that repository for the full license text.
  */
 #include <libaiupti/aiupti_runtime_cbid.h>
+#include <util/sendefs/sendefs.h>
 
+#include <cstdint>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -200,6 +210,8 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuCommsCollBroadcast";
     case AIUPTI_RUNTIME_TRACE_CBID_COLL_BARRIER:
       return "aiuCommsCollBarrier";
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER:
+      return "aiuCommsCollReduceScatter";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_START:
       return "aiuCommsWorkSchedStart";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_WAIT:
@@ -216,6 +228,8 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuCommsCollReduceSetup";
     case AIUPTI_RUNTIME_TRACE_CBID_COLL_BROADCAST_SETUP:
       return "aiuCommsCollBroadcastSetup";
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER_SETUP:
+      return "aiuCommsCollReduceScatterSetup";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_PHASE_RECORDING:
       return "aiuCommsWorkSchedPhaseRecord";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_PHASE_WIREUP:
@@ -278,6 +292,18 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuCommsHdmaReset";
     case AIUPTI_RUNTIME_TRACE_CBID_HDMA_FIRMWARE_RESET:
       return "aiuCommsHdmaFirmwareReset";
+    case AIUPTI_RUNTIME_TRACE_CBID_GET_RUNTIME_OPERATIONS:
+      return "aiuCommsGetRuntimeOps";
+    case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_ARTIFACT_CLEANUP:
+      return "aiuCommsWorkSchedArtifactCleanup";
+    case AIUPTI_RUNTIME_TRACE_CBID_HDMA_RESET_HMLT_CHECK:
+      return "aiuCommsHdmaResetHmltCheck";
+    case AIUPTI_RUNTIME_TRACE_CBID_HDMA_RESET_CLEAR_BOOKKEEPING:
+      return "aiuCommsHdmaResetClearBookkeeping";
+    case AIUPTI_RUNTIME_TRACE_CBID_RDMA_INIT_CONTEXT:
+      return "aiuCommsRdmaInitContext";
+    case AIUPTI_RUNTIME_TRACE_CBID_RDMA_FINALIZE_CONTEXT:
+      return "aiuCommsRdmaFinalizeContext";
     case AIUPTI_RUNTIME_TRACE_CBID_WAIT_FOR_QUEUE_CAPACITY:
       return "aiuWaitForQueueCapacity";
 
@@ -291,8 +317,10 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
     case AIUPTI_RUNTIME_TRACE_CBID_ITERATION_DURATION:
       return "aiuIterationDuration";
 
-    // CBIDS 83 to 84 are reserved
-    // P2P RDMA CBIDS (85 - 91)
+    // CBID 83 is reserved
+    // P2P RDMA CBIDS (84 - 91)
+    case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_SEND:
+      return "aiuP2PRdmaSend";
     case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_MULTICAST:
       return "aiuP2PRdmaMulticast";
     case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_WAIT:
@@ -308,7 +336,7 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
     case AIUPTI_RUNTIME_TRACE_CBID_INITIALIZE_P2P:
       return "aiuInitializeP2P";
 
-    // Scheduler submit/barrier CBIDS (102-105)
+    // Scheduler submit/barrier and VF firmware CBIDS (102-109)
     case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_DMA:
       return "aiuSubmitDMA";
     case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_COMPUTE:
@@ -317,6 +345,73 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuSubmitFill";
     case AIUPTI_RUNTIME_TRACE_CBID_ISSUE_BARRIER:
       return "aiuIssueBarrier";
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_NULL_OP:
+      return "aiuSubmitNullOp";
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_P2P_FIRMWARE_SIGNAL:
+      return "aiuSubmitP2PFirmwareSignal";
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_P2P_FIRMWARE_WAIT:
+      return "aiuSubmitP2PFirmwareWait";
+    case AIUPTI_RUNTIME_TRACE_CBID_VF_DLM_MESSAGE:
+      return "aiuVfDlmMessage";
+
+    // Stream and launch CBIDS
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_SYNCHRONIZE:
+      return "aiuStreamSynchronize";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_IDLE_WAIT:
+      return "aiuStreamIdleWait";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_ASYNC_FILL:
+      return "aiuStreamAsyncFill";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_HOST_COMPUTE:
+      return "aiuStreamHostCompute";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_HOST_CALLBACK:
+      return "aiuStreamHostCallback";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_NULL_OP:
+      return "aiuStreamNullOp";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_EVENT_WAIT:
+      return "aiuStreamEventWait";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_EVENT_SIGNAL:
+      return "aiuStreamEventSignal";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_SYNC_FILL:
+      return "aiuStreamSyncFill";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_COMPUTE:
+      return "aiuStreamCompute";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_COPY_RAW:
+      return "aiuStreamCopyRaw";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_DMA_H2D:
+      return "aiuStreamDMAH2D";
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_DMA_D2H:
+      return "aiuStreamDMAD2H";
+
+    // Scheduler process and schedule CBIDS
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_PROCESS_OPERATION:
+      return "aiuSchedulerProcessOperation";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_DMA_H2D:
+      return "aiuScheduleDMAH2D";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_DMA_D2H:
+      return "aiuScheduleDMAD2H";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_COMPUTE:
+      return "aiuScheduleCompute";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_FILL:
+      return "aiuScheduleFill";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_P2P_FIRMWARE_SIGNAL:
+      return "aiuScheduleP2PFirmwareSignal";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_P2P_FIRMWARE_WAIT:
+      return "aiuScheduleP2PFirmwareWait";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_NULL_OP:
+      return "aiuScheduleNullOp";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_EVENT_SIGNAL:
+      return "aiuSchedulerEventSignal";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_EVENT_WAIT:
+      return "aiuSchedulerEventWait";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_PLAN_HAZARDS:
+      return "aiuSchedulerPlanHazards";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_ENQUEUE_OPERATION:
+      return "aiuSchedulerEnqueueOperation";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_RELEASE_STREAM:
+      return "aiuSchedulerReleaseStream";
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_SYNCHRONIZE:
+      return "aiuSchedulerSynchronize";
+
     default:
       break;
   }
@@ -328,43 +423,261 @@ inline std::string fixedCharField(const char (&field)[N]) {
   return std::string(field, strnlen(field, N));
 }
 
+// Name of a collective algorithm ID. The producer registers its names with
+// flex and libaiupti resolves them, so the name is whole however long it is.
+// An ID nobody registered is written as algo_0x<id> so the gap is visible in
+// the trace instead of the arg silently going missing.
+//
+// BUILD REQUIREMENT: this needs a libaiupti header that has coll_algo_id and
+// AIUpti_GetCollAlgoName() (libaiupti#213). Older headers do not compile; there
+// is no fallback, because dropping the coll_* args silently would hide it.
+inline std::string collAlgoName(uint32_t id) {
+  const std::string_view name = AIUpti_GetCollAlgoName(id);
+  return name.empty() ? std::format("algo_0x{:08x}", id) : std::string(name);
+}
+
 // Collective-communication metadata, when the producer set any. Emitted as
 // trace args only, so activity names and grouping are unaffected. The first
 // byte is checked before building a string because most records carry none.
 //
-// Producer contract (libaiupti AIUpti_ActivityCompute/_ActivityMemcpy): the
-// names are fixed char[AIUPTI_COLL_NAME_SIZE] arrays, empty when not set, and
-// coll_bytes is 0 both for a zero-byte transfer and when unknown. flex fills
-// coll_algo only from a structured "[Coll,Algo,Bytes]" label, whose fields are
-// all required, so a non-empty coll_algo means coll_bytes was really parsed.
-// On collective records coll_bytes is therefore the number when known
-// (including a real 0) and "" when the label carried no size.
+// Producer contract (libaiupti AIUpti_ActivityCompute/_ActivityMemcpy):
+// coll_group is a fixed char[AIUPTI_COLL_NAME_SIZE] array, empty when not set.
+// coll_algo_id is the algorithm ID, 0 when not set. coll_bytes is 0 both for a
+// zero-byte transfer and when unknown. A non-empty algorithm means coll_bytes
+// was really parsed, so on a collective record that names no algorithm a zero
+// is reported as "" (size unknown), and on one that does it is reported as the
+// number (including a real 0).
+//
+// coll_id is the spyre-comms collective ID from a "[Coll,Algo,Bytes,CollId]"
+// label. 0 is a valid ID, so has_coll_id says whether it was set. It is the
+// same value as the correlation of the collective's aiuCommsColl* host span,
+// so device events can be joined to the invocation that issued them, and it
+// is equal across ranks for the same collective.
 
+// coll_id is newer than the other coll fields and stays optional, so it is
+// detected separately: headers without it still get the coll_* args.
 template <class T, class = void>
-struct HasCollFields : std::false_type {};
+struct HasCollIdFields : std::false_type {};
 template <class T>
-struct HasCollFields<T, std::void_t<decltype(std::declval<T&>().coll_group),
-                                    decltype(std::declval<T&>().coll_algo),
-                                    decltype(std::declval<T&>().coll_bytes)>>
+struct HasCollIdFields<T, std::void_t<decltype(std::declval<T&>().coll_id),
+                                      decltype(std::declval<T&>().has_coll_id)>>
     : std::true_type {};
 
 template <class trace_activity_type, class aiupti_activity_type>
 inline void addCollMetadata(trace_activity_type& trace_activity,
                             const aiupti_activity_type* activity) {
-  if constexpr (HasCollFields<aiupti_activity_type>::value) {
-    if (activity->coll_group[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_group",
-                                        fixedCharField(activity->coll_group));
+  if constexpr (HasCollIdFields<aiupti_activity_type>::value) {
+    if (activity->has_coll_id != 0) {
+      trace_activity->addMetadata("collective_id", activity->coll_id);
     }
-    if (activity->coll_algo[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_algo",
-                                        fixedCharField(activity->coll_algo));
+  }
+  if (activity->coll_group[0] != '\0') {
+    trace_activity->addMetadataQuoted("coll_group",
+                                      fixedCharField(activity->coll_group));
+  }
+  if (activity->coll_algo_id != 0) {
+    trace_activity->addMetadataQuoted("coll_algo",
+                                      collAlgoName(activity->coll_algo_id));
+  }
+  if (activity->coll_bytes != 0 || activity->coll_algo_id != 0) {
+    trace_activity->addMetadata("coll_bytes", activity->coll_bytes);
+  } else if (activity->coll_group[0] != '\0') {
+    trace_activity->addMetadataQuoted("coll_bytes", "");
+  }
+}
+
+// Per-CB hardware attributes: power counter, firmware begin/end timestamps
+// (VF only; 0 on PF), and the CB's index within its submitted batch.
+template <class trace_activity_type, class aiupti_activity_type>
+inline void addCbHardwareMetadata(trace_activity_type& trace_activity,
+                                  const aiupti_activity_type* activity) {
+  trace_activity->addMetadata("power_consumed", activity->power_consumed);
+  trace_activity->addMetadata("fw_begin_time", activity->fw_begin_time);
+  trace_activity->addMetadata("fw_end_time", activity->fw_end_time);
+  trace_activity->addMetadata("cb_idx", activity->cb_idx);
+}
+
+// Runtime-record detail: transfer direction and conversion data formats.
+// Newer than the other runtime fields, so detected rather than assumed.
+template <class T, class = void>
+struct HasRuntimeDetailFields : std::false_type {};
+template <class T>
+struct HasRuntimeDetailFields<
+    T, std::void_t<decltype(std::declval<T&>().direction),
+                   decltype(std::declval<T&>().dtype_src),
+                   decltype(std::declval<T&>().dtype_dst)>> : std::true_type {};
+
+// dtype_src / dtype_dst carry the deeptools DataFormats value + 1; 0 = none.
+// A value newer than this build's DataFormats is shown raw, as the field holds.
+inline std::string runtimeDtypeName(uint8_t dtype) {
+  if (dtype == 0) return "none";
+  const int format = static_cast<int>(dtype) - 1;
+  if (format < static_cast<int>(deeptools::DataFormats::NUM_DATA_FORMATS)) {
+    return deeptools::EnumsConversion::dataFormatsToString(
+        static_cast<deeptools::DataFormats>(format));
+  }
+  return std::to_string(dtype);
+}
+
+template <class trace_activity_type, class aiupti_activity_type>
+inline void addRuntimeDetailMetadata(trace_activity_type& trace_activity,
+                                     const aiupti_activity_type* activity) {
+  if constexpr (HasRuntimeDetailFields<aiupti_activity_type>::value) {
+    switch (activity->direction) {
+      case (uint8_t)AIUPTI_ACTIVITY_MEMCPY_KIND_HTOD:
+        trace_activity->addMetadataQuoted("direction", "HtoD");
+        break;
+      case (uint8_t)AIUPTI_ACTIVITY_MEMCPY_KIND_DTOH:
+        trace_activity->addMetadataQuoted("direction", "DtoH");
+        break;
+      default:
+        break;
     }
-    if (activity->coll_bytes != 0 || activity->coll_algo[0] != '\0') {
-      trace_activity->addMetadata("coll_bytes", activity->coll_bytes);
-    } else if (activity->coll_group[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_bytes", "");
+    if (activity->dtype_src != 0 || activity->dtype_dst != 0) {
+      trace_activity->addMetadataQuoted(
+          "dtype", runtimeDtypeName(activity->dtype_src) + "->" +
+                       runtimeDtypeName(activity->dtype_dst));
     }
+  }
+}
+
+// DMA section types (raw hal DmaTypeEnum values) and, on compute records, the
+// peer set the CB names. Detected for the same reason as above.
+template <class T, class = void>
+struct HasDmaSectionFields : std::false_type {};
+template <class T>
+struct HasDmaSectionFields<T,
+                           std::void_t<decltype(std::declval<T&>().dmi_type),
+                                       decltype(std::declval<T&>().dmo_type)>>
+    : std::true_type {};
+
+template <class T, class = void>
+struct HasPeerFields : std::false_type {};
+template <class T>
+struct HasPeerFields<T, std::void_t<decltype(std::declval<T&>().peer_mask),
+                                    decltype(std::declval<T&>().peer_rank)>>
+    : std::true_type {};
+
+template <class trace_activity_type, class aiupti_activity_type>
+inline void addDmaSectionMetadata(trace_activity_type& trace_activity,
+                                  const aiupti_activity_type* activity) {
+  if constexpr (HasDmaSectionFields<aiupti_activity_type>::value) {
+    trace_activity->addMetadata("dmi_type",
+                                static_cast<unsigned>(activity->dmi_type));
+    trace_activity->addMetadata("dmo_type",
+                                static_cast<unsigned>(activity->dmo_type));
+  }
+  if constexpr (HasPeerFields<aiupti_activity_type>::value) {
+    if (activity->peer_mask != 0) {
+      trace_activity->addMetadataQuoted(
+          "peer_mask", fmt::format("0x{:x}", activity->peer_mask));
+    }
+    if (activity->peer_rank != UINT32_MAX) {
+      trace_activity->addMetadata("peer_rank", activity->peer_rank);
+    }
+  }
+}
+
+// Protocol event class (RFC 2973 Section 3.4) the producer tagged a
+// collective's CB or copy with, as coll_event (e.g. "SIGNAL_ACK"), and on
+// copies the peer it named, as coll_peer. Omitted when unset. Newer than the
+// coll_* fields, so detected rather than assumed.
+template <class T, class = void>
+struct HasCollEventField : std::false_type {};
+template <class T>
+struct HasCollEventField<T,
+                         std::void_t<decltype(std::declval<T&>().coll_event)>>
+    : std::true_type {};
+template <class T, class = void>
+struct HasCollPeerField : std::false_type {};
+template <class T>
+struct HasCollPeerField<T, std::void_t<decltype(std::declval<T&>().coll_peer)>>
+    : std::true_type {};
+
+inline const char* collEventName(uint8_t cls) {
+  switch (cls) {
+    case AIUPTI_COLL_EVENT_SEND_DATA:
+      return "SEND_DATA";
+    case AIUPTI_COLL_EVENT_RECV_DATA:
+      return "RECV_DATA";
+    case AIUPTI_COLL_EVENT_SIGNAL_DATA:
+      return "SIGNAL_DATA";
+    case AIUPTI_COLL_EVENT_SIGNAL_ACK:
+      return "SIGNAL_ACK";
+    case AIUPTI_COLL_EVENT_WAIT_DATA:
+      return "WAIT_DATA";
+    case AIUPTI_COLL_EVENT_WAIT_ACK:
+      return "WAIT_ACK";
+    case AIUPTI_COLL_EVENT_MONITOR_NOTICE:
+      return "MONITOR_NOTICE";
+    case AIUPTI_COLL_EVENT_COMPUTE:
+      return "COMPUTE";
+    case AIUPTI_COLL_EVENT_RESET_SEND:
+      return "RESET_SEND";
+    case AIUPTI_COLL_EVENT_RESET_WAIT:
+      return "RESET_WAIT";
+    default:
+      return nullptr;  // NONE, or a class newer than this build
+  }
+}
+
+template <class trace_activity_type, class aiupti_activity_type>
+inline void addCollEventMetadata(trace_activity_type& trace_activity,
+                                 const aiupti_activity_type* activity) {
+  if constexpr (HasCollEventField<aiupti_activity_type>::value) {
+    if (const char* name = collEventName(activity->coll_event)) {
+      trace_activity->addMetadataQuoted("coll_event", name);
+    }
+  }
+  if constexpr (HasCollPeerField<aiupti_activity_type>::value) {
+    // Collective records only: a zero-initialized record would read as peer 0.
+    if (activity->coll_group[0] != '\0' && activity->coll_peer != UINT32_MAX) {
+      trace_activity->addMetadata("coll_peer", activity->coll_peer);
+    }
+  }
+}
+
+// Collective a host span did work for (e.g. the artifact load an allreduce
+// triggered), as collective_id: the same key, and the same value, that the
+// collective's invocation span and device records carry, so one filter finds
+// all of them. Not a correlation ID, so it never links host and device
+// records. Newer than the other runtime fields, so detected rather than
+// assumed.
+template <class T, class = void>
+struct HasRuntimeCollIdField : std::false_type {};
+template <class T>
+struct HasRuntimeCollIdField<
+    T, std::void_t<decltype(std::declval<T&>().coll_id),
+                   decltype(std::declval<T&>().has_coll_id)>> : std::true_type {
+};
+
+template <class trace_activity_type, class aiupti_activity_type>
+inline void addRuntimeCollIdMetadata(trace_activity_type& trace_activity,
+                                     const aiupti_activity_type* activity) {
+  if constexpr (HasRuntimeCollIdField<aiupti_activity_type>::value) {
+    if (activity->has_coll_id != 0) {
+      trace_activity->addMetadata("collective_id", activity->coll_id);
+    }
+  }
+}
+
+// A spyre-comms collective invocation span (aiuCommsColl* for _applyTensor or
+// barrier, not *Setup). Its correlation is the collective ID from
+// makeCollectiveId(), the value device records carry as collective_id, while
+// a device record's own correlation is its batch ID.
+inline bool isCollectiveInvocationCbid(uint32_t cbid) {
+  switch (cbid) {
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLGATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BARRIER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BROADCAST:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHERV:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER:
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -430,6 +743,12 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
   runtime_activity->flow.start = flowStart;
   runtime_activity->linked = linked;
   runtime_activity->addMetadata("correlation", activity->correlation_id);
+  addRuntimeDetailMetadata(runtime_activity, activity);
+  addRuntimeCollIdMetadata(runtime_activity, activity);
+  // Same key as on device records, so one name joins both sides.
+  if (isCollectiveInvocationCbid(activity->cbid)) {
+    runtime_activity->addMetadata("collective_id", activity->correlation_id);
+  }
 
   if (activity->cbid == AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_TO_HARDWARE &&
       !calibration && linked && linked->deviceId() == activity->process_id &&
@@ -474,15 +793,85 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
     case AIUPTI_RUNTIME_TRACE_CBID_FILE_TRANSFER_FTOM:
     case AIUPTI_RUNTIME_TRACE_CBID_DATA_TRANSFER_DTOH:
     case AIUPTI_RUNTIME_TRACE_CBID_DATA_TRANSFER_HTOD:
+    case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_MULTICAST:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_DMA_H2D:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_DMA_D2H:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_COPY_RAW:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_SYNC_FILL:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_ASYNC_FILL:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_HOST_COMPUTE:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_DMA_H2D:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_DMA_D2H:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_FILL:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_P2P_FIRMWARE_SIGNAL:
       runtime_activity->addMetadata("bytes", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_COMPUTE:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_COMPUTE:
+      runtime_activity->addMetadata("num_tensors", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_ENQUEUE_OPERATION:
+      runtime_activity->addMetadata("queue_depth", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_PLAN_HAZARDS:
+      runtime_activity->addMetadata("num_edges", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_SYNCHRONIZE:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_IDLE_WAIT:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_SYNCHRONIZE:
+      runtime_activity->addMetadata("pending_at_entry", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_RELEASE_STREAM:
+      runtime_activity->addMetadata("dropped_ops", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_PROCESS_OPERATION:
+      runtime_activity->addMetadata("op_type", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_EVENT_SIGNAL:
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_EVENT_WAIT:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_EVENT_SIGNAL:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULER_EVENT_WAIT:
+      runtime_activity->addMetadata("event_key", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_P2P_FIRMWARE_WAIT:
+      runtime_activity->addMetadata("expected_count", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_NULL_OP:
+    case AIUPTI_RUNTIME_TRACE_CBID_SCHEDULE_NULL_OP:
+      runtime_activity->addMetadata("pipeline_barrier",
+                                    (activity->data & 1) != 0 ? 1 : 0);
+      runtime_activity->addMetadata("skip_hazard",
+                                    (activity->data & 2) != 0 ? 1 : 0);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_STREAM_HOST_CALLBACK:
+      runtime_activity->addMetadata("pipeline_barrier", activity->data);
       break;
 
     case AIUPTI_RUNTIME_TRACE_CBID_ISSUE_BARRIER:
       runtime_activity->addMetadata("fence_size", activity->data);
       break;
 
-    case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_MULTICAST:
+    // flex saturates data at UINT32_MAX for SUBMIT_DMA and P2P_RDMA_SEND.
+    case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_SEND:
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_DMA:
+    case AIUPTI_RUNTIME_TRACE_CBID_ARTIFACT_LOAD_TO_DEVICE:
+    case AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT:  // The converted size.
       runtime_activity->addMetadata("bytes", activity->data);
+      break;
+
+    // (correlation, cb_idx) identifies the CB's device record.
+    case AIUPTI_RUNTIME_TRACE_CBID_FLEX_ROUNDTRIP:
+      runtime_activity->addMetadata("cb_idx", activity->data);
       break;
 
     case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_WAIT:
@@ -498,6 +887,40 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
 
     case AIUPTI_RUNTIME_TRACE_CBID_INITIALIZE_P2P:
       runtime_activity->addMetadata("world_size", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_P2P_FIRMWARE_SIGNAL:
+      runtime_activity->addMetadata("is_ack", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_P2P_FIRMWARE_WAIT:
+      runtime_activity->addMetadata("expected_count", activity->data);
+      break;
+
+    case AIUPTI_RUNTIME_TRACE_CBID_VF_DLM_MESSAGE:
+      runtime_activity->addMetadata("msg_type", activity->data);
+      break;
+
+    // spyre-comms WorkScheduleInfo: joins a collective's setup and
+    // bundle-generation spans to each of its _applyTensor spans. Not
+    // COLL_BARRIER: a barrier has no setup span or WorkScheduleInfo, and
+    // spyre-comms leaves its data at 0.
+    case AIUPTI_RUNTIME_TRACE_CBID_BUNDLE_GENERATE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLGATHER_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BROADCAST_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHER_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHERV_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER_SETUP:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLGATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BROADCAST:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHERV:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER:
+      runtime_activity->addMetadata("wsi_id", activity->data);
       break;
 
     default:
@@ -555,6 +978,9 @@ void AiuptiActivityProfilerSession::handleKernelActivity(
   // Compute records always carry counters, so emit unconditionally: an
   // all-zero array here signals a counter failure rather than absence.
   kernel_activity->addMetadata("cycles_ts", cyclesTsJson(activity));
+  addCbHardwareMetadata(kernel_activity, activity);
+  addDmaSectionMetadata(kernel_activity, activity);
+  addCollEventMetadata(kernel_activity, activity);
 
   recordStream(kernel_activity->device, kernel_activity->resource);
   kernel_activity->log(*logger);
@@ -582,6 +1008,12 @@ inline std::string memoryCopyOperationName(uint8_t kind) {
 }
 
 inline uint32_t getBaseResourceId(const AIUpti_ActivityMemcpy* activity) {
+  return activity->copy_kind * 100;
+}
+
+// PtoP copies get their own lanes (copy_kind PTOP == 3 -> 300), below the
+// memory/memset lanes at 400.
+inline uint32_t getBaseResourceId(const AIUpti_ActivityMemcpyPtoP* activity) {
   return activity->copy_kind * 100;
 }
 
@@ -627,6 +1059,8 @@ uint32_t AiuptiActivityProfilerSession::getResourceId(
 template uint32_t AiuptiActivityProfilerSession::getResourceId<
     AIUpti_ActivityMemcpy>(AIUpti_ActivityMemcpy* activity);
 template uint32_t AiuptiActivityProfilerSession::getResourceId<
+    AIUpti_ActivityMemcpyPtoP>(AIUpti_ActivityMemcpyPtoP* activity);
+template uint32_t AiuptiActivityProfilerSession::getResourceId<
     AIUpti_ActivityMemory>(AIUpti_ActivityMemory* activity);
 template uint32_t AiuptiActivityProfilerSession::getResourceId<
     AIUpti_ActivityMemset>(AIUpti_ActivityMemset* activity);
@@ -667,15 +1101,82 @@ void AiuptiActivityProfilerSession::handleMemcpyActivity(
   memcpy_activity->addMetadata("bytes", activity->bytes);
   memcpy_activity->addMetadata("memory bandwidth (GB/s)", bandwidth(activity));
   memcpy_activity->addMetadata("stream", activity->stream_id);
-  // AIUpti_ActivityMemcpy does not say whether the record came from a
-  // command buffer (real counters) or a standalone flex MEMCPY (always 0;
-  // today flex reports every DMA this way), so omit the key when all slots
-  // are 0. Gate on record kind instead once libaiupti marks which records
-  // carry counters.
+  // flex fills these from the CB's response block for both memcpy producers;
+  // older flex/libaiupti builds report all 0 for standalone DMAs, so omit the
+  // key when every slot is 0 rather than emit a meaningless array.
   if (hasCyclesTs(activity)) {
     memcpy_activity->addMetadata("cycles_ts", cyclesTsJson(activity));
   }
   addCollMetadata(memcpy_activity, activity);
+  addCbHardwareMetadata(memcpy_activity, activity);
+  addDmaSectionMetadata(memcpy_activity, activity);
+  addCollEventMetadata(memcpy_activity, activity);
+
+  if (memcpy_activity->resource == getBaseResourceId(activity)) {
+    recordMemoryStream(memcpy_activity->device, memcpy_activity->resource,
+                       fmt::format("Memcpy ({}):", memoryCopyOperationName(
+                                                       activity->copy_kind)));
+  } else {
+    recordMemoryStream(memcpy_activity->device, memcpy_activity->resource, " ");
+  }
+  memcpy_activity->log(*logger);
+}
+
+// Peer-to-peer (RDMA) copies: flex reports RDMA singlecast/multicast data CBs
+// as MEMCPY2 records. Same slice and args as a host memcpy, plus the source
+// and destination ranks. A multicast has no single destination, so flex sets
+// dst_device_index to UINT32_MAX; that is emitted as "" rather than a fake
+// rank.
+// The record has no timestamps_estimated flag, so no timestamp_source arg.
+void AiuptiActivityProfilerSession::handleMemcpyPtoPActivity(
+    const AIUpti_ActivityMemcpyPtoP* activity,
+    libkineto::ActivityLogger* logger) {
+  traceBuffer_.span.opCount += 1;
+  traceBuffer_.gpuOpCount += 1;
+  const libkineto::ITraceActivity* linked =
+      linkedActivity(activity->correlation_id, cpuCorrelationMap_);
+  traceBuffer_.emplace_activity(
+      traceBuffer_.span, libkineto::ActivityType::GPU_MEMCPY,
+      fmt::format("Memcpy ({})", memoryCopyOperationName(activity->copy_kind)));
+  auto& memcpy_activity = traceBuffer_.activities.back();
+  memcpy_activity->startTime = activity->start;
+  memcpy_activity->endTime = activity->end;
+  memcpy_activity->id = activity->correlation_id;
+  memcpy_activity->device = activity->device_index;
+  memcpy_activity->resource = getResourceId(activity);
+  memcpy_activity->threadId = activity->stream_id;
+  memcpy_activity->flow.id = launchActivityIds_.count(activity->correlation_id)
+                                 ? activity->correlation_id
+                                 : 0;
+  memcpy_activity->flow.type = libkineto::kLinkAsyncCpuGpu;
+  memcpy_activity->flow.start = 0;
+  memcpy_activity->linked = linked;
+  memcpy_activity->addMetadataQuoted(
+      "call", memoryCopyOperationName(activity->copy_kind));
+  memcpy_activity->addMetadata("device", memcpy_activity->deviceId());
+  memcpy_activity->addMetadataQuoted("context",
+                                     std::to_string(activity->context_id));
+  memcpy_activity->addMetadata("correlation", activity->correlation_id);
+  memcpy_activity->addMetadata("memory operation id", activity->copy_kind);
+  memcpy_activity->addMetadata("bytes", activity->bytes);
+  memcpy_activity->addMetadata("memory bandwidth (GB/s)", bandwidth(activity));
+  memcpy_activity->addMetadata("stream", activity->stream_id);
+  memcpy_activity->addMetadata("src_device", activity->src_device_index);
+  memcpy_activity->addMetadataQuoted("src_context",
+                                     std::to_string(activity->src_context_id));
+  if (activity->dst_device_index == UINT32_MAX) {
+    memcpy_activity->addMetadataQuoted("dst_device", "");
+  } else {
+    memcpy_activity->addMetadata("dst_device", activity->dst_device_index);
+  }
+  memcpy_activity->addMetadataQuoted("dst_context",
+                                     std::to_string(activity->dst_context_id));
+  if (hasCyclesTs(activity)) {
+    memcpy_activity->addMetadata("cycles_ts", cyclesTsJson(activity));
+  }
+  addCollMetadata(memcpy_activity, activity);
+  addCbHardwareMetadata(memcpy_activity, activity);
+  addDmaSectionMetadata(memcpy_activity, activity);
 
   if (memcpy_activity->resource == getBaseResourceId(activity)) {
     recordMemoryStream(memcpy_activity->device, memcpy_activity->resource,
@@ -837,6 +1338,10 @@ void AiuptiActivityProfilerSession::handlePtiActivity(
     case (uint8_t)AIUPTI_ACTIVITY_KIND_MEMCPY:
       handleMemcpyActivity(
           reinterpret_cast<const AIUpti_ActivityMemcpy*>(record), logger);
+      break;
+    case (uint8_t)AIUPTI_ACTIVITY_KIND_MEMCPY2:
+      handleMemcpyPtoPActivity(
+          reinterpret_cast<const AIUpti_ActivityMemcpyPtoP*>(record), logger);
       break;
     case (uint8_t)AIUPTI_ACTIVITY_KIND_MEMSET:
       handleMemsetActivity(

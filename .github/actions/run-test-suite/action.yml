@@ -3,8 +3,8 @@ description: >
   Runs a single run_test.sh config once. A stall (no stdout for
   stall_timeout_secs) kills the attempt and retries it once, in the same
   pod, with -n1 (pytest-xdist worker isolation). Any other failure is left
-  for pod-level retry (_test_matrix.yaml's test_retry/test_multi_spyre_retry
-  jobs) instead of retrying here.
+  for pod-level retry (_test_matrix.yaml's test_retry/test_retry_final jobs)
+  instead of retrying here.
 
 inputs:
   torch_spyre_dir:
@@ -75,6 +75,11 @@ inputs:
       there get result.prior_status/result.prior_message, so a failure the retry fixed is kept.
     required: false
     default: ''
+  skip_missing_config:
+    description: >
+      Pass prebaked_image: a config the tree under test lacks is then skipped, not failed.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -89,6 +94,9 @@ runs:
         CARD_RELEASE_TIMEOUT_SECS: ${{ inputs.card_release_timeout_secs }}
         RETRIED_AS: ${{ inputs.retried }}
         REPLACED_XML: ${{ inputs.replaced_junit_xml }}
+        SKIP_MISSING_CONFIG: ${{ inputs.skip_missing_config }}
+        SUITE_NAME: ${{ inputs.suite_name }}
+        JUNIT_XML: ${{ inputs.junit_xml_path }}
       run: |-
         set +e
         set +o pipefail
@@ -127,6 +135,43 @@ runs:
         source "$VENV_ACTIVATE" || exit 1
 
         CONFIG="${{ inputs.config }}"
+
+        # The matrix comes from the workflow ref, the config from the tree under test: an image
+        # older than a freshly added suite lacks its config. Skew, not a failure -- skip those.
+        _TREE_SHA="$(git -C "$TORCH_SPYRE_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        _PRESENT=()
+        _MISSING=()
+        for _cfg in $CONFIG; do
+          if [[ -e "$_cfg" ]]; then _PRESENT+=("$_cfg"); else _MISSING+=("$_cfg"); fi
+        done
+        if [[ ${#_MISSING[@]} -gt 0 ]]; then
+          if [[ "$SKIP_MISSING_CONFIG" != "true" ]]; then
+            echo "::error title=Test config not found::${_MISSING[*]} is not in" \
+                 "${TORCH_SPYRE_DIR} (at ${_TREE_SHA}) -- check the path in the test matrix."
+            exit 1
+          fi
+          echo "::notice title=Suite missing from the tree under test::${_MISSING[*]} is not in" \
+               "${TORCH_SPYRE_DIR} (at ${_TREE_SHA}), which predates the suite -- skipping it."
+        fi
+        if [[ ${#_PRESENT[@]} -eq 0 ]]; then
+          # One skipped case, so the suite reads as skipped rather than as having produced nothing
+          # -- and so the retry jobs, which download this report by name, still find it.
+          if [[ -n "$JUNIT_XML" ]]; then
+            _XML_NAME="$(tr -d '<>&"' <<< "$SUITE_NAME")"
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="utf-8"?>' \
+              '<testsuites>' \
+              '<testsuite name="pytest" tests="1" failures="0" errors="0" skipped="1" time="0.0">' \
+              "<testcase classname=\"run-test-suite\" name=\"${_XML_NAME}\" time=\"0.0\">" \
+              "<skipped type=\"pytest.skip\" message=\"config not in the tree under test (${_TREE_SHA})\"/>" \
+              '</testcase>' \
+              '</testsuite>' \
+              '</testsuites>' > "$JUNIT_XML"
+          fi
+          echo "${SUITE_NAME}: no config to run in this tree -- skipped"
+          exit 0
+        fi
+        CONFIG="${_PRESENT[*]}"
 
         _ARCH="$(uname -m)"
         _SLOW_FLAG=""
@@ -349,7 +394,7 @@ runs:
         echo "=== Attempt 1 FAILED (exit=${TEST_EXIT}) ==="
 
         if [[ $_STALLED -ne 1 ]]; then
-          echo "    --> Non-stall failure — leaving retry to the pod-level retry (test_retry/test_multi_spyre_retry)"
+          echo "    --> Non-stall failure — leaving retry to the pod-level retry (test_retry/test_retry_final)"
           exit 1
         fi
 

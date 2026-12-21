@@ -16,8 +16,8 @@
 
 The loop plan (epic #5863, stage 7) makes the index the single source of an
 access's advance: the coefficient of the loop's induction variable in
-``dep.index``, projected through ``tiling_expr_to_device_expr``. Today the
-kernel combines the index with the stored per-read record.
+``dep.index``, projected through ``tiling_expr_to_device_expr``. The kernel reads
+it from the index alone (stage 7.4).
 
 This file measures the premise on compiled ``for_each_tile`` graphs. At the
 point where the kernel builds each ``TensorArg`` it computes the advance from the
@@ -25,17 +25,19 @@ index alone and compares it with the expression the kernel emits, with the
 kernel's own level symbol standing in for the induction variable. That compares
 VALUES, not just whether the variable is present.
 
-``test_loop_advance.py`` is the gate on the record-based accessors; this is a
-different question over the same corpus, so it is a separate file.
+``test_loop_advance.py`` compares the accessors with the kernel; this recomputes
+the advance independently (``coeff`` of the induction variable, from the nodes'
+own inductions) over the same corpus, so it is a separate file.
 
 What it pins:
 
-* every access in the corpus agrees, except the block-table reads of the
-  ``paged_gather*`` fixtures. Those are POINT reads whose index
-  ``_rebase_point_splice_reads`` rewrites to ``0`` on purpose, because layout
-  propagation rejects the loop variable. The exceptions are pinned per fixture
-  (``POINT_READS``: one, two and one reads, by buffer name), so an extra
-  disagreement in any of the three, or in any other graph, fails.
+* every access in the corpus agrees, including the block-table reads of the
+  ``paged_gather*`` fixtures. Those are POINT reads (no iteration variable) whose
+  index used to be rewritten to ``0`` by a rebase step of the legacy transform because
+  layout propagation was thought to reject the loop variable, so their advance
+  survived only in the stored record. Stage 7.2 removed that rewrite (layout
+  propagation accepts the variable: the three fixtures compile and give the same
+  result), so the index carries the term and the comparison now holds for them too.
 * a padded weight read (K = 67) agrees. Padding used to drop the loop term from
   its index and let the stored record cover for it (#6049); it now keeps the term
   at the padded buffer's stride. Three weights are covered because the stride a
@@ -71,9 +73,11 @@ from torch_spyre._inductor.spyre_kernel import SpyreKernel
 from torch_spyre._inductor.views import tiling_expr_to_device_expr
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.padding import restride_loop_step
+from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 
 from test_loop_advance import CORPUS
+from utils_inductor import loop_member_view
 
 
 d1, d2 = (sympy_index_symbol(f"d{i}") for i in (1, 2))
@@ -89,7 +93,13 @@ class _Probe:
     def hand_off(self, original):
         def wrapper(graph):
             operations = getattr(graph.operations, "real", graph.operations)
-            self.inductions.update(loop_node._inductions_of(operations))
+            self.inductions.update(
+                {
+                    node.group_id: node.induction
+                    for node in loop_node._nodes_in(operations)
+                    if node.induction is not None
+                }
+            )
             return original(graph)
 
         return wrapper
@@ -111,14 +121,14 @@ class _Probe:
             d for d in reads_writes.reads if isinstance(d, MemoryDep) and d.name == name
         ]
         # The kernel has already consumed one match for this call.
-        consumed = kernel._general_tile_advance_seen.get(name, 0)
+        consumed = kernel._tile_advance_seen.get(name, 0)
         if 0 < consumed <= len(matching):
             return matching[consumed - 1]
         return matching[0] if matching else None
 
     def _record(self, kernel, tensor, is_input, name, result):
         node = kernel.current_node.node
-        info = getattr(node, "loop_info", None)
+        info = loop_member_view(node)
         if info is None:
             return
         dep = self._dep(kernel, node, is_input, name)
@@ -159,9 +169,9 @@ def _compile_and_probe(fn, args, ctx=None):
     with (
         mock.patch.object(
             SpyreKernel,
-            "_general_tile_advance",
+            "_tile_advance",
             autospec=True,
-            side_effect=probe.wrap(SpyreKernel._general_tile_advance),
+            side_effect=probe.wrap(SpyreKernel._tile_advance),
         ),
         mock.patch.object(
             spyre_passes,
@@ -176,38 +186,16 @@ def _compile_and_probe(fn, args, ctx=None):
     return probe
 
 
-# The block-table reads of the paged-gather fixtures: a point read has no
-# iteration variable, its index is ``32*u0`` at the splice and is rebased to
-# ``0`` afterwards, so the advance survives only in the record.
-# Fixture -> the reads that differ (buffer name), measured. Pinned exactly: a
-# second point read in a fixture, or a different buffer, fails the test.
-POINT_READS = {
-    "paged_gather": ["arg1_1"],
-    "paged_gather_kv": ["arg1_1", "arg1_1"],
-    "paged_gather_nested": ["arg2_1"],
-}
-
-
 @pytest.mark.parametrize("case", sorted(CORPUS))
 def test_the_index_gives_the_kernels_advance(case):
     fn, args, ctx = CORPUS[case]()
     probe = _compile_and_probe(fn, args, ctx)
-    assert probe.rows, f"{case}: the kernel built no TensorArg with a loop_info"
+    assert probe.rows, f"{case}: the kernel built no TensorArg with a loop_member"
 
     differing = [r for r in probe.rows if not r[6]]
-    if case in POINT_READS:
-        # Exactly the point reads differ, and for the stated reason: the index
-        # is the constant 0 while the kernel advances.
-        assert sorted(r[2] for r in differing) == sorted(POINT_READS[case]), [
-            (r[0], r[1], r[2], r[3]) for r in differing
-        ]
-        for op, kind, name, index, kernel_expr, from_index, _ in differing:
-            assert kind == "read" and index == "0", (op, kind, name, index)
-            assert kernel_expr != 0 and from_index == 0, (op, kernel_expr, from_index)
-    else:
-        assert not differing, [
-            (r[0], r[1], r[2], r[3], str(r[4]), str(r[5])) for r in differing
-        ]
+    assert not differing, [
+        (r[0], r[1], r[2], r[3], str(r[4]), str(r[5])) for r in differing
+    ]
 
     advancing = [r for r in probe.rows if r[4] != 0]
     assert advancing, f"{case}: nothing advanced, so the comparison proves nothing"
@@ -410,11 +398,31 @@ def test_loop_induction_symbols_is_the_unbacked_non_iteration_non_indirect_set()
     assert loop_induction_symbols(0, set()) == []
 
 
+def _one_level_loop_info():
+    """A one-level loop stamp: a stand-in that lists no group is not in a loop."""
+    return SimpleNamespace(
+        loop_group_id=(0,),
+        loop_count=[2],
+        loop_tiled_dims=[[]],
+        loop_tiled_reduction_dims=[[]],
+    )
+
+
 class _ReadOp:
-    """A consumer with one memory read, enough for ``_moved_loop_term``."""
+    """A consumer with one memory read, enough for ``moved_loop_term``: it lists
+    the loop variable ``u0`` of its one level, as a looped op does."""
 
     def __init__(self, index):
-        self.loop_info = SimpleNamespace()
+        self.loop_member = _one_level_loop_info()
+        self.dim_hints = [
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=sympy.Symbol("u0", integer=True),
+                is_reduction=False,
+                loop_var_range=sympy.Integer(2),
+            )
+        ]
         self._dep = MemoryDep("buf", index, (), ())
 
     def get_read_writes(self):
@@ -422,14 +430,11 @@ class _ReadOp:
 
 
 def _moved_term(index):
-    from torch_spyre._inductor import insert_restickify as ir
+    from torch_spyre._inductor import pass_utils
 
-    transferred = SimpleNamespace(
-        tiled_dims_per_read=[[[]]], squeezed_advance_per_read=[[[(16384, 1)]]]
-    )
-    copy = SimpleNamespace(loop_info=transferred)
-    info = SimpleNamespace(arg_name="buf", dep_index=index, occurrence=0)
-    return ir._moved_loop_term(_ReadOp(index), info, copy, 1, 1)
+    copy = SimpleNamespace(loop_member=_one_level_loop_info())
+    op = _ReadOp(index)
+    return pass_utils.moved_loop_term(op, op._dep, copy, 1, 1)
 
 
 def test_a_linear_loop_term_moves_to_the_restickify_copy():
@@ -438,11 +443,11 @@ def test_a_linear_loop_term_moves_to_the_restickify_copy():
 
 
 def test_a_loop_variable_used_non_linearly_cannot_move():
-    """``coeff`` reads only the linear part. floor(u/2) would stay in the consumer's
-    index while the copy took a term of 0, so it must be refused, not moved."""
+    """floor(u/2) would stay in the consumer's index while the copy took no term,
+    so it must be refused, not moved."""
     u0 = sympy.Symbol("u0", integer=True)
     for index in (d1 + sympy.floor(u0 / 2), d1 + 64 * sympy.Mod(u0, 2)):
-        with pytest.raises(Unsupported, match="non-linearly"):
+        with pytest.raises(Unsupported, match="non-affinely"):
             _moved_term(index)
 
 
@@ -456,3 +461,70 @@ def test_coeff_reads_a_non_affine_use_of_the_variable_as_no_advance():
         assert u in index.free_symbols
         assert index.coeff(u) == 0
     assert (64 * u + d0).coeff(u) == 64
+
+
+def test_drop_loop_terms_takes_the_term_from_the_named_loads_only():
+    """``drop_loop_terms`` subtracts the moved term from loads of the named buffer
+    and leaves loads of every other buffer alone."""
+    from torch._inductor.virtualized import V
+
+    from torch_spyre._inductor import pass_utils
+
+    u, d0 = sympy.symbols("u0 d0", integer=True)
+    seen = []
+
+    class _Recorder:
+        def load(self, name, index):
+            seen.append((name, sympy.sympify(index)))
+
+    def inner_fn(*_args):
+        V.ops.load("shuffled", d0 + 64 * u)
+        V.ops.load("other", d0 + 64 * u)
+
+    data = SimpleNamespace(inner_fn=inner_fn)
+    op = SimpleNamespace(data=data)
+    with mock.patch.object(pass_utils, "invalidate_op_read_writes"):
+        pass_utils.drop_loop_terms(op, {"shuffled": 64 * u})
+    with V.set_ops_handler(_Recorder()):
+        data.inner_fn()
+    assert seen == [("shuffled", d0), ("other", d0 + 64 * u)]
+
+
+@pytest.mark.parametrize("case", ["paged_gather", "paged_gather_kv"])
+def test_a_looped_gather_keeps_its_index_split_in_sticks(case):
+    """Work division and alignment answer "split this index dim by entries?" with
+    one predicate (``indirect_index_entry_syms``), and a gather in a counted loop
+    is never split by entries: the per-trip index advance must stay
+    stick-aligned. ``simplify_op_spec`` must get the same empty answer, and
+    alignment must leave the planned split of every dim as work division chose it.
+    """
+    from torch_spyre._inductor import spyre_kernel
+
+    original = spyre_kernel.simplify_op_spec
+    seen = []
+
+    def spy(op_spec, indirect_sizes=None, *args, **kwargs):
+        # Only real splits: alignment may decompose a dim, which adds unsplit
+        # (split 1) entries without changing what work division planned.
+        before = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
+        result = original(op_spec, indirect_sizes, *args, **kwargs)
+        after = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
+        if indirect_sizes:
+            seen.append((op_spec.op, kwargs["entry_vars"], before, after))
+        return result
+
+    fn, args, ctx = CORPUS[case]()
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(spyre_kernel, "simplify_op_spec", spy),
+        torch._inductor.config.patch(force_disable_caches=True),
+        ctx if ctx is not None else contextlib.nullcontext(),
+    ):
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        compiled(*(a.to(DEVICE_NAME) for a in args))
+
+    assert seen, f"{case}: no indirect op reached simplify_op_spec"
+    for op, entry_vars, before, after in seen:
+        assert entry_vars == frozenset(), (op, entry_vars)
+        # Alignment keeps the split work division planned.
+        assert after == before, (op, before, after)

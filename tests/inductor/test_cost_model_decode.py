@@ -41,15 +41,12 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.cost_features as dcm
+import torch_spyre._inductor.pass_utils as pass_utils
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._C import DataFormats, SpyreTensorLayout
+from torch_spyre._inductor import pass_counters
 from torch_spyre._inductor import work_division as wd
 from torch_spyre._inductor.cost_model import ArgTraffic
-from torch_spyre._inductor.cost_features import (
-    _level_loop_vars,
-    _loop_factor_for_index,
-    _loop_var_advances,
-    _stamped_advances,
-)
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.pass_utils import invalidate_op_read_writes
 
@@ -157,6 +154,76 @@ def test_plain_matmul_b1_unchanged(monkeypatch):
     assert (m_split, n_split) == (8, 4)
 
 
+def _single_output_matmul(monkeypatch, write_index=None):
+    """[1, K] @ [K, 1], K=2048 split 4: the write index is the constant 0, so no
+    iteration var is an output var (issue 6911, ``mm_3``)."""
+    d0 = sympy.Symbol("d0", positive=True, integer=True)
+    _patch(monkeypatch, {d0: 2048}, {d0: 4})
+    index = sympy.Integer(0) if write_index is None else write_index
+    return _FakeOp(index, d0, {"d0": 4})
+
+
+def test_single_output_matmul_keeps_its_operand_bytes(monkeypatch):
+    op = _single_output_matmul(monkeypatch)
+    macs, rows, cols, a_bytes, b_bytes, k_split, m_split, n_split = (
+        dcm._matmul_features(op, 1, 2)
+    )
+    assert macs == 2048
+    assert (a_bytes, b_bytes) == (2048 * 2, 2048 * 2)
+    assert (rows, cols) == (1, 1)
+    assert (m_split, n_split, k_split) == (1, 1, 4)
+
+
+def test_single_output_matmul_is_priced_by_the_upstream_model(monkeypatch):
+    """The upstream model raised "unresolvable axes" for this op."""
+    from torch_spyre._inductor.cost_model import (
+        CostParams,
+        _matmul_axes_for_split_cost,
+        _matmul_ns_upstream,
+    )
+
+    op = _single_output_matmul(monkeypatch)
+    macs, rows, cols, a_bytes, b_bytes, k_split, m_split, n_split = (
+        dcm._matmul_features(op, 1, 2)
+    )
+    record = SimpleNamespace(
+        name="mm_3",
+        is_matmul=True,
+        matmul_macs=macs,
+        matmul_m_split=m_split,
+        matmul_n_split=n_split,
+        reduction_cores=k_split,
+        matmul_rows_per_core=rows,
+        matmul_cols_per_core=cols,
+        matmul_a_bytes=a_bytes,
+        matmul_b_bytes=b_bytes,
+        dtype_bytes=2,
+        out_elems=1,
+        cores=4,
+        args=[],
+    )
+    assert _matmul_axes_for_split_cost(record) == (
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (2048, 4),
+        True,
+    )
+    ns = _matmul_ns_upstream([record], CostParams(use_bundled_cost_model=False))
+    assert 0 < ns < float("inf")
+
+
+def test_a_write_index_on_an_outer_loop_var_is_not_taken_as_single_output(
+    monkeypatch,
+):
+    """``out[u0]`` (u0 outside the iteration space) is not a constant index: keep
+    the zeros instead of inventing M = N = 1."""
+    u0 = sympy.Symbol("u0", positive=True, integer=True)
+    op = _single_output_matmul(monkeypatch, write_index=u0)
+    _, _, _, a_bytes, b_bytes, _, _, _ = dcm._matmul_features(op, 1, 2)
+    assert (a_bytes, b_bytes) == (0, 0)
+
+
 CACHE_ROWS, CACHE_COLS = 65536, 128  # buf15's [65536, 128] fp16 cache
 CACHE_ELEMS = CACHE_ROWS * CACHE_COLS  # 8,388,608: what the store is charged now
 
@@ -205,6 +272,9 @@ def _cache_store_op(dep, slot_index=None):
     op.data = mock.Mock(spec=Scatter)
     op.data.ranges = list(dep.size)
     op.data.output_indexer = output_indexer
+    # What Scatter.inner_fn_args() returns: the store builder replays
+    # output_indexer with it.
+    op.data.inner_fn_args.return_value = (Scatter._index(op.data.ranges),)
     op.dim_hints = []
     with V.set_graph_handler(mock.Mock()):
         op.get_layout.return_value = MutationLayoutSHOULDREMOVE(
@@ -326,7 +396,9 @@ class SymbolicPriceTest(unittest.TestCase):
 
         symbolic = store(sym_is_lx).hbm_elems()
         self.assertFalse(isinstance(symbolic, int))  # genuinely symbolic, not cast
-        self.assertEqual(int(symbolic.subs(sym_is_lx, 0)), store(False).hbm_elems())
+        self.assertEqual(
+            int(symbolic.xreplace({sym_is_lx: 0})), store(False).hbm_elems()
+        )
         self.assertEqual(store(False).hbm_elems(), 65536)
 
 
@@ -376,13 +448,22 @@ def test_the_extractor_scales_a_per_trip_body_matmul_by_its_trip(monkeypatch):
         get_buffer=lambda name: None,
     )
 
-    def macs(loop_info):
-        op.loop_info = loop_info
+    def macs(loop_member):
+        op.loop_member = loop_member
         with V.set_graph_handler(graph):
             return dcm.extract_op_features(op).matmul_macs
 
     def loop(tiled_out):
+        # As the lowering leaves an output-tiled loop: its variable moves the write.
+        if tiled_out:
+            op.dim_hints = [_hint(u0, 16)]
+            op._w = 128 * m + n + 8192 * u0
+        else:
+            op.dim_hints = []
+            op._w = 128 * m + n
+        invalidate_op_read_writes(op)
         return SimpleNamespace(
+            loop_group_id=(0,),
             loop_count=[16],
             loop_tiled_dims=[tiled_out],
             loop_tiled_reduction_dims=[[]],
@@ -402,54 +483,80 @@ def _hint(var, trip):
     return SimpleNamespace(dim_names=[], loop_var=var, loop_var_range=trip)
 
 
-def _op(*hints):
-    return SimpleNamespace(dim_hints=list(hints))
+def _op(trips, *hints):
+    """An op in a loop nest of ``trips``, listing ``hints`` as its loop variables."""
+    return SimpleNamespace(
+        dim_hints=list(hints),
+        loop_member=SimpleNamespace(
+            loop_group_id=tuple(range(len(trips))),
+            loop_count=list(trips),
+            loop_tiled_dims=[[] for _ in trips],
+            loop_tiled_reduction_dims=[[] for _ in trips],
+        ),
+    )
 
 
 # ------------------------------------------------------------- level pairing
 
 
-def _factor(index, levels, op, stamped=None):
-    """The read/write factor the extractor computes for ``index``."""
-    loop_vars = _level_loop_vars(op, levels)
-    return _loop_factor_for_index(
-        index, levels, _loop_var_advances(index, loop_vars, stamped)
-    )
+def _factor(index, op):
+    """The read/write factor the extractor computes for ``index`` of a looped op."""
+    return dcm._committed_access(op, SimpleNamespace(index=index))[0]
 
 
 def test_an_advancing_read_is_not_multiplied_by_the_trip_count():
     # One level of 128 trips; the op tiles none of its own dims (the measured case).
-    levels = [(128, set(), 0)]
     advancing = 704 * d2 + 1982464 * u0
     invariant = 2816 * d0 + d2
-    op = _op(_hint(u0, sympy.Integer(128)))
-    assert _factor(advancing, levels, op) == 1
-    assert _factor(invariant, levels, op) == 128
+    op = _op([128], _hint(u0, sympy.Integer(128)))
+    assert _factor(advancing, op) == 1
+    assert _factor(invariant, op) == 128
     # Without the loop variable the advancing read is charged the trip count.
-    assert _loop_factor_for_index(advancing, levels) == 128
-
-
-def test_a_variable_whose_range_is_not_the_levels_trip_is_not_paired():
-    levels = [(128, set(), 0)]
-    assert _level_loop_vars(_op(_hint(u0, sympy.Integer(4))), levels) == [None]
+    assert _factor(advancing, _op([128])) == 128
 
 
 def test_hints_without_a_range_are_ignored():
     # An ordinary spyre_hint scope variable is a real iteration-range variable (already
     # in dep.ranges); only for_each_tile variables carry loop_var_range.
-    levels = [(128, set(), 0)]
-    assert _level_loop_vars(_op(_hint(u0, None)), levels) == [None]
-    assert _level_loop_vars(SimpleNamespace(), levels) == [None]
+    op = _op([128], _hint(u0, None))
+    assert _factor(1982464 * u0 + d2, op) == 128
 
 
-def test_a_hint_count_that_differs_from_the_level_count_pairs_nothing():
-    # Two levels but one loop variable: the pairing is not known, so keep the price
-    # every other op gets, and say so in the debug log.
-    levels = [(4, set(), 0), (4, set(), 0)]
-    with mock.patch.object(dcm.logger, "debug") as debug:
-        assert _level_loop_vars(_op(_hint(u0, 4)), levels) == [None, None]
-    debug.assert_called_once()
-    assert _factor(8 * u0 + d0, levels, _op(_hint(u0, 4))) == 16
+def test_a_hint_count_that_differs_from_the_level_count_is_priced_as_repeating():
+    # Two levels but one loop variable: the pairing is not known, so price the access
+    # as re-read at every level, and count the refusal.
+    op = _op([4, 4], _hint(u0, 4))
+    with pass_counters.counted_region() as counts:
+        assert _factor(8 * u0 + d0, op) == 16
+    assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS) == 1
+
+
+def test_an_error_other_than_a_refusal_is_not_priced(monkeypatch):
+    """Only the two refusals of ``loop_facts`` are priced as repeating: any other
+    error in reading the advance is a bug, and the compile sees it."""
+
+    def broken(op, dep):
+        raise RuntimeError("not a pairing refusal")
+
+    monkeypatch.setattr(dcm, "access_advance", broken)
+    with pytest.raises(RuntimeError, match="not a pairing refusal"):
+        _factor(8 * u0 + d0, _op([4], _hint(u0, 4)))
+
+
+def test_each_repeating_level_is_estimated_as_its_own_trip_count(monkeypatch):
+    """The factor is the product of per-level estimates, not an estimate of each
+    factor of the product: a level of ``2*s0`` trips is one estimate."""
+    s0 = sympy.Symbol("s0", integer=True, positive=True)
+    estimated = []
+
+    def estimate(count):
+        estimated.append(count)
+        return 10
+
+    monkeypatch.setattr(pass_utils, "trip_count_estimate", estimate)
+    op = _op([2 * s0, 3], _hint(u0, 2 * s0), _hint(u1, 3))
+    assert _factor(d0, op) == 100
+    assert estimated == [2 * s0, 3]
 
 
 def test_nested_loops_of_equal_trip_count_pair_each_variable_with_its_own_level():
@@ -459,64 +566,37 @@ def test_nested_loops_of_equal_trip_count_pair_each_variable_with_its_own_level(
     carried only ``u0`` (advancing with the outer loop, re-entered by the inner one)
     was charged 1 instead of 4.
     """
-    levels = [(4, set(), 0), (4, set(), 0)]
-    op = _op(_hint(u0, 4), _hint(u1, 4))
-    assert _level_loop_vars(op, levels) == [u0, u1]
-    assert _factor(8 * u0 + d0, levels, op) == 4  # walked outer, re-read inner
-    assert _factor(8 * u1 + d0, levels, op) == 4  # re-read outer, walked inner
-    assert _factor(8 * u0 + 2 * u1, levels, op) == 1  # walked at both
-    assert _factor(d0, levels, op) == 16  # re-entered at both
+    op = _op([4, 4], _hint(u0, 4), _hint(u1, 4))
+    assert _factor(8 * u0 + d0, op) == 4  # walked outer, re-read inner
+    assert _factor(8 * u1 + d0, op) == 4  # re-read outer, walked inner
+    assert _factor(8 * u0 + 2 * u1, op) == 1  # walked at both
+    assert _factor(d0, op) == 16  # re-entered at both
 
 
 def test_nested_loops_of_different_trip_count_keep_their_own_variables():
-    levels = [(2, set(), 0), (4, set(), 0)]
-    op = _op(_hint(u0, 2), _hint(u1, 4))
-    assert _factor(8 * u0, levels, op) == 4
-    assert _factor(8 * u1, levels, op) == 2
+    op = _op([2, 4], _hint(u0, 2), _hint(u1, 4))
+    assert _factor(8 * u0, op) == 4
+    assert _factor(8 * u1, op) == 2
 
 
-# ----------------------------------------------- pinned reads (lowering's rule)
+# ----------------------------------------------- refused reads (priced repeating)
 
 
-def test_a_loop_variable_without_a_coefficient_does_not_advance_the_read():
-    """Synthetic stamp-consistency check, not an observed lowered-kernel case.
+def test_a_non_affine_use_of_the_loop_variable_is_priced_as_repeating():
+    """Synthetic check, not an observed lowered-kernel case.
 
-    The lowering advances a dependency only when its index has a nonzero
-    coefficient on the loop variable (``_stamp_direct_loop_info``). ``u0`` being a
-    free symbol is not enough: the synthetic index ``4096*FloorDiv(u0, 2)`` has
-    coefficient 0, so under that rule it would be stamped pinned, and the price
-    follows the same rule (re-entered every trip). No lowered kernel is known to
-    produce this read."""
+    ``4096*FloorDiv(u0, 2)`` is not affine in the loop variable, so ``loop_facts``
+    refuses its advance. The price then treats the read as re-entered every trip,
+    the conservative answer, and the refusal is counted. No lowered kernel is known
+    to produce this read."""
     from torch.utils._sympy.functions import FloorDiv
 
-    levels = [(8, set(), 0)]
-    op = _op(_hint(u0, 8))
+    op = _op([8], _hint(u0, 8))
     pinned = 4096 * FloorDiv(u0, 2) + d2
-    assert _loop_var_advances(pinned, [u0]) == [False]
-    assert _factor(pinned, levels, op) == 8
-    assert _factor(4096 * u0 + d2, levels, op) == 1  # coefficient 4096: advances
-
-
-def test_the_lowerings_stamp_decides_over_the_index():
-    """Synthetic stamp-consistency check, not an observed lowered-kernel case.
-
-    When the lowering's stamp and the index disagree, the stamp wins: code
-    generation follows the stamp, so the price follows it too. The read below keeps
-    ``u0`` in its index but carries an empty ("pinned") stamp. It is constructed for
-    the check; no reachable read with ``u0`` in its index and a pinned stamp is
-    known."""
-    levels = [(8, set(), 0)]
-    op = _op(_hint(u0, 8))
-    pool_read = 64 * u0 + d2
-    pinned_stamp = _stamped_advances([[]], None, 1)
-    advancing_stamp = _stamped_advances([[(0, sympy.Integer(1))]], None, 1)
-    squeezed_stamp = _stamped_advances([[]], [[(sympy.Integer(64), 1)]], 1)
-    assert (pinned_stamp, advancing_stamp, squeezed_stamp) == ([False], [True], [True])
-    assert _factor(pool_read, levels, op, pinned_stamp) == 8
-    assert _factor(d2, levels, op, advancing_stamp) == 1
-    # A stamp that does not cover every level is not used.
-    assert _stamped_advances([[], []], None, 1) is None
-    assert _stamped_advances([[]], [[], []], 1) is None
+    with pass_counters.counted_region() as counts:
+        assert dcm._committed_access(op, SimpleNamespace(index=pinned)) == (8, False)
+    assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS) == 1
+    assert _factor(4096 * u0 + d2, op) == 1  # coefficient 4096: advances
 
 
 # ------------------------------------------------ wiring in extract_op_features
@@ -546,7 +626,8 @@ def _looped_op(trips, tiled_out, hints, write_index, read_indices, data=None):
         name="buf1",
         data=data,
         dim_hints=list(hints),
-        loop_info=SimpleNamespace(
+        loop_member=SimpleNamespace(
+            loop_group_id=tuple(range(len(trips))),
             loop_count=list(trips),
             loop_tiled_dims=[list(level) for level in tiled_out],
             loop_tiled_reduction_dims=[[] for _ in trips],
@@ -590,7 +671,7 @@ def test_operand_geometry_preserves_the_single_pass_read_estimate(monkeypatch, t
     )
     # The operand-specific proof can find a different run than the general one.
     monkeypatch.setattr(dcm, "_operand_read_geometry", lambda *_: (128, 4096))
-    monkeypatch.setattr(dcm, "_read_run_bytes", lambda *_: 256)
+    monkeypatch.setattr(dcm, "_read_runs_bytes", lambda *_, **__: (256, None))
     read = _read(_features(monkeypatch, op, {d0: 64, d1: 64, d2: 64}), "arg0")
     expected = (128, 4096) if trips == 8 else (256, None)
     assert (read.read_run_bytes, read.read_tile_elems) == expected
@@ -629,22 +710,64 @@ def test_the_extractor_walks_a_kv_page_read_of_a_page_loop_once(monkeypatch):
     assert factors["op_buf1"] == 8
 
 
-def test_the_extractor_leaves_a_row_tiled_loop_unchanged(monkeypatch):
-    """A row-tiled loop (the op tiles its own row dim d0) already names its variable
-    in the level's symbols; the fold adds nothing and the invariant read keeps the
-    trip count."""
+def test_the_extractor_prices_a_row_tiled_loop_by_its_loop_variable(monkeypatch):
+    """A row-tiled loop as the lowering leaves it: the op's ranges are one row tile
+    and the loop variable ``u0`` carries the tile offset. The write and the row
+    input advance with ``u0``; the invariant read keeps the trip count."""
     op = _looped_op(
         [8],
         [[0]],
         [_hint(u0, sympy.Integer(8))],
-        write_index=64 * d0 + d1,
-        read_indices=[64 * d0 + d2, 64 * d1 + d2],
+        write_index=64 * d0 + d1 + 4096 * u0,
+        read_indices=[64 * d0 + d2 + 4096 * u0, 64 * d1 + d2],
         data=SimpleNamespace(
             ranges=[64, 64], reduction_ranges=[64], reduction_type=None
         ),
     )
     factors = _factors(monkeypatch, op, {d0: 64, d1: 64, d2: 64})
     assert factors == {"op_buf1": 1, "arg0": 1, "arg1": 8}
+
+
+def test_a_per_tile_body_buffer_is_transferred_every_trip(monkeypatch):
+    """Named change of loop queries A5. A looped op's ranges are one tile, so the
+    symbol of the dim its loop tiles spans that tile and does not advance: only
+    the loop variable moves an address. The SDPA scan's per-block scores and the
+    loop-tiling lowering's half-tile intermediates are written at the same
+    addresses every trip. The old rule read the tiled dim's symbol in the index as
+    an advance and priced them once."""
+    op = _looped_op(
+        [4],
+        [[1]],  # the loop tiles dim 1
+        [_hint(u0, sympy.Integer(4))],
+        write_index=4096 * d0 + 64 * d1 + d2,  # the per-block temporary
+        read_indices=[16384 * d0 + d1 + 64 * d2 + 4096 * u0, 4096 * d0 + d2],
+        data=SimpleNamespace(
+            ranges=[2, 64, 64], reduction_ranges=[], reduction_type=None
+        ),
+    )
+    factors = _factors(monkeypatch, op, {d0: 2, d1: 64, d2: 64})
+    assert factors == {"op_buf1": 4, "arg0": 1, "arg1": 4}
+
+
+def test_a_loop_variable_with_a_symbolic_trip_count_advances_its_read(monkeypatch):
+    """Named change of loop queries A5. The loop variable of a level is paired with
+    it by position, as ``loop_facts`` pairs it. The old pairing also required the
+    variable's range to equal the level's estimated trip count, which a symbolic
+    count (``s70``) never does, so a read walked by ``32*u0`` was priced as
+    re-read every trip."""
+    s70 = sympy.Symbol("s70", integer=True, positive=True)
+    monkeypatch.setattr(pass_utils, "trip_count_estimate", lambda count: 16)
+    op = _looped_op(
+        [s70],
+        [[]],
+        [_hint(u0, s70)],
+        write_index=64 * d0 + d1,
+        read_indices=[d0 + 32 * u0],
+    )
+    features = _features(monkeypatch, op, {d0: 32, d1: 64})
+    read = _read(features, "arg0")
+    assert read.loop_factor == 1
+    assert read.advances_with_loop_var
 
 
 def test_the_extractor_pairs_nested_equal_trip_loops_by_level(monkeypatch):
@@ -678,7 +801,6 @@ def _looped_matmul_features(
     it_space,
     work_slices=None,
     ranges=None,
-    output_tiled_dims=None,
 ):
     """``extract_op_features`` on a batch-matmul body op inside a loop nest."""
     from torch_spyre._inductor.constants import BATCH_MATMUL_OP
@@ -691,9 +813,7 @@ def _looped_matmul_features(
     op = _looped_op(trips, tiled_out, hints, write_index, read_indices, data=data)
     op.get_size = lambda: list(size)
     if tiled_red is not None:
-        op.loop_info.loop_tiled_reduction_dims = [list(lv) for lv in tiled_red]
-    if output_tiled_dims is not None:
-        op.loop_info.output_tiled_dims = output_tiled_dims
+        op.loop_member.loop_tiled_reduction_dims = [list(lv) for lv in tiled_red]
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _op: it_space)
     monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
     with V.set_graph_handler(_StubGraph()):
@@ -756,8 +876,17 @@ def test_macs_of_a_paged_attention_step_and_a_row_loop(monkeypatch):
     page_loop = _looped_matmul_features(
         monkeypatch, trips=[16], tiled_out=[[]], hints=[_hint(u0, 16)], **common
     )
+    # The row loop's variable carries the row-tile offset, as the lowering writes it.
     row_loop = _looped_matmul_features(
-        monkeypatch, trips=[8], tiled_out=[[0]], hints=[_hint(u0, 8)], **common
+        monkeypatch,
+        trips=[8],
+        tiled_out=[[0]],
+        hints=[_hint(u0, 8)],
+        **{
+            **common,
+            "write_index": 128 * m + n + 1024 * u0,
+            "read_indices": [64 * m + r0 + 512 * u0, 64 * n + r0],
+        },
     )
     assert page_loop.matmul_macs == 16 * 64 * 128 * 64
     assert row_loop.matmul_macs == 64 * 128 * 64
@@ -796,8 +925,8 @@ def test_a_mixed_nest_scales_only_the_level_that_re_writes(monkeypatch):
         trips=[2, 4],
         tiled_out=[[0], []],
         hints=[_hint(u0, 2), _hint(u1, 4)],
-        write_index=128 * m + n,
-        read_indices=[64 * m + r0, 8192 * u1 + 128 * r0 + n],
+        write_index=128 * m + n + 4096 * u0,
+        read_indices=[64 * m + r0 + 2048 * u0, 8192 * u1 + 128 * r0 + n],
         it_space={m: 64, n: 128, r0: 64},
     )
     assert _output_factor(feature) == 4
@@ -960,8 +1089,17 @@ def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_tr
     page_loop = _looped_matmul_features(
         monkeypatch, trips=[16], tiled_out=[[]], hints=[_hint(u0, 16)], **scores
     )
+    # The row loop's variable carries the row-tile offset, as the lowering writes it.
     row_loop = _looped_matmul_features(
-        monkeypatch, trips=[8], tiled_out=[[0]], hints=[_hint(u0, 8)], **scores
+        monkeypatch,
+        trips=[8],
+        tiled_out=[[0]],
+        hints=[_hint(u0, 8)],
+        **{
+            **scores,
+            "write_index": 128 * m + n + 1024 * u0,
+            "read_indices": [64 * m + r0 + 512 * u0, 64 * n + r0],
+        },
     )
     assert _passes(page_loop) == 16
     assert _allocator_compute_ns(page_loop) == pytest.approx(
@@ -999,8 +1137,8 @@ def test_both_matmul_models_charge_a_mixed_nest_level_by_level(monkeypatch):
     common = dict(
         size=[64, 128],
         k=64,
-        write_index=128 * m + n,
-        read_indices=[64 * m + r0, 8192 * u1 + 128 * r0 + n],
+        write_index=128 * m + n + 4096 * u0,
+        read_indices=[64 * m + r0 + 2048 * u0, 8192 * u1 + 128 * r0 + n],
         it_space={m: 64, n: 128, r0: 64},
         work_slices={m: 4, n: 8, r0: 1},
     )
@@ -1049,29 +1187,6 @@ def test_a_record_without_a_loop_keeps_its_allocator_price(monkeypatch):
     assert _allocator_compute_ns(one) == pytest.approx(direct, rel=1e-12)
     no_macs = dataclasses.replace(one, matmul_macs=0)
     assert _allocator_compute_ns(no_macs) == pytest.approx(direct, rel=1e-12)
-
-
-def test_the_extractor_follows_a_pinned_stamp_on_a_read_carrying_the_loop_variable(
-    monkeypatch,
-):
-    """Synthetic stamp-consistency check, not an observed lowered-kernel case.
-
-    The lowering's per-read stamp, when it covers every read, is what the price
-    follows: here the second read keeps ``u0`` in its index but is stamped pinned,
-    so it is priced as re-read every trip. The read is constructed for the check;
-    no reachable read of this shape is known."""
-    op = _looped_op(
-        [8],
-        [[]],
-        [_hint(u0, sympy.Integer(8))],
-        write_index=64 * d0 + d2,
-        read_indices=[4096 * u0 + d2, 64 * u0 + d2],
-    )
-    op.loop_info.tiled_dims_per_read = [[[(0, sympy.Integer(1))]], [[]]]
-    op.loop_info.squeezed_advance_per_read = []
-    factors = _factors(monkeypatch, op, {d0: 64, d2: 64})
-    assert factors["arg0"] == 1  # stamped advancing
-    assert factors["arg1"] == 8  # stamped pinned despite u0 in its index
 
 
 def test_the_extractor_marks_the_reads_that_advance_with_the_loop_variable(monkeypatch):
@@ -1160,8 +1275,8 @@ def test_an_op_without_a_for_each_tile_variable_marks_no_read_as_advancing(monke
 #
 # ``advances_with_loop_var`` gates the loop-delivery term (with ``loop_factor == 1``
 # and a partitioning candidate). It follows the same per-read verdict as
-# ``loop_factor``: the lowering's stamp, else a nonzero coefficient on the level's
-# variable. Each test asserts the flag and the factor together, since only their
+# ``loop_factor``: a nonzero coefficient on some level's loop variable
+# (``loop_facts.access_advance``). Each test asserts the flag and the factor together, since only their
 # combination prices.
 
 
@@ -1169,46 +1284,7 @@ def _read(feature, name):
     return next(a for a in feature.args if a.name == name)
 
 
-def test_a_stamped_pinned_read_carrying_the_loop_variable_is_not_eligible(
-    monkeypatch,
-):
-    op = _looped_op(
-        [8],
-        [[]],
-        [_hint(u0, sympy.Integer(8))],
-        write_index=64 * d0 + d2,
-        read_indices=[4096 * u0 + d2],
-    )
-    op.loop_info.tiled_dims_per_read = [[[]]]
-    op.loop_info.squeezed_advance_per_read = []
-    pinned = _read(_features(monkeypatch, op, {d0: 64, d2: 64}), "arg0")
-    assert (pinned.advances_with_loop_var, pinned.loop_factor) == (False, 8)
-
-
-def test_a_squeezed_advance_stamp_is_eligible_without_the_variable_in_the_index(
-    monkeypatch,
-):
-    """The rebased direct read ``read_copy_elision`` builds: the loop variable left
-    the index, and the stamp carries the advance (one expert bank slice per trip).
-    It is the same walked read as before the rebase, so it is eligible."""
-    op = _looped_op(
-        [8],
-        [[]],
-        [_hint(u0, sympy.Integer(8))],
-        write_index=64 * d0 + d2,
-        read_indices=[d2],
-    )
-    op.loop_info.tiled_dims_per_read = [[[]]]
-    op.loop_info.squeezed_advance_per_read = [[[(sympy.Integer(4096), 1)]]]
-    walked = _read(
-        _features(monkeypatch, op, {d0: 64, d2: 64}, candidate_work_slices=[{d2: 4}]),
-        "arg0",
-    )
-    assert (walked.advances_with_loop_var, walked.loop_factor) == (True, 1)
-    assert walked.has_partitioning_candidate
-
-
-def test_a_zero_coefficient_loop_variable_is_not_eligible_without_stamps(monkeypatch):
+def test_a_non_affine_loop_variable_read_is_re_read_and_not_eligible(monkeypatch):
     from torch.utils._sympy.functions import FloorDiv
 
     op = _looped_op(
@@ -1222,27 +1298,25 @@ def test_a_zero_coefficient_loop_variable_is_not_eligible_without_stamps(monkeyp
     assert (pinned.advances_with_loop_var, pinned.loop_factor) == (False, 8)
 
 
-def test_a_read_walked_only_by_the_levels_tiled_dim_is_a_coarse_loop_read(
+def test_a_read_carrying_only_the_levels_tiled_dim_is_re_read_every_trip(
     monkeypatch,
 ):
-    """The level tiles the op's row dim ``d0`` and the read carries ``d0``, so the
-    loop walks it once (factor 1), but its ``u0`` term has coefficient 0: the
-    for_each_tile variable does not advance it. That is the coarse-loop operand the
-    loop-delivery term leaves out, so it is not eligible."""
-    from torch.utils._sympy.functions import FloorDiv
-
+    """The level tiles the op's row dim ``d0`` and the read carries ``d0`` but not
+    ``u0``. A looped op's ranges are one tile, so ``d0`` spans the tile and only the
+    loop variable moves the address: the read is re-read every trip and is not
+    eligible for loop delivery. (The old rule read ``d0`` as walked: factor 1.)"""
     op = _looped_op(
         [8],
         [[0]],
         [_hint(u0, sympy.Integer(8))],
-        write_index=64 * d0 + d1,
-        read_indices=[64 * d0 + 4096 * FloorDiv(u0, 2) + d2],
+        write_index=64 * d0 + d1 + 4096 * u0,
+        read_indices=[64 * d0 + d2],
         data=SimpleNamespace(
             ranges=[64, 64], reduction_ranges=[64], reduction_type=None
         ),
     )
     read = _read(_features(monkeypatch, op, {d0: 64, d1: 64, d2: 64}), "arg0")
-    assert (read.advances_with_loop_var, read.loop_factor) == (False, 1)
+    assert (read.advances_with_loop_var, read.loop_factor) == (False, 8)
 
 
 # Through the callers. The allocator builds its objective from
@@ -1251,12 +1325,11 @@ def test_a_read_walked_only_by_the_levels_tiled_dim_is_a_coarse_loop_read(
 # menu and the default params.
 
 
-def _row_tiled_expert_matmul(read_stamps):
+def _row_tiled_expert_matmul():
     """One expert per trip of an 8-trip loop that also tiles the output rows ``d0``.
 
     ``arg0`` is the activation tile; its index carries ``d0`` and ``u0``.
-    ``arg1`` is the expert bank, walked by ``u0``. ``read_stamps`` is the
-    lowering's per-read stamp list.
+    ``arg1`` is the expert bank, walked by ``u0``.
     """
     from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 
@@ -1271,13 +1344,9 @@ def _row_tiled_expert_matmul(read_stamps):
         ),
     )
     op.get_size = lambda: [64, 64]
-    op.loop_info.tiled_dims_per_read = read_stamps
-    op.loop_info.squeezed_advance_per_read = []
     return op
 
 
-_ADVANCES = [[(0, sympy.Integer(64))]]  # one level, advancing
-_PINNED = [[]]  # one level, the explicit "pinned" verdict
 _IT_SPACE = {d0: 64, d1: 64, d2: 64}
 _MENU = [{d0: 2, d1: 4}, {d1: 8}]  # 8 cores: the delivery estimate is nonzero
 
@@ -1289,7 +1358,7 @@ def _allocator_features(
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
     from torch_spyre._inductor.scratchpad import sa_cooptimizer
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)
@@ -1297,12 +1366,18 @@ def _allocator_features(
     buffers = {
         "buf1": SimpleNamespace(
             sym_core_divs=menu[chosen] if isinstance(chosen, int) else chosen,
-            core_divisions=[CoreDivision(splits=dict(s)) for s in menu],
+            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
         )
     }
     with V.set_graph_handler(graph or _StubGraph()):
         return CoOptimizingAllocator._extract_op_features(
-            None, None, "buf1", buffers, is_lx or {}, op=op
+            None,
+            None,
+            "buf1",
+            buffers,
+            is_lx or {},
+            program=LoopProgram([op], input_names=()),
+            op=op,
         )
 
 
@@ -1324,11 +1399,9 @@ def _without(feature, name):
 def test_the_allocator_prices_loop_delivery_only_for_reads_the_loop_variable_walks(
     monkeypatch,
 ):
-    """Both reads advance by the lowering's stamps: both are walked once and both
+    """Both reads advance with ``u0``: both are walked once and both
     get the allocator's loop-delivery estimate."""
-    walked = _allocator_features(
-        monkeypatch, _row_tiled_expert_matmul([_ADVANCES, _ADVANCES])
-    )
+    walked = _allocator_features(monkeypatch, _row_tiled_expert_matmul())
     flags = {
         a.name: (a.advances_with_loop_var, a.loop_factor, a.has_partitioning_candidate)
         for a in walked.args
@@ -1338,29 +1411,6 @@ def test_the_allocator_prices_loop_delivery_only_for_reads_the_loop_variable_wal
     assert _delivery_ns(walked) > _delivery_ns(_without(walked, "arg0")) > 0
 
 
-def test_a_read_whose_advance_moved_to_its_restickify_copy_gets_no_loop_delivery(
-    monkeypatch,
-):
-    """Synthetic stamp-consistency check, not an observed lowered-kernel case.
-
-    Through the allocator: the activation read below keeps ``u0`` in its index but
-    carries an empty ("pinned") stamp, and the row tile ``d0`` still walks it
-    (factor 1). The free-symbol rule priced it as a loop-walked operand; by the
-    stamp it is not one, so only the bank keeps the estimate. The read is
-    constructed for the check: no reachable read with ``u0`` in its index and a
-    pinned stamp is known, and whether ``insert_restickify`` (which the test name
-    recalls) or any other pass produces one is not established."""
-    moved = _allocator_features(
-        monkeypatch, _row_tiled_expert_matmul([_PINNED, _ADVANCES])
-    )
-    activation, bank = _read(moved, "arg0"), _read(moved, "arg1")
-    assert (activation.advances_with_loop_var, activation.loop_factor) == (False, 1)
-    assert activation.has_partitioning_candidate
-    assert (bank.advances_with_loop_var, bank.loop_factor) == (True, 1)
-    assert _delivery_ns(moved) == pytest.approx(_delivery_ns(_without(moved, "arg0")))
-    assert _delivery_ns(moved) > 0
-
-
 def test_the_report_omits_the_loop_delivery_estimate(monkeypatch):
     """The report extracts without the legal menu, so no read has partitioning
     evidence and the estimate is omitted for every shape, eligible or not. Its
@@ -1368,7 +1418,7 @@ def test_the_report_omits_the_loop_delivery_estimate(monkeypatch):
     does."""
     from torch_spyre._inductor.cost_model import CostParams
 
-    op = _row_tiled_expert_matmul([_ADVANCES, _ADVANCES])
+    op = _row_tiled_expert_matmul()
     report = _features(monkeypatch, op, _IT_SPACE)
     assert [a.advances_with_loop_var for a in report.args if a.role == "input"] == [
         True,
@@ -1376,29 +1426,6 @@ def test_the_report_omits_the_loop_delivery_estimate(monkeypatch):
     ]
     assert not any(a.has_partitioning_candidate for a in report.args)
     assert _delivery_ns(report, CostParams()) == 0
-
-
-def test_a_rebased_bank_read_keeps_the_estimate_of_its_pre_rebase_form(monkeypatch):
-    """The gained case, through the allocator's extraction. The pre-rebase bank read
-    carries ``u0``; the rebased one (``read_copy_elision``) drops it and keeps the
-    advance in the squeezed stamp. One physical read, one price. Under the
-    free-symbol rule the rebased form lost the estimate. (Today the allocator never
-    sees a rebased matmul read: its pricing projection rebases pointwise copies only,
-    and the elision itself runs after planning.)"""
-    before = _row_tiled_expert_matmul([_PINNED, _ADVANCES])
-    rebased = _row_tiled_expert_matmul([_PINNED, [[]]])
-    rebased.get_read_writes().reads[1].index = 64 * d2 + d1
-    rebased.loop_info.squeezed_advance_per_read = [[[]], [[(sympy.Integer(4096), 1)]]]
-    bank_before = _read(_allocator_features(monkeypatch, before), "arg1")
-    priced = _allocator_features(monkeypatch, rebased)
-    bank_after = _read(priced, "arg1")
-    assert (bank_after.advances_with_loop_var, bank_after.loop_factor) == (True, 1)
-    assert (
-        bank_after.has_partitioning_candidate == bank_before.has_partitioning_candidate
-    )
-    assert _delivery_ns(priced) == pytest.approx(
-        _delivery_ns(_allocator_features(monkeypatch, before))
-    )
 
 
 # DMA requests of looped matmul operand reads, at the MoE expert-loop shape: 128
@@ -1529,20 +1556,20 @@ def test_operand_geometry_declines_an_indirect_bank_index(monkeypatch):
     # not a for_each_tile offset that the geometry proof can pin per invocation.
     bank = dataclasses.replace(
         rw.reads[1],
-        index=rw.reads[1].index.subs(
-            u0, sympy.Symbol("idx", integer=True, nonnegative=True)
+        index=rw.reads[1].index.xreplace(
+            {u0: sympy.Symbol("idx", integer=True, nonnegative=True)}
         ),
     )
     op.get_read_writes = lambda: SimpleNamespace(
         reads=[rw.reads[0], bank], writes=rw.writes
     )
-    # The op now reads differently, in place: the extraction above is memoized
-    # on it (op_read_writes), so drop it as any in-place edit must.
+    # The read set changed in place: drop the memoized one, as every mutator
+    # of an op's dependencies must (``invalidate_op_read_writes``).
     invalidate_op_read_writes(op)
     feature = _features(monkeypatch, op, space, **kwargs)
     read = _read(feature, "arg1")
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, bank, _ONE_STICK)
+        previous_run, _ = dcm._read_runs_bytes(op, bank, _ONE_STICK)
     assert (read.read_run_bytes, read.read_tile_elems) == (previous_run, None)
 
 
@@ -1556,7 +1583,8 @@ def test_operand_geometry_needs_a_menu_for_symbolic_stick_splits(monkeypatch):
         "arg0",
     )
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, op.get_read_writes().reads[0], splits)
+        read_dep = op.get_read_writes().reads[0]
+        previous_run, _ = dcm._read_runs_bytes(op, read_dep, splits)
     assert (unknown.read_run_bytes, unknown.read_tile_elems) == (previous_run, None)
     assert proven.read_run_bytes is not None
     assert proven.read_tile_elems == _T * _K
@@ -1659,13 +1687,13 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
             run = _read(symbolic, name).read_run_bytes
             assert (run is None) == (name in declined)
             assert run is None or sympy.sympify(run).free_symbols
-            assert (None if run is None else sympy.sympify(run).subs(at)) == _read(
+            assert (None if run is None else sympy.sympify(run).xreplace(at)) == _read(
                 concrete, name
             ).read_run_bytes
         expected = float(_requests_ns([concrete]))
         priced.append(expected)
-        assert float(term.subs(at)) == pytest.approx(expected, abs=1e-3)
-        assert float(objective.subs(at)) == pytest.approx(
+        assert float(term.xreplace(at)) == pytest.approx(expected, abs=1e-3)
+        assert float(objective.xreplace(at)) == pytest.approx(
             float(predict_ops([concrete], _COST_PARAMS)), rel=1e-9
         )
         assert _solve_pinned(term, pinned, i) == pytest.approx(expected, abs=2.0)
@@ -1674,50 +1702,20 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
     assert (priced[0] > 0) == ("arg1" not in declined)
 
 
-def test_a_stamped_level_without_a_loop_variable_follows_its_stamp(monkeypatch):
-    """Review repro (H=16 heads, T=64, N=128, K=64; ``[H, T, N]`` output).
+def test_a_looped_read_without_a_loop_variable_keeps_loop_delivery_disabled(
+    monkeypatch,
+):
+    """An op in a loop that lists no loop variable moves nothing with the loop, so
+    its read is re-read every trip and loop delivery stays off.
 
-    The loop tiles output dim 0 with tile size 1, so the iteration space has no
-    symbol for it (``_tiled_symbols_per_level`` skips unit-size ranges) and the level
-    declares a dim but names no symbol. The level has no paired ``for_each_tile``
-    variable (no loop-variable hint). The lowering's stamp says the output advances
-    at that level, and the stamp is consulted whether or not a variable is paired:
-    the write is walked once and the matmul work is the loop's true total
-    ``16 * T * N * K``, not 16 times it.
-
-    Synthetic, mirroring the reviewer's repro. Which lowerings reach it (a
-    ``spyre_hint`` or solver coarse loop, or a hint/level count mismatch) is the
-    reviewer's statement, not independently established here.
+    The allocator has a legal partitioning menu, but no for_each_tile variable, so
+    no read advances with a loop variable.
     """
-    H, T, N, K = 16, 64, 128, 64
-    m, n, r0 = sympy.symbols("m n r0", integer=True)
-    feature = _looped_matmul_features(
-        monkeypatch,
-        size=[H, T, N],
-        ranges=[1, T, N],  # the unit-size head range has no iteration symbol
-        k=K,
-        trips=[H],
-        tiled_out=[[0]],
-        output_tiled_dims=[[(0, 1)]],
-        write_index=N * m + n,
-        read_indices=[K * m + r0, N * r0 + n],
-        it_space={m: T, n: N, r0: K},
-    )
-    assert _output_factor(feature) == 1
-    assert feature.matmul_macs == H * T * N * K
-
-
-def test_a_stamped_coarse_loop_read_keeps_loop_delivery_disabled(monkeypatch):
-    """Complete coarse-loop stamps affect traffic, without enabling loop delivery.
-
-    The allocator has a legal partitioning menu, but no paired for_each_tile
-    variable. Applying #4995's stamp-precedence fix must keep that distinction.
-    """
-    op = _row_tiled_expert_matmul([_ADVANCES, _PINNED])
+    op = _row_tiled_expert_matmul()
     op.dim_hints = []
     feature = _allocator_features(monkeypatch, op)
     read = _read(feature, "arg0")
-    assert read.loop_factor == 1
+    assert read.loop_factor == 8
     assert read.has_partitioning_candidate
     assert not read.advances_with_loop_var
     assert _delivery_ns(feature) == 0

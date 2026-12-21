@@ -25,6 +25,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -33,14 +34,16 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
 from ..errors import Unsupported
 from ..pass_utils import (
+    concretize_expr,
     find_reduction_var,
     host_coordinates,
     device_coordinates,
-    indirect_sizes_from_op,
+    indirect_info_from_op,
     loop_var_ranges_from_dim_hints,
     op_out_coords,
 )
 from ..ir import SpyreConstantFallback
+from ..loop_node import all_ops, flat_view
 from ..propagate_hints import get_op_hints
 from torch_spyre._C import SpyreTensorLayout
 from torch.utils.weak import WeakTensorKeyDictionary
@@ -52,15 +55,15 @@ hints_logger = get_inductor_logger("wsr.assign_dim_hints")
 # Used for propagation of named dims if this pass runs.
 # This pass does not run unless the driver program called name_tensor_dims.
 _named_dims: dict[str, int] = {}
+# Names are kept until reset(), which assign_dim_hints calls at the end of every
+# compilation. A compilation runs the pass only when one of its own inputs is
+# named (see _graph_has_named_inputs).
 _named_tensor_dims = WeakTensorKeyDictionary()
-_enabled = False
 
 
 def reset():
-    global _enabled
     _named_dims.clear()
     _named_tensor_dims.clear()
-    _enabled = False
 
 
 def declare_tensor_dim(name: str, size: int) -> None:
@@ -69,9 +72,13 @@ def declare_tensor_dim(name: str, size: int) -> None:
 
 
 def name_tensor_dims(tensor: torch.Tensor, named_dims: list[str]) -> torch.Tensor:
-    """Annotate a tensor with its named dimensions: [name, ...]"""
-    global _enabled
-    _enabled = True
+    """Annotate a tensor with its named dimensions: [name, ...]
+
+    The next compilation that takes ``tensor`` as an input propagates the
+    names; compilations of other tensors do not. Every compilation clears all
+    names when it ends, so name the tensor again before each compilation that
+    should use them.
+    """
     _named_tensor_dims[tensor] = named_dims
     return tensor
 
@@ -240,7 +247,7 @@ def get_input_named_dims(inputs: list, op=None) -> dict:
     Real names win over _untracked_ placeholders when both inputs cover the same sym.
     """
     loop_var_dims: dict[sympy.Symbol, list[str]] = {}
-    ind_sizes = indirect_sizes_from_op(op)
+    ind_sizes = indirect_info_from_op(op).layout_side.sizes
     for inp in inputs:
         new = compute_input_named_dims(inp, op, ind_sizes=ind_sizes)
         for sym, names in new.items():
@@ -283,7 +290,10 @@ def _compute_named_dims(op, inputs):
     # rather than output_dep.ranges.
     for sym, size in loop_var_ranges_from_dim_hints(op).items():
         if sym not in loop_var_dims:
-            loop_var_dims[sym] = [_untracked_name(op.get_name(), sym, int(size))]
+            # A for_each_tile walk over a declared dimension has a symbolic count.
+            loop_var_dims[sym] = [
+                _untracked_name(op.get_name(), sym, concretize_expr(size))
+            ]
     out_coords = op_out_coords(op)
 
     named_dims = []
@@ -403,7 +413,7 @@ def _log_op(op: Operation) -> None:
 
 
 def _propagate_named_dims_impl(graph: GraphLowering) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     if graph.graph_input_names:
         for name, real_input in zip(graph.graph_input_names, V.get_real_inputs()):
             if isinstance(real_input, torch.Tensor):
@@ -477,13 +487,13 @@ def _propagate_named_dims_impl(graph: GraphLowering) -> None:
             rw = op.get_read_writes()
             inputs = [d for d in rw.reads if isinstance(d, MemoryDep)]
             if logger.isEnabledFor(logging.DEBUG):
-                ind_sizes = indirect_sizes_from_op(op)
+                ind_sizes = indirect_info_from_op(op).layout_side.sizes
                 for dep in inputs:
                     _log_dep_debug("input", dep, ind_sizes)
                 for dep in rw.writes:
                     if isinstance(dep, MemoryDep):
                         _log_dep_debug("output", dep, ind_sizes)
-            if isinstance(op.data, (Pointwise, Reduction)):
+            if isinstance(op.data, (Pointwise, Scan, Reduction)):
                 _compute_named_dims(op, inputs)
             else:
                 logger.warning(f"unhandled node type {type(op.data)}")
@@ -515,22 +525,35 @@ def _graph_has_named_dims_hint(graph: GraphLowering) -> bool:
     """True if any op carries a spyre_hint(named_dims=[...]) annotation."""
     return any(
         "named_dims" in hint_dict
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer)
         for hint_dict in get_op_hints(op).values()
     )
+
+
+def _graph_has_named_inputs(graph: GraphLowering) -> bool:
+    """Whether a tensor passed to this compilation was named by name_tensor_dims()."""
+    if not len(_named_tensor_dims):
+        return False
+    try:
+        real_inputs = V.get_real_inputs()
+        return any(
+            isinstance(tensor, torch.Tensor) and tensor in _named_tensor_dims
+            for _, tensor in zip(graph.graph_input_names, real_inputs)
+        )
+    except TypeError:  # no real inputs installed (NullHandler)
+        return False
 
 
 def propagate_named_dims(
     graph: GraphLowering,
 ) -> None:
     """Propagate named dims from annotated inputs through the op graph."""
-    global _enabled
-    # Run when a driver called name_tensor_dims() (_enabled) OR when the graph
-    # itself carries an in-graph named_dims hint. Do not set _enabled here — the
-    # finally block still resets it, and _graph_has_named_dims_hint re-derives
-    # the in-graph case each run.
-    if not (_enabled or _graph_has_named_dims_hint(graph)):
+    # Run when this compilation's own inputs were named with name_tensor_dims()
+    # OR when the graph itself carries an in-graph named_dims hint. Both are
+    # derived from this graph, so nothing armed for one compilation can make an
+    # unrelated later one (say after a call served from the compile cache) run.
+    if not (_graph_has_named_inputs(graph) or _graph_has_named_dims_hint(graph)):
         return
     try:
         _propagate_named_dims_impl(graph)
@@ -543,9 +566,6 @@ def propagate_named_dims(
         # compilation, so clear them here on the error path only.
         _named_dims.clear()
         raise
-    finally:
-        _named_tensor_dims.clear()
-        _enabled = False
 
 
 def validate_named_dims(graph: GraphLowering) -> None:
@@ -557,7 +577,7 @@ def validate_named_dims(graph: GraphLowering) -> None:
     Ops where _dim_prop_info is absent (propagation was skipped or the op is a
     no-op) are also silently skipped.
     """
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         dp = getattr(op, "_dim_prop_info", None)
@@ -671,6 +691,6 @@ def assign_dim_hints(graph: GraphLowering) -> None:
     Deletes op._dim_prop_info when done; those fields are only needed here.
     """
     try:
-        _assign_dim_hints_impl(graph.operations)
+        _assign_dim_hints_impl(flat_view(graph.operations))
     finally:
         reset()

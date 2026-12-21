@@ -113,13 +113,24 @@ def _overpadded_collective_tensor(values, padded_width, device):
     from torch_spyre._C import DataFormats, SpyreTensorLayout, spyre_empty_with_layout
 
     # Match the materialized input in Granite's compiled logits allgather:
-    # logical [1, 24640], device [416, 1, 64], stride map [64, -1, 1].
+    # logical [1, 24640], device [416, 1, 64], stride map [64, 0, 1].
     # The compiler retains the projection's 26624-element physical allocation.
     layout = SpyreTensorLayout(
-        [padded_width // 64, 1, 64], [64, -1, 1], DataFormats.SEN169_FP16, {}
+        [padded_width // 64, 1, 64], [64, 0, 1], DataFormats.SEN169_FP16, {}
     )
     tensor = spyre_empty_with_layout(
         values.shape, values.stride(), values.dtype, layout, device=device
     )
     tensor.copy_(values)
     return tensor
+
+
+def _unique_rank_input(rank, shape, dtype):
+    # Integer values that differ between neighbouring rows and ranks, so a
+    # transfer that moves the wrong device slab (e.g. a stick tile instead of a
+    # dim-0 chunk) cannot match. They stay exact on device: DL16 holds integers
+    # up to 1024, and BF16 up to 256.
+    modulus = 251 if dtype == torch.bfloat16 else 1021
+    numel = math.prod(shape)
+    values = (torch.arange(numel) + rank * numel) % modulus
+    return values.to(dtype).reshape(shape)

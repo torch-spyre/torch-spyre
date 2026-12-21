@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
-from typing import Any, Dict, Optional
+import math
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -32,19 +33,6 @@ DTYPE_MAP = {
     "float32": torch.float32,
     "int64": torch.int64,
     "bool": torch.bool,
-}
-
-
-# Ops whose output holds uninitialized memory. Their element values are
-# non-deterministic, so CPU and Spyre results can never be compared by value;
-# only tensor metadata (shape, dtype, layout) is checked for these.
-UNINITIALIZED_OUTPUT_OPS = {
-    "torch.empty",
-    "torch.empty_like",
-    "torch.empty_strided",
-    "torch.empty_permuted",
-    "torch.new_empty",
-    "torch.new_empty_strided",
 }
 
 
@@ -90,6 +78,115 @@ def parse_py_value(expr: str):
 
 
 # ---------- tensor construction (deterministic) ----------
+def _make_randperm(
+    tconf: Dict[str, Any],
+    shape: List[int],
+    init_args: Dict[str, Any],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build an init: randperm tensor of distinct integers in [low, high).
+
+    For ops where a repeated index makes the result nondeterministic
+    (index_copy, index_put, put_, setitem, scatter). init_args:
+      low:   inclusive lower bound (default 0)
+      high:  exclusive upper bound, the size of the indirectly accessed dim
+      numel: element count of this index tensor (optional; checked against
+             shape)
+      dim:   optional. Without it every element of the backing buffer gets
+             its own value. With it, each slice along dim is an independent
+             permutation of [low, high) cut to shape[dim] values (scatter's
+             index has the input's rank and only needs distinct values within
+             each such slice).
+
+    stride and storage_offset are honored as in the v2 framework
+    (InputTensorSpec.build): the values fill a flat backing buffer, and the
+    tensor is an as_strided view of it. Without dim the buffer, padding
+    included, must fit in high - low distinct values.
+    """
+    if "high" not in init_args:
+        raise ValueError(
+            "Invalid value (high for randperm): must be provided (via init_args)"
+        )
+    low = init_args.get("low", 0)
+    high = init_args["high"]
+    if not isinstance(low, int) or not isinstance(high, int):
+        raise ValueError(
+            f"Invalid value (low/high for randperm): integer bounds are required, "
+            f"got low={low!r} high={high!r}"
+        )
+    if low >= high:
+        raise ValueError(
+            f"Invalid value (low/high for randperm): low < high is required, "
+            f"got low={low} high={high}"
+        )
+    if dtype.is_floating_point or dtype.is_complex or dtype == torch.bool:
+        raise ValueError(
+            f"Invalid dtype for randperm: {dtype}; indices need an integer dtype"
+        )
+    numel = math.prod(shape)
+    if "numel" in init_args and int(init_args["numel"]) != numel:
+        raise ValueError(
+            f"Invalid value (numel for randperm): {init_args['numel']} "
+            f"does not match shape {shape} ({numel} elements)"
+        )
+    available = high - low
+    contiguous = list(torch.empty(tuple(shape)).stride())
+    stride = list(tconf["stride"]) if tconf.get("stride") is not None else contiguous
+    offset = int(tconf.get("storage_offset", 0))
+    needed = offset + (
+        sum((s - 1) * st for s, st in zip(shape, stride)) + 1 if shape else 1
+    )
+    plain = stride == contiguous and offset == 0
+
+    dim = init_args.get("dim")
+    if dim is None:
+        if needed > available:
+            raise ValueError(
+                f"Invalid shape for randperm: shape {shape} with stride {stride} "
+                f"and storage_offset {offset} needs {needed} distinct values, "
+                f"more than the {available} in [{low}, {high})"
+            )
+        backing = (torch.randperm(available, device="cpu")[:needed] + low).to(dtype)
+        if plain:
+            return backing.reshape(tuple(shape))
+        return torch.as_strided(backing, tuple(shape), tuple(stride), offset)
+
+    dim = int(dim)
+    if not -len(shape) <= dim < len(shape):
+        raise ValueError(
+            f"Invalid value (dim for randperm): {dim} is out of range for shape {shape}"
+        )
+    dim %= len(shape)
+    if shape[dim] > available:
+        raise ValueError(
+            f"Invalid shape for randperm: shape[{dim}] = {shape[dim]} exceeds the "
+            f"{available} distinct values in [{low}, {high})"
+        )
+    # argsort of uniform noise gives one random permutation of [0, high - low)
+    # per slice along dim; keep its first shape[dim] values.
+    perm_shape = list(shape)
+    perm_shape[dim] = available
+    t = (
+        (
+            torch.rand(tuple(perm_shape), device="cpu")
+            .argsort(dim=dim)
+            .narrow(dim, 0, shape[dim])
+            + low
+        )
+        .to(dtype)
+        .contiguous()
+    )
+    if plain:
+        return t
+    backing = torch.zeros(needed, dtype=dtype)
+    view = torch.as_strided(backing, tuple(shape), tuple(stride), offset)
+    with torch.no_grad():
+        # Fails for a self-overlapping stride, which could not hold distinct
+        # values anyway.
+        view.copy_(t)
+    return view
+
+
 def make_tensor_from_conf(
     tconf: Dict[str, Any], *, dtype: torch.dtype, seed: Optional[int]
 ) -> torch.Tensor:
@@ -101,6 +198,7 @@ def make_tensor_from_conf(
         assert (
             init == "rand"
             or init == "randint"
+            or init == "randperm"
             or init == "xavier"
             or init == "cumsum_offsets"
         ), f"Unknown init: {init}"
@@ -126,6 +224,8 @@ def make_tensor_from_conf(
             t = torch.testing.make_tensor(
                 tuple(shape), dtype=dtype, device="cpu", high=high, low=low
             )
+        elif init == "randperm":
+            t = _make_randperm(tconf, shape, init_args, dtype)
         elif init == "xavier":
             t = torch.nn.init.xavier_uniform_(
                 torch.empty(tuple(shape), dtype=dtype, device="cpu")
@@ -181,6 +281,18 @@ def to_device(x: Any, device: torch.device) -> Any:
     return x
 
 
+def first_tensor_dtype(out: Any) -> Optional[torch.dtype]:
+    """Return the dtype of the first tensor in an op output, or None if none."""
+    if torch.is_tensor(out):
+        return out.dtype
+    if isinstance(out, (tuple, list)):
+        for x in out:
+            dt = first_tensor_dtype(x)
+            if dt is not None:
+                return dt
+    return None
+
+
 def _normalize_out(out: Any) -> Any:
     """
     Normalize operation output to a consistent format for comparison.
@@ -198,9 +310,8 @@ def _normalize_out(out: Any) -> Any:
 
 
 def _assert_same_metadata(
-    testCase,
     ref_out: torch.Tensor,
-    test_out: torch.Tensor,
+    test_out: Any,
     *,
     case_name: str,
     description,
@@ -210,8 +321,17 @@ def _assert_same_metadata(
 
     Used for ops such as ``torch.empty_like`` whose output holds
     uninitialized memory: the values are non-deterministic by definition, so
-    only shape/dtype/layout are meaningful to check.
+    only shape/dtype/layout/stride are meaningful to check.
     """
+    if not torch.is_tensor(test_out):
+        raise AssertionError(
+            f"{case_name} FAILED since output type does not match the "
+            f"expected result\n"
+            f"type: expected {type(ref_out).__name__}, "
+            f"got {type(test_out).__name__}\n"
+            f"location in a model: {description}\n"
+        )
+
     mismatches = []
     if tuple(test_out.shape) != tuple(ref_out.shape):
         mismatches.append(
@@ -221,6 +341,10 @@ def _assert_same_metadata(
         mismatches.append(f"dtype: expected {ref_out.dtype}, got {test_out.dtype}")
     if test_out.layout != ref_out.layout:
         mismatches.append(f"layout: expected {ref_out.layout}, got {test_out.layout}")
+    if test_out.stride() != ref_out.stride():
+        mismatches.append(
+            f"stride: expected {ref_out.stride()}, got {test_out.stride()}"
+        )
 
     if mismatches:
         details = "\n".join(mismatches)
@@ -249,7 +373,6 @@ def _assert_same(
     if torch.is_tensor(ref_out):
         if metadata_only:
             _assert_same_metadata(
-                testCase,
                 ref_out,
                 test_out,
                 case_name=case_name,
@@ -459,10 +582,14 @@ def run_test(
     test_sample: SampleInput,
     device: torch.device,
     compile_backend: str,
-    rtol: float,
-    atol: float,
+    tolerance: Callable[[Optional[torch.dtype]], Tuple[float, float]],
     description: str = "",
 ) -> None:
+    """Run op on CPU and device and compare the results.
+
+    tolerance maps the dtype of the reference output (None when the output
+    holds no tensor) to the (rtol, atol) pair used for the comparison.
+    """
     op_name = op.aten_name
     adapter = OP_REGISTRY[op_name]
 
@@ -488,6 +615,7 @@ def run_test(
             test_out = test_sample.input
 
     ref_out_cpu = to_device(ref_out, torch.device("cpu"))
+    rtol, atol = tolerance(first_tensor_dtype(ref_out_cpu))
 
     # Check if the operation specifies CPU device
     FACTORY_METHODS = {
@@ -547,5 +675,5 @@ def run_test(
         atol=atol,
         case_name=case_name,
         description=description,
-        metadata_only=op_name in UNINITIALIZED_OUTPUT_OPS,
+        metadata_only=adapter.uninitialized_output,
     )

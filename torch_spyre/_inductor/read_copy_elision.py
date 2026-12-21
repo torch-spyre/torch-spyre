@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import copy
+from dataclasses import dataclass
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -37,20 +38,51 @@ from . import config
 from .constants import MATMUL_REDUCTION_OPS
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .loop_info import CoarseTileInfo, ReadCopyElisionRecord, copy_op_metadata
+from .errors import Unsupported
+from .loop_facts import (
+    LoopVariablePairingError,
+    enclosing_loops,
+    loop_variables,
+    read_advance,
+    strict_loop_vars,
+)
+from .pass_utils import copy_op_metadata
+from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
+from .views import tile_advance_refusal
 from .pass_utils import (
     _per_core_view_on_buf,
     commit_iteration_space_ownership,
     device_coordinates,
     find_matmul_generated_var,
+    finite_upper_or_none,
+    max_trip_count,
     identify_matmul_inputs,
     per_core_views_equal,
     replace_computed_buffer_body,
 )
-from .wsr.coarse_tile import (
-    validate_reader_tile_advance,
-    validate_writer_tile_advance,
-)
+
+
+@dataclass(frozen=True)
+class ReadCopyElisionRecord:
+    """Direct-read form saved while a consumer is redirected through a copy.
+
+    Coarse tiling keeps the copy authoritative until layout selection, work
+    division, and LX planning finish.  A later pass may restore
+    ``direct_inner_fn`` only when the final physical plan proves that reading
+    ``source_name`` directly is equivalent.  The record is deliberately not
+    copied by :func:`copy_op_metadata`: rebuilding the consumer body
+    invalidates the saved direct form unless that pass explicitly recreates
+    the record.
+    """
+
+    consumer_name: str
+    copy_name: str
+    source_name: str
+    direct_inner_fn: object
+    # Intermediate copies that become dead only if the deferred proposal is
+    # accepted, ordered from the replacement consumer back toward the source.
+    orphaned_copy_names: tuple[str, ...] = ()
+
 
 logger = get_inductor_logger("read_copy_elision")
 
@@ -82,11 +114,37 @@ def _static_int(expr: sympy.Expr) -> int | None:
         return None
 
 
-def _affine_bounds(dep: MemoryDep) -> tuple[int, int] | None:
-    """Inclusive min/max source indexes for one invocation, in elements."""
-    expr = sympy.expand(dep.index)
+def _trip_count_bound(trip_expr) -> int | None:
+    """The trip count the advance proof may assume, or None to decline.
+
+    A concrete count is itself. A symbolic count over a declared dimension
+    (``FloorDiv(s, G)`` from ``for_each_tile``) resolves to its count at the
+    declared maximum: the step per trip is static and the reach grows with the
+    count, so the bound at the maximum contains the reach at every admissible
+    size, and a read proven inside the source at the maximum is inside it at
+    every size. The layouts under a declaration are built at the maximum too,
+    so the source extent the proof compares against is the one the kernel is
+    built for. A symbol with no declaration has no finite bound here and
+    declines, as every symbolic count did before #6433.
+    """
+    trip_count = _static_int(trip_expr)
+    if trip_count is not None:
+        return trip_count
+    return finite_upper_or_none(sympy.sympify(trip_expr))
+
+
+def _affine_bounds(
+    dep: MemoryDep, loop_vars: frozenset[sympy.Symbol] = frozenset()
+) -> tuple[int, int] | None:
+    """Inclusive min/max source indexes for one invocation, in elements.
+
+    ``loop_vars`` are the enclosing loops' variables: their terms are the read's
+    advance across trips, which :func:`_loop_advance_bound` bounds, so one
+    invocation is measured at trip 0 of every level.
+    """
+    expr = sympy.expand(dep.index).xreplace({v: sympy.Integer(0) for v in loop_vars})
     zero_subs = {var: sympy.Integer(0) for var in dep.var_names}
-    constant = sympy.expand(expr.subs(zero_subs))
+    constant = sympy.expand(expr.xreplace(zero_subs))
     lo = _static_int(constant)
     if lo is None:
         return None
@@ -107,75 +165,92 @@ def _affine_bounds(dep: MemoryDep) -> tuple[int, int] | None:
     return lo, hi
 
 
-def _loop_advance_bound(
-    op: ComputedBuffer,
-    dep: MemoryDep,
-    loop_info: CoarseTileInfo,
-    dep_idx: int,
-) -> tuple[int, int] | None:
-    """Inclusive address change across loop trips, in source elements."""
-    if dep_idx >= len(loop_info.tiled_dims_per_read):
-        return None
-    tiled = loop_info.tiled_dims_per_read[dep_idx]
-    squeezed = (
-        loop_info.squeezed_advance_per_read[dep_idx]
-        if dep_idx < len(loop_info.squeezed_advance_per_read)
-        else []
-    )
-    if not any(tiled) and not any(squeezed):
-        return None
+def _loop_advance_bound(op: ComputedBuffer, dep: MemoryDep) -> tuple[int, int] | None:
+    """Inclusive address change across loop trips, in source elements.
 
-    ranges = list(getattr(op.data, "ranges", None) or [])
-    reduction_ranges = list(getattr(op.data, "reduction_ranges", None) or [])
-    raw_to_symbol: dict[int, sympy.Symbol] = {}
-    squeezed_idx = 0
-    for raw_idx, extent in enumerate(ranges):
-        if _static_int(extent) != 1:
-            if squeezed_idx >= len(dep.var_names):
-                return None
-            raw_to_symbol[raw_idx] = dep.var_names[squeezed_idx]
-            squeezed_idx += 1
-    for red_idx, extent in enumerate(reduction_ranges):
-        if _static_int(extent) != 1:
-            if squeezed_idx >= len(dep.var_names):
-                return None
-            raw_to_symbol[len(ranges) + red_idx] = dep.var_names[squeezed_idx]
-            squeezed_idx += 1
-
+    The step per trip at each level is the loop variable's coefficient in
+    ``dep.index`` (``loop_facts.read_advance``); ``None`` when no level moves, when
+    a step is not a number, or when the index uses the variable in a way that has no
+    single step.
+    """
+    try:
+        steps = read_advance(op, dep)
+    except Unsupported:
+        # No single step (a non-affine use of the loop variable): decline. A
+        # RuntimeError (the loop checker, or an op that lists the wrong number of
+        # loop variables) is a compiler bug and is not swallowed.
+        return None
+    if not any(step != 0 for step in steps):
+        return None
     lo = 0
     hi = 0
-    for level_idx, trip_expr in enumerate(loop_info.loop_count):
-        trip_count = _static_int(trip_expr)
+    for level_idx, level in enumerate(enclosing_loops(op)):
+        step = _static_int(steps[level_idx]) if level_idx < len(steps) else 0
+        if step is None:
+            return None
+        if step == 0:
+            # The read does not move at this level, so its trip count, which may
+            # be read from the device (an active_count inner loop), adds nothing.
+            continue
+        trip_count = _trip_count_bound(level.trip_count)
         if trip_count is None or trip_count < 1:
             return None
-        dim_pairs = tiled[level_idx] if level_idx < len(tiled) else []
-        zero_subs = {symbol: sympy.Integer(0) for symbol in dep.index.free_symbols}
-        step_expr = sympy.Integer(0)
-        for raw_dim, extent_expr in dim_pairs:
-            symbol = raw_to_symbol.get(raw_dim)
-            extent = _static_int(extent_expr)
-            if symbol is None or extent is None:
-                return None
-            level_subs = dict(zero_subs)
-            level_subs[symbol] = sympy.Integer(extent)
-            step_expr += sympy.expand(dep.index.subs(level_subs))
-            step_expr -= sympy.expand(dep.index.subs(zero_subs))
-        pairs = squeezed[level_idx] if level_idx < len(squeezed) else []
-        step = 0
-        for stride_expr, extent_expr in pairs:
-            stride = _static_int(stride_expr)
-            extent = _static_int(extent_expr)
-            if stride is None or extent is None:
-                return None
-            step += stride * extent
-        tiled_step = _static_int(step_expr)
-        if tiled_step is None:
-            return None
-        step += tiled_step
         delta = step * (trip_count - 1)
         lo += min(0, delta)
         hi += max(0, delta)
     return lo, hi
+
+
+def _direct_read_advance_refusal(
+    op: ComputedBuffer, dep: MemoryDep, device_layout
+) -> str | None:
+    """Why codegen cannot advance the looped read ``dep`` of ``op``, or ``None``.
+
+    The question codegen asks of every looped read
+    (``spyre_kernel._check_tile_advance_is_expressible``), from the same predicate,
+    :func:`views.tile_advance_refusal`, for each level's step (the loop variable's
+    coefficient in the index, ``loop_facts.read_advance``) and trip count. A staged
+    copy lays each trip's slice out where a whole-block advance reaches it; a
+    direct read of the source keeps the source's layout, where the same advance can
+    land inside a stick (a ``[T, E]`` route read one expert per trip) or carry out
+    of its device dim (a batch merged with the rows it is tiled by). Either way
+    codegen refuses the kernel, so the copy stays.
+    """
+    try:
+        steps = read_advance(op, dep)
+    except (Unsupported, LoopVariablePairingError) as exc:
+        return f"the loop advance cannot be read from the index: {exc}"
+    loops = enclosing_loops(op)
+    for level, step in enumerate(steps):
+        if step == 0 or level >= len(loops):
+            continue
+        refusal = tile_advance_refusal(
+            device_layout.device_size,
+            device_layout.stride_map,
+            sympy.sympify(step),
+            max_trip_count(loops[level].trip_count),
+            dep.name,
+        )
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _direct_read_span_limit() -> int:
+    """The per-core span limit work division holds every operand to."""
+    from .work_division import MAX_SPAN_BYTES
+
+    return MAX_SPAN_BYTES
+
+
+def _direct_read_span(dep: MemoryDep, layout, splits, op: ComputedBuffer) -> int:
+    """Per-core span, in bytes, of ``dep`` read through ``layout`` under ``splits``."""
+    from .pass_utils import iteration_space_from_op
+    from .work_division import TensorDep, get_per_core_span
+
+    return get_per_core_span(
+        TensorDep(dep, layout), splits, iteration_space_from_op(op)
+    )
 
 
 def _copy_readers(operations: list[Operation], copy_name: str) -> list[Operation]:
@@ -298,7 +373,6 @@ def _prove_matmul_direct_read(
     if output_dep is None or len(direct_source_deps) != 1:
         return None, "direct source dependency is ambiguous"
     source_dep = direct_source_deps[0]
-    direct_source_idx = direct_reads.index(source_dep)
 
     if is_matmul:
         if len(direct_reads) != 2:
@@ -328,65 +402,18 @@ def _prove_matmul_direct_read(
     copy_source_indices = [
         idx for idx, dep in enumerate(copy_reads) if dep.name == record.source_name
     ]
-    copy_loop_info = getattr(copy_op, "loop_info", None)
-    current_loop_info = getattr(consumer, "loop_info", None)
-    if len(copy_source_indices) > 1 or not isinstance(
-        current_loop_info, CoarseTileInfo
-    ):
-        return None, "copy has no complete loop-address record"
-    recorded_tiled = record.direct_tiled_dims_per_level
-    recorded_squeezed = record.direct_squeezed_advance_per_level
-    has_recorded_address = recorded_tiled is not None and recorded_squeezed is not None
-    if not has_recorded_address and (
-        len(copy_source_indices) != 1 or not isinstance(copy_loop_info, CoarseTileInfo)
-    ):
-        return None, "copy has no complete loop-address record"
-    copy_source_idx = copy_source_indices[0] if copy_source_indices else None
+    # A consumer the loop-tiling lowering made (strict_loop_vars) is declined on
+    # purpose: it has no saved direct form, so its copy stays.
     if (
-        isinstance(copy_loop_info, CoarseTileInfo)
-        and copy_source_idx is not None
-        and copy_source_idx >= len(copy_loop_info.tiled_dims_per_read)
+        len(copy_source_indices) > 1
+        or not enclosing_loops(consumer)
+        or strict_loop_vars(consumer)
     ):
-        return None, "copy has no tiled-dimension record for its source"
-
-    tiled_dims = [
-        [list(level) for level in per_read]
-        for per_read in current_loop_info.tiled_dims_per_read
-    ]
-    squeezed = [
-        [list(level) for level in per_read]
-        for per_read in current_loop_info.squeezed_advance_per_read
-    ]
-    if direct_source_idx >= len(tiled_dims):
-        return None, "direct-read metadata does not match its dependencies"
-    squeezed.extend([] for _ in range(len(direct_reads) - len(squeezed)))
-    if recorded_tiled is None or recorded_squeezed is None:
-        assert isinstance(copy_loop_info, CoarseTileInfo)
-        assert copy_source_idx is not None
-        recorded_tiled = tuple(
-            tuple(tuple(pair) for pair in level)
-            for level in copy_loop_info.tiled_dims_per_read[copy_source_idx]
-        )
-        copy_squeezed = (
-            copy_loop_info.squeezed_advance_per_read[copy_source_idx]
-            if copy_source_idx < len(copy_loop_info.squeezed_advance_per_read)
-            else []
-        )
-        recorded_squeezed = tuple(
-            tuple(tuple(pair) for pair in level) for level in copy_squeezed
-        )
-    tiled_dims[direct_source_idx] = [
-        [tuple(pair) for pair in level] for level in recorded_tiled
-    ]
-    squeezed[direct_source_idx] = [
-        [tuple(pair) for pair in level] for level in recorded_squeezed
-    ]
-    resolved_loop_info = dataclasses.replace(
-        current_loop_info,
-        tiled_dims_per_read=tiled_dims,
-        squeezed_advance_per_read=squeezed,
-    )
-    direct_op.loop_info = resolved_loop_info  # type: ignore[attr-defined]
+        return None, "copy reads its source more than once, or consumer is not looped"
+    # The direct read keeps the staged copy's loop term in its index (the consumer
+    # lists the loop variable in its dim_hints), so its advance is read from there.
+    # It stands in for the consumer, so it is in the consumer's loops.
+    inherit_loop_membership(consumer, direct_op)
 
     source = _unwrap_buffer(V.graph.get_buffer(record.source_name))
     if not isinstance(source, InputBuffer):
@@ -425,48 +452,40 @@ def _prove_matmul_direct_read(
         if generated_var not in source_stick.free_symbols:
             return None, "source stick dimension is not the matmul output dimension"
 
-    local_bounds = _affine_bounds(source_dep)
-    advance_bounds = _loop_advance_bound(
-        direct_op, source_dep, resolved_loop_info, direct_source_idx
+    # Work division checked the per-core span limit against the staged copy. The
+    # direct read addresses the source instead, whose layout can make one core's
+    # slice sweep much further: a tile index inside each row, for instance, strides
+    # every row by the whole tensor. Hold the direct read to the same limit, per
+    # invocation (a loop term is the advance across trips, bounded separately).
+    loop_vars = frozenset(loop_variables(direct_op))
+    trip0_dep = MemoryDep(
+        source_dep.name,
+        sympy.expand(source_dep.index).xreplace(
+            {v: sympy.Integer(0) for v in loop_vars}
+        ),
+        source_dep.var_names,
+        source_dep.size,
     )
-    if (
-        advance_bounds is None
-        and isinstance(copy_loop_info, CoarseTileInfo)
-        and copy_source_idx is not None
-        and (
-            record.direct_tiled_dims_per_level is not None
-            or record.direct_squeezed_advance_per_level is not None
+    ownership = getattr(consumer, "iteration_space_ownership", None)
+    splits = dict(getattr(ownership, "work_slices", None) or {})
+    try:
+        span = _direct_read_span(trip0_dep, source_layout, splits, direct_op)
+    except Exception as exc:
+        return None, f"direct-source per-core span is not computable: {exc}"
+    if span > _direct_read_span_limit():
+        return None, (
+            f"direct-source per-core span {span} bytes exceeds the "
+            f"{_direct_read_span_limit()}-byte limit the staged copy respected"
         )
-    ):
-        # Rebasing a spliced-loop source removes the induction variable from
-        # its load index.  Usually the recorded pre-rebase metadata still
-        # describes the step.  A size-one tiled dimension can already have
-        # been squeezed out, however, leaving that metadata unable to recover
-        # the source stride (for example, one expert per loop trip).  The
-        # staging copy was built before that information was lost and carries
-        # the authoritative equivalent advance; use it as a proof/codegen
-        # fallback rather than declining an otherwise safe direct read.
-        tiled_dims[direct_source_idx] = [
-            list(level) for level in copy_loop_info.tiled_dims_per_read[copy_source_idx]
-        ]
-        copy_squeezed = (
-            copy_loop_info.squeezed_advance_per_read[copy_source_idx]
-            if copy_source_idx < len(copy_loop_info.squeezed_advance_per_read)
-            else []
-        )
-        squeezed[direct_source_idx] = [list(level) for level in copy_squeezed]
-        fallback_loop_info = dataclasses.replace(
-            current_loop_info,
-            tiled_dims_per_read=tiled_dims,
-            squeezed_advance_per_read=squeezed,
-        )
-        fallback_bounds = _loop_advance_bound(
-            direct_op, source_dep, fallback_loop_info, direct_source_idx
-        )
-        if fallback_bounds is not None:
-            resolved_loop_info = fallback_loop_info
-            direct_op.loop_info = resolved_loop_info  # type: ignore[attr-defined]
-            advance_bounds = fallback_bounds
+
+    refusal = _direct_read_advance_refusal(
+        direct_op, source_dep, source_layout.device_layout
+    )
+    if refusal is not None:
+        return None, f"codegen cannot advance the direct source: {refusal}"
+
+    local_bounds = _affine_bounds(source_dep, loop_vars)
+    advance_bounds = _loop_advance_bound(direct_op, source_dep)
     # A non-contiguous graph-input view can address a larger backing span than
     # its logical numel (for example, an active KV-cache prefix whose head
     # stride still reflects the maximum cache length).  Bound the generated
@@ -474,13 +493,10 @@ def _prove_matmul_direct_read(
     # rather than rejecting valid addresses in its inter-head gaps.
     source_numel = _static_int(source_layout.storage_size())
     logger.debug(
-        "direct-read bounds for %s <- %s: source_dep=%s tiled=%s "
-        "squeezed=%s local=%s advance=%s numel=%s",
+        "direct-read bounds for %s <- %s: source_dep=%s local=%s advance=%s numel=%s",
         consumer.get_name(),
         record.source_name,
         source_dep,
-        resolved_loop_info.tiled_dims_per_read[direct_source_idx],
-        resolved_loop_info.squeezed_advance_per_read[direct_source_idx],
         local_bounds,
         advance_bounds,
         source_numel,
@@ -528,23 +544,6 @@ def _prove_matmul_direct_read(
     return direct_op, "proved"
 
 
-def _validate_proposal(
-    operations: list[Operation],
-    consumer: ComputedBuffer,
-    direct_op: ComputedBuffer,
-    copy_op: ComputedBuffer,
-) -> str | None:
-    proposed = [
-        direct_op if op is consumer else op for op in operations if op is not copy_op
-    ]
-    try:
-        validate_writer_tile_advance(proposed)
-        validate_reader_tile_advance(proposed)
-    except Exception as exc:
-        return f"coarse-tile validation failed: {exc}"
-    return None
-
-
 def project_transport_read_copies(graph, division_splits, *, relayout_sources=()):
     """Non-mutating cost view of transport copies removable for every candidate.
 
@@ -555,7 +554,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    operations = list(graph.operations)
+    operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
         return operations
     graph_output_names = set(graph.get_output_names())
@@ -587,13 +586,12 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
             continue
         direct_op = None
         for splits in candidates:
+            # `candidates` comes from the solver menu, filtered by
+            # WorkDivisionContext.is_legal including transport representability.
             candidate = copy.copy(consumer)
             commit_iteration_space_ownership(candidate, splits)
             direct_op, _ = _prove_matmul_direct_read(candidate, copy_op, record)
             if direct_op is None:
-                break
-            if _validate_proposal(operations, consumer, direct_op, copy_op) is not None:
-                direct_op = None
                 break
         if direct_op is not None:
             operations = [
@@ -609,7 +607,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
     if not config.read_copy_elision:
         return
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     graph_output_names = set(graph.get_output_names())
     for consumer in list(operations):
         record = getattr(consumer, "_read_copy_elision_record", None)
@@ -652,15 +650,6 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
                 detail,
             )
             continue
-        validation_error = _validate_proposal(operations, consumer, direct_op, copy_op)
-        if validation_error is not None:
-            logger.debug(
-                "read-copy elision declined for %s: %s",
-                record.consumer_name,
-                validation_error,
-            )
-            continue
-
         replacement = replace_computed_buffer_body(
             consumer,
             direct_op.data,
@@ -668,7 +657,6 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
             pass_name="read_copy_elision",
             reason="read advancing input directly from HBM",
         )
-        replacement.loop_info = direct_op.loop_info  # type: ignore[attr-defined]
         for attr in ("layouts", "restick_cost_fn", "op_it_space_splits"):
             if hasattr(direct_op, attr):
                 setattr(replacement, attr, getattr(direct_op, attr))
@@ -676,7 +664,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
             del replacement._read_copy_elision_record  # type: ignore[attr-defined]
         V.graph.name_to_buffer[replacement.get_name()] = replacement
         graph.removed_buffers.add(copy_op.get_name())
-        operations.remove(copy_op)
+        remove_op(operations, copy_op)
         for orphan_name in record.orphaned_copy_names:
             orphan = next(
                 (
@@ -692,7 +680,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
                 and not _copy_readers(operations, orphan_name)
             ):
                 graph.removed_buffers.add(orphan_name)
-                operations.remove(orphan)
+                remove_op(operations, orphan)
         logger.info(
             "removed read copy %s; %s reads %s directly",
             copy_op.get_name(),

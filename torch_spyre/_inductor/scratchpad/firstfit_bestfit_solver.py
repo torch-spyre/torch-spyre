@@ -116,7 +116,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         return False
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
+    def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
     def _all_minus(
@@ -231,6 +231,9 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
             # of the reads saved on later steps. Writes are more expensive than
             # reads, so count that first write as worth 0.5 of an extra use,
             # inflating the denominator to give such buffers a better score.
+            # TODO(#6905 follow-up): weigh by b.residency_reads, as the spill
+            # costs do; len(uses) counts a read inside a loop once, however
+            # many trips re-read it.
             uses = len(b.uses) + (0.0 if b.first_use_is_read else 0.5)
             return (span - discount) / uses, span
 

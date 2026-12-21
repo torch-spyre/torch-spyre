@@ -33,17 +33,19 @@
 
 namespace spyre {
 
-int64_t elems_per_stick(const DataFormats& df) {
+int64_t elems_per_stick(const deeptools::DataFormats& df) {
   // TODO(dgrove-oss): DeepTools dataFormatToStickSize map is incomplete!
-  auto it = dataFormatToStickSize.find(df);
-  if (it != dataFormatToStickSize.end() && it->second > 0) {
+  auto it = deeptools::dataFormatToStickSize.find(df);
+  if (it != deeptools::dataFormatToStickSize.end() && it->second > 0) {
     return static_cast<int64_t>(it->second);
   }
   // DCI already accepts these storage formats, missing from the map above.
   // Complete their geometry without enabling unmapped compute formats.
-  if (df == DataFormats::IEEE_INT32 || df == DataFormats::IEEE_INT64 ||
-      df == DataFormats::BOOL || df == DataFormats::BFLOAT16) {
-    return getNumElemsInStick(df);
+  if (df == deeptools::DataFormats::IEEE_INT32 ||
+      df == deeptools::DataFormats::IEEE_INT64 ||
+      df == deeptools::DataFormats::BOOL ||
+      df == deeptools::DataFormats::BFLOAT16) {
+    return deeptools::getNumElemsInStick(df);
   }
   // Capability queries use zero for unsupported geometry; storage sizing below
   // rejects it rather than allocating an unknown format.
@@ -93,7 +95,7 @@ void SpyreTensorLayout::init(std::vector<int64_t> host_size,
   const auto [sen_dtype_cpu, sen_dtype_dev] =
       stringToDTDataFormatPair(str_type);
   this->device_dtype = sen_dtype_dev;
-  TORCH_CHECK(this->device_dtype != DataFormats::INVALID,
+  TORCH_CHECK(this->device_dtype != deeptools::DataFormats::INVALID,
               "Spyre backend does not support dtype ", dtype);
   TORCH_CHECK(this->elems_per_stick() > 0,
               "No stick size mapping for device data format ",
@@ -106,8 +108,8 @@ void SpyreTensorLayout::init(std::vector<int64_t> host_size,
     this->device_size[0] = 1;
     this->device_size[1] = this->elems_per_stick();
     this->stride_map.resize(2);
-    this->stride_map[0] = -1;
-    this->stride_map[1] = -1;
+    this->stride_map[0] = 0;
+    this->stride_map[1] = 0;
     this->valid_elements[{0, 1}] = 1;
     return;
   }
@@ -133,7 +135,7 @@ void SpyreTensorLayout::init(std::vector<int64_t> host_size,
   this->device_size[host_rank - 1] = compute_extent(dim_order[0]);
   this->device_size[host_rank] = this->elems_per_stick();
 
-  this->stride_map.assign(dev_rank, -1);
+  this->stride_map.assign(dev_rank, 0);
   std::vector<int64_t> last_stride(host_size.size(), -1);
 
   auto update_stride = [&](int32_t host_dim, int dev_idx) {
@@ -185,7 +187,7 @@ std::string SpyreTensorLayout::toString() const {
     }
   }
   ss << "], device_dtype=DataFormats.";
-  ss << EnumsConversion::dataFormatsToString(this->device_dtype);
+  ss << deeptools::EnumsConversion::dataFormatsToString(this->device_dtype);
   if (this->element_arrangement != ElementArrangement::STANDARD) {
     ss << ", element_arrangement=ElementArrangement.";
     ss << spyre::elementArrangementToString(this->element_arrangement);
@@ -280,11 +282,37 @@ at::intrusive_ptr<c10::TensorImpl> SpyreTensorImpl::shallow_copy_and_detach(
                                       allow_tensor_metadata_change);
 }
 
+// See spyre_tensor_impl.h. A static_cast in its callers segfaulted on
+// p.view(torch.uint8).cpu() and .zero_() (spyre-inference#1684), and on views,
+// resize_ and .data = of such a tensor (#6751).
+SpyreTensorImpl* spyre_impl_or_reject(c10::TensorImpl* impl, const char* op,
+                                      const char* advice) {
+  TORCH_CHECK(impl->device_type() == c10::DeviceType::PrivateUse1,
+              "spyre_impl_or_reject(", op,
+              "): expected a Spyre tensor, got one on ", impl->device_type());
+  auto* spyre_impl = dynamic_cast<SpyreTensorImpl*>(impl);
+  TORCH_CHECK(spyre_impl != nullptr, op,
+              " of a Spyre tensor without a device layout is not supported: "
+              "this is usually a dtype view such as t.view(torch.uint8), "
+              "which shares the storage but not the layout. ",
+              advice);
+  return spyre_impl;
+}
+
+SpyreTensorImpl* spyre_impl_or_reject(const at::TensorBase& tensor,
+                                      const char* op, const char* advice) {
+  return spyre_impl_or_reject(tensor.unsafeGetTensorImpl(), op, advice);
+}
+
 // FIXME: This is a temporary implementation to get the Spyre Tensor with CPU
 // storage basic operation (view) to work
 void SpyreTensorImpl::shallow_copy_from(
     const at::intrusive_ptr<at::TensorImpl>& impl) {
-  auto spyre_impl = static_cast<SpyreTensorImpl*>(impl.get());
+  // t.data = v runs here, with v's TensorImpl; read its layout only if it
+  // has one.
+  auto* spyre_impl = spyre_impl_or_reject(
+      impl.get(), "a .data assignment",
+      "Assign the original tensor, or a copy of it, instead.");
   at::TensorImpl::shallow_copy_from(impl);
   this->dma_sizes = spyre_impl->dma_sizes;
   this->dma_strides = spyre_impl->dma_strides;
@@ -297,14 +325,14 @@ uint64_t get_device_size_in_bytes(const SpyreTensorLayout& stl) {
 }
 
 uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
-                                  const DataFormats& device_dtype) {
+                                  const deeptools::DataFormats& device_dtype) {
   // Size complete device sticks, including padding and sparse positions. The
   // trailing extent may expose fewer values, but does not shorten a stick.
   // A compute format without storage geometry must not be sized by bit width.
   const auto elems = elems_per_stick(device_dtype);
   TORCH_CHECK(elems > 0, "No device stick geometry for data format ",
               static_cast<int>(device_dtype));
-  const auto bits = getSizeInBits(device_dtype);
+  const auto bits = deeptools::getSizeInBits(device_dtype);
   TORCH_CHECK(bits > 0, "No device element width for data format ",
               static_cast<int>(device_dtype));
   uint64_t size_bytes = (elems * bits + 7) / 8;
@@ -319,47 +347,29 @@ uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
   }
   return size_bytes;
 }
+namespace {
+constexpr const char* kLayoutAdvice = "Use the original tensor instead.";
+}  // namespace
+
 SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorLayout stl;
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    stl = impl->spyre_layout;
-  } else {
-    TORCH_CHECK(false, "Error: Device tensor does not have SpyreTensorLayout");
-  }
-  return stl;
+  return spyre_impl_or_reject(tensor, "get_spyre_tensor_layout", kLayoutAdvice)
+      ->spyre_layout;
 }
 
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    impl->spyre_layout = stl;
-  } else {
-    TORCH_CHECK(false,
-                "Error: Attempting to set a STL for a device tensor that does "
-                "not have SpyreTensorImpl");
-  }
+  spyre_impl_or_reject(tensor, "set_spyre_tensor_layout", kLayoutAdvice)
+      ->spyre_layout = stl;
 }
 
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    return impl->dma_sizes;
-  }
-  TORCH_CHECK(false, "Error: Device tensor does not have SpyreTensorImpl");
+  return spyre_impl_or_reject(tensor, "get_spyre_tensor_sizes", kLayoutAdvice)
+      ->dma_sizes;
 }
 
 std::vector<int64_t> get_spyre_tensor_strides(const at::Tensor& tensor) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    return impl->dma_strides;
-  }
-  TORCH_CHECK(false, "Error: Device tensor does not have SpyreTensorImpl");
+  return spyre_impl_or_reject(tensor, "get_spyre_tensor_strides", kLayoutAdvice)
+      ->dma_strides;
 }
 
 bool SpyreTensorImpl::has_intact_reservation() const {

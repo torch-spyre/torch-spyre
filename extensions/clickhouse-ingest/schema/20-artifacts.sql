@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS artifacts
     -- four fields needs nothing threaded to it; the inputs stay in `props` since a uuid can't be read back.
     artifact_id   UUID,
     component     LowCardinality(String),
-    -- amd64 | ppc64le | s390x, plus 'multi' for manifest-join refs; run_id's hash folds to x86_64.
+    -- amd64 | ppc64le | s390x, plus 'multi' for manifest-join refs and 'noarch' for architecture-independent
+    -- data (a reference); run_id's hash folds to x86_64.
     arch          LowCardinality(String),
     kind          LowCardinality(String),   -- image | rpm | wheel | generic
     artifact_name String,                   -- e.g. ibm-flex-devel; display only, NOT identity
@@ -152,7 +153,8 @@ CREATE TABLE IF NOT EXISTS artifact_results
     CONSTRAINT chk_test_type   CHECK test_type   IN
         ('smoke','unit','integration','regression','trunk','perf','quality',
          'fvt','fvt-static','fvt-dynamic','svt','svt-static','svt-dynamic',
-         'model_ops','model_modules','model_support','model_serving'),
+         'model_ops','model_modules','model_support','model_serving',
+         'bench','bench-quality'),
 
     -- run_id can't lead the sort key (reads want "this artifact's verdicts" first), so this index
     -- covers the reverse direction; built inline since ALTER...ADD INDEX registers but builds nothing.

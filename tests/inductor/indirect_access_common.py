@@ -132,7 +132,7 @@ def capture_op_specs():
     """
     captured: list[list] = []
 
-    def _spy(self, kernel_name, specs, pool_size=0):  # noqa: ARG001
+    def _spy(self, kernel_name, specs, pool_size=0, precomputed_key=None):  # noqa: ARG001
         captured.append(list(specs))
         return _NoopRunner()
 
@@ -148,7 +148,7 @@ def capture_sdsc_calls():
     """
     calls: list[tuple[str, list]] = []
 
-    def _spy(self, kernel_name, specs, pool_size=0):  # noqa: ARG001
+    def _spy(self, kernel_name, specs, pool_size=0, precomputed_key=None):  # noqa: ARG001
         calls.append((kernel_name, list(specs)))
         return _NoopRunner()
 
@@ -510,7 +510,7 @@ class ScenarioResult:
     label: str  # classification outcome (GATHER_OP_SPEC, CRASHED, ...)
     op_specs: list  # real OpSpecs handed to sdsc
     entries: list  # OpSpec + UnimplementedOp leaves
-    detected_index_names: set  # union of indirect_info_from_op name results
+    detected_index_names: set  # union of indirect_info_from_op layout-side names
     sdsc_jsons: dict  # SDSC json built from the captured op specs
     exc: Exception | None  # exception if compilation raised
 
@@ -532,9 +532,9 @@ def run_scenario(kernel, *dev_args, build_sdsc: bool = True) -> ScenarioResult:
     real = _pl.indirect_info_from_op
 
     def _spy(op):
-        names, access_subs, sizes = real(op)
-        seen.append(set(names))
-        return names, access_subs, sizes
+        info = real(op)
+        seen.append(set(info.layout_side.names))
+        return info
 
     exc: Exception | None = None
     with (
@@ -580,38 +580,72 @@ class IndirectAccessTestCase(InductorTestCase):
         """Assert the work-division split map at the current SENCORES.
 
         For a gather `out = x[i]` or overwrite-scatter `dest[i] = src`, the
-        planner MUST split the index/entry dim (c0) and MUST NOT split the
-        value-table / destination data dim (c1). The entry dim is the index
-        tensor's stick dim, so it splits in whole 32-entry sticks: the split is
-        the planner's ``core_split`` -- the largest divisor of the stick count
-        that does not exceed SENCORES (so it always divides evenly, and a
-        non-power-of-two core count like 6 rounds down to the nearest divisor,
-        e.g. 8 sticks over 6 cores -> 4). c1 always stays 1. Skips at
-        sencores=1. Partial-stick entry counts use ``assert_entry_dim_unsplit``.
-
-        For power-of-two stick counts and core counts (the historical sweep)
-        ``core_split`` equals ``min(sencores, sticks)`` -- this generalises it to
-        the odd stick counts (6, 7, ...) and odd core counts the padded / 6-core
-        variants introduce.
+        planner MUST split the index/entry dim (c0) by ``expected_entry_split``
+        and MUST NOT split the value-table / destination data dim (c1). c1 always
+        stays 1. Skips at sencores=1.
         """
         from torch_spyre._inductor import config
 
         n = config.sencores
         if n == 1:
             self.skipTest("no work division at sencores=1")
-        sticks = -(-index_size // self.INDEX_ELEMS_PER_STICK)  # ceil division
-        expected = max(divisor for divisor in range(1, n + 1) if sticks % divisor == 0)
+        expected = self.expected_entry_split(index_size)
         self.assertIn(
             f"sympify('c0'): (sympify('{index_size}'), {expected})",
             code,
             f"index/entry dim {index_size} must split by {expected} at {n} cores "
-            f"(largest divisor of {sticks} sticks not exceeding {n})",
+            "(largest divisor of the entry count meeting the per-core entry rule "
+            f"not exceeding {n})",
         )
         self.assertIn(
             f"sympify('c1'): (sympify('{data_size}'), 1)",
             code,
             f"data dim {data_size} must stay unsplit (split=1) at {n} cores; "
             "splitting a shared table/destination dim silently corrupts results",
+        )
+
+    def expected_entry_split(self, index_size):
+        """The entry dim's core split for an indirect index of ``index_size`` entries.
+
+        Work division counts the index's entry dim in entries, so a core may own
+        fewer than one stick. The backend accepts a per-core entry count that
+        divides the index stick (``INDEX_ELEMS_PER_STICK``) or is a multiple of it,
+        unless the whole index fits in one stick. The split is the largest divisor
+        of the entry count that fits SENCORES and meets that rule; 1 always does.
+        """
+        from torch_spyre._inductor import config
+
+        n = config.sencores
+        eps = self.INDEX_ELEMS_PER_STICK
+
+        def accepted(factor):
+            if factor == 1 or index_size <= eps:
+                return True
+            per_core = index_size // factor
+            return eps % per_core == 0 or per_core % eps == 0
+
+        return max(f for f in range(1, n + 1) if index_size % f == 0 and accepted(f))
+
+    def assert_gather_entry_split(self, code, index_size, data_size):
+        """Assert a gather's split map at the current SENCORES: the entry dim (c0)
+        splits by ``expected_entry_split`` and the table data dim (c1) not at
+        all. Skips at sencores=1."""
+        from torch_spyre._inductor import config
+
+        n = config.sencores
+        if n == 1:
+            self.skipTest("no work division at sencores=1")
+        expected = self.expected_entry_split(index_size)
+        self.assertIn(
+            f"sympify('c0'): (sympify('{index_size}'), {expected})",
+            code,
+            f"gather entry dim {index_size} must split by {expected} at {n} cores",
+        )
+        self.assertIn(
+            f"sympify('c1'): (sympify('{data_size}'), 1)",
+            code,
+            f"data dim {data_size} must stay unsplit (split=1) at {n} cores; "
+            "splitting a shared table dim silently corrupts results",
         )
 
     def assert_entry_dim_unsplit(self, code, index_size, data_size=None):

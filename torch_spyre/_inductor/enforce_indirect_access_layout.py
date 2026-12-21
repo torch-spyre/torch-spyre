@@ -27,6 +27,8 @@ producer's output layout in place (if the producer is a ComputedBuffer and not a
 graph output) or inserts a spyre.restickify copy in the required layout.
 """
 
+from typing import AbstractSet
+
 import sympy
 import torch
 from torch._inductor.virtualized import V
@@ -41,7 +43,11 @@ from torch._inductor.ir import (
 )
 from torch_spyre._C import SpyreTensorLayout
 
-from .constants import ELIDED_COPY_BACK_ATTR, RESTICKIFY_SUPPORTED_DEVICE_DTYPES
+from .constants import (
+    ELIDED_COPY_BACK_ATTR,
+    INDIRECT_RELAYOUT_ATTR,
+    RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+)
 from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
@@ -50,114 +56,24 @@ from .insert_restickify import (
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .op_spec import IndirectAccess
+from .loop_node import all_ops, flat_view
+from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
 from .pass_utils import (
     AlignmentAccess,
-    _build_indirect_store_subs,
-    _find_scatter_index_buf_names,
+    _fixed_read_layout,
     build_operation_alignment_inputs,
     concretize_expr,
+    device_coordinates,
+    IndirectSide,
     indirect_info_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
-    padded_entry_output_stl,
+    op_read_writes,
     per_trip_index,
 )
 from .views import AlignmentInputs, UnalignedStickSplit, align_tensors_pure
-from . import config
 
 logger = get_inductor_logger("enforce_indirect_access_layout")
-
-
-def _pad_output_for_stick_aligned_split(op: ComputedBuffer) -> bool:
-    """Grow a gather output's index-entry dim to the index stick multiple.
-
-    Multi-core work division splits the index-entry dim in whole index sticks.
-    When the entry count is a partial last stick (e.g. 40 over a 32-int32 index
-    stick), the per-core base is stick-aligned for the index tensor but
-    element-aligned for the shorter output, so the two disagree and the split
-    miscompiles. ``padded_entry_output_stl`` returns the output layout grown so
-    that dim spans whole sticks (or None when there is nothing to pad); applying
-    it aligns the output base and gives the later cores an in-bounds place to
-    write. The logical size is unchanged: the D2H copy extracts the logical view
-    from the (larger) physical allocation.
-
-    No-op on a single core, on an already stick-aligned count, or on an in-place
-    (mutation) destination this pass cannot safely resize.
-    """
-    if config.sencores <= 1:
-        return False
-    if isinstance(op.get_layout(), MutationLayoutSHOULDREMOVE):
-        return False
-    padded_stl = padded_entry_output_stl(op)
-    if padded_stl is None:
-        return False
-    op.layout = _fixed_tiled(_real_layout(op), padded_stl)
-    return True
-
-
-def _scatter_access_subs_and_sizes(
-    scatter_op: ComputedBuffer, coord_layout, write_dep: MemoryDep
-) -> tuple[dict, dict]:
-    """Build access substitutions and sizes for scatter op index symbols.
-
-    _build_indirect_store_subs keys its result by the scatter index symbol
-    itself (e.g. tmp0 in `d1 + 1024*tmp0`), mapping it to the index buffer's
-    IndexedBase access. Extract the actual scatter index symbols from
-    write_dep.index (symbols that appear in the write but NOT in write_dep's
-    loop ranges) and build IndirectAccess mappings for each one.
-
-    ``coord_layout`` must be the layout that write_dep's coordinates will
-    actually be computed against (the scatter's output when checking the
-    op's own device layout; the mutation target's layout when checking
-    destination compliance against a possibly-different target layout) --
-    sizing against a different buffer's strides can silently mismatch or
-    misresolve a symbol's size.
-
-    For each scatter symbol, compute its device dimension via device_coordinates
-    to find the corresponding size in coord_layout.device_size.
-    Returns ({sym: IndirectAccess(...)}, {sym: size}).
-    """
-
-    store_subs, _ = _build_indirect_store_subs(scatter_op)
-
-    # Extract the actual scatter index symbols from write_dep.index.
-    # These are symbols that appear in the write but NOT in write_dep.ranges.
-    all_syms = write_dep.index.free_symbols
-    loop_syms = set(write_dep.ranges.keys())
-    scatter_syms = all_syms - loop_syms
-
-    access_subs: dict = {
-        sym: IndirectAccess(sympy.Symbol(store_subs[sym].base.name))
-        for sym in scatter_syms
-        if sym in store_subs and hasattr(store_subs[sym], "base")
-    }
-
-    # Compute device coordinates to find the actual device dimension for each
-    # scatter symbol, then look up its size from coord_layout.device_size.
-    # Symbol sizes come from the layout the write index was built against: for
-    # a mutation through a view, that is the view's layout, not the allocation.
-    op_layout = getattr(scatter_op, "layout", None)
-    size_layout = coord_layout
-    if isinstance(op_layout, MutationLayoutSHOULDREMOVE):
-        size_layout = op_layout.target.get_layout()
-
-    sizes: dict[sympy.Symbol, int] = {}
-    if size_layout.size and size_layout.stride:
-        # For each scatter symbol, find which host dimension it multiplies
-        # (by matching the stride of that dimension in size_layout.stride).
-        for sym in access_subs:
-            # Extract the coefficient of this symbol in write_dep.index
-            coeff = write_dep.index.coeff(sym)
-            if coeff is not None:
-                # Find which host dimension has this stride
-                for dim_idx, stride in enumerate(size_layout.stride):
-                    if stride == coeff:
-                        if 0 <= dim_idx < len(size_layout.size):
-                            sizes[sym] = size_layout.size[dim_idx]
-                        break
-
-    return access_subs, sizes
 
 
 def _real_layout(buf) -> FixedTiledLayout:
@@ -183,9 +99,10 @@ def _insert_relayout_copy(
     graph.operations (insert_restickify_on_node_inputs invalidates the
     original instance).
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
+    before = {o.get_name() for o in operations}
     insert_restickify_on_node_inputs(
         consumer_op,
         [
@@ -198,6 +115,12 @@ def _insert_relayout_copy(
         ],
         operations,
     )
+    # Nothing about a restickify copy says it feeds an indirect access, so mark
+    # what this call inserted. The consumer keeps its name, so only the copy is
+    # new here.
+    for o in operations:
+        if isinstance(o, ComputedBuffer) and o.get_name() not in before:
+            setattr(o, INDIRECT_RELAYOUT_ATTR, True)
     logger.info(
         "enforce_indirect_access_layout: inserted relayout copy of %s before %s",
         arg_name,
@@ -259,7 +182,7 @@ def _scatter_alignment_inputs(
     output_layout = _output_real_layout(op)
     if not isinstance(output_layout, FixedTiledLayout):
         return None
-    _, indirect_sizes = _scatter_access_subs_and_sizes(op, output_layout, write_dep)
+    indirect_sizes = indirect_info_from_op(op).store.sizes
 
     accesses: list[AlignmentAccess] = []
     for dep in read_writes.reads:
@@ -292,7 +215,7 @@ def _scatter_alignment_inputs(
 def _materialize_unaligned_scatter_source(
     graph: GraphLowering,
     op: ComputedBuffer,
-    index_names: set[str],
+    index_names: AbstractSet[str],
 ) -> ComputedBuffer:
     """Densify the direct source when it cuts through an index stick.
 
@@ -317,11 +240,6 @@ def _materialize_unaligned_scatter_source(
         alignment_error = error
 
     target_name, _ = _resolve_mutation_target(op)
-    # ``indirect_info_from_op`` can expose placeholder names when it cannot
-    # pair a scatter symbol with its real index buffer.  Also exclude index
-    # tensors recovered directly from the Scatter closure so they are never
-    # mistaken for a source candidate.
-    index_names = index_names | _find_scatter_index_buf_names(op)
     # A fused Scatter retains no distinguished source edge.  Its remaining
     # direct reads are therefore candidates, not assumptions: accept one only
     # when substituting its dense layout makes the complete alignment valid.
@@ -358,7 +276,9 @@ def _materialize_unaligned_scatter_source(
             )
             continue
         dense_stl = _dense_scatter_source_stl(source_layout)
-        if dense_stl == source_layout.device_layout:
+        # Density is a question of geometry. dense_stl is rebuilt from host
+        # sizes, so its valid_elements need not match the source's.
+        if dense_stl.equals_ignoring_valid_elements(source_layout.device_layout):
             logger.debug(
                 "enforce_indirect_access_layout: scatter source candidate %s "
                 "is already dense",
@@ -441,28 +361,158 @@ def _resolve_mutation_target(op: ComputedBuffer) -> tuple[str, object]:
 
 def _get_indirect_access_dim_order_requirements(
     op: ComputedBuffer,
-) -> tuple[set[str], dict, dict[sympy.Symbol, int] | None] | None:
+) -> IndirectSide | None:
     """Extract non-stick dimension ordering requirements from an indirect-access op.
 
-    Returns (dep_names, access_subs, sizes) if the op has requirements, else None.
+    The side is the scatter write of a Scatter and the indirect reads of any
+    other op. Returns it if it names index buffers, else None.
     """
-    dep_names, access_subs, sizes = indirect_info_from_op(op)
-    if dep_names:
+    info = indirect_info_from_op(op)
+    side = info.store if isinstance(op.data, Scatter) else info.load
+    if side.names:
         logger.debug(
             "enforce_indirect_access_layout: op %s has dim-order requirements "
             "from %d deps",
             op.get_name(),
-            len(dep_names),
+            len(side.names),
         )
-        return dep_names, access_subs, sizes
+        return side
     return None
+
+
+def _largest_divisor_within(extent: int, cores: int) -> int:
+    """The most cores a dim of ``extent`` units splits over: the largest divisor of
+    ``extent`` within ``cores``, as work division picks it."""
+    return next(d for d in range(min(extent, cores), 0, -1) if extent % d == 0)
+
+
+def _spread_index_layout(
+    layout: FixedTiledLayout, cores: int
+) -> FixedTiledLayout | None:
+    """``layout`` with one entry per stick, or None where that adds no core.
+
+    Packed, an index of ``Q`` entries splits in whole sticks, and over one core
+    when its last stick is partial; spread, it splits over the largest divisor of
+    ``Q`` within ``cores``. Only a 1-D int32 index with a static entry count of
+    fewer sticks than ``cores`` is spread, which keeps the copy at most
+    ``32 * (cores - 1)`` sticks.
+    """
+    if len(layout.size) != 1 or layout.dtype != torch.int32:
+        return None
+    size = sympy.sympify(layout.size[0])
+    if not size.is_number:
+        return None
+    entries = int(size)
+    stl = layout.device_layout
+    eps = stl.elems_per_stick()
+    sticks = -(-entries // eps)
+    if sticks >= cores:
+        return None
+    packed = 1 if entries % eps else sticks
+    if _largest_divisor_within(entries, cores) <= packed:
+        return None
+    spread = SpyreTensorLayout(
+        [entries, eps], [1, 0], stl.device_dtype, {(0,): entries, (1,): 1}
+    )
+    return _fixed_tiled(layout, spread)
+
+
+def _index_made_each_trip(index_buf, op: ComputedBuffer, dep: MemoryDep) -> bool:
+    """Whether a looped gather's index is computed in every loop of the gather and
+    read where it is written, so its copy joins the loop as a tiled member
+    (``place_copy_in_consumer_loops``), which is what it has to do since the index
+    changes every trip.
+
+    Excludes a loop-invariant index (computed outside a loop the gather is in, or
+    not at all) and a per-trip slice of a larger index table: for either, the copy
+    would run once per trip on a value that is the same, or addressed, every time,
+    and joining it as a tiled member miscounts that. (A loop-invariant index's own
+    restickify-padding clone also does not join the loop today, independent of this
+    check: issue #7036.) The advancing-read exclusion is what keeps
+    ``TestForEachTileSubStickAdvanceE2E.test_substick_indirect_advance_is_refused``
+    refused with its documented ``UnalignedStickSplit`` failure instead of an
+    internal loop-structure error: without it, that test fails.
+    """
+    return shared_loop_depth(index_buf, op) == loop_depth(op) and not (
+        read_advances_anywhere(op, dep)
+    )
+
+
+def _spread_small_gather_index(
+    graph: GraphLowering, op: ComputedBuffer
+) -> ComputedBuffer:
+    """Lay a short 1-D int32 gather index out one entry per stick.
+
+    Work division splits a gather's index-entry dim only in whole index sticks of 32
+    entries, and a partial last stick not at all, while the value table's data dims
+    never split. So a gather through a 1-D index of fewer sticks than cores runs on
+    fewer cores than it could, a one-stick index on one; its output then cannot be
+    divided either, so it cannot reside in LX, and a loop that reads it fetches it
+    from HBM on every trip. A copy of the index with one entry per stick (the other
+    lanes padding the gather never reads) lets the entry dim split per entry, at the
+    cost of moving the index's few sticks.
+
+    Runs only for an op in a counted loop. Outside a loop work division already
+    counts the entry dim in entries (``indirect_index_entry_syms``), so the packed
+    index splits per entry and needs no copy. Inside a loop the per-trip index
+    advance must stay stick-aligned, which rules out entry splits, so the padded
+    copy is the only way to spread the entries.
+
+    Applied only where the per-entry split uses more cores than the packed one
+    (``_spread_index_layout``). Every index of the gather whose entries share
+    sticks is spread, or none is: one left packed would still cap the entry dim.
+
+    Works the same inside a counted loop when the loop body computes the index
+    itself (a per-token MoE step packing routing ids into a stick, say): the copy
+    joins the gather's loop as a tiled member (``place_copy_in_consumer_loops``,
+    through ``_insert_relayout_copy``'s ``insert_restickify_on_node_inputs``) and
+    runs once per trip, since the index changes every trip (``_index_made_each_trip``).
+    Left alone: a loop-invariant index, and a per-trip slice of a larger index
+    table (left to the companion issue, #7036).
+    """
+    from . import config
+
+    looped = is_looped(op)
+    if not looped:
+        # Outside a counted loop the entry dim divides by entries
+        # (``indirect_index_entry_syms``), so no padded copy is needed.
+        return op
+    index_names = indirect_info_from_op(op).load.names
+    spreads: dict[str, FixedTiledLayout] = {}
+    for dep in op_read_writes(op).reads:
+        if not isinstance(dep, MemoryDep) or dep.name not in index_names:
+            continue
+        index_buf = graph.get_buffer(dep.name)
+        layout = _fixed_read_layout(index_buf)
+        if not isinstance(layout, FixedTiledLayout):
+            return op
+        # The entry's position in its stick: one free symbol while entries share
+        # sticks, none once each has a stick of its own.
+        stick_expr = device_coordinates(layout.device_layout, dep, None, op=op)[-1]
+        if len(stick_expr.free_symbols) != 1:
+            continue
+        if looped and not _index_made_each_trip(index_buf, op, dep):
+            return op
+        spread = _spread_index_layout(layout, config.sencores)
+        if spread is None:
+            return op
+        spreads[dep.name] = spread
+    for name, spread in spreads.items():
+        logger.info(
+            "enforce_indirect_access_layout: spreading the %s-entry index %s of %s "
+            "one entry per stick",
+            spread.size[0],
+            name,
+            op.get_name(),
+        )
+        op = _insert_relayout_copy(graph, op, graph.get_buffer(name), spread)
+    return op
 
 
 def enforce_indirect_access_layout(graph: GraphLowering) -> None:
     """Post-insert_restickify fixups for indirect-access ops.
 
     Handles IA-specific fixups that require committed FixedTiledLayout:
-      - pad gather output's index-entry dim for stick-aligned multi-core split
       - materialize unaligned scatter source when it cuts through an index stick
 
     Gather value tensor dim reordering is handled by reorder_nonstick_dims
@@ -470,22 +520,23 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
     Scatter destination dim ordering for mutation targets is handled by
     reorder_nonstick_dims_mutation (after insert_restickify).
     """
-    for original_op in list(graph.operations):
+    for original_op in list(all_ops(graph.operations)):
         if not isinstance(original_op, ComputedBuffer):
             continue
         is_scatter = isinstance(original_op.data, Scatter)
 
         requirement = _get_indirect_access_dim_order_requirements(original_op)
-        if not requirement:
+        if requirement is None:
             continue
-        dep_names = requirement[0]
-
-        _pad_output_for_stick_aligned_split(original_op)
+        dep_names = requirement.names
 
         op = original_op
+        if not is_scatter:
+            op = _spread_small_gather_index(graph, op)
         if is_scatter:
             op = _materialize_unaligned_scatter_source(graph, op, dep_names)
             if op is not original_op:
+                # Check only: the materialized source must still carry the
+                # indirect-access requirement.
                 requirement = _get_indirect_access_dim_order_requirements(op)
                 assert requirement is not None
-                dep_names = requirement[0]

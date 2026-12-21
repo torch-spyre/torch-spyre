@@ -14,7 +14,7 @@
 
 """Op-specific work-division constraints, collected in one place.
 
-work_division.py's core algorithm (span reduction, priority-based
+work_division.py's core algorithm (span floors, priority-based
 distribution, the matmul cost model) is generic over the iteration space. A
 few ops/layouts additionally forbid splitting specific dims, or force a dim's
 split to an exact value, for reasons the generic algorithm has no way to know
@@ -51,25 +51,29 @@ from .constants import (
     BATCH_MATMUL_FP8_OP,
     CONV2D_FWD_OP,
     DEPTHWISE_CONV2D_OP,
-    KEEP_BY_INDEX_OP,
+    INDEX_MASKING_OPS,
     POOL_OPS,
     STAGGERED_EAS,
     _MAX_K_PER_CORE,
     TOPK_MAX_K_PER_CORE,
     TOPK_OPS,
 )
-from .core_mapping import aligned_split_keeps_blocks
+from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
 from .errors import Unsupported
 from .ir import FixedTiledLayout
-from .loop_facts import enclosing_loops
+from .loop_facts import enclosing_loops, is_looped
 from .pass_utils import (
     AlignmentAccess,
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
     indirect_forbidden_split_syms,
+    indirect_index_entry_stick_sizes,
     is_restickify_coords,
+    is_scan,
     op_read_writes,
+    stick_dims,
+    find_scan_var,
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
@@ -79,8 +83,8 @@ from . import config
 
 if typing.TYPE_CHECKING:
     # Deferred to avoid a circular import: work_division.py imports from this
-    # module, so TensorDep can only be used here as a string annotation.
-    from .work_division import TensorDep
+    # module, so its types can only be used here as string annotations.
+    from .work_division import OpIterationSpace, TensorDep
 
 logger = get_inductor_logger("work_division_constraints")
 
@@ -106,6 +110,26 @@ class WorkDivConstraintContext:
     stick_vars: dict[Symbol, int]
     reduction_vars: list[Symbol]
     committed_splits: dict[Symbol, int]
+
+    @classmethod
+    def from_op_iteration_space(
+        cls,
+        op: ComputedBuffer,
+        oi_space: "OpIterationSpace",
+        committed_splits: dict[Symbol, int],
+    ) -> "WorkDivConstraintContext":
+        """The context for ``op`` over ``oi_space``, whose extents (padded,
+        or a tiled frame's) the constraints then judge."""
+        return cls(
+            op=op,
+            it_space=oi_space.it_space,
+            it_space_adjusted=oi_space.it_space_adjusted,
+            output_td=oi_space.output_td,
+            input_tds=oi_space.input_tds,
+            stick_vars=oi_space.stick_vars,
+            reduction_vars=oi_space.reduction_vars,
+            committed_splits=committed_splits,
+        )
 
 
 @dataclasses.dataclass
@@ -136,6 +160,8 @@ def collect_work_division_constraints(
     for constraint in (
         coordinate_mask_blocked_vars,
         conv_spatial_blocked_vars,
+        padded_pool_spatial_blocked_vars,
+        padded_conv_spatial_blocked_vars,
         reduction_window_blocked_vars,
         coarse_tile_local_dim_split_domains,
         direct_read_source_stick_split_domains,
@@ -144,6 +170,7 @@ def collect_work_division_constraints(
         qfp8wt_split_domains,
         qfp8wt_matmul_k_split_domains,
         topk_split_domains,
+        scan_split_domains,
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
@@ -275,7 +302,13 @@ def direct_read_source_stick_split_domains(
     if not coordinates or eps <= 0:
         return ConstraintResult()
 
-    stick_coord = sympy.expand(coordinates[-1])
+    # Only a single-dim stick has the canonical Mod(v, eps) coordinate; a multi-dim
+    # stick (such as ``[.., 64, 2]``) splits across several coordinates and is left
+    # to adjust_it_space_for_sticks, which keeps each stick variable whole.
+    sticks = stick_dims(source_layout.device_layout)
+    if len(sticks) != 1:
+        return ConstraintResult()
+    stick_coord = sympy.expand(coordinates[sticks[0]])
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, extent_expr in ctx.it_space.items():
         if sympy.simplify(stick_coord - sympy.Mod(symbol, eps)) != 0:
@@ -310,6 +343,14 @@ def aligned_ownership_split_domains(
     core 0 output rows {0, 2, 4}, so an LX-resident consumer on the same
     division reads the wrong rows (1 and 4). Admit only the factors
     ``aligned_split_keeps_blocks`` accepts.
+
+    A reduced dimension has a second limit. The backend splits at most one
+    reduction dimension of a kernel across cores, and it counts the segments,
+    which are the kernel's dimensions, not the loop they were cut from.
+    ``x.reshape(-1).sum(0)`` with ``x`` of shape (2, 4) reduces over one loop
+    ``d0 < 8`` that reads ``x`` at ``Mod(d0, 4)`` and ``d0 // 4``: an 8-way
+    split divides both segments, and the backend rejects the kernel. For a
+    reduced dimension admit only the factors that divide one segment.
     """
     tensor_deps = [*ctx.input_tds, ctx.output_td]
     accesses = [
@@ -327,6 +368,10 @@ def aligned_ownership_split_domains(
         # own alignment failures; this rule only narrows splits it can prove bad.
         return ConstraintResult()
 
+    # ``reduction_vars`` also lists the output's stick dim, which is no
+    # reduction dim of the kernel: keep the loops the write does not index.
+    write_vars = ctx.output_td.dep.index.free_symbols
+    reduced = {v for v in ctx.reduction_vars if v not in write_vars}
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, parts in segments.items():
         if len(parts) < 2 or symbol not in ctx.it_space_adjusted:
@@ -342,6 +387,9 @@ def aligned_ownership_split_domains(
             factor
             for factor in divisors(extent)
             if aligned_split_keeps_blocks(factor, bases)
+            and (
+                symbol not in reduced or aligned_split_segment_count(factor, bases) <= 1
+            )
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)
@@ -407,6 +455,182 @@ def conv_spatial_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult
     return ConstraintResult(blocked=blocked)
 
 
+def padded_pool_spatial_blocked_vars(
+    ctx: WorkDivConstraintContext,
+) -> ConstraintResult:
+    """Keep a padded pool's padded output spatial dims unsplit.
+
+    The pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad.  On the bundle path that address is symbolic, and without backend
+    support for shifting it the backend compiler rejects an undeclared symbol.
+    A pad axis split down to fewer outputs per core than the pad, which the
+    backend's own work division forbids, gives silently wrong results.  Batch
+    and channel splits are unaffected.
+    """
+    if not isinstance(ctx.op.data, Reduction):
+        return ConstraintResult()
+    if ctx.op.data.reduction_type not in POOL_OPS:
+        return ConstraintResult()
+    op_info = getattr(ctx.op.data, "op_info", None)
+    pool_params = op_info.get("pool_params") if isinstance(op_info, dict) else None
+    if not isinstance(pool_params, dict):
+        return ConstraintResult()
+    padded = (
+        int(pool_params.get("pad_h", 0)) > 0,
+        int(pool_params.get("pad_w", 0)) > 0,
+    )
+    if not any(padded):
+        return ConstraintResult()
+
+    # The write's index vars follow the output dims [N, C, H_out, W_out] with
+    # size-1 dims squeezed out, so pair the surviving dims with the vars in
+    # order to find H_out/W_out without guessing from sizes.
+    #
+    # Fail closed: an unblocked padded split gives wrong results or a backend
+    # error (see above), so when the padded vars cannot be identified the op is
+    # rejected rather than left unconstrained.
+    pads = (int(pool_params.get("pad_h", 0)), int(pool_params.get("pad_w", 0)))
+
+    def _unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{ctx.op.get_name()}: padded {ctx.op.data.reduction_type} "
+            f"(pad={pads}): cannot identify its padded output spatial dims to "
+            f"keep them unsplit ({reason})"
+        )
+
+    writes = list(op_read_writes(ctx.op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        raise _unidentified(f"expected one MemoryDep write, got {writes}")
+    write = writes[0]
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in ctx.op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        raise _unidentified(f"symbolic output size: {e}") from e
+    surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
+    write_vars = list(write.ranges)
+    if len(surviving) != len(write_vars):
+        raise _unidentified(
+            f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+            f"dims of {out_sizes}"
+        )
+    pos_to_var = dict(zip(surviving, write_vars))
+    padded_vars: dict[Symbol, tuple[int, int]] = {}
+    for pos, pad in zip((2, 3), pads):
+        # A size-1 padded output dim has no var and nothing to split.
+        if pad <= 0 or pos not in pos_to_var:
+            continue
+        var = pos_to_var[pos]
+        if not isinstance(var, Symbol):
+            raise _unidentified(
+                f"write var {var!r} of output dim {pos} is not a Symbol"
+            )
+        padded_vars[var] = (out_sizes[pos], pad)
+    if not config.pool_padded_spatial_split:
+        return ConstraintResult(blocked=set(padded_vars))
+    # With backend support, a split is legal while every core keeps more
+    # outputs than the pad (1 output per core under pad 1 gave wrong results).
+    return ConstraintResult(
+        allowed_splits={
+            var: frozenset(int(d) for d in divisors(size) if size // d > pad)
+            or frozenset({1})
+            for var, (size, pad) in padded_vars.items()
+        }
+    )
+
+
+def padded_conv_spatial_blocked_vars(
+    ctx: WorkDivConstraintContext,
+) -> ConstraintResult:
+    """Keep a padded depthwise conv's output channel and padded spatial dims unsplit.
+
+    Same ground as ``padded_pool_spatial_blocked_vars`` for the spatial dims:
+    the pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad; a pad axis split down to fewer outputs per core than the pad is wrong
+    (the backend's own work division forbids it).
+
+    The CHANNEL dim is blocked too, but only for a different reason: a
+    channel-split padded depthwise conv reads its input slice from the wrong
+    HBM address on every core past the first (channels after the first
+    per-core block are garbage; verified down to a 2-way split of C=128,
+    K=3, pad=1 -- correct at pad=0 and correct unsplit at any C).  The pool
+    datapath splits channels under padding fine, so the defect is specific to
+    the depthwise conv's per-core input addressing in the backend.  Block the
+    split here until that is fixed; an unpadded conv keeps its full split
+    domain.  Batch splits are unaffected.
+    """
+    if not isinstance(ctx.op.data, Reduction):
+        return ConstraintResult()
+    if ctx.op.data.reduction_type != DEPTHWISE_CONV2D_OP:
+        return ConstraintResult()
+    op_info = getattr(ctx.op.data, "op_info", None)
+    conv_params = op_info.get("conv_params") if isinstance(op_info, dict) else None
+    if not isinstance(conv_params, dict):
+        return ConstraintResult()
+    pads = (
+        int(conv_params.get("pad_i", 0)),
+        int(conv_params.get("pad_j", 0)),
+    )
+    if not any(pads):
+        return ConstraintResult()
+
+    # The write's index vars follow the output dims with size-1 dims squeezed
+    # out -- [N, C, H_out, W_out] for a conv2d, [N, C, W_out] for a conv1d --
+    # so pair the surviving dims with the vars in order to find the channel
+    # and spatial dims without guessing from sizes.
+    #
+    # Fail closed, as padded_pool_spatial_blocked_vars does: an unblocked split
+    # of these dims gives wrong results, so when they cannot be identified the
+    # op is rejected rather than left unconstrained.
+    def _unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{ctx.op.get_name()}: padded {DEPTHWISE_CONV2D_OP} (pad={pads}): "
+            f"cannot identify its channel and padded spatial dims to keep them "
+            f"unsplit ({reason})"
+        )
+
+    writes = list(op_read_writes(ctx.op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        raise _unidentified(f"expected one MemoryDep write, got {writes}")
+    write = writes[0]
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in ctx.op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        raise _unidentified(f"symbolic output size: {e}") from e
+    if len(out_sizes) not in (3, 4):
+        raise _unidentified(f"expected a rank-3 or rank-4 output, got {out_sizes}")
+    surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
+    write_vars = list(write.ranges)
+    if len(surviving) != len(write_vars):
+        raise _unidentified(
+            f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+            f"dims of {out_sizes}"
+        )
+    pos_to_var = dict(zip(surviving, write_vars))
+    # The channel dim (position 1) is blocked under any pad, spatial dims only
+    # where that axis carries the pad.  A conv1d has no height axis: its only
+    # spatial output is the width, pad_j, in the last position.
+    if len(out_sizes) == 4:
+        # (position, pad) per spatial axis: H at 2, W at 3.
+        padded_axes: list[tuple[int, int]] = [(2, pads[0]), (3, pads[1])]
+    else:
+        # Rank-3 conv1d output [N, C, W_out]: the width, pad_j, is last.
+        padded_axes = [(2, pads[1])]
+    blocked: set[Symbol] = set()
+    for pos in [1] + [pos for pos, pad in padded_axes if pad > 0]:
+        # A size-1 dim has no var and nothing to split.
+        if pos not in pos_to_var:
+            continue
+        var = pos_to_var[pos]
+        if not isinstance(var, Symbol):
+            raise _unidentified(
+                f"write var {var!r} of output dim {pos} is not a Symbol"
+            )
+        blocked.add(var)
+    return ConstraintResult(blocked=blocked)
+
+
 def reduction_window_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:
     """Keep pooling and convolution kernel windows local to each core."""
 
@@ -440,34 +664,13 @@ def reduction_window_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintRe
     return ConstraintResult(blocked=set(window_dims))
 
 
-# Generated scratch-copy ops (coarse_tile.py's _insert_reduce_copy_op) inherit their tiled dims from the sizing op they
-# copy for, but their own write is per-tile scratch reused in place and
-# never advances (see PropagationPlan(kind="loop_internal")) -- no sibling op
-# in the fused loop body depends on which cores a copy op's OWN internal
-# work is split across the way it depends on a self-planning op's shared
-# coarse-tile-local loop variable. A copy op's read, by contrast, is often
-# into the full, un-tiled source tensor, so splitting its tile-local dims
-# across cores is exactly what lets the normal per-core span-limit search
-# (raise_if_per_core_overflow) shrink that read's footprint -- pinning them
-# to 1 forecloses that and can make an otherwise-legal plan look
-# Unsupported (confirmed: test_copy_running_max_4d_H4_Lq4 fails with
-# "per-core tensor span ... exceeds hardware limit" once its read-copy op's
-# H/Lq dims are pinned, and passes once they aren't).
-#
-# These prefixes are matched cross-module against names coarse_tile.py
-# constructs via V.graph.qualify_name: "coarse_tile_reduce_copy_..." in
-# _insert_reduce_copy_op and its _insert_combine_op/reduction-drain
-# call sites. If the naming site changes, update this tuple to match.
-_GENERATED_COPY_OP_PREFIXES = ("coarse_tile_reduce_copy_",)
-
-
 # Set on an operation whose coarse tiling and core division were chosen by one
 # solver, together. It exempts the op from
 # :func:`coarse_tile_local_dim_split_domains`, whose pin guards against
 # *independent* per-op choosers -- see that function -- on the same ground as
 # the user ``work_div`` hint exemption there. Keyed on the op rather than a
 # config flag: the greedy passes run on the same graph and stay pinned, and an
-# op the hint pass tiled carries ``loop_info`` before the menu is enumerated, so
+# op the hint pass tiled is in its loop before the menu is enumerated, so
 # its candidates respect the pin. Written by ``coarse_tiling.apply_tilings`` on
 # each op it tiles or adds to a nest, and never cleared: nothing
 # after scratchpad planning re-derives a work division, so its lifetime is the
@@ -519,40 +722,31 @@ def coarse_tile_local_dim_split_domains(
     fused loop body could disagree about which core owns which slice of that
     dim (``committed_splits``/ownership is keyed by split count, so a split
     other than the deliberate, uniform value of 1 breaks that agreement).
-    ``work_distribution``/``span_reduction`` divide each op in the graph
+    ``work_distribution`` and the joint solve divide each op in the graph
     independently, so without this pin an op's own greedy, size-priority core
     search (``_default_split`` -> ``multi_dim_iteration_space_split``) could
     otherwise choose a split > 1 for a dim that must stay whole -- confirmed
     by a minimal B+H coarse-tiled matmul repro producing stale cross-tile
     data when that happened.
 
-    Skips generated scratch-copy ops entirely (see
-    ``_GENERATED_COPY_OP_PREFIXES``): a copy op's own tile-local dims are not
-    shared, cross-op, ownership the way a self-planning op's loop variable
-    is, and pinning them can defeat the per-core span-limit search on a copy
-    whose read spans the full, un-tiled source tensor.
-
-    ``coarse_tile.py`` stamps ``op.loop_info`` (a ``CoarseTileInfo``) on every
-    op it tiles. ``loop_tiled_dims``/``loop_tiled_reduction_dims`` name tiled
-    dims by *raw position into ``op.data.ranges``/``reduction_ranges``*.
-    ``loop_tiled_dims`` is the primary source (not
-    ``tiled_dims_per_read``/``output_tiled_dims``): those are deliberately
-    zeroed for per-tile scratch that "must not advance" (the
-    ``_fixed_level_extents`` convention), which is correct for building
-    ``device_tile_advance_expr`` but leaves them carrying no "is this op's
-    own dim tiled" signal at all for such an op, exposing its dims to the
-    greedy search's independent, unpinned choice.
+    ``coarse_tile.py`` records, for every op it tiles, which dims each loop level
+    tiles (``LoopMember``, held by the loop nodes once they are built and read
+    through ``enclosing_loops``). ``loop_tiled_dims``/``loop_tiled_reduction_dims``
+    name tiled dims by *raw position into ``op.data.ranges``/``reduction_ranges``*.
+    ``loop_tiled_dims`` is the source: an access's per-trip advance (the index's
+    loop-variable coefficient) says nothing about whether the op's own dim is
+    tiled, so it could not be used to keep a tiled dim whole.
     ``loop_tiled_dims`` has no such caveat where it is *computed* (both the
     self-planning path and generated-copy construction derive it from the
     op's own ranges), but it can be *inherited* un-remapped by nodes inserted
     after coarse tiling planned the loop group (``insert_restickify``,
-    ``_insert_combine_op``), so ``pin()`` skips positions outside
+    ``_make_combine_buffer``), so ``pin()`` skips positions outside
     ``ctx.op``'s own space rather than trusting them.
 
     Each raw position is translated to an ``ctx.it_space`` symbol via
     ``ctx.op``'s own raw->squeezed table (mirroring
     ``_raw_to_squeezed_pos``'s convention -- squeezed index ``i`` names
-    symbol ``d{i}``), the same bridge ``_tiled_dims_for_dep`` itself uses,
+    symbol ``d{i}``),
     rather than an independent survivor-count walk that silently assumes
     the raw numbering already matches ``ctx.op.data.ranges`` (that
     assumption is what this function's docstring above documents as
@@ -578,7 +772,7 @@ def coarse_tile_local_dim_split_domains(
 
     ``loop_tiled_reduction_dims`` can be non-empty on an op whose own
     ``data`` is a ``Pointwise`` with no ``reduction_ranges`` at all: a
-    reduction combine op (``_insert_combine_op``, coarse_tile.py)
+    reduction combine op (``_make_combine_buffer``, coarse_tile.py)
     deliberately inherits ``loop_tiled_reduction_dims`` verbatim from the
     ``Reduction`` op it combines into, purely so the scheduler places it in
     the same ``CountedLoopSchedulerNode`` -- the reduction dim has already
@@ -588,15 +782,12 @@ def coarse_tile_local_dim_split_domains(
     into it, rather than assuming a non-empty ``loop_tiled_reduction_dims``
     implies one exists.
     """
-    if getattr(ctx.op, "loop_info", None) is None:
+    if not is_looped(ctx.op):
         return ConstraintResult()
     levels = enclosing_loops(ctx.op)
 
     if getattr(ctx.op, JOINT_TILING_AND_DIVISION_ATTR, False):
         return ConstraintResult()  # see JOINT_TILING_AND_DIVISION_ATTR
-
-    if ctx.op.get_name().startswith(_GENERATED_COPY_OP_PREFIXES):
-        return ConstraintResult()
 
     raw_to_squeezed = _raw_to_squeezed_pos(ctx.op)
     hinted_syms = _hinted_work_div_syms(ctx)
@@ -773,11 +964,7 @@ def qfp8wt_matmul_k_split_domains(ctx: WorkDivConstraintContext) -> ConstraintRe
     (``FP32_TO_DL16`` / ``DL16_TO_FP32``): those layouts reorder elements
     *within a stick* along the contraction (K) axis, so a K-split hands each
     core a strided slice of the staggered operand that the matmul's K-fast
-    cohort accumulation mis-addresses -- silent wrong results. This is the
-    root cause of the co-optimization ``test_stagger_to_standard_ea`` width-128
-    failures, where the balance tie-break splits K of the ``mm(x_staggered, P)``
-    that ``spyre.stagger_to_standard_ea`` lowers to (the non-co-opt matmul cost
-    model never picks that K-split, so the greedy path is unaffected).
+    cohort accumulation mis-addresses -- silent wrong results.
     """
     if not isinstance(ctx.op.data, Reduction):
         return ConstraintResult()
@@ -790,6 +977,19 @@ def qfp8wt_matmul_k_split_domains(ctx: WorkDivConstraintContext) -> ConstraintRe
 
     return ConstraintResult(
         allowed_splits={v: frozenset({1}) for v in ctx.reduction_vars}
+    )
+
+
+def legal_topk_k_splits(k: int) -> frozenset[int]:
+    """Core counts that split ``k`` topk results with at most four per core.
+
+    Shared by the topk and keep_by_index constraints and by ``spyre_topk``,
+    which pads an unsplittable search dim up to a size this accepts.
+    """
+    return frozenset(
+        split
+        for split in divisors(k)
+        if split <= config.sencores and k // split <= TOPK_MAX_K_PER_CORE
     )
 
 
@@ -809,13 +1009,11 @@ def _topk_output_k_var(ctx: WorkDivConstraintContext) -> Symbol | None:
 
 
 def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Restrict TopK search-space and result dims to supported factors.
+    """Restrict TopK K-splits to factors within the per-core result limit.
 
-    TopK hardware requires at most ``TOPK_MAX_K_PER_CORE`` result rows per
-    core. Although larger divisors also meet that limit, the 4D ``k=32``
-    result-axis regression showed they produce incorrect output mapping. Keep
-    only the smallest sufficient K split until larger factors have codegen
-    support and regression coverage.
+    The reduction/search axes stay unsplit. Expose every divisor of the output
+    K axis that fits within ``SENCORES`` and leaves at most
+    ``TOPK_MAX_K_PER_CORE`` results per core.
     """
     if (
         not isinstance(ctx.op.data, Reduction)
@@ -829,25 +1027,40 @@ def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
         return ConstraintResult(allowed_splits=allowed_splits)
 
     k_size = concretize_expr(ctx.it_space[k_var])
-    legal_k_splits = frozenset(
-        split
-        for split in divisors(k_size)
-        if split <= config.sencores and k_size // split <= TOPK_MAX_K_PER_CORE
-    )
+    legal_k_splits = legal_topk_k_splits(k_size)
     if not legal_k_splits:
         raise Unsupported(
             f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
             f"k_per_core <= {TOPK_MAX_K_PER_CORE}."
         )
-    allowed_splits[k_var] = frozenset({min(legal_k_splits)})
+    allowed_splits[k_var] = legal_k_splits
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def scan_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
+    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so
+    it is not in ``ctx.reduction_vars`` (the set ``topk_split_domains`` pins);
+    ``find_scan_var`` names it directly.
+    """
+    if not is_scan(ctx.op):
+        return ConstraintResult()
+    sym = find_scan_var(ctx.op)
+    if sym not in ctx.it_space:
+        raise Unsupported(
+            f"{ctx.op.get_name()} (scan): scan symbol {sym} is not in the "
+            f"iteration space {list(ctx.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={sym: frozenset({1})})
+
+
 def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:
-    """Return the index-only K axes of a keep_by_index op."""
+    """Return the index-only K axes of a keep_by_index / mask_by_index op."""
     if not (
         isinstance(ctx.op.data, Reduction)
-        and ctx.op.data.reduction_type == KEEP_BY_INDEX_OP
+        and ctx.op.data.reduction_type in INDEX_MASKING_OPS
     ):
         return None
     writes = op_read_writes(ctx.op).writes
@@ -886,11 +1099,7 @@ def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> Constrain
     allowed_splits = {}
     for axis in axes:
         size = concretize_expr(ctx.it_space[axis])
-        legal = [
-            split
-            for split in divisors(size)
-            if split <= config.sencores and size // split <= _MAX_K_PER_CORE
-        ]
+        legal = legal_topk_k_splits(size)
         if not legal:
             raise Unsupported(
                 f"keep_by_index(k={size}): no divisor within {config.sencores} "
@@ -901,18 +1110,18 @@ def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> Constrain
 
 
 def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:
-    """The iteration symbol of the keep_by_index full-search output axis.
+    """The iteration symbol of the keep/mask_by_index full-search output axis.
 
     The search axis is the simplest output device coordinate absent from the
     semantic indices operand. A broadcast indices input can omit unrelated
     output/batch axes, so select one simplest such coordinate rather than every
-    absent symbol. Returns ``None`` for a non-keep_by_index op or when no such
+    absent symbol. Returns ``None`` for a non-index-masking op or when no such
     axis exists.
     """
     if (
         not (
             isinstance(ctx.op.data, Reduction)
-            and ctx.op.data.reduction_type == KEEP_BY_INDEX_OP
+            and ctx.op.data.reduction_type in INDEX_MASKING_OPS
         )
         or len(ctx.input_tds) < 2
     ):
@@ -1008,7 +1217,7 @@ _STRUCTURED_REDUCTION_TYPES: frozenset[str] = frozenset(
         BATCH_MATMUL_FP8_OP,
         CONV2D_FWD_OP,
         DEPTHWISE_CONV2D_OP,
-        KEEP_BY_INDEX_OP,
+        *INDEX_MASKING_OPS,
         *TOPK_OPS,
         *POOL_OPS,
     }
@@ -1021,9 +1230,13 @@ def plain_reduction_k_split_domains(
     """Apply backend constraints on plain reduction K-splits.
 
     Multi-axis plain reductions: pin all reduction vars to split=1. The
-    backend supports at most one split reduction dimension per op, but
+    backend supports at most one split reduction dimension per op, and
     combining partial results across cores for arbitrary plain reduction
-    types is not validated, so the frontend blocks all of them.
+    types is not validated on the ordinary (non-sharded) path, so the
+    frontend blocks them there. The shard-ring path is the validated
+    exception (#6984): a cross-shard ring reduction combines partials
+    across cores with every other reduction axis reduced shard-locally
+    first (see the shard_ring_reduction branch below).
 
     Single-axis plain reductions: unconstrained — all types may K-split.
 
@@ -1034,6 +1247,17 @@ def plain_reduction_k_split_domains(
         return ConstraintResult()
     if ctx.op.data.reduction_type in _STRUCTURED_REDUCTION_TYPES:
         return ConstraintResult()
+    # A cross-shard reduction over the ring (sharded_hbm) splits exactly its
+    # pinned shard dim, which is a reduction var, and nothing else. That is
+    # the single split reduction dim the backend supports; keep every other
+    # reduction var unsplit.
+    if getattr(ctx.op, "shard_ring_reduction", False):
+        pinned = set(getattr(ctx.op, "shard_pinned_splits", {}) or {})
+        return ConstraintResult(
+            allowed_splits={
+                v: frozenset({1}) for v in ctx.reduction_vars if v not in pinned
+            }
+        )
     # Multi-axis: backend supports at most one split reduction dim.
     if len(ctx.reduction_vars) > 1:
         return ConstraintResult(
@@ -1043,18 +1267,33 @@ def plain_reduction_k_split_domains(
 
 
 def indirect_access_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Keep indirect shared-data and unsafe partial-stick dims unsplit.
+    """Keep indirect shared-data and unsafe partial-stick dims unsplit, and limit an
+    index entry dim to per-core entry counts the backend accepts.
 
     A gather value table and scatter destination have one shared base on every
     core. Their data dims must therefore stay at split=1. A partial index stick
-    also stays unsplit unless gather-output padding made its entry slices
-    stick-aligned. Other index-entry dims remain available for multicore work.
+    also stays unsplit. Other index-entry dims remain available for multicore
+    work.
     """
-    return ConstraintResult(
-        allowed_splits={
-            sym: frozenset({1}) for sym in indirect_forbidden_split_syms(ctx.op)
-        }
-    )
+    allowed: dict[Symbol, frozenset[int]] = {
+        sym: frozenset({1}) for sym in indirect_forbidden_split_syms(ctx.op)
+    }
+    # An index entry dim divided by entries: the backend needs each core's
+    # entries along the split stick to divide the index stick size or be a
+    # multiple of it, unless the whole index fits in one stick.
+    for sym, eps in indirect_index_entry_stick_sizes(ctx.op).items():
+        if sym in allowed or sym not in ctx.it_space:
+            continue
+        entries = concretize_expr(ctx.it_space[sym])
+        allowed[sym] = frozenset(
+            factor
+            for factor in divisors(entries)
+            if factor == 1
+            or entries <= eps
+            or eps % (entries // factor) == 0
+            or (entries // factor) % eps == 0
+        )
+    return ConstraintResult(allowed_splits=allowed)
 
 
 def _ordered_affine_coordinate_terms(
@@ -1115,8 +1354,8 @@ def overlapping_coordinate_extents(
 def _moves_coordinate(coordinate: Expr, var: Symbol, extent: int) -> bool:
     """Whether ``var`` changes ``coordinate`` (``floor(c/64)`` with ``c < 64`` does not)."""
     others = {v: 0 for v in coordinate.free_symbols if v != var}
-    base = coordinate.subs(others)
-    return extent > 1 and base.subs(var, 0) != base.subs(var, extent - 1)
+    base = coordinate.xreplace(others)
+    return extent > 1 and base.xreplace({var: 0}) != base.xreplace({var: extent - 1})
 
 
 def overlapping_window_split_domains(

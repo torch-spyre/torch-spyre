@@ -232,16 +232,7 @@ def register_fallback_default(ops):
 
 register_fallback_default(
     [
-        aten.arange,
         aten.isin,
-        aten.tril,
-        aten.triu.out,
-        aten.bitwise_xor.Tensor,
-        aten.bitwise_xor.Tensor_out,
-        aten.bitwise_or.Tensor,
-        aten.bitwise_or.Tensor_out,
-        aten.argmax.default,
-        aten.argmin.default,
         aten.where.default,
     ]
 )
@@ -255,36 +246,9 @@ fallback_ops.append(aten.normal_.default)
 fallback_ops.append(getattr(aten.random_, "from"))
 
 
-@register_fallback(["spyre::triu_cpu"])
-def spyre__triu_cpu(input, diagonal=0, **kwargs):
+@register_fallback(["spyre::histc_cpu"])
+def spyre__histc_cpu(input, bins, min, max, **kwargs):
     """
-    CPU fallback for torch.triu on dtypes with no Spyre elementwise support.
+    CPU fallback for torch.histc on inputs spyre_histc keeps off the device.
     """
-    return torch.triu(input, diagonal)
-
-
-@register_fallback(["spyre::max_dim_int64_fallback"])
-def spyre__max_dim_int64_fallback(input, dim, keepdim=False, **kwargs):
-    """
-    CPU fallback for torch.max(input, dim) when input is int64.
-    """
-    return torch.max(input, dim=dim, keepdim=keepdim, **kwargs)
-
-
-@register_fallback(["spyre::min_dim_int64_fallback"])
-def spyre__min_dim_int64_fallback(input, dim, keepdim=False, **kwargs):
-    """
-    CPU fallback for torch.min(input, dim) when input is int64.
-    """
-    return torch.min(input, dim=dim, keepdim=keepdim, **kwargs)
-
-
-@register_fallback(["spyre::max_default_int64_fallback"])
-def spyre__max_default_int64_fallback(input, **kwargs):
-    """
-    CPU fallback for torch.max(input) when input is int64.
-
-    Returns a scalar (0D) tensor containing the maximum value.
-    This avoids recursive decomposition by directly calling torch.max on CPU.
-    """
-    return torch.max(input, **kwargs)
+    return torch.ops.spyre.histc_cpu(input, bins, min, max)

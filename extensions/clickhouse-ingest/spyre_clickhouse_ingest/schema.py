@@ -36,6 +36,8 @@ CAPABILITY_TYPE_VALUES = frozenset(
 SUITE_STAGE_VALUES = frozenset(
     {"fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic"}
 )
+# spyre-bench's legs: a timing run and a score, each its own leg beside the legacy perf one.
+BENCH_TYPE_VALUES = frozenset({"bench", "bench-quality"})
 # quality: accuracy evals (lm-eval tasks, MTEB, RAG), benchmark rows apart from perf's gates.
 TEST_TYPE_VALUES = (
     frozenset(
@@ -43,6 +45,7 @@ TEST_TYPE_VALUES = (
     )
     | SUITE_STAGE_VALUES
     | CAPABILITY_TYPE_VALUES
+    | BENCH_TYPE_VALUES
 )
 STATE_VALUES = frozenset({"passed", "failed", "error", "running"})
 # artifact_result_reasons.failure_reason, and props['failure_reason'] on a non-passing verdict:
@@ -194,11 +197,17 @@ class Table:
     ) -> int:
         """Insert dicts, ordering every row through the one column list, in retried batches.
 
+        A Replicated target goes through `writes.insert` (token, retry, park); otherwise
         `landed` counts this call's rows already stored (see batching.insert_chunks).
         """
         if not rows:
             return 0
         ordered = [cls.row(r) for r in rows]
+        from . import writes  # lazily: the offline modes never import the retry module
+
+        stored = writes.insert(client, cls.name, ordered, list(cls.columns), db or None)
+        if stored is not None:
+            return stored
         return insert_chunks(
             client,
             cls.name,
