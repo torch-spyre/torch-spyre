@@ -49,7 +49,7 @@ from torch_spyre._inductor.pass_utils import (
     estimated_access_transfers,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.graph import Box
 
 logger = get_inductor_logger("scratchpad.utils")
 
@@ -474,7 +474,7 @@ def ops_in_offset_mutation_component(
 
     Re-slicing an offset write or its downstream users can make its address
     arithmetic unschedulable or produce wrong results, including when all
-    involved buffers are in HBM. ``cd_parent_matches`` only constrains LX
+    involved buffers are in HBM. ``division_pairs`` only constrain LX
     residency, so adding mutation edges there cannot replace this guard.
 
     Follow reads from buffer to consumer, and MutationLayout links in both
@@ -843,7 +843,7 @@ def _would_produce_lx_back_gap(
                 # into nested axes. The original axis can be fully covered
                 # while its inner k axis needs a negative backGap. Check that
                 # overlap before allowing this buffer to reside in LX.
-                from torch_spyre._inductor.work_division_constraints import (
+                from torch_spyre._inductor.optimizer.rules import (
                     overlapping_coordinate_extents,
                 )
 
@@ -854,7 +854,7 @@ def _would_produce_lx_back_gap(
     return False
 
 
-def plot_buffers(buffers: list[LifetimeBoundBuffer], max_height: int):
+def plot_buffers(buffers: list[Box], max_height: int):
     """Visualize a scratchpad allocation layout.
 
     Allocated buffers are shown in blue; buffers that exceed the capacity
@@ -889,8 +889,8 @@ def plot_buffers(buffers: list[LifetimeBoundBuffer], max_height: int):
         addr = buffer.address
         if addr is None:
             continue
-        for p in buffer.in_place_parents:
-            pj = name_to_index.get(p)
+        for edge in buffer.in_place:
+            pj = name_to_index.get(edge.parent.name)
             if pj is None:
                 continue
             parent = buffers[pj]

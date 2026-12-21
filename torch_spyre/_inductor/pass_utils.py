@@ -103,6 +103,7 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
     access_advance,
     enclosing_loops,
     is_looped,
@@ -160,9 +161,7 @@ _SPYRE_METADATA_ATTRS = (
     # Stamped by lower_active_count_marker; splice_while_loops
     # (_take_active_counts) records it on the loop and removes the marker.
     "active_count_max",
-    # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
-    # since that module imports this one (through pass_utils).
-    "_work_division_chosen_with_tiling",
+    JOINT_TILING_AND_DIVISION_ATTR,
     # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
     # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
     # by _undivided_ranges, which without it would take tile * count, the
@@ -6197,7 +6196,7 @@ def _per_core_view_on_buf(
     buf_name): two different ops can share the same (splits, dep, buf_name) — e.g.
     a producer's write-dep and a consumer's read-dep on the same buffer at the
     same index — and must NOT alias the same entry (both
-    ``ScratchpadAllocator._cd_parent_matches`` and ``get_ncores_for_buffers``
+    ``parent_matches`` and ``get_ncores_for_buffers``
     share one cache across a producer and consumer of the same buffer).
     """
     ownership = ownership_override or getattr(op, "iteration_space_ownership", None)

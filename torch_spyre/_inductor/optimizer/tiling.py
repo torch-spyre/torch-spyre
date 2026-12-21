@@ -75,7 +75,7 @@ class TileSpec:
         """Product of the split factors over output (non-reduction) axes only.
 
         This is the factor by which a tiled op's own per-tile scratch shrinks,
-        and so the factor :attr:`CoreDivisionBuffer.min_footprint` divides by. A
+        and so the factor :attr:`Box.min_footprint` divides by. A
         reduction-tiled level does *not* shrink that buffer -- the op's own
         output is the accumulator, which keeps the full output extent -- so
         reduction axes are excluded here even though they count in
@@ -100,7 +100,7 @@ class TileSpec:
 
         A K tiling adds up partial results tile by tile, which is numerically
         fragile on some ops, such as softmax's max and sum. So auto coarse
-        tiling (``CoOptimizingAllocator._tiling_candidates``) offers only clean
+        tiling (``ScratchpadAllocator._tiling_candidates``) offers only clean
         tilings. A span-overflow menu also offers K tilings, but only where
         ``_reduction_range_tiling_active`` holds. That is the gate the planner
         uses before it tiles an op's reduction range itself, so the solve gets

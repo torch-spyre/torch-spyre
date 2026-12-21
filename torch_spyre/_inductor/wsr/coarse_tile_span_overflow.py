@@ -17,8 +17,8 @@
 Builds coarse-tile groups automatically when an op's per-core working set
 would overflow available span, for consumption by
 ``tile_groups()`` in ``loop_tiling_lowering.py``. Runs
-POST-stickification (see ``passes.py``'s
-``_maybe_coarse_tile_span_overflow``) — requires ``FixedTiledLayout``
+POST-stickification, from the optimizer (``optimizer.optimizer.generate``, or
+the CP-SAT solve's ``span_overflow_tilings``) — requires ``FixedTiledLayout``
 (``device_layout``) on all ops.
 """
 

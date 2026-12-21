@@ -24,15 +24,20 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
+from torch_spyre._inductor.optimizer import pricing as pricing_module
+from torch_spyre._inductor.optimizer.builder import add_relayout_copies
+from torch_spyre._inductor.optimizer.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+    relayout_charge,
+)
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    RelayoutCharge,
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     cost_expr_record,
     solved_bindings,
 )
+from torch_spyre._inductor.optimizer.steps import RelayoutCharge
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -40,6 +45,9 @@ from torch_spyre._inductor.optimizer.tiling import (
 )
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
+from torch_spyre._inductor.optimizer.symbols import Sym
+
+from sog_boxes import box, edge, graph_of
 
 _CORE = sympy.Symbol("core_id")
 
@@ -49,7 +57,7 @@ def _view(slot: int) -> PerCoreView:
 
 
 def _buffers():
-    p = CoreDivisionBuffer(
+    p = box(
         "P",
         64,
         [0, 2],
@@ -58,28 +66,29 @@ def _buffers():
             CoreDivisionAndTiling(splits={0: 4}),
         ],
     )
-    c = CoreDivisionBuffer(
+    c = box(
         "C",
         64,
         [1, 2],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        parents=["P"],
-        cd_parent_relayouts={
-            "P": [
-                RelayoutCandidate(
-                    parent="P",
-                    consumer="C",
-                    source_division=1,
-                    consumer_division=0,
-                    group=0,
-                    source_view=_view(0),
-                    destination_view=_view(1),
-                    cost_ns=3000.0,
-                    source_footprint_bytes=16,
-                    destination_footprint_bytes=16,
-                )
-            ]
-        },
+    )
+    edge(
+        p,
+        c,
+        relayouts=[
+            RelayoutCandidate(
+                parent="P",
+                consumer="C",
+                source_division=1,
+                consumer_division=0,
+                group=0,
+                source_view=_view(0),
+                destination_view=_view(1),
+                cost_ns=3000.0,
+                source_footprint_bytes=16,
+                destination_footprint_bytes=16,
+            )
+        ],
     )
     return p, c
 
@@ -89,10 +98,10 @@ def test_solved_bindings_read_the_plan_like_the_annealer():
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = None, 0
     b = solved_bindings([p, c])
-    assert b[p.sym_is_lx] == 1 and b[c.sym_is_lx] == 0
-    assert b[p.sym_division] == 1 and b[c.sym_division] == 0
+    assert b[Sym.is_lx(p.name)] == 1 and b[Sym.is_lx(c.name)] == 0
+    assert b[Sym.division(p.name)] == 1 and b[Sym.division(c.name)] == 0
     # division 1 of P splits axis 0 four ways and leaves axis 1 whole.
-    splits = {str(k): b[sym] for k, sym in p.sym_core_divs.items()}
+    splits = {str(k): b[sym] for k, sym in Sym.core_divs(p).items()}
     assert set(splits.values()) == {4, 1}
 
 
@@ -106,7 +115,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         tiling=TilingSpace(max_dims=2, output_counts={0: [4], 1: [2]}),
     )
     tiling = TileSpec((TileAxis(host_dim=0, count=4),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         64,
         [0, 1],
@@ -114,7 +123,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         division_space=space,
     )
     t.address, t.chosen_division = 0, 0
-    tiles = t.sym_tile_counts
+    tiles = Sym.tile_counts(t)
     b = solved_bindings([t])
     assert b[tiles[0, False]] == 4 and b[tiles[1, False]] == 1, "d1 is split, not tiled"
     rec = cost_expr_record(10 * tiles[0, False] + tiles[1, False], [], [t])
@@ -126,7 +135,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     # tiles of 4 over a range of 10 make 12, 2 past it, which the replay binds,
     # and the footprint is the predicted tile, not size / count.
     tiling = TileSpec((TileAxis(host_dim=0, count=3),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         640,
         [0, 1],
@@ -137,7 +146,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     )
     t.padded_extents = {0: (10, 10)}
     t.tile_sizes = {tiling: 256}
-    (padding,) = t.sym_paddings.values()
+    (padding,) = Sym.paddings(t).values()
     t.address = 0
     for division, excess, per_core in ((0, 0, 640), (1, 2, 128)):
         t.chosen_division = division
@@ -147,16 +156,16 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
-    spill = 4000 * (1 - p.sym_is_lx) + 2000 * (1 - c.sym_is_lx)
+    spill = 4000 * (1 - Sym.is_lx(p.name)) + 2000 * (1 - Sym.is_lx(c.name))
     bundle_terms = [
-        (["P"], 4000 * (1 - p.sym_is_lx)),
-        (["C"], 2000 * (1 - c.sym_is_lx)),
+        (["P"], 4000 * (1 - Sym.is_lx(p.name))),
+        (["C"], 2000 * (1 - Sym.is_lx(c.name))),
     ]
-    cost_expr = spill + copy.cost_term()
+    cost_expr = spill + relayout_charge(copy)
     rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
@@ -167,7 +176,7 @@ def test_record_evaluates_every_term_under_the_solved_plan():
     assert rec["params"]["bw_peak_gbps"] == CostParams().bw_peak_gbps
     # srepr round-trips, including the RelayoutCharge node.
     back = sympy.parse_expr(rt["expr"], local_dict={"RelayoutCharge": RelayoutCharge})
-    assert back.free_symbols == {copy.sym_is_lx, p.sym_division}
+    assert back.free_symbols == {Sym.is_lx(copy.name), Sym.division(p.name)}
 
 
 def test_relayout_charge_prints_only_the_priced_divisions():
@@ -199,14 +208,15 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     Naming the ops by identity against the caller's features then missed and
     fell back to ``OpFeatures.name`` -- the op KIND ("sub"), not the buffer --
     for exactly the shape the dump exists to explain: several bundles reading
-    one graph input. The prices were right; only the names a reader joins on
-    were not.
+    one graph input. The terms are named by the graph's bundled nodes, so the
+    rewrite cannot rename them.
 
     ``estimate_bundles`` is stubbed because the shape needs TWO bundles sharing
     a graph input, and the real scheduler is what decides that.
     """
     from torch_spyre._inductor import fusion
-    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_bundles
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, bundle_members
+    from torch_spyre._inductor.optimizer.cost import bundle_terms
 
     def reader(out, op_kind):
         return OpFeatures(
@@ -229,7 +239,12 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     features = {"buf0": reader("buf0", "amax"), "buf1": reader("buf1", "sub")}
     monkeypatch.setattr(fusion, "estimate_bundles", lambda ops: [[o] for o in ops])
 
-    named = [names for names, _ in predict_bundles(operations, features)]
+    members = bundle_members(operations, features)
+    assert members == [["buf0"], ["buf1"]]
+    nodes = {name: box(name, 64, [0, 1], features=features[name]) for name in features}
+    graph = graph_of(nodes.values(), 1 << 20)
+    graph.bundles = tuple(tuple(nodes[name] for name in bundle) for bundle in members)
+    named = [names for names, _ in bundle_terms(graph)]
     assert named == [["buf0"], ["buf1"]], (
         "the second bundle's op was renamed to its op kind by the rewrite"
     )
@@ -248,7 +263,7 @@ def test_the_record_carries_the_context_the_buffers_cannot_show():
     context = {
         "op_names": {"C": "amax_1"},
         "op_ids": {"C": "op1"},
-        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "CpSatLayoutSolver"},
+        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "OrToolsFamily"},
         "solve": {"status": "OPTIMAL", "solve_s": 0.4},
     }
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams(), context=context)
@@ -311,8 +326,8 @@ def test_emit_json_line_appends_one_record_per_call(tmp_path):
 def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
-    c.cd_parent_matches = {"P": [(0, 0)]}
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    c.parents()[0].division_pairs = ((0, 0),)
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -335,15 +350,15 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """The louder of the two silences, and the one issue #4655 turned on.
 
     ``build_residency_edge`` returning None drops the producer from
-    ``cd_parent_matches`` entirely -- not an empty pair list, no key at all --
+    ``cd_parent_matches`` entirely -- no ``division_pairs`` on the edge at all --
     so without ``parents`` the record cannot tell "this edge was weighed and
     admitted nothing" from "this source was refused before any division pair
     was considered". Only the second means a residency reason on the producer
     kept it out of the running.
     """
     p, c = _buffers()
-    c.cd_parent_matches = {}  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    c.parents()[0].division_pairs = None  # the gate built no edge for P at all
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -353,7 +368,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     assert divs["C"]["parents"] == ["P"], "the edge exists in the graph"
     assert "P" not in divs["C"]["matches"], "and the gate refused it outright"
     # The weighed-but-empty case is the other one, and must stay distinguishable.
-    c.cd_parent_matches = {"P": []}
+    c.parents()[0].division_pairs = ()
     divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
         "divisions"
     ]
@@ -365,7 +380,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
 
 def _tied_buffer(name="T"):
     """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
-    return CoreDivisionBuffer(
+    return box(
         name,
         64,
         [0, 1],
@@ -383,33 +398,31 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     p, c = _buffers()
     per_core = CostParams().idle_core_tiebreak_ns
-    term = CoOptimizingAllocator._idle_core_tiebreak([p, c])
+    term = idle_core_tiebreak([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
     # Both ops run on 4 of the 32 cores.
     assert rec["core_tiebreak"]["value_ns"] == pytest.approx(2 * 28 * per_core)
     assert rec["objective_ns"] == rec["core_tiebreak"]["value_ns"]
-    assert term.free_symbols == set(p.sym_core_divs.values()) | set(
-        c.sym_core_divs.values()
+    assert term.free_symbols == set(Sym.core_divs(p).values()) | set(
+        Sym.core_divs(c).values()
     )
 
 
 def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     buffer = _tied_buffer()
-    term = CoOptimizingAllocator._idle_core_tiebreak([buffer])
+    term = idle_core_tiebreak([buffer])
     worst = term.xreplace({sym: 1 for sym in term.free_symbols})
     assert 0 < float(worst) < 1.0
 
 
 def test_no_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
     monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
+        pricing_module, "COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
     )
-    assert CoOptimizingAllocator._idle_core_tiebreak([_tied_buffer()]) == 0
+    assert idle_core_tiebreak([_tied_buffer()]) == 0
 
 
 def test_a_record_without_a_tiebreak_says_so():
@@ -423,7 +436,7 @@ def test_a_record_without_a_tiebreak_says_so():
 
 def _tiled_buffer():
     """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
-    return CoreDivisionBuffer(
+    return box(
         "tiled",
         64,
         [0, 1],
@@ -438,8 +451,8 @@ def _tiled_buffer():
 def test_the_tile_tiebreak_charges_each_extra_trip():
     buffer = _tiled_buffer()
     per_trip = CostParams().extra_tile_tiebreak_ns
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
-    (count,) = buffer.sym_tile_counts.values()
+    term = extra_tile_tiebreak([buffer])
+    (count,) = Sym.tile_counts(buffer).values()
     assert term.free_symbols == {count}
     assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
     # Under a nanosecond per op at the most trips a tiling level offers (64),
@@ -449,18 +462,16 @@ def test_the_tile_tiebreak_charges_each_extra_trip():
 
 
 def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
     monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
+        pricing_module, "COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
     )
-    assert CoOptimizingAllocator._extra_tile_tiebreak([_tiled_buffer()]) == 0
+    assert extra_tile_tiebreak([_tiled_buffer()]) == 0
 
 
 def test_the_record_lists_the_tile_tiebreak_apart():
     buffer = _tiled_buffer()
     buffer.address, buffer.chosen_division = 0, 1
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    term = extra_tile_tiebreak([buffer])
     rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
     per_trip = CostParams().extra_tile_tiebreak_ns
     assert rec["tile_tiebreak"]["value_ns"] == pytest.approx(7 * per_trip)

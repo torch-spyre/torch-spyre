@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     explain,
     predict_ops,
 )
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 ELEMS = 4096
 TRIPS = 8
@@ -292,7 +293,7 @@ def test_burst_price_agrees_before_and_after_replication_is_chosen(broadcast):
 
 def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -339,21 +340,17 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     divisions, and the objective equals the concrete price for every
     division and residency."""
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf1",
         ELEMS,
         [0, 1],
@@ -361,11 +358,9 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
-    wrapper = _CoreDivisionBufferWithCpVars(
-        buffer=buffer, model=model, capacity_units=ELEMS
-    )
-    split = buffer.sym_core_divs
+    encoded = OrToolsFamily(graph_of([buffer], ELEMS, alignment=1)).encode()
+    model, wrapper = encoded.cp, encoded.vars[buffer]
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_buf0", integer=True, nonnegative=True)
     p = CostParams()
     op = dataclasses.replace(
@@ -737,37 +732,35 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     from itertools import product
 
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     p = CostParams()
-    model = cp_model.CpModel()
     d0 = sympy.Symbol("d0")
     residents = sympy.symbols(
         "is_lx_reader0 is_lx_reader1", integer=True, nonnegative=True
     )
-    sym_map = {r.name: model.new_bool_var(r.name) for r in residents}
-    buffer_map, wrappers, splits = {}, [], []
-    for i in range(2):
-        buffer = CoreDivisionBuffer(
+    buffers = [
+        box(
             f"reader{i}",
             ELEMS,
             [0, 1],
             core_divisions=[CoreDivisionAndTiling(splits={d0: n}) for n in (8, 16)],
         )
-        wrapper = _CoreDivisionBufferWithCpVars(
-            buffer=buffer, model=model, capacity_units=ELEMS
-        )
-        split = buffer.sym_core_divs[d0]
+        for i in range(2)
+    ]
+    encoded = OrToolsFamily(graph_of(buffers, 2 * ELEMS, alignment=1)).encode()
+    model = encoded.cp
+    sym_map = {r.name: model.new_bool_var(r.name) for r in residents}
+    buffer_map, wrappers, splits = {}, [], []
+    for buffer in buffers:
+        wrapper = encoded.vars[buffer]
+        split = Sym.core_divs(buffer)[d0]
         sym_map[split.name] = wrapper.cp_core_divs[d0]
         buffer_map[split.name] = (wrapper, wrapper.cp_core_divs_raw[d0])
         wrappers.append(wrapper)
@@ -838,21 +831,17 @@ def test_the_stream_price_subtracts_the_burst_excess_it_overlaps():
 def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
     from torch_spyre._inductor.cost_model import _reused_operand_stream_excess_ns
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf42",
         ELEMS,
         [0, 1],
@@ -860,11 +849,9 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
-    wrapper = _CoreDivisionBufferWithCpVars(
-        buffer=buffer, model=model, capacity_units=ELEMS
-    )
-    split = buffer.sym_core_divs
+    encoded = OrToolsFamily(graph_of([buffer], ELEMS, alignment=1)).encode()
+    model, wrapper = encoded.cp, encoded.vars[buffer]
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_arg10_1", integer=True, nonnegative=True)
     p = CostParams()
     op = _decode_pv(split[d0] * split[d1], split[d0])
@@ -1214,13 +1201,13 @@ def test_report_charges_a_loop_invariant_matmul_operand_once():
 def test_planner_params_keep_the_repeats_in_the_base_read():
     """The allocator disables the separate term; its repeats stay in R at the
     peak rate, exactly as before the report fix."""
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
-    assert _COST_PARAMS.loop_reread_scale == 0.0
-    assert _loop_reread_base_bytes([looped], _COST_PARAMS) == 0
+    assert COST_PARAMS.loop_reread_scale == 0.0
+    assert _loop_reread_base_bytes([looped], COST_PARAMS) == 0
 
-    p = dataclasses.replace(_COST_PARAMS, overlap_gamma=0.0)
+    p = dataclasses.replace(COST_PARAMS, overlap_gamma=0.0)
     extra = predict_ops([looped], p) - predict_ops([single], p)
     assert extra == pytest.approx(_repeat_bytes() / p.bw_peak_gbps, rel=1e-6)
 
@@ -1371,12 +1358,12 @@ def test_symbolic_predictions_match_the_numeric_construction():
     numeric construction's prediction."""
     import itertools
 
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
     x, y, z = sympy.Symbol("x_lx"), sympy.Symbol("y_lx"), sympy.Symbol("z_lx")
     grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1), z: (0, 1)}
-    params = (CostParams(overlap_gamma=0.0), CostParams(), _COST_PARAMS)
+    params = (CostParams(overlap_gamma=0.0), CostParams(), COST_PARAMS)
     # The residency-dependent override really is conditional.
     assert any(
         bw and cond not in (sympy.true, sympy.false)
@@ -1406,21 +1393,21 @@ def test_planner_params_do_not_evaluate_the_reread_term(monkeypatch):
     """At loop_reread_scale == 0 nothing is moved out of R, so the fitted term is
     skipped, not evaluated and multiplied by zero."""
     from torch_spyre._inductor import cost_model
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     for bundle in (
         [_row_tiled_matmul(TRIPS)],
         [_row_tiled_matmul(TRIPS), _bias_add()],
         _shared_weight_bundle(None),
     ):
-        expected = predict_ops(bundle, _COST_PARAMS)
+        expected = predict_ops(bundle, COST_PARAMS)
 
         def refuse(ops):
             raise AssertionError("evaluated at scale 0")
 
         with monkeypatch.context() as m:
             m.setattr(cost_model, "_loop_reread_bytes", refuse)
-            assert predict_ops(bundle, _COST_PARAMS) == expected
+            assert predict_ops(bundle, COST_PARAMS) == expected
 
 
 def test_a_shared_weight_follows_the_symbolic_max_r_keeps():

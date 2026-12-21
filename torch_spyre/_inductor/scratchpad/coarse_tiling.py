@@ -50,7 +50,7 @@ from .. import config
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout
 from ..logging_utils import get_inductor_logger
-from ..loop_facts import counted_loop_path, is_looped
+from ..loop_facts import JOINT_TILING_AND_DIVISION_ATTR, counted_loop_path, is_looped
 from ..loop_node import all_ops, flat_view, request_loop_nodes
 from ..loop_queries import LoopProgram
 from ..pass_utils import (
@@ -62,7 +62,6 @@ from ..pass_utils import (
 )
 from ..propagate_hints import DimHint
 from ..views import convert_modular_indexing
-from ..work_division_constraints import JOINT_TILING_AND_DIVISION_ATTR
 from ..wsr.coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     reduction_loop_vars,
@@ -72,7 +71,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer
+from ..optimizer.graph import Box
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -540,7 +539,7 @@ def derive_tiling_groups(
     not only the current group: that over-splits only where the producer is
     already in an earlier group, and it keeps where a group starts a function of
     the ops between a consumer and what it reads, which the SA co-optimizer
-    re-derives per move (``SaCoOptimizingSolver._run_bounds``). Returns
+    re-derives per move (``SAModel._run_bounds``). Returns
     ``(ops, level counts)`` per group.
 
     ``choices`` is keyed by operation name (``op.get_operation_name()``).
@@ -710,7 +709,7 @@ def _derive_hint_id_base(graph: GraphLowering) -> int:
 
 def _derive_group_idx_offset(graph: GraphLowering) -> int:
     """``max(loop_group_id[0] present, default=-1) + 1`` -- the same derivation
-    ``_maybe_coarse_tile_span_overflow`` uses to avoid a ``loop_group_id``
+    :func:`_tile_planner_groups` uses to avoid a ``loop_group_id``
     collision with a for_each_tile group stamped pre-stickification."""
     used = [
         path[0]
@@ -805,10 +804,10 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     validate_coarse_tile_groups(groups)
     reject_nested_loops(groups, "allocator coarse tiling")
     # This pass runs inside scratchpad/LX planning -- after stickification
-    # (insert_restickify) and the post-stickify span-overflow WSR pass -- so
-    # every op already carries a committed FixedTiledLayout. Use the
-    # post-stickify entry point, exactly as the sibling post-stickify
-    # consumer (_maybe_coarse_tile_span_overflow) does.
+    # (insert_restickify) and any span-overflow tiling the solve does not pick -- so every op
+    # already carries a committed FixedTiledLayout. Use the post-stickify entry
+    # point, exactly as the sibling post-stickify consumer
+    # (apply_planner_tilings) does.
     before = {op.get_operation_name() for op in all_ops(graph.operations)}
     untiled_symbols = {
         op.get_name(): _symbols_by_dim(op)
@@ -841,27 +840,22 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
+def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    :func:`derive_tiling_groups` consume). Only an op's box carries a tiling:
+    the division of a graph input's clone or a relayout copy is untiled."""
     choices: dict[str, TileSpec] = {}
     for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
+        if buf.chosen_division is None:
             continue
         cd = buf.core_divisions[buf.chosen_division]
         if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
+            choices[graph.get_buffer(buf.name).get_operation_name()] = cd.tiling
     return choices
 
 
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
+def apply_chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> bool:
     """Apply the coarse tilings ``planned`` carries; whether any was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
@@ -924,7 +918,7 @@ def splits_on_tile(
 
 
 def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
+    graph: GraphLowering, planned: Sequence[Box]
 ) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
     """The core division each op of ``graph`` takes from the solve's plan, as
     split factors keyed by the symbols the op iterates now, and one line for
@@ -973,13 +967,14 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the span-overflow pass does nothing. scratchpad_planning runs the
-# planner instead, before the allocator reads the graph (span_overflow_tilings,
-# called by allocator._plan_span_overflow). Each op of a planner group gets a
+# Under CP-SAT the graph generation (optimizer.optimizer.generate) applies no
+# span-overflow tiling. plan_allocation runs the planner instead, before the
+# allocator reads the graph (span_overflow_tilings, called by
+# allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
 # each menu, and apply_chosen_tilings applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
-# (apply_planner_tilings), as the pass would have tiled it.
+# (apply_planner_tilings), as the generation would have tiled it.
 # --------------------------------------------------------------------------
 
 
@@ -1006,7 +1001,7 @@ class _SolveTilingContext:
     graph, and each op's tiling space, built once per op."""
 
     def __init__(self, graph: GraphLowering) -> None:
-        from .allocator import _DivisionPins
+        from torch_spyre._inductor.optimizer.divisions import _DivisionPins
 
         self.graph = graph
         self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
@@ -1097,7 +1092,10 @@ def _span_overflow_candidates(
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
     from ..wsr.span_overflow_hint_analysis import _reduction_range_tiling_active
-    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+    from torch_spyre._inductor.optimizer.divisions import (
+        _op_read_span_is_evaluable,
+        _spec_within_read_distance,
+    )
 
     max_cores = config.sencores
     if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(
@@ -1202,11 +1200,12 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     """Run the span-overflow planner, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    ``scratchpad_planning`` calls this before the joint solve, in place of the
-    span-overflow pass (``solve_decides_span_overflow_tiling``). A group whose
-    every op has a menu (:func:`_span_overflow_menu`) is left to the solve. A
-    group is left only whole, because it is one loop nest. The other groups are
-    kept: the caller tiles them before the solve, with the planner's tilings.
+    ``plan_allocation`` calls this before the joint solve, when the graph
+    generation left the tilings to it (``solve_decides_span_overflow_tiling``).
+    A group whose every op has a menu (:func:`_span_overflow_menu`) is left to
+    the solve. A group is left only whole, because it is one loop nest. The other
+    groups are kept: the caller tiles them before the solve, with the planner's
+    tilings.
     """
     from ..sharded_hbm import touches_sharded_storage
 
@@ -1300,11 +1299,11 @@ def apply_planner_tilings(
 ) -> None:
     """Tile ``groups`` with the planner's tilings.
 
-    The span-overflow pass calls this before work division. Under CP-SAT
-    ``scratchpad_planning`` calls it instead: for the groups the solve cannot
+    The graph generation calls this before work division. Under CP-SAT
+    ``plan_allocation`` calls it instead: for the groups the solve cannot
     take, before the solve, and for the others if the solve fails. Work division
     has been deferred by then (``defer_work_division``), so the ops the tiling adds join
-    the deferred set, as they would have if the pass had added them. Before
+    the deferred set, as they would have if the generation had added them. Before
     work division nothing is deferred, and nothing joins.
     """
     if not groups:

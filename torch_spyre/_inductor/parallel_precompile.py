@@ -466,20 +466,21 @@ def _count_time_limited_solves() -> None:
     """
     from torch_spyre._inductor.scratchpad import allocator
 
-    original = allocator._cpsat_solver_class
+    original = allocator.family_for
 
-    def solver_class() -> type:
-        cls = original()
-        _hook_time_limited_solves(cls)
+    def family_for(solver: str, hardware: Any) -> Any:
+        cls = original(solver, hardware)
+        if cls is not None:
+            _hook_time_limited_solves(cls)
         return cls
 
-    allocator._cpsat_solver_class = solver_class
+    allocator.family_for = family_for
 
 
 def _hook_time_limited_solves(cls: type) -> None:
     """Wrap ``cls._solve_and_record``, the one way the CP-SAT solver solves, to count
     the solves that stopped at their time limit and warn about each; once per class.
-    A solver class without it (the firstfit fallback) is left alone."""
+    A family without it (simulated annealing) is left alone."""
     solve = getattr(cls, "_solve_and_record", None)
     if solve is None or getattr(solve, "_counts_time_limited", False):
         return

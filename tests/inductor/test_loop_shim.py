@@ -285,7 +285,7 @@ from torch._inductor.ir import Pointwise  # noqa: E402
 from torch_spyre._inductor import read_copy_elision, spyre_kernel  # noqa: E402
 from torch_spyre._inductor.ir import FixedTiledLayout  # noqa: E402
 from torch_spyre._inductor.loop_queries import LoopProgram  # noqa: E402
-from torch_spyre._inductor.scratchpad.allocator import _is_coarse_tiled  # noqa: E402
+from torch_spyre._inductor.optimizer.relayouts import _is_coarse_tiled  # noqa: E402
 
 
 def _equal_infos():

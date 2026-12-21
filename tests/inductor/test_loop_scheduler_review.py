@@ -57,6 +57,7 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor import work_division
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.loop_facts import (
@@ -346,9 +347,10 @@ def _split_k_reference(X, Y):
 
 @contextlib.contextmanager
 def _recording_deferral(record: dict):
-    """Record whether ``_distribute_work`` deferred, and which ops it left
-    to the solve (the set ``defer_work_division`` stores on the graph)."""
-    real = ts_passes.defer_work_division
+    """Record whether the graph generation deferred work division, and which
+    ops it left to the solve (the set ``defer_work_division`` stores on the
+    lowering)."""
+    real = optimizer_module.defer_work_division
 
     def defer(graph):
         real(graph)
@@ -357,17 +359,16 @@ def _recording_deferral(record: dict):
             op.get_name() for op in all_ops(graph.operations) if is_looped(op)
         }
 
-    with mock.patch.object(ts_passes, "defer_work_division", defer):
+    with mock.patch.object(optimizer_module, "defer_work_division", defer):
         yield
 
 
 @pytest.mark.parametrize("solve_decides", [True, False], ids=["deferred", "upfront"])
 @pytest.mark.parametrize("case", list(_CASES))
 def test_work_division_with_and_without_deferral(case, solve_decides):
-    """``_distribute_work`` runs inside the pass loop against the flat view of the
-    loop body, so the body's ops are recorded for the solve (or divided up front)
-    and every one of them reaches the scheduler with a split, whichever way the
-    work is divided."""
+    """The graph generation works on the flat view of the loop body, so the body's
+    ops are recorded for the solve (or divided up front), and every one of them
+    reaches the scheduler with a split, whichever way the work is divided."""
     fn, make_args, extra_patch = _CASES[case]
     record: dict = {}
 
@@ -424,7 +425,7 @@ def test_deferred_division_when_the_solve_fails(case):
     def patch():
         with (
             mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
-            mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail),
+            mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail),
         ):
             yield
 

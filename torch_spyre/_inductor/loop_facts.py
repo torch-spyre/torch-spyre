@@ -33,6 +33,18 @@ from torch._inductor.ir import ExternKernel, Operation
 from .constants import DEVICE_NAME
 from .errors import Unsupported
 
+# Set on an operation whose coarse tiling and core division were chosen by one
+# solver, together. It exempts the op from the coarse-tile-local rule
+# (``optimizer/rules.py``), whose pin guards against *independent* per-op
+# choosers, on the same ground as the user ``work_div`` hint exemption there.
+# Keyed on the op rather than a config flag: the greedy passes run on the same
+# graph and stay pinned, and an op the hint pass tiled is in its loop before the
+# menu is enumerated, so its candidates respect the pin. Written by
+# ``coarse_tiling.apply_tilings`` on each op it tiles or adds to a nest, and never
+# cleared: nothing after scratchpad planning re-derives a work division, so its
+# lifetime is the rest of the compile.
+JOINT_TILING_AND_DIVISION_ATTR = "_work_division_chosen_with_tiling"
+
 
 @dataclass(frozen=True)
 class LoopLevel:
