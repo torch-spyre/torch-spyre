@@ -51,6 +51,7 @@ Applying them in filename order works from an empty database.
 | `88-bench-anchored-verdicts.sql` | `v_benchmark_series_runs`, `v_benchmark_anchor`, `v_benchmark_anchored_verdicts` (a fixed accepted baseline per series beside the rolling verdict; changes no existing view) | 20, 30, 49, 50, 60, 62, 83, 85, 86 |
 | `89-bench-invalidation-preview.sql` | `v_bench_repeat_scope`, `v_bench_invalidation_impact`, `v_bench_invalidation_summary`, `v_bench_scope_hits` (parameterized) | 60, 82, 83 |
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
+| `91-curated-facts.sql` | `curated_fact_events`, `curated_fact_decisions`, `curated_fact_kinds` (append-only), `v_curated_fact_kinds`, `v_curated_fact_state`, `v_curated_facts` (newest approved version per slot), `v_curated_fact_history`, `v_curated_fact_pending`, typed `v_curated_projection`, `v_curated_published`, `v_curated_models`; written by the `facts` CLI | — |
 
 ### Benchmark schema stack (81-90)
 
