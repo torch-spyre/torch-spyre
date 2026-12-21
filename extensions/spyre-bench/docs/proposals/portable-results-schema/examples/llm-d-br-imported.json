@@ -1,0 +1,86 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "BenchmarkResults",
+  "registry_version": "2026.12",
+  "producer": {
+    "tool": "guidellm",
+    "tool_version": "0.3.1",
+    "adapter": "llm-d-benchmark-report-v0.2"
+  },
+  "defaults": {
+    "run_mode": "serve",
+    "system": {
+      "model": {
+        "name": "meta-llama/Llama-3.1-8B-Instruct",
+        "revision": "0e9e39f"
+      },
+      "accelerator": {
+        "model": "spyre",
+        "count": 2
+      },
+      "parallelism": {
+        "tensor": 2
+      },
+      "engine": "vllm",
+      "role": "aggregate",
+      "max_model_len": 8192,
+      "max_num_seqs": 16,
+      "kv_cache_dtype": "fp8"
+    },
+    "load": {
+      "model_type": "closed_loop",
+      "dataset": "sharegpt",
+      "input_len": 512,
+      "output_len": 128,
+      "token_count_source": "server",
+      "warmup_included": 0
+    },
+    "native": {
+      "vllm": {
+        "--max-model-len": "8192",
+        "--max-num-seqs": "16",
+        "--kv-cache-dtype": "fp8"
+      },
+      "guidellm": {
+        "--rate-type": "concurrent",
+        "--max-seconds": "600"
+      }
+    },
+    "run_props": {
+      "br_version": "0.2",
+      "br_run_uid": "01JF8Z3K9Q7R2M4N6P8S0T2V4W",
+      "br_run_eid": "exp-7f3a21",
+      "br_stage": "steady-state"
+    }
+  },
+  "fold": "samples",
+  "cases": [
+    {
+      "load": {
+        "concurrency": 8,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.204
+        ],
+        "output_throughput": [
+          87.9
+        ],
+        "mean_ttft_ms": [
+          402.1
+        ],
+        "p99_ttft_ms": [
+          1207.7
+        ],
+        "mean_itl_ms": [
+          118.4
+        ],
+        "count": [
+          200
+        ]
+      },
+      "iterations": 200
+    }
+  ]
+}
