@@ -86,27 +86,45 @@ SHAPE_CONFIG_KEYS = (
     "speculative_decoding",
 )
 SHAPE_VALUE_MAX = 64
+SPYRE_DEVICES_MAX = 128
 _SHAPE_ENUMS = {
     "dtype": {"fp32", "bf16", "fp16", "fp8", "fp4", "int8", "int4"},
-    "kv_cache_dtype": {"auto", "fp16", "bf16", "fp8"},
+    "kv_cache_dtype": {"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2"},
     "prefix_caching": {"true", "false"},
 }
 _DEVICE_LIST = re.compile(r"[0-9]+(,[0-9]+)*")
+_DROPPED: set[str] = set()
+
+
+def _drop(key: str, why: str) -> None:
+    if key not in _DROPPED:
+        _DROPPED.add(key)
+        log.warning("serve_shape key %r dropped: %s", key, why)
 
 
 def _scalar(key: str, value: Any) -> str | None:
-    """A runner config value as a short string; None unless a plain scalar the key accepts."""
+    """A runner config value as a short string; None (logged once per key per ingest) unless a
+    plain scalar the key accepts. spyre_devices is validated whole, never truncated."""
     if isinstance(value, bool):
         text = str(value).lower()
     elif isinstance(value, (str, int, float)):
-        text = str(value)[:SHAPE_VALUE_MAX]
+        text = str(value)
     else:
+        _drop(key, f"not a scalar ({type(value).__name__})")
         return None
-    if not text or (key in _SHAPE_ENUMS and text not in _SHAPE_ENUMS[key]):
-        return None
-    if key == "spyre_devices" and not _DEVICE_LIST.fullmatch(text):
-        return None
-    return text
+    if key == "spyre_devices":
+        if len(text) > SPYRE_DEVICES_MAX or not _DEVICE_LIST.fullmatch(text):
+            _drop(key, "not a comma-separated device list within the length cap")
+            return None
+        return text
+    text = text[:SHAPE_VALUE_MAX]
+    if not text:
+        _drop(key, "empty")
+    elif key in _SHAPE_ENUMS and text not in _SHAPE_ENUMS[key]:
+        _drop(key, f"{text!r} is not one of the registered values")
+    else:
+        return text
+    return None
 
 
 def _count(value: Any) -> int | None:
@@ -374,6 +392,7 @@ def extract_rows(
     stack's, which is what v_benchmark_backend_compare joins on.
     """
     rows = []
+    _DROPPED.clear()
     ts = int(time.time() * 1000)
     native_files, pytorch_files, host_resource_files = results_json(results_dir)
     log.info(

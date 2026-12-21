@@ -29,9 +29,14 @@ facets:
   - {id: prefix_cache, group: workload, type: enum, values: ["off", "on_cold", "on_warm"], key: -, ident: prop, auto: engine}
   - {id: prefix_hit_ratio, group: workload, type: float, unit: ratio, key: -, ident: n/a, auto: ingest, compare: note}
   - {id: chunked_prefill, group: workload, type: enum, values: [true, false], key: -, ident: prop, auto: engine}
+  # serve-shape run props (clickhouse-ingest vllm.py): recorded per run, resolved by the engine; a reader
+  # takes if(run.props[k] != '', run.props[k], bench.props[k]), so a run's own value wins even for the
+  # identity facets (concurrency, max_model_len, tp) that the benchmark's hashed props also carry.
+  # The portable-results-schema registry still lacks entries for these and lists kv_cache_dtype and
+  # max_model_len as identity: reconcile there.
   - {id: prefix_caching, group: workload, type: enum, values: ["true", "false"], key: -, ident: prop, auto: ingest}
   - {id: speculative_decoding, group: workload, type: str, key: -, ident: prop, auto: declared}
-  - {id: kv_cache_dtype, group: workload, type: enum, values: ["auto", "fp16", "bf16", "fp8"], key: -, ident: prop, auto: engine}
+  - {id: kv_cache_dtype, group: workload, type: enum, values: ["auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2"], key: -, ident: prop, auto: engine}
   - {id: dataset, group: workload, type: str, key: input.<name>.asset, ident: identity, auto: engine}
   - {id: sampling, group: workload, type: str, key: -, ident: prop, auto: declared}
   - {id: run_mode, group: workload, type: enum, values: ["serve", "throughput", "latency", "prefill_only", "decode_only", "generate", "op_benchmark"], key: -, ident: identity, auto: engine}

@@ -126,6 +126,79 @@ def test_only_valid_short_scalars_survive_through_the_bundle_path(tmp_path):
     assert all(len(v) <= vllm.SHAPE_VALUE_MAX for v in props.values())
 
 
+@pytest.mark.parametrize(
+    "devices",
+    ["0,1,2,3", ",".join(str(n) for n in range(40))[:100].rstrip(",")],
+)
+def test_a_valid_device_list_is_kept_whole(tmp_path, devices):
+    props = _run_props(
+        _entries(tmp_path, _record(serve_shape={"spyre_devices": devices}))
+    )
+    assert props["spyre_devices"] == devices
+
+
+@pytest.mark.parametrize(
+    "devices", ["0,1,", ",0", "0,,1", "a,b", "0;1", ",".join(str(n) for n in range(60))]
+)
+def test_a_malformed_or_overlong_device_list_is_dropped_not_truncated(
+    tmp_path, devices, caplog
+):
+    props = _run_props(
+        _entries(tmp_path, _record(serve_shape={"spyre_devices": devices}))
+    )
+    assert "spyre_devices" not in props
+    assert caplog.text.count("serve_shape key 'spyre_devices' dropped") == 1
+
+
+def test_a_dropped_key_is_logged_once_per_ingest(tmp_path, caplog):
+    (tmp_path / f"{TEST}.json").write_text(
+        json.dumps(_record(serve_shape={"dtype": "float16"}))
+    )
+    (tmp_path / "serve_other_tp1.json").write_text(
+        json.dumps(_record(serve_shape={"dtype": "float16"}))
+    )
+    vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
+    assert caplog.text.count("serve_shape key 'dtype' dropped") == 1
+
+
+def test_the_specific_fp8_kv_cache_dtypes_are_kept(tmp_path):
+    props = _run_props(
+        _entries(tmp_path, _record(serve_shape={"kv_cache_dtype": "fp8_e4m3"}))
+    )
+    assert props["kv_cache_dtype"] == "fp8_e4m3"
+
+
+def test_run_values_are_never_identity_even_when_they_differ_from_the_name(tmp_path):
+    plain = tmp_path / "plain"
+    shaped = tmp_path / "shaped"
+    plain.mkdir()
+    shaped.mkdir()
+    other = {"tensor_parallel": 8, "max_model_len": 99, "speculative_decoding": "ngram"}
+
+    def identity(d, record):
+        return {
+            (
+                e["name"],
+                tuple(sorted(e["props"].items())),
+                tuple(sorted(e["disc"].items())),
+            )
+            for e in _entries(d, record)
+        }
+
+    before = identity(plain, _record(max_concurrency=9))
+    after = identity(shaped, _record(max_concurrency=9, serve_shape=other))
+    assert before == after
+    (name_props,) = {p for _, p, _ in after}
+    assert dict(name_props)["tensor_parallel"] == "4"
+    assert not {"concurrency", "max_model_len"} & set(dict(name_props))
+    run = _run_props(_entries(shaped, _record(max_concurrency=9, serve_shape=other)))
+    assert (run["tensor_parallel"], run["max_model_len"], run["concurrency"]) == (
+        "8",
+        "99",
+        "9",
+    )
+
+
 def test_a_valid_device_list_is_kept(tmp_path):
     props = _run_props(
         _entries(tmp_path, _record(serve_shape={"spyre_devices": "0,1,2,3"}))
