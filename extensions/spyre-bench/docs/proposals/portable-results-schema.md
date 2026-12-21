@@ -324,45 +324,73 @@ Schema and validation from the machinery that already exists (`spyre-bench gen-s
 #### `system`, `load` and `native` are authoring-side grouping only
 
 Taken from BR, with one difference that matters: **the resolver flattens them back to the same open
-`props` / `run_props` maps**, dot-joining the path. So the envelope above resolves to props
+`props` / `run_props` maps, and canonicalises each path to the flat prop name the store already
+hashes.**
 
 ```text
-system.model.name=unsloth/gpt-oss-20b-BF16   system.accelerator.model=spyre
-system.accelerator.count=4                   system.parallelism.tensor=4
-load.model_type=closed_loop                  load.concurrency=5   …
+authored                            stored prop
+system.model.name                -> model
+system.parallelism.tensor        -> tensor_parallel
+system.accelerator.count         -> accelerator_count      (new: no v1 spelling existed)
+load.concurrency                 -> concurrency
+load.model_type                  -> load_model_type        (new)
 ```
 
-and the stored row shape, the identity hash and the tables are **exactly** as they are today. The
-grouping exists so a human can see at a glance which facts describe the system and which the load —
-not because the store gains a nested type. `native` resolves into `run_props` under
-`native.<tool>.<flag>`, never into identity: raw harness flags are kept without being promoted to
-keys just to survive, which is the BR idea worth having.
+**The dotted path is never the stored name**, and this is not a detail. Storing
+`system.parallelism.tensor` instead of `tensor_parallel` changes the prop set, and therefore the
+`benchmark_id`, of every serving benchmark ever recorded. Measured on the row in the store:
+
+| Stored prop names | `benchmark_id` |
+|---|---|
+| flat (`tensor_parallel`, `model`, `concurrency`, …) | `a8cd9900-4e75-53a7-8efa-9a928f43b46f` |
+| dotted (`system.parallelism.tensor`, …) | `32a001e0-9701-5e79-a889-293eed0b95f7` |
+
+The first draft of v2 got this wrong, and the examples caught it. So in the registry **the canonical
+name is the flat one** and the grouped path is an alias: the grouping is a convenience for whoever
+reads or writes the file, and the stored row shape, the identity hash and the tables are exactly as
+they are today. `examples/vllm-serve-single.json` is now authored in grouped form and still resolves
+to `a8cd9900-…`, which is the check that this holds.
+
+Dimensions with **no** v1 spelling (`accelerator_count`, `load_model_type`, `token_count_source`,
+`warmup_included`) are genuinely new props, so adding them to an existing benchmark re-keys it in the
+ordinary way — see the re-keying section. That is a reason to state them from a benchmark's first
+upload, not a reason to spell them differently.
+
+`native` resolves into `run_props` under `native.<tool>.<flag>`, never into identity: raw harness
+flags are kept without being promoted to keys just to survive, which is the BR idea worth having.
+Those keys are the only dotted ones that reach the store, and they are context, so nothing hashes
+them.
 
 A flat `props` block remains accepted for a producer that prefers it, and `props` and the grouped
 blocks may not both name the same dimension.
 
-#### Consequence found while writing the v2 examples: name derivation must be registry-driven
+#### Name derivation is registry-driven, for the same reason
 
-Renaming `tensor_parallel` to `system.parallelism.tensor` **silently empties the derived name**.
-`case_name` looks up a hard-coded list of v1 prop spellings, so against a v2 envelope it finds none
-of them and both cases of the sweep resolve to the same bare `serving_gpt-oss-20b-bf16` — distinct
-identities (the props differ) with identical names, which collides on fan-out and gives a name that
-describes nothing.
+`case_name` looks up a hard-coded list of prop spellings, so a resolver that handed it anything but
+the canonical flat names would find none of them and emit a bare `serving_<model>` for every case of
+a sweep — distinct identities with identical names, colliding on fan-out and describing nothing.
+(That is exactly what the first v2 draft did.)
 
-The fix is to move the name into the registry too: each dimension carries `name_token`,
-`name_token_style` and `name_order`, and the resolver builds the name from those. The registry then
-owns the name as well as the spelling, which is where it belongs — and the v1 format is reproduced
-exactly, `serving_<model>_ds-<dataset>_mc-<config>_tp4_c5_n200_len32768_seqs32_in200`, so names do
-not change for anyone.
-
-This is the kind of breakage the rename invites, and it argues for doing the rename **once**, with
-the registry in place, rather than incrementally.
+Canonicalising to the flat names fixes it by itself, but the name should not depend on a hard-coded
+list either, so each dimension carries `name_token`, `name_token_style` and `name_order` and the
+resolver builds the name from those. The registry then owns the name as well as the spelling, and
+the format is reproduced exactly —
+`serve_gpt-oss-20b-bf16_ds-trace-db2-32k_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200` — so no
+name changes for anyone.
 
 #### `run_mode` is the benchmark kind, and it decides what is required
 
 Promoted from "a prop that happens to exist" to the discriminator, with an enum —
 `serving`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
-per kind. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
+per kind.
+
+**A defect found while converting the examples: `serve` and `serving` are both live.**
+`convert-vllm --run-mode serve` writes `run_mode: "serve"` while its default writes `"serving"`
+(`_SCHEMA_OF_RUN_MODE` versus `RUN_MODE_OF_SCHEMA`), and since `run_mode` is identity, **the store
+already holds two benchmarks for one concept**. The real uploaded row this proposal's examples
+target is a `serve` row. The enum therefore admits `serve` as legacy, and the registry deliberately
+does **not** alias it to `serving`: rewriting would re-key every row that used it. Repairing the
+split is a backfill decision — see the review questions — not something a registry entry can do. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
 `load.{model_type,concurrency|request_rate,dataset}`, `load.token_count_source` and
 `load.warmup_included`. A kind the registry does not know is rejected rather than guessed, because
 every current example is serving and silence there is how a training run would land mis-keyed.
@@ -864,6 +892,12 @@ Opened by the v2 revision:
 5. **Should `image` really be run context?** It is called out as a judgement call because baselines
     (vllm-ascend) treat the build as identity while trend lines cannot. If both are wanted, the
     answer may be that a *baseline* pins the image in its own record, not that the row hashes it.
+6. **What do we do about `run_mode: "serve"` versus `"serving"`?** They are already two benchmarks
+    for one concept in the live store (see the `run_mode` section). Options: leave both and document
+    it; alias one way and backfill the affected rows onto the surviving id; or alias one way and
+    accept a visible series break at the switch. This needs a decision from whoever owns the data
+    rather than a schema change — and it is the worked example of why registry aliasing has to
+    happen at write time and can never be applied retroactively.
 
 ## Appendix
 

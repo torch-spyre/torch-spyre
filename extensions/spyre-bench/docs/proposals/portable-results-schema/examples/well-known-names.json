@@ -3,7 +3,7 @@
   "kind": "DimensionRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed, v2. Canonical dimension names, so two teams do not spell one dimension three ways and produce three incomparable series. `role` says whether a name is identity (hashed) or context (recorded only). `stability` lets an early mistake be corrected without a version break: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict; a different spelling of a stable name always fails. `name_token`/`name_order` make the derived benchmark name registry-driven: v1 hard-coded the v1 prop spellings in case_name, so the v2 rename would silently drop every token from the name. The registry now owns the name as well as the spelling."
+    "description": "DRAFT seed, v2.1. Canonical dimension names, so two teams do not spell one dimension three ways. IMPORTANT: a canonical name is the FLAT prop name the store already hashes (`tensor_parallel`), and the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it. Storing the dotted path instead would give every existing serving benchmark a new benchmark_id and orphan its history -- measured: a8cd9900-4e75-53a7-8efa-9a928f43b46f becomes 32a001e0-9701-5e79-a889-293eed0b95f7. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict. `name_token`/`name_order` drive the derived benchmark name."
   },
   "dimensions": [
     {
@@ -13,85 +13,93 @@
       "stability": "stable",
       "enum": [
         "serving",
+        "serve",
         "offline_throughput",
         "latency",
         "kernel",
         "training",
         "accuracy"
       ],
-      "description": "The benchmark kind. Decides which dimensions are required: a kind the registry does not know is rejected, not guessed."
+      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. KNOWN DEFECT: `serve` and `serving` are both reachable today (convert-vllm's --run-mode serve passes 'serve', its default writes 'serving'), and because run_mode is identity they are already two benchmarks for one concept. Deliberately NOT aliased: rewriting one to the other would re-key every row that used it. Fixing the split needs a backfill decision, not a registry entry -- see the proposal's review questions."
     },
     {
-      "name": "system.model.name",
+      "name": "model",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "model",
         "model_id",
+        "model_name",
         "model_path",
-        "model_name"
+        "system.model.name"
       ],
       "description": "The served model, as the harness names it."
     },
     {
-      "name": "system.model.revision",
+      "name": "model_revision",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "model_revision",
-        "model_commit"
+        "model_commit",
+        "system.model.revision"
       ],
       "description": "Weights revision. A different revision is different weights, so it is identity."
     },
     {
-      "name": "system.accelerator.vendor",
-      "type": "string",
-      "role": "identity",
-      "stability": "stable"
-    },
-    {
-      "name": "system.accelerator.model",
+      "name": "accelerator_vendor",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "accelerator",
+        "system.accelerator.vendor"
+      ]
+    },
+    {
+      "name": "accelerator",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "chip",
         "device",
-        "chip"
+        "system.accelerator.model"
       ],
       "description": "The chip measured. Identity: Ascend and TPU baselines treat the chip this way, and v1 of this proposal left it unhashed."
     },
     {
-      "name": "system.accelerator.count",
+      "name": "accelerator_count",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
+        "device_count",
         "num_cards",
         "num_devices",
-        "device_count"
+        "system.accelerator.count"
       ],
       "description": "Accelerators in the deployment. A 4-card and an 8-card number are not one series."
     },
     {
-      "name": "system.accelerator.memory_gib",
+      "name": "accelerator_memory_gib",
       "type": "number",
       "role": "identity",
-      "stability": "development"
+      "stability": "development",
+      "aliases": [
+        "system.accelerator.memory_gib"
+      ]
     },
     {
-      "name": "system.parallelism.tensor",
+      "name": "tensor_parallel",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "tensor_parallel",
-        "tp",
-        "tp_size",
+        "parallelism.tp",
+        "system.parallelism.tensor",
         "tensor_parallel_size",
-        "parallelism.tp"
+        "tp",
+        "tp_size"
       ],
       "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here.",
       "name_token": "tp",
@@ -99,66 +107,68 @@
       "name_order": 30
     },
     {
-      "name": "system.parallelism.pipeline",
+      "name": "pipeline_parallel",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "pipeline_parallel",
+        "parallelism.pp",
+        "pipeline_parallel_size",
         "pp",
         "pp_size",
-        "pipeline_parallel_size",
-        "parallelism.pp"
+        "system.parallelism.pipeline"
       ]
     },
     {
-      "name": "system.parallelism.expert",
+      "name": "expert_parallel",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "expert_parallel",
         "ep",
         "ep_size",
-        "parallelism.ep"
+        "parallelism.ep",
+        "system.parallelism.expert"
       ],
       "description": "Expert parallelism for MoE models; v1 could not express it."
     },
     {
-      "name": "system.parallelism.data",
+      "name": "data_parallel",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "data_parallel",
         "dp",
         "dp_size",
-        "parallelism.dp"
+        "parallelism.dp",
+        "system.parallelism.data"
       ]
     },
     {
-      "name": "system.engine",
+      "name": "engine",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
         "inference_engine",
-        "serving_engine"
+        "serving_engine",
+        "system.engine"
       ],
       "description": "vllm, sglang, trt-llm. Split out of the v1 `backend`, which meant the engine, the attention backend or the device depending on who wrote it."
     },
     {
-      "name": "system.attention_backend",
+      "name": "attention_backend",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "attn_backend"
+        "attn_backend",
+        "system.attention_backend"
       ],
       "description": "flash, paged, xformers. The other thing v1's `backend` was used for."
     },
     {
-      "name": "system.role",
+      "name": "role",
       "type": "string",
       "role": "identity",
       "stability": "stable",
@@ -167,92 +177,98 @@
         "decode",
         "aggregate"
       ],
-      "description": "Disaggregated serving role. BR models this; v1 could not express it at all."
+      "description": "Disaggregated serving role. BR models this; v1 could not express it at all.",
+      "aliases": [
+        "system.role"
+      ]
     },
     {
-      "name": "system.replicas",
+      "name": "replicas",
       "type": "integer",
       "role": "identity",
-      "stability": "development"
+      "stability": "development",
+      "aliases": [
+        "system.replicas"
+      ]
     },
     {
-      "name": "system.max_model_len",
+      "name": "max_model_len",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "max_model_len",
         "context_len",
-        "max_seq_len"
+        "max_seq_len",
+        "system.max_model_len"
       ],
       "name_token": "len",
       "name_token_style": "num",
       "name_order": 60
     },
     {
-      "name": "system.max_num_seqs",
+      "name": "max_num_seqs",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "max_num_seqs",
         "max_batch_size",
-        "max_running_requests"
+        "max_running_requests",
+        "system.max_num_seqs"
       ],
       "name_token": "seqs",
       "name_token_style": "num",
       "name_order": 70
     },
     {
-      "name": "system.quantization",
+      "name": "quantization",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "quantization",
         "quant",
-        "quant_method"
+        "quant_method",
+        "system.quantization"
       ]
     },
     {
-      "name": "system.kv_cache_dtype",
+      "name": "kv_cache_dtype",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "kv_cache_dtype"
+        "system.kv_cache_dtype"
       ]
     },
     {
-      "name": "system.prefill_chunk_size",
+      "name": "prefill_chunk_size",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "prefill_chunk_size",
         "chunked_prefill_size",
-        "max_num_batched_tokens"
+        "max_num_batched_tokens",
+        "system.prefill_chunk_size"
       ]
     },
     {
-      "name": "system.speculative_tokens",
+      "name": "speculative_tokens",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "speculative_tokens",
-        "num_speculative_tokens"
+        "num_speculative_tokens",
+        "system.speculative_tokens"
       ]
     },
     {
-      "name": "system.machine_config",
+      "name": "machine_config",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "machine_config",
+        "hardware_config",
         "hw_config",
-        "hardware_config"
+        "system.machine_config"
       ],
       "description": "A named hardware configuration of the deployment, e.g. spyre-4card. Deliberately redundant with system.accelerator.{model,count}, which is the precise form for a new producer; kept because existing rows use it.",
       "name_token": "mc",
@@ -260,7 +276,7 @@
       "name_order": 20
     },
     {
-      "name": "load.model_type",
+      "name": "load_model_type",
       "type": "string",
       "role": "identity",
       "stability": "stable",
@@ -269,12 +285,13 @@
         "open_loop"
       ],
       "aliases": [
+        "load.model_type",
         "load_type"
       ],
       "description": "REQUIRED for serving. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. inference-perf's comparability note states these are not comparable at any rate, and `concurrency` means something different in each."
     },
     {
-      "name": "load.token_count_source",
+      "name": "token_count_source",
       "type": "string",
       "role": "identity",
       "stability": "stable",
@@ -282,22 +299,28 @@
         "server",
         "client_retokenized"
       ],
-      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason."
+      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason.",
+      "aliases": [
+        "load.token_count_source"
+      ]
     },
     {
-      "name": "load.warmup_included",
+      "name": "warmup_included",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
-      "description": "REQUIRED for serving. 1 when the measured window includes warmup. A cold first request moves TTFT percentiles more than most dimensions that are identity."
+      "description": "REQUIRED for serving. 1 when the measured window includes warmup. A cold first request moves TTFT percentiles more than most dimensions that are identity.",
+      "aliases": [
+        "load.warmup_included"
+      ]
     },
     {
-      "name": "load.concurrency",
+      "name": "concurrency",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "concurrency",
+        "load.concurrency",
         "max_concurrency",
         "num_concurrent"
       ],
@@ -307,12 +330,12 @@
       "name_order": 40
     },
     {
-      "name": "load.request_rate",
+      "name": "request_rate",
       "type": "number",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "request_rate",
+        "load.request_rate",
         "qps",
         "rps"
       ],
@@ -322,12 +345,12 @@
       "name_order": 45
     },
     {
-      "name": "load.num_prompts",
+      "name": "num_prompts",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "num_prompts",
+        "load.num_prompts",
         "num_requests_sent"
       ],
       "name_token": "n",
@@ -335,50 +358,53 @@
       "name_order": 50
     },
     {
-      "name": "load.num_requests",
+      "name": "num_requests",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
-      "description": "An offline throughput run's own count field; not a name token."
+      "description": "An offline throughput run's own count field; not a name token.",
+      "aliases": [
+        "load.num_requests"
+      ]
     },
     {
-      "name": "load.input_len",
+      "name": "input_len",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "input_len",
+        "input_tokens",
+        "load.input_len",
         "prompt_len",
-        "random_input_len",
-        "input_tokens"
+        "random_input_len"
       ],
       "name_token": "in",
       "name_token_style": "num",
       "name_order": 80
     },
     {
-      "name": "load.output_len",
+      "name": "output_len",
       "type": "integer",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "output_len",
         "gen_len",
-        "random_output_len",
-        "output_tokens"
+        "load.output_len",
+        "output_tokens",
+        "random_output_len"
       ],
       "name_token": "out",
       "name_token_style": "num",
       "name_order": 90
     },
     {
-      "name": "load.dataset",
+      "name": "dataset",
       "type": "string",
       "role": "identity",
       "stability": "stable",
       "aliases": [
-        "dataset",
-        "dataset_name"
+        "dataset_name",
+        "load.dataset"
       ],
       "description": "Where the prompts came from; see `spyre-bench catalogs --datasets`.",
       "name_token": "ds",

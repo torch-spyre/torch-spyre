@@ -1,0 +1,79 @@
+{
+  "benchmarks": [
+    {
+      "backend": "spyre",
+      "iterations": 600,
+      "measurements": {
+        "count": [
+          200,
+          200,
+          200
+        ],
+        "mean_itl_ms": [
+          118.4,
+          118.4,
+          118.4
+        ],
+        "mean_ttft_ms": [
+          402.1,
+          402.1,
+          402.1
+        ],
+        "output_throughput": [
+          86.5815,
+          87.9,
+          89.0427
+        ],
+        "p99_ttft_ms": [
+          1207.7,
+          1207.7,
+          1207.7
+        ],
+        "request_throughput": [
+          1.18594,
+          1.204,
+          1.219652
+        ]
+      },
+      "name": "serving_llama-3.1-8b-instruct_ds-sharegpt_tp2_c8_n200_len8192_seqs16_in512_out128",
+      "props": {
+        "accelerator": "spyre",
+        "accelerator_count": 2,
+        "concurrency": 8,
+        "dataset": "sharegpt",
+        "engine": "vllm",
+        "input_len": 512,
+        "kv_cache_dtype": "fp8",
+        "load_model_type": "closed_loop",
+        "max_model_len": 8192,
+        "max_num_seqs": 16,
+        "model": "meta-llama/Llama-3.1-8B-Instruct",
+        "model_revision": "0e9e39f",
+        "num_prompts": 200,
+        "output_len": 128,
+        "pipeline_parallel": 1,
+        "replicas": 1,
+        "role": "aggregate",
+        "run_mode": "serving",
+        "tensor_parallel": 2,
+        "token_count_source": "server",
+        "warmup_included": 0
+      },
+      "run_props": {
+        "arch": "s390x",
+        "br_run_eid": "exp-7f3a21",
+        "br_version": "0.2",
+        "native.guidellm.--max-seconds": "600",
+        "native.guidellm.--rate-type": "concurrent",
+        "native.vllm.--kv-cache-dtype": "fp8",
+        "native.vllm.--max-model-len": "8192",
+        "native.vllm.--max-num-seqs": "16",
+        "producer.tool": "guidellm",
+        "producer.tool_version": "0.3.1",
+        "registry_version": "2026.12",
+        "run.repeat_count": "3"
+      },
+      "tags": []
+    }
+  ]
+}

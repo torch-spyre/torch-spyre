@@ -1,21 +1,28 @@
 {
   "apiVersion": "bench/v1alpha1",
   "kind": "BenchmarkResults",
+  "registry_version": "2026.12",
   "producer": {
-    "harness": "vllm",
-    "command": "for i in 1 2 3; do vllm bench serve --model unsloth/gpt-oss-20b-BF16 --max-concurrency 5 --num-prompts 200; done"
+    "tool": "vllm",
+    "command": "for i in 1 2 3; do vllm bench serve ...; done"
   },
   "defaults": {
     "backend": "spyre",
-    "props": {
-      "model": "unsloth/gpt-oss-20b-BF16",
-      "run_mode": "serve",
-      "tensor_parallel": 4,
+    "run_mode": "serve",
+    "system": {
+      "model": {
+        "name": "unsloth/gpt-oss-20b-BF16"
+      },
+      "parallelism": {
+        "tensor": 4
+      },
       "max_model_len": 32768,
       "max_num_seqs": 32,
-      "input_len": 200,
-      "dataset": "trace-db2-32k",
       "machine_config": "spyre-4card"
+    },
+    "load": {
+      "dataset": "trace-db2-32k",
+      "input_len": 200
     },
     "run_props": {
       "arch": "s390x"
@@ -24,7 +31,7 @@
   "fold": "mean",
   "cases": [
     {
-      "props": {
+      "load": {
         "concurrency": 5,
         "num_prompts": 200
       },
@@ -102,7 +109,7 @@
       "iterations": 200
     },
     {
-      "props": {
+      "load": {
         "concurrency": 5,
         "num_prompts": 200
       },
@@ -180,7 +187,7 @@
       "iterations": 200
     },
     {
-      "props": {
+      "load": {
         "concurrency": 5,
         "num_prompts": 200
       },

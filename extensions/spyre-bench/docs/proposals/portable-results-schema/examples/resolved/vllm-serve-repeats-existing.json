@@ -89,6 +89,8 @@
       },
       "run_props": {
         "arch": "s390x",
+        "producer.tool": "vllm",
+        "registry_version": "2026.12",
         "run.repeat_count": "3"
       },
       "tags": []

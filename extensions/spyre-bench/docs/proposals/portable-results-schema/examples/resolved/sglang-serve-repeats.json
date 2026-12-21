@@ -24,6 +24,7 @@
       "props": {
         "concurrency": 8,
         "dataset": "sharegpt",
+        "engine": "sglang",
         "machine_config": "spyre-2card",
         "max_model_len": 8192,
         "model": "meta-llama/Llama-3.1-8B-Instruct",
@@ -31,12 +32,16 @@
         "prefill_chunk_size": 2048,
         "run_mode": "serving",
         "speculative_tokens": 3,
-        "tensor_parallel": 2,
-        "x-serving.scheduler": "longest-prefix"
+        "tensor_parallel": 2
       },
       "run_props": {
         "arch": "s390x",
         "machine": "spyre-node3",
+        "native.sglang.--chunked-prefill-size": "2048",
+        "native.sglang.--schedule-policy": "lpm",
+        "producer.tool": "sglang",
+        "producer.tool_version": "0.4.6",
+        "registry_version": "2026.12",
         "run.repeat_count": "3"
       },
       "tags": []

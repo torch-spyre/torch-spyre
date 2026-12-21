@@ -160,9 +160,10 @@
           "$ref": "#/$defs/runProps"
         },
         "run_mode": {
-          "description": "The benchmark kind, which decides the required dimensions: serving, offline_throughput, latency, kernel, training, accuracy. Resolved as the `run_mode` prop.",
+          "description": "The benchmark kind, which decides the required dimensions. `serve` is the legacy spelling of `serving` and is admitted but NOT rewritten: run_mode is identity, so rewriting it would re-key every row uploaded with --run-mode serve. Both spellings exist in the store today.",
           "enum": [
             "serving",
+            "serve",
             "offline_throughput",
             "latency",
             "kernel",

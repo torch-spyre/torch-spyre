@@ -6,19 +6,22 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | File | What it is |
 |---|---|
 | `results.schema.json` | JSON Schema (Draft 2020-12) for the `BenchmarkResults` envelope |
-| `examples/vllm-serve-single.json` | **start here** — one run, no repeats, targeting a benchmark already in the store |
-| `examples/vllm-serve-repeats-existing.json` | the same benchmark measured three times, folded to one averaged row |
-| `examples/vllm-serve-sweep.json` | a 3-point vLLM concurrency sweep carrying dimensions the dashboard has no field for (`kv_cache_dtype`, `quantization`, a team-private `x-aiops.trace_window`) |
-| `examples/sglang-serve-repeats.json` | an SGLang run measured three times, kept as samples rather than meaned |
-| `examples/run-metadata-sidecar.json` | the `RunMetadata` sidecar a launch script writes beside raw harness output |
-| `examples/sglang-adapter.json` | a `ResultsAdapter`: reading a new harness shape as a data file, not a converter change |
-| `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names, aliases, identity-or-context, stability levels, and the name tokens the derived name is built from |
-| **v2, added after the first review** | |
-| `examples/v2-vllm-serve-grouped.json` | the grouped envelope: `system` / `load` / `native` blocks, `run_mode` as the benchmark kind, the three required semantics fields, provenance, and `fold: samples` |
-| `examples/metric-registry.json` | seed `MetricRegistry` — canonical metric names with `unit`, `higher_is_better`, aliases and a written one-line **definition** each |
-| `examples/llm-d-br-adapter.json` | importing an llm-d Benchmark Report, with the identity mapping BR itself does not define |
-| `examples/resolved/v2-vllm-serve-grouped.json` | the grouped envelope flattened to `system.*` / `load.*` props — same row shape, same tables |
-| `examples/resolved/*.json` | **what spyre-bench emits** for three of the above: the ingest-ready `benchmarks` rows, so input and output can be read side by side |
+| **Authored by a producing team** | |
+| `examples/vllm-serve-single.json` | **start here** — one run, no repeats, all 23 metrics of a row already in the store |
+| `examples/vllm-serve-repeats-existing.json` | the same benchmark measured 3x, `fold: mean`, folded to one row |
+| `examples/v2-vllm-serve-grouped.json` | the fullest example: every v2 block, the required semantics fields, provenance, `fold: samples` |
+| `examples/sglang-serve-repeats.json` | SGLang, 3 repeats kept as samples, with its own `native` flags |
+| `examples/vllm-serve-sweep.json` | a 3-point sweep in the **flat** `props` form, still accepted |
+| `examples/llm-d-br-imported.json` | what the BR adapter produces from the artifact below |
+| `examples/run-metadata-sidecar.json` | optional sidecar: launch params beside raw harness output |
+| **Inputs and reference data** | |
+| `examples/llm-d-br-input.json` | an llm-d Benchmark Report v0.2 artifact — the *input* to the adapter, not an output of this proposal |
+| `examples/llm-d-br-adapter.json` | the `ResultsAdapter` that imports it, carrying the identity mapping BR does not define |
+| `examples/sglang-adapter.json` | the same for raw `sglang.bench_serving` output |
+| `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names, aliases, identity-or-context, stability, name tokens |
+| `examples/metric-registry.json` | seed `MetricRegistry` — canonical metric names with unit, direction, aliases and a written definition |
+| **Emitted by spyre-bench** | |
+| `examples/resolved/*.json` | the ingest-ready `benchmarks` rows each envelope resolves to, one per authored example |
 
 **A team uploads the `BenchmarkResults` file — never a `resolved/` one.** The resolved rows are an
 internal intermediate that spyre-bench produces; they are in this folder so reviewers can check the
@@ -52,8 +55,8 @@ folds. Compare the pair:
 row keeps `"request_throughput": [1.21, 1.18, 1.24]` instead of one mean, and still reports
 `run.repeat_count: "3"`.
 
-Only the two `BenchmarkResults` examples are covered by `results.schema.json`; the sidecar, adapter
-and registry are sketched here and get their own schemas if the shape is agreed.
+Every `BenchmarkResults` example is covered by `results.schema.json`; the sidecar, adapters and the
+two registries are sketched here and get their own schemas if the shapes are agreed.
 
 ## Checking it
 
@@ -76,60 +79,68 @@ EOF
 
 ## What was verified before review
 
-- The schema is valid Draft 2020-12 and both envelope examples validate against it.
-- It rejects what the proposal says it rejects: boolean props and measurements, `null` values,
-  `run.*` producer keys, `run.trust`, empty `measurements`, an empty `cases` list, unknown
-  top-level keys, and a wrong `apiVersion`.
-- Resolving `examples/vllm-serve-sweep.json` (defaults merged into each case) produces rows the
-  **real ingest validator accepts** — `offline.benchmark_entries` then `bundle.generic_entries` —
-  and the three sweep points derive three distinct `benchmark_id`s.
-- The dimensions no form field exists for land in identity with no code change:
-  `disc_keys` came back as `('concurrency', 'dataset', 'input_len', 'kv_cache_dtype',
-  'machine_config', 'max_model_len', 'max_num_seqs', 'model', 'num_prompts', 'quantization',
-  'run_mode', 'tensor_parallel', 'x-aiops.trace_window')`, while `arch`, `machine` and
-  `machine_notes` stayed out of the hash as run context.
-- Real `vllm bench serve` output carries **no version field** (checked against an actual
-  `bench_allseq_c5.json` and against `vllm/benchmarks/serve.py`), which is why the format has no
-  harness-version field: nothing produces it, so it could only be hand-fed. A team that wants it
-  writes `run_props: {"harness_version": "…"}`, which needs no schema change.
+The schema is valid Draft 2020-12 and **all six** `BenchmarkResults` examples validate against it.
+Every one of them was resolved through the **real** `offline.benchmark_entries` and
+`bundle.generic_entries`, and the `benchmark_id`s below are the derived values, not illustrations.
 
-### It lands on a benchmark that already exists
+It rejects what the proposal says it rejects: boolean props and measurements, `null` values, `run.*`
+producer keys, `run.trust`, empty `measurements`, an empty `cases` list, unknown top-level keys, and
+a wrong `apiVersion`.
 
-`vllm-serve-single.json` and `vllm-serve-repeats-existing.json` were written against a row already
-uploaded by the current `convert-vllm`
-(`serve_gpt-oss-20b-bf16_ds-trace-db2-32k_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200`,
-`iterations: 600`, `run.repeat_count: "3"`). Resolving each one reproduces it:
+### Grouped authoring does not re-key anything
+
+The point that matters most for adoption. `vllm-serve-single.json` and
+`vllm-serve-repeats-existing.json` are authored in the v2 grouped form (`system` / `load`) and still
+resolve onto the row already in the store:
 
 | Check | Result |
 |---|---|
 | derived name equals the uploaded row's name | yes, exactly |
-| **all 23 metrics** are carried, `std_*` and `p100_*` included | yes — the full set of the real row |
-| every folded mean equals the uploaded value | yes, to the last bit, for all 23 |
-| folded `iterations` equals the uploaded `600` | yes (3 × 200) |
-| folded `run_props["run.repeat_count"]` equals `"3"` | yes |
-| the single-run file carries no `run.repeat_count`, `iterations: 200` | yes |
-| **both resolve to the same `benchmark_id`** — `a8cd9900-4e75-53a7-8efa-9a928f43b46f` | yes |
+| all 23 metrics carried, `std_*` and `p100_*` included | yes |
+| `iterations` 200 for the single run, 600 for the three repeats | yes |
+| `run.repeat_count` absent on the single run, `"3"` on the folded one | yes |
+| props resolve to the **flat** canonical names, not dotted paths | yes — `model`, `tensor_parallel`, `concurrency`, … |
+| **both resolve to `a8cd9900-4e75-53a7-8efa-9a928f43b46f`**, the id already in the store | yes |
 
-The three repeat values of each metric are set symmetrically about the uploaded value, so the mean
-is exact and a reviewer can check any metric by hand. Note that meaning `std_*` and `p99_*`/`p100_*`
-across repeats is approximate — see the `fold` discussion in the proposal.
+The last row is the whole adoption argument: a team moving to this format keeps uploading to the
+**same** benchmark, so existing trend lines continue rather than restarting.
 
-The last row is the one that matters for adoption: a team moving to this format keeps uploading to
-the **same** benchmark, so existing trend lines continue rather than restarting. Repeating a run, or
-not repeating it, does not change the identity either.
+**This was broken in the first v2 draft and the examples caught it.** Flattening to dotted names
+(`system.parallelism.tensor`) gave `32a001e0-9701-5e79-a889-293eed0b95f7` instead — a different
+benchmark, and by extension a re-keying of every serving row ever recorded. Hence the rule that a
+canonical name is the flat one and the grouped path is an alias.
 
-### What v2's grouped example was checked against
+### The fullest example
 
-- `examples/v2-vllm-serve-grouped.json` resolves through the real `offline.benchmark_entries` into
-  **2 rows with 26 identity keys**, every `system.*` and `load.*` key flattened from the nested
-  blocks, and `native.*`, `producer.*`, `image`, `ci_run_url`, `seed` and `registry_version` all in
-  `run_props` where nothing hashes them.
-- `fold: "samples"` keeps all three repeat values per metric (`p99_ttft_ms: [1608.01, 1701.44,
-  1572.9]`) instead of averaging percentiles, with `iterations` 600.
-- The derived names come out in the **v1 format**,
-  `serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200`, built
-  from the registry's `name_token`/`name_order` rather than hard-coded prop spellings. Without that,
-  the v2 rename empties the name — both sweep points came out as bare `serving_gpt-oss-20b-bf16` on
-  the first attempt, which is how the problem was found.
+`v2-vllm-serve-grouped.json` resolves to 2 rows with **26 identity keys** — `accelerator`,
+`accelerator_count`, `engine`, `role`, `load_model_type`, `token_count_source`, `warmup_included`
+and the rest, all flat — while `arch`, `machine`, `image`, `ci_run_url`, `seed`,
+`registry_version`, `producer.*` and the three `native.vllm.*` flags stay in `run_props` where
+nothing hashes them. `fold: "samples"` keeps all three repeat values per metric
+(`p99_ttft_ms: [1608.01, 1701.44, 1572.9]`) rather than averaging percentiles, with `iterations` 600.
 
-No converter or dashboard code is included: this is the format only.
+Note what the new dimensions cost: 26 keys against the 10 of `vllm-serve-single.json`, so this is a
+**different benchmark** from the minimal one. That is correct — it records strictly more about what
+was measured — but it is the re-keying consequence in action, and the reason to state a benchmark's
+full dimension set from its first upload.
+
+### The llm-d BR round trip
+
+`llm-d-br-input.json` is an illustrative BR v0.2 artifact (field spellings per the review's summary
+of the BR README, **not** checked against the live schema). `llm-d-br-adapter.json` maps it, and
+`llm-d-br-imported.json` is the envelope that comes out: 3 BR reports sharing one `run.eid` become
+3 cases of one identity, folded to a single row with 21 identity keys and
+`run.repeat_count: "3"`, carrying `br_version` and `br_run_eid` as context.
+
+It also exercises the reason units belong in a registry: BR reports `time_to_first_token` in
+**seconds**, which the metric registry converts to the canonical `mean_ttft_ms`. Trusting the name
+alone would have been off by 1000×.
+
+### Other checks
+
+- Real `vllm bench serve` output carries **no version field** (checked against an actual
+  `bench_allseq_c5.json` and `vllm/benchmarks/serve.py`), which is why the format has no
+  harness-version field: nothing produces it, so it could only be hand-fed.
+- `run_mode` has two live spellings, `serve` and `serving`, which are already two benchmarks for one
+  concept in the store. The enum admits both and the registry deliberately does **not** alias them,
+  because rewriting would re-key existing rows. See review question 6.
