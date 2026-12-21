@@ -40,7 +40,7 @@
           1601884.2
         ]
       },
-      "name": "serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
       "props": {
         "accelerator": "spyre",
         "accelerator_count": 4,
@@ -64,7 +64,7 @@
         "pipeline_parallel": 1,
         "quantization": "w8a8",
         "role": "aggregate",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 4,
         "token_count_source": "server",
         "warmup_included": 0
@@ -124,7 +124,7 @@
           1812277.4
         ]
       },
-      "name": "serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
       "props": {
         "accelerator": "spyre",
         "accelerator_count": 4,
@@ -148,7 +148,7 @@
         "pipeline_parallel": 1,
         "quantization": "w8a8",
         "role": "aggregate",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 4,
         "token_count_source": "server",
         "warmup_included": 0

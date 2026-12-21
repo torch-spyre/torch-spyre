@@ -160,9 +160,8 @@
           "$ref": "#/$defs/runProps"
         },
         "run_mode": {
-          "description": "The benchmark kind, which decides the required dimensions. `serve` is the legacy spelling of `serving` and is admitted but NOT rewritten: run_mode is identity, so rewriting it would re-key every row uploaded with --run-mode serve. Both spellings exist in the store today.",
+          "description": "The benchmark kind, which decides the required dimensions. `serve` is the serving kind: it is the spelling the live rows use, so it is canonical.",
           "enum": [
-            "serving",
             "serve",
             "offline_throughput",
             "latency",

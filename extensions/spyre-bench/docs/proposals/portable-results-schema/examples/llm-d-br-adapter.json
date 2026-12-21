@@ -10,7 +10,7 @@
     "all_of": ["kind", "version", "run", "scenario"],
     "equals": { "kind": "BenchmarkReport" }
   },
-  "run_mode": "serving",
+  "run_mode": "serve",
   "records": "$.results[*]",
 
   "_comment_identity": "BR splits each stack component into metadata / standardized / native. Only `standardized` is vendor-neutral, so only it is eligible for identity; `native` is carried as run context verbatim.",

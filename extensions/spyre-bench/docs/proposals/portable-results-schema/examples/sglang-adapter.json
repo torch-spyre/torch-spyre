@@ -9,7 +9,7 @@
     "all_of": ["backend", "request_throughput", "output_throughput"],
     "none_of": ["avg_latency"]
   },
-  "run_mode": "serving",
+  "run_mode": "serve",
   "records": "$",
   "measurements": {
     "include": ["request_throughput", "output_throughput", "total_token_throughput"],
@@ -21,7 +21,7 @@
     { "key": "concurrency", "from": "$.max_concurrency" },
     { "key": "num_prompts", "from": "$.num_prompts" },
     { "key": "dataset", "from": "$.dataset_name" },
-    { "key": "run_mode", "value": "serving" }
+    { "key": "run_mode", "value": "serve" }
   ],
   "iterations": { "from": "$.completed" }
 }

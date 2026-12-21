@@ -12,7 +12,6 @@
       "role": "identity",
       "stability": "stable",
       "enum": [
-        "serving",
         "serve",
         "offline_throughput",
         "latency",
@@ -20,7 +19,7 @@
         "training",
         "accuracy"
       ],
-      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. KNOWN DEFECT: `serve` and `serving` are both reachable today (convert-vllm's --run-mode serve passes 'serve', its default writes 'serving'), and because run_mode is identity they are already two benchmarks for one concept. Deliberately NOT aliased: rewriting one to the other would re-key every row that used it. Fixing the split needs a backfill decision, not a registry entry -- see the proposal's review questions."
+      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. `serve` is the serving kind -- the spelling the live rows carry. NOTE: convert-vllm's own default writes `serving` instead (RUN_MODE_OF_SCHEMA), so that default should change to `serve` in the same release, or rows from the two paths stay separate benchmarks."
     },
     {
       "name": "model",

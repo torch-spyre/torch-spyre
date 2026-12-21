@@ -141,6 +141,5 @@ alone would have been off by 1000×.
 - Real `vllm bench serve` output carries **no version field** (checked against an actual
   `bench_allseq_c5.json` and `vllm/benchmarks/serve.py`), which is why the format has no
   harness-version field: nothing produces it, so it could only be hand-fed.
-- `run_mode` has two live spellings, `serve` and `serving`, which are already two benchmarks for one
-  concept in the store. The enum admits both and the registry deliberately does **not** alias them,
-  because rewriting would re-key existing rows. See review question 6.
+- `run_mode` is `serve` everywhere, matching the live rows. `convert-vllm`'s default still writes
+  `serving`, which should change in the same release — see review question 6.

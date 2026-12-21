@@ -20,7 +20,7 @@
           1.24
         ]
       },
-      "name": "serving_llama-3.1-8b-instruct_ds-sharegpt_mc-spyre-2card_tp2_c8_n200_len8192",
+      "name": "serve_llama-3.1-8b-instruct_ds-sharegpt_mc-spyre-2card_tp2_c8_n200_len8192",
       "props": {
         "concurrency": 8,
         "dataset": "sharegpt",
@@ -30,7 +30,7 @@
         "model": "meta-llama/Llama-3.1-8B-Instruct",
         "num_prompts": 200,
         "prefill_chunk_size": 2048,
-        "run_mode": "serving",
+        "run_mode": "serve",
         "speculative_tokens": 3,
         "tensor_parallel": 2
       },

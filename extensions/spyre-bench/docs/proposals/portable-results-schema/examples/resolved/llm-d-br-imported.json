@@ -35,7 +35,7 @@
           1.219652
         ]
       },
-      "name": "serving_llama-3.1-8b-instruct_ds-sharegpt_tp2_c8_n200_len8192_seqs16_in512_out128",
+      "name": "serve_llama-3.1-8b-instruct_ds-sharegpt_tp2_c8_n200_len8192_seqs16_in512_out128",
       "props": {
         "accelerator": "spyre",
         "accelerator_count": 2,
@@ -54,7 +54,7 @@
         "pipeline_parallel": 1,
         "replicas": 1,
         "role": "aggregate",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 2,
         "token_count_source": "server",
         "warmup_included": 0

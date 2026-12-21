@@ -381,16 +381,15 @@ name changes for anyone.
 #### `run_mode` is the benchmark kind, and it decides what is required
 
 Promoted from "a prop that happens to exist" to the discriminator, with an enum —
-`serving`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
+`serve`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
 per kind.
 
-**A defect found while converting the examples: `serve` and `serving` are both live.**
-`convert-vllm --run-mode serve` writes `run_mode: "serve"` while its default writes `"serving"`
-(`_SCHEMA_OF_RUN_MODE` versus `RUN_MODE_OF_SCHEMA`), and since `run_mode` is identity, **the store
-already holds two benchmarks for one concept**. The real uploaded row this proposal's examples
-target is a `serve` row. The enum therefore admits `serve` as legacy, and the registry deliberately
-does **not** alias it to `serving`: rewriting would re-key every row that used it. Repairing the
-split is a backfill decision — see the review questions — not something a registry entry can do. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
+**`serve` is the canonical serving spelling**, because it is what the live rows carry. One loose end
+follows from that and should be fixed in the same release: `convert-vllm`'s own default writes
+`serving` instead (`RUN_MODE_OF_SCHEMA`), so until that default changes to `serve`, rows from the
+converter's default path and rows from an envelope are separate benchmarks. A one-line change, but
+it has to be deliberate, because `run_mode` is identity and rewriting it re-keys whatever used the
+old value. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
 `load.{model_type,concurrency|request_rate,dataset}`, `load.token_count_source` and
 `load.warmup_included`. A kind the registry does not know is rejected rather than guessed, because
 every current example is serving and silence there is how a training run would land mis-keyed.
@@ -892,12 +891,10 @@ Opened by the v2 revision:
 5. **Should `image` really be run context?** It is called out as a judgement call because baselines
     (vllm-ascend) treat the build as identity while trend lines cannot. If both are wanted, the
     answer may be that a *baseline* pins the image in its own record, not that the row hashes it.
-6. **What do we do about `run_mode: "serve"` versus `"serving"`?** They are already two benchmarks
-    for one concept in the live store (see the `run_mode` section). Options: leave both and document
-    it; alias one way and backfill the affected rows onto the surviving id; or alias one way and
-    accept a visible series break at the switch. This needs a decision from whoever owns the data
-    rather than a schema change — and it is the worked example of why registry aliasing has to
-    happen at write time and can never be applied retroactively.
+6. **Confirm the `run_mode` loose end.** `serve` is canonical here; `convert-vllm`'s default still
+    writes `serving`. Changing that default is the intended fix — the question is only whether rows
+    already written as `serving` get backfilled onto the `serve` id, or are left as a series that
+    stops where the switch happens.
 
 ## Appendix
 

@@ -9,11 +9,24 @@
   },
   "defaults": {
     "backend": "spyre",
-    "run_mode": "serving",
+    "run_mode": "serve",
     "system": {
-      "model": { "name": "unsloth/gpt-oss-20b-BF16", "revision": "a1b2c3d4e5f6" },
-      "accelerator": { "vendor": "ibm", "model": "spyre", "count": 4, "memory_gib": 128 },
-      "parallelism": { "tensor": 4, "pipeline": 1, "expert": 1, "data": 1 },
+      "model": {
+        "name": "unsloth/gpt-oss-20b-BF16",
+        "revision": "a1b2c3d4e5f6"
+      },
+      "accelerator": {
+        "vendor": "ibm",
+        "model": "spyre",
+        "count": 4,
+        "memory_gib": 128
+      },
+      "parallelism": {
+        "tensor": 4,
+        "pipeline": 1,
+        "expert": 1,
+        "data": 1
+      },
       "engine": "vllm",
       "attention_backend": "flash",
       "role": "aggregate",
@@ -48,28 +61,90 @@
   "fold": "samples",
   "cases": [
     {
-      "load": { "concurrency": 5, "num_prompts": 200 },
+      "load": {
+        "concurrency": 5,
+        "num_prompts": 200
+      },
       "measurements": {
-        "request_throughput": [0.6075, 0.5981, 0.6142],
-        "output_throughput": [39.485, 38.902, 39.871],
-        "mean_ttft_ms": [379.49, 391.02, 372.18],
-        "p99_ttft_ms": [1608.01, 1701.44, 1572.90],
-        "mean_itl_ms": [120.67, 122.41, 119.88],
-        "count": [200, 200, 200],
-        "sum_e2el_ms": [1620395.4, 1648112.0, 1601884.2]
+        "request_throughput": [
+          0.6075,
+          0.5981,
+          0.6142
+        ],
+        "output_throughput": [
+          39.485,
+          38.902,
+          39.871
+        ],
+        "mean_ttft_ms": [
+          379.49,
+          391.02,
+          372.18
+        ],
+        "p99_ttft_ms": [
+          1608.01,
+          1701.44,
+          1572.9
+        ],
+        "mean_itl_ms": [
+          120.67,
+          122.41,
+          119.88
+        ],
+        "count": [
+          200,
+          200,
+          200
+        ],
+        "sum_e2el_ms": [
+          1620395.4,
+          1648112.0,
+          1601884.2
+        ]
       },
       "iterations": 600
     },
     {
-      "load": { "concurrency": 16, "num_prompts": 200 },
+      "load": {
+        "concurrency": 16,
+        "num_prompts": 200
+      },
       "measurements": {
-        "request_throughput": [1.8124, 1.7998, 1.8301],
-        "output_throughput": [112.77, 111.94, 113.82],
-        "mean_ttft_ms": [812.03, 828.60, 801.47],
-        "p99_ttft_ms": [3380.70, 3471.22, 3310.08],
-        "mean_itl_ms": [138.20, 139.77, 137.44],
-        "count": [200, 200, 200],
-        "sum_e2el_ms": [1824520.0, 1841003.6, 1812277.4]
+        "request_throughput": [
+          1.8124,
+          1.7998,
+          1.8301
+        ],
+        "output_throughput": [
+          112.77,
+          111.94,
+          113.82
+        ],
+        "mean_ttft_ms": [
+          812.03,
+          828.6,
+          801.47
+        ],
+        "p99_ttft_ms": [
+          3380.7,
+          3471.22,
+          3310.08
+        ],
+        "mean_itl_ms": [
+          138.2,
+          139.77,
+          137.44
+        ],
+        "count": [
+          200,
+          200,
+          200
+        ],
+        "sum_e2el_ms": [
+          1824520.0,
+          1841003.6,
+          1812277.4
+        ]
       },
       "iterations": 600
     }

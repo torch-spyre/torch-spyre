@@ -9,7 +9,7 @@
   },
   "defaults": {
     "backend": "spyre",
-    "run_mode": "serving",
+    "run_mode": "serve",
     "system": {
       "model": {
         "name": "meta-llama/Llama-3.1-8B-Instruct"

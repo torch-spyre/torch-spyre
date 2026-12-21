@@ -32,7 +32,7 @@
           792.6167838443878
         ]
       },
-      "name": "serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
       "props": {
         "concurrency": 5,
         "dataset": "trace-aiops",
@@ -44,7 +44,7 @@
         "model": "unsloth/gpt-oss-20b-BF16",
         "num_prompts": 200,
         "quantization": "w8a8",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 4,
         "x-aiops.trace_window": "2026-11-peak"
       },
@@ -87,7 +87,7 @@
           2261.4
         ]
       },
-      "name": "serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
       "props": {
         "concurrency": 16,
         "dataset": "trace-aiops",
@@ -99,7 +99,7 @@
         "model": "unsloth/gpt-oss-20b-BF16",
         "num_prompts": 200,
         "quantization": "w8a8",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 4,
         "x-aiops.trace_window": "2026-11-peak"
       },
@@ -142,7 +142,7 @@
           3610.2
         ]
       },
-      "name": "serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c32_n200_len32768_seqs32_in200",
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c32_n200_len32768_seqs32_in200",
       "props": {
         "concurrency": 32,
         "dataset": "trace-aiops",
@@ -154,7 +154,7 @@
         "model": "unsloth/gpt-oss-20b-BF16",
         "num_prompts": 200,
         "quantization": "w8a8",
-        "run_mode": "serving",
+        "run_mode": "serve",
         "tensor_parallel": 4,
         "x-aiops.trace_window": "2026-11-peak"
       },
