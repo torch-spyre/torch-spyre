@@ -25,7 +25,7 @@ stored row's shape.
 A team measures `vllm bench serve`, wants the numbers on the dashboard, and needs dimensions
 recorded that their harness never reports — `tensor_parallel`, `max_model_len`, the dataset, the
 hardware configuration. Today those are **typed into the dashboard by hand, per upload**, from a
-fixed set of nine form fields.
+fixed set of form fields -- 15 value flags plus `--repeats` at the last count.
 
 That does not scale, in two separate ways:
 
@@ -246,7 +246,7 @@ Schema and validation from the machinery that already exists (`spyre-bench gen-s
   "registry_version": "2026.12",
   "producer": { "tool": "vllm", "tool_version": "0.11.0", "command": "vllm bench serve --max-concurrency 5" },
   "defaults": {
-    "run_mode": "serving",
+    "run_mode": "serve",
     "system": {
       "model": { "name": "unsloth/gpt-oss-20b-BF16", "revision": "a1b2c3d" },
       "accelerator": { "vendor": "ibm", "model": "spyre", "count": 4, "memory_gib": 128 },
@@ -358,13 +358,26 @@ name changes for anyone.
 - **`defaults` merge is deep, per dotted leaf.** The examples split `load` between `defaults` and
   the case, so a shallow merge would drop `dataset` and `input_len` and re-key every row. The merge
   happens after flattening: leaf keys override leaf keys.
-- **A derived name is a label, not a key.** Two different benchmarks can share one, because only ten
-  dimensions carry a `name_token` — `examples/resolved/vllm-serve-full.json` (20 props) and
-  `examples/resolved/vllm-serve-sweep.json` (13 props) produce the identical name
-  `serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200` for
-  different ids. Identity is the props; the name only has to be stable and informative. Directory
-  output must therefore disambiguate — append a short digest of the id when two identities collide —
-  rather than silently overwrite one file with the other.
+- **The derived name is itself a hash input, so it is part of identity.**
+  `BenchmarkId.derive(component, name, tags, disc, disc_keys)` takes the name, so changing it changes
+  the benchmark. Measured on the row in the store, with the props held constant throughout:
+
+  ```text
+  serve_…_tp4_c5_n200_len32768_seqs32_in200      a8cd9900-4e75-53a7-8efa-9a928f43b46f
+  …with a 4-char digest appended                 4c6c0fb9-0f46-5683-b188-fdf0a37c8b55
+  …same tokens in a different order              bb75661b-85d4-518b-a3e0-d15d70dbabf7
+  ```
+
+  Three consequences this proposal has to honour:
+
+  1. **`name_token` and `name_order` freeze when the registry is published.** Re-ordering a token or
+     changing a slug rule silently re-keys every benchmark carrying it.
+  2. **A case-level `name` override changes the id.** It is not cosmetic.
+  3. **A collision digest must never reach the stored name.** Two benchmarks *can* derive one name —
+     `vllm-serve-full.json` (20 props) and `vllm-serve-sweep.json` (13 props) do, because only ten
+     dimensions carry a token — so directory output disambiguates the **filename** only. The ids
+     already differ, because the props do.
+
 - **`component` is a hash input and the envelope never names it.** It comes from the bundle
   (`--component`), not the results file, which is why an id quoted here is only reproducible against
   the component it was derived under. If a producer should be able to state it, that is a new
@@ -392,9 +405,27 @@ rejected or renamed existing kinds — those are now input aliases onto the decl
 `serving` is likewise accepted as input and written as `serve`. Every rewrite is write-time: rows
 already recorded under any of these values keep their id and history untouched.
 
-Required dimensions are then declared per kind. For `serve`: `system.model.name`,
-`system.accelerator.{model,count}`, `load.{model_type,concurrency|request_rate,dataset}`,
-`load.token_count_source` and `load.warmup_included` — subject to omit-if-default above.
+**Both write routes must change together, in the resolver's release.** `convert_vllm`'s default
+still writes `serving` (`RUN_MODE_OF_SCHEMA`), and the dashboard's run-mode select defaults to
+"Detected from the file", which takes that path. Until both write `serve`, the converter and an
+envelope produce different values for the same run — and the divergence is doubled, because
+`run_mode` is both a hashed prop **and** the first token of the derived name, which is itself a hash
+input. Two ids, one configuration. One line in each, and a precondition of this proposal rather than
+a follow-up.
+
+Required dimensions are declared per kind, **and the schema enforces them** so prose and schema
+cannot drift. For `serve`: `system.model`, `load.model_type`, `load.token_count_source` and
+`load.warmup_included`. The three `load` fields each carry a registry default, so stating them adds
+no prop and cannot change an id — which is exactly why they can be required without breaking
+anything, and `examples/vllm-serve-single.json` still resolves onto
+`a8cd9900-4e75-53a7-8efa-9a928f43b46f` with all three declared.
+
+`system.accelerator.{model,count}` is **recommended, not required**: it has no safe default, so
+requiring it would change the id of every benchmark that does not already carry it. A new benchmark
+should state it; an existing one gains it only as a deliberate re-key.
+
+The flat `props` form is a compatibility path and is **exempt** from per-kind requirements — a new
+producer uses the grouped form, where the contract is enforced.
 
 #### Semantics, not just dimensions
 
@@ -574,7 +605,7 @@ So that a harness we have never seen needs a data file, not a Python change. Dec
   "kind": "ResultsAdapter",
   "metadata": { "name": "sglang-serve" },
   "detect": { "all_of": ["$.backend", "$.total_throughput"] },
-  "run_mode": "serving",
+  "run_mode": "serve",
   "records": "$",
   "measurements": {
     "include": ["total_throughput", "mean_ttft_ms", "mean_itl_ms"],
@@ -922,6 +953,47 @@ Worth being explicit, because "the harness reports it" is often false:
 Everything a team must author is something its launch script already knows. Nothing in the format
 has to be looked up, and no field exists that only a human could fill in — a field like that would
 reintroduce the manual entry this proposal removes, which is why the harness version is not one.
+
+## Corrections worth carrying
+
+Small, but each is something an earlier draft of this document asserted wrongly.
+
+- **A quoted id is scoped to its component.** `component` is a hash input, so
+  `a8cd9900-4e75-53a7-8efa-9a928f43b46f` holds under `spyre-inference`; the same row under
+  `torch-spyre` is `de3181e7-7504-592a-9117-604352410223`. Every id quoted in this document is
+  `spyre-inference`.
+- **The generic ingest path refuses only `run.trust`.** `benchmark_entries` checks that one key;
+  `upload_id`, `round` and `claim.*` are enforced by `_reserved()` on bench Result files, not on a
+  generic results file. This schema refuses them anyway — defence in depth, not a mirror of the
+  ingest, which is the honest reason.
+- **An envelope sent to the dashboard today fails loudly, not silently.** `_json_kind` falls through
+  to `vllm` and `check_vllm` then refuses it: a misleading error rather than a quiet
+  misclassification.
+- **`token_count_source: server` is a default, not a guarantee.** vLLM falls back to client-side
+  retokenisation when the server returns no usage block, so a run can differ from the default it
+  declared. SGLang reports both counts, which is why an adapter should state it rather than assume.
+- **OTel's closer analogue is the client-side metric.**
+  `gen_ai.client.inference.time_to_first_chunk` corresponds to a client-measured TTFT far better
+  than the server-side `gen_ai.server.time_to_first_token`. Neither is aliased — both are
+  histograms.
+- **`purpose` is a real exception to "a producer must not assert its own provenance".** A producer
+  can set `purpose: nightly` and so join baseline windows. That is deliberate, but it is an
+  exception, and the receiving channel should be able to override it. `run.trust` stays unwritable,
+  which is the part that cannot be relaxed.
+- **The native path writes `unit.<metric>` run props and the resolver does not.** Whether it should,
+  now that a metric registry carries the unit, is an open call.
+
+## Deferred to follow-ups
+
+Agreed as worth doing, not done here: typing integral dimensions as `integer` and matching reserved
+keys case-insensitively in the schema (`4.0`, `Run.trust`, `Upload_id` and a blank `name` are all
+still accepted); emitting a `run.repeat` index per repeat under `fold: separate`, as
+`vllm.write_benchmarks` does, so the repeat-aware views see them; re-deriving the BR adapter from
+the live `br_v0_2_example.yaml` and schema and using it as a test fixture; retargeting the SGLang
+adapter at `sglang.benchmark.server_traffic` (the old module was removed), including parsing its
+non-JSON `Infinity` and taking concurrency and prompt count from the run arguments rather than the
+measured output; and an explicit allowlist for any `--metadata` lifting, since vLLM's own top-level
+`date` would otherwise make every run its own benchmark.
 
 ## Known gaps in this draft
 

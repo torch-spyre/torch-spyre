@@ -52,6 +52,7 @@
         "arch": "s390x",
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
         "run.purpose": "upload",
         "run.validity": "external"
       },
@@ -109,6 +110,7 @@
         "arch": "s390x",
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
         "run.purpose": "upload",
         "run.validity": "external"
       },
@@ -166,6 +168,7 @@
         "arch": "s390x",
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
         "run.purpose": "upload",
         "run.validity": "external"
       },

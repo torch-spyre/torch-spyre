@@ -3,7 +3,8 @@
   "kind": "MetricRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed. Canonical metric names, units, direction and -- the part that actually prevents drift -- a written one-line definition. The resolver rewrites a known alias to its canonical name at write time. RULE: a name is aliased only ACROSS PRODUCERS, never over a name that already appears in the store. `requests_per_second`, `tokens_per_second`, `completed`, `failed` and `itl_ms` are therefore NOT aliases -- convert_vllm emits them and stored runs carry them, so rewriting them would rename live data. A cross-producer alias that changes unit must declare `from_unit` and `factor`; an alias whose statistic or vantage point differs is not an alias at all. Unit, definition and direction are registry metadata read by the resolver and the dashboard: they are not new columns, and no stored row changes. `unit_aliases` carry `from_unit` and `factor`: a cross-producer name in a different unit is converted, not just renamed. An alias whose STATISTIC or VANTAGE POINT differs is never an alias -- OTel's gen_ai.server.time_to_first_token is a server-side histogram in seconds and is cited as prior art only."
+    "description": "DRAFT seed. Canonical metric names, units, direction and -- the part that actually prevents drift -- a written one-line definition. The resolver rewrites a known alias to its canonical name at write time. RULE: a name is aliased only ACROSS PRODUCERS, never over a name that already appears in the store. `requests_per_second`, `tokens_per_second`, `completed`, `failed` and `itl_ms` are therefore NOT aliases -- convert_vllm emits them and stored runs carry them, so rewriting them would rename live data. A cross-producer alias that changes unit must declare `from_unit` and `factor`; an alias whose statistic or vantage point differs is not an alias at all. Unit, definition and direction are registry metadata read by the resolver and the dashboard: they are not new columns, and no stored row changes. `unit_aliases` carry `from_unit` and `factor`: a cross-producer name in a different unit is converted, not just renamed. An alias whose STATISTIC or VANTAGE POINT differs is never an alias -- OTel's gen_ai.server.time_to_first_token is a server-side histogram in seconds and is cited as prior art only.",
+    "alias_rule": "An alias may only rename a name whose statistic AND unit are both known. If either is unknown, or the statistic differs (pooled vs per-request), or the vantage point differs (server-side vs client-side), it is not an alias and belongs in a per-harness adapter where the tool's semantics are known. OTel's gen_ai.server.time_to_first_token is server-side and in seconds, so it is prior art only; its client-side counterpart gen_ai.client.inference.time_to_first_chunk is the closer analogue to a vLLM TTFT, and is still not aliased because the statistic is a histogram."
   },
   "metrics": [
     {
@@ -45,16 +46,9 @@
       "unit": "ms",
       "higher_is_better": false,
       "stability": "stable",
-      "aliases": [
-        "time_to_first_token_ms"
-      ],
       "definition": "Mean time from request submission to its first output token, INCLUDING time queued at the server. Excludes client-side request construction. OTel's gen_ai.server.time_to_first_token is the same quantity in seconds.",
-      "alias_note": "Dropped alias(es) gen_ai.server.time_to_first_token, mean_ttft, ttft_ms: already stored under that name, and aliasing would rename live data.",
+      "alias_note": "No alias for `ttft_ms`, `mean_ttft`, `time_to_first_token_ms` or `ttft_s`: none of them states both a statistic and a unit, and a per-request or unit-less value does not become a mean in milliseconds by being renamed. A harness whose own spelling is unambiguous maps it in its ADAPTER, where the statistic is known from the tool.",
       "unit_aliases": {
-        "ttft_s": {
-          "from_unit": "s",
-          "factor": 1000
-        },
         "mean_ttft_s": {
           "from_unit": "s",
           "factor": 1000
@@ -66,34 +60,24 @@
       "unit": "ms",
       "higher_is_better": false,
       "stability": "stable",
-      "aliases": [
-        "ttft_p99_ms",
-        "p99_time_to_first_token_ms"
-      ],
-      "definition": "99th percentile of the same quantity, computed by the producer over its own requests. NEVER averaged across repeats: the mean of three p99s is not the p99 of the pooled set."
+      "definition": "99th percentile of the same quantity, computed by the producer over its own requests. NEVER averaged across repeats: the mean of three p99s is not the p99 of the pooled set.",
+      "alias_note": "Per-harness percentile spellings belong in the adapter, not here: p90/p95/p99 vary by release."
     },
     {
       "name": "mean_itl_ms",
       "unit": "ms",
       "higher_is_better": false,
       "stability": "stable",
-      "aliases": [
-        "inter_token_latency_ms",
-        "mean_inter_token_latency_ms"
-      ],
       "definition": "Mean of EVERY inter-token gap, pooled across all requests -- vLLM accumulates `itls += outputs[i].itl` into one flat list and takes np.mean over it, so a request with many tokens weighs more than a short one. NOT the mean of per-request averages. Contrast mean_tpot_ms, which is averaged per request first.",
-      "alias_note": "Dropped alias(es) itl_ms: already stored under that name, and aliasing would rename live data."
+      "alias_note": "No global alias: BR reports this in s/token and other harnesses differ in whether the value is pooled over gaps or averaged per request, which is a different statistic, not a different name. Adapters map it with the tool's semantics declared."
     },
     {
       "name": "mean_tpot_ms",
       "unit": "ms",
       "higher_is_better": false,
       "stability": "stable",
-      "aliases": [
-        "tpot_ms",
-        "time_per_output_token_ms"
-      ],
-      "definition": "Mean over REQUESTS of (end-to-end latency minus TTFT) / (output tokens - 1). vLLM appends one tpot per request and means those, so every request weighs the same. Derived from totals, not measured between tokens -- which is why it differs from mean_itl_ms even on the same run."
+      "definition": "Mean over REQUESTS of (end-to-end latency minus TTFT) / (output tokens - 1). vLLM appends one tpot per request and means those, so every request weighs the same. Derived from totals, not measured between tokens -- which is why it differs from mean_itl_ms even on the same run.",
+      "alias_note": "No global alias: BR reports this in s/token and other harnesses differ in whether the value is pooled over gaps or averaged per request, which is a different statistic, not a different name. Adapters map it with the tool's semantics declared."
     },
     {
       "name": "mean_e2el_ms",
@@ -101,11 +85,10 @@
       "higher_is_better": false,
       "stability": "stable",
       "aliases": [
-        "end_to_end_latency_ms",
         "mean_e2e_latency_ms"
       ],
       "definition": "Mean time from request submission to its last output token, including queueing.",
-      "alias_note": "mean_e2e_latency_ms is SGLang's spelling (verified against its bench_serving)."
+      "alias_note": "mean_e2e_latency_ms is SGLang's spelling and states both statistic and unit, so it is a safe global alias."
     },
     {
       "name": "count",

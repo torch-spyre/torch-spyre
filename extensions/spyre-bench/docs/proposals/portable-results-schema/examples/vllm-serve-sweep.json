@@ -2,7 +2,7 @@
   "apiVersion": "bench/v1alpha1",
   "kind": "BenchmarkResults",
   "producer": {
-    "harness": "vllm",
+    "tool": "vllm",
     "command": "vllm bench serve --model unsloth/gpt-oss-20b-BF16 --dataset-name custom --max-concurrency $C"
   },
   "defaults": {

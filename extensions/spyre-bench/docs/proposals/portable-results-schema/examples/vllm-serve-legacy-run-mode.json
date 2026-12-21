@@ -22,7 +22,10 @@
     },
     "load": {
       "dataset": "trace-db2-32k",
-      "input_len": 200
+      "input_len": 200,
+      "model_type": "closed_loop",
+      "token_count_source": "server",
+      "warmup_included": 0
     },
     "run_props": {
       "arch": "s390x"

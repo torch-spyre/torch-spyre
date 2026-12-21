@@ -24,7 +24,10 @@
       "prefill_chunk_size": 2048
     },
     "load": {
-      "dataset": "sharegpt"
+      "dataset": "sharegpt",
+      "model_type": "closed_loop",
+      "token_count_source": "server",
+      "warmup_included": 0
     },
     "run_props": {
       "arch": "s390x",

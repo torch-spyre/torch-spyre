@@ -80,7 +80,7 @@ EOF
 
 ## What was verified before review
 
-The schema is valid Draft 2020-12 and **all six** `BenchmarkResults` examples validate against it.
+The schema is valid Draft 2020-12 and **all 7** `BenchmarkResults` examples validate against it.
 Every one of them was resolved through the **real** `offline.benchmark_entries` and
 `bundle.generic_entries`, and the `benchmark_id`s below are the derived values, not illustrations.
 
@@ -139,9 +139,10 @@ full dimension set from its first upload.
 
 `llm-d-br-input.json` is an illustrative BR v0.2 artifact (field spellings per the review's summary
 of the BR README, **not** checked against the live schema). `llm-d-br-adapter.json` maps it, and
-`llm-d-br-imported.json` is the envelope that comes out: 3 BR reports sharing one `run.eid` become
-3 cases of one identity, folded to a single row with 21 identity keys and
-`run.repeat_count: "3"`, carrying `br_version` and `br_run_eid` as context.
+`llm-d-br-imported.json` is the envelope that comes out: 1 case, resolving to one row with
+16 identity keys, carrying `br_version`, `br_run_uid`, `br_run_eid` and `br_stage` as context.
+BR's `run.eid` groups the **stages** of one run rather than its repeats, so the adapter does not fold
+on it; repeats arrive as separate reports and are folded by matching identity.
 
 It also exercises the reason units belong in a registry: BR reports `time_to_first_token` in
 **seconds**, which the metric registry converts to the canonical `mean_ttft_ms`. Trusting the name

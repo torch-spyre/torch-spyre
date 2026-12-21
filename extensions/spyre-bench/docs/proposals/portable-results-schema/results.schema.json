@@ -89,7 +89,7 @@
   },
   "$defs": {
     "propValue": {
-      "description": "A string or a number; never a boolean (the ingest refuses them) and never null. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark.",
+      "description": "A string or a number; never a boolean (the ingest refuses them) and never null. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark. A default is compared after DerivedId.norm(str(v)), so 0, \"0\" and 0.0 are the same value for omit-if-default; a declared default is immutable once the registry is published, because changing it would start writing a prop that used to be omitted.",
       "type": [
         "string",
         "number"
@@ -387,6 +387,57 @@
           "iterations": 200
         }
       ]
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "defaults": {
+            "properties": {
+              "run_mode": {
+                "enum": [
+                  "serve",
+                  "serving"
+                ]
+              }
+            },
+            "required": [
+              "run_mode"
+            ]
+          }
+        },
+        "required": [
+          "defaults"
+        ]
+      },
+      "then": {
+        "properties": {
+          "defaults": {
+            "properties": {
+              "system": {
+                "required": [
+                  "model"
+                ],
+                "description": "serve requires system.model."
+              },
+              "load": {
+                "required": [
+                  "model_type",
+                  "token_count_source",
+                  "warmup_included"
+                ],
+                "description": "serve requires the three semantics fields. Each has a registry default, so stating it adds no prop and cannot change an id -- which is why it can be required without breaking anything."
+              }
+            },
+            "required": [
+              "system",
+              "load"
+            ]
+          }
+        }
+      },
+      "_comment": "run_mode: serve must declare system.model and the three load semantics fields."
     }
   ]
 }
