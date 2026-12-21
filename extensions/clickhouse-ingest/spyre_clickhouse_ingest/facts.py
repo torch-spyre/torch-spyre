@@ -14,19 +14,29 @@
 
 """Curated facts: propose, approve, retract and read the facts no CI run can measure.
 
-`python -m spyre_clickhouse_ingest facts {propose|import|approve|reject|retract|list|history|kinds} ...`.
+`python -m spyre_clickhouse_ingest facts {propose|import|approve|reject|retract|list|history|kinds} ...`,
+e.g. `facts propose round.yaml --actor amy@example.com --dry-run`.
 Rows are append-only (schema/91-curated-facts.sql); only an approved version reaches `v_curated_facts`.
-The caller is named by --actor or FACTS_ACTOR; the ClickHouse login comes from the usual
-CLICKHOUSE_* variables and needs INSERT on the three curated_fact tables plus SELECT.
+
+The actor is a name the caller types (--actor or FACTS_ACTOR, trimmed and lower-cased), not an
+authenticated login, so rows from this CLI are unverified: approve, reject, retract and `kinds`
+changes refuse without --unverified-ok (dev and seed use). The approver-differs rule is only as
+strong as the writer's verified actor; the dashboard writer sets actor_verified.
+The newest decision per version wins, so a later approve overrides an earlier reject at the
+database (the CLI refuses it). `supersedes` is informational lineage; the views never follow it.
+The login needs INSERT on the three curated_fact tables plus SELECT.
 """
 
 import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import sys
 import uuid
+
+import regex as re
 
 EVENT_COLUMNS = (
     "fact_id kind subject series metric slot round_id dims attrs items value unit text status "
@@ -35,9 +45,11 @@ EVENT_COLUMNS = (
     "actor actor_kind reason props"
 ).split()
 DECISION_COLUMNS = "decision_id fact_id decision decided_by actor_kind self_approved reason props".split()
-KIND_COLUMNS = (
-    "kind description value_required required_attrs required_dims active actor".split()
-)
+KIND_COLUMNS = "kind description value_required ignores_validity required_attrs required_dims active actor".split()
+KIND_NAME = "^[a-z][a-z0-9_]{1,31}$"
+# Kinds whose valid_from/valid_to never hide a version.
+IGNORES_VALIDITY = ("note",)
+EARLIEST_AS_OF = dt.date(2000, 1, 1)
 
 EVIDENCE_CLASSES = ("derived", "reported", "published", "estimate", "gap")
 SOURCE_KINDS = (
@@ -77,11 +89,25 @@ class FactError(Exception):
     """A rule violation the caller can fix; the CLI prints it and exits 1."""
 
 
+def _esc(part):
+    """Percent-escape '%' and '|' so a part can never contain the slot separator."""
+    return part.replace("%", "%25").replace("|", "%7C")
+
+
 def compute_slot(kind, subject, series="", metric="", dims=None):
-    """The identity shared by every version of one fact."""
+    """The identity shared by every version of one fact: kind|subject|series|metric|dims-hash.
+
+    Parts are escaped, so two different facts cannot share a slot. The caller passes subject,
+    series and metric already normalised (lower case, single spaces; see `normalize`).
+    """
     dims_part = json.dumps(sorted((dims or {}).items()), separators=(",", ":"))
     digest = hashlib.sha256(dims_part.encode()).hexdigest()[:12]
-    return "|".join((kind, subject, series, metric, digest))
+    return "|".join((kind, _esc(subject), _esc(series), _esc(metric), digest))
+
+
+def _fold(text):
+    """Lower case with single spaces: 'Model  A' and 'model a' are one subject."""
+    return " ".join(str(text or "").lower().split())
 
 
 def content_digest(fact):
@@ -165,6 +191,8 @@ def normalize(raw, defaults=None):
         "status",
     ):
         out[name] = str(merged.get(name) or "").strip()
+    for name in ("subject", "series", "metric"):
+        out[name] = _fold(out[name])
     for name in (
         "evidence_class",
         "source_kind",
@@ -198,6 +226,10 @@ def normalize(raw, defaults=None):
             out[name] = float(raw_num)
         except (TypeError, ValueError):
             raise FactError(f"{name}: {raw_num!r} is not a number") from None
+        if not math.isfinite(out[name]) or out[name] < 0:
+            raise FactError(
+                f"{name}: {raw_num!r} must be a finite number, not negative"
+            )
     return out
 
 
@@ -213,6 +245,14 @@ def validate(fact, kinds):
             errors.append(f"{name} is required")
     if not fact["as_of"]:
         errors.append("as_of is required")
+    elif not EARLIEST_AS_OF <= fact["as_of"] <= dt.date.today() + dt.timedelta(days=1):
+        errors.append("as_of must be between 2000-01-01 and tomorrow")
+    if (
+        fact["valid_from"]
+        and fact["valid_to"]
+        and fact["valid_to"] < fact["valid_from"]
+    ):
+        errors.append("valid_to is before valid_from")
     if fact["evidence_class"] == "measured":
         errors.append(
             "evidence_class 'measured' is not allowed: measured numbers come from CI runs"
@@ -266,11 +306,16 @@ class FactStore:
         kw = {"database": self.db} if self.db else {}
         self.client.insert(table, rows, column_names=list(columns), **kw)
 
-    def kinds(self):
+    def all_kinds(self):
+        """Every registered kind, active or not, with approved_versions and hidden_versions."""
         return {
             r["kind"]: r
             for r in self.rows(f"SELECT * FROM {self._t('v_curated_fact_kinds')}")
         }
+
+    def kinds(self):
+        """The active kinds: the ones a fact may be proposed for."""
+        return {k: r for k, r in self.all_kinds().items() if r["active"]}
 
     def current(self, slots):
         """slot -> the approved version in force."""
@@ -386,6 +431,11 @@ class FactStore:
         reason="",
     ):
         """One decision row per fact, all or none. Approving needs someone other than the proposer."""
+        actor, reason = actor.strip().lower(), reason.strip()
+        try:
+            fact_ids = list(dict.fromkeys(str(uuid.UUID(str(i))) for i in fact_ids))
+        except ValueError as err:
+            raise FactError(f"not a fact id: {err}") from None
         if decision != "approve" and not reason:
             raise FactError(f"{decision} needs --reason")
         if self_approve and not reason:
@@ -398,7 +448,7 @@ class FactStore:
                 problems.append(f"{fid}: no such fact (or its kind is not registered)")
                 continue
             now = st["decision"]
-            own = st["actor"] == actor
+            own = st["actor"].strip().lower() == actor
             if decision == "retract" and now != "approve":
                 problems.append(
                     f"{fid}: only an approved version can be retracted (state: {now or 'pending'})"
@@ -440,6 +490,7 @@ class FactStore:
                 kind=k,
                 description=desc,
                 value_required=req,
+                ignores_validity=k in IGNORES_VALIDITY,
                 required_attrs=attrs,
                 required_dims=dims,
                 active=True,
@@ -459,12 +510,39 @@ class FactStore:
         ]
 
     def register_kind(
-        self, kind, description, value_required, attrs, dims, actor, active=True
+        self,
+        kind,
+        description,
+        value_required,
+        attrs,
+        dims,
+        actor,
+        active=True,
+        ignores_validity=False,
+        confirmed=False,
     ):
+        """Register (or re-register) a kind, or deactivate it, which hides its approved facts."""
+        if not re.match(KIND_NAME, kind):
+            raise FactError(f"kind {kind!r} must match {KIND_NAME}")
+        known = self.all_kinds().get(kind)
+        if not active:
+            if known is None:
+                raise FactError(f"kind {kind!r} is not registered")
+            hidden = known["approved_versions"]
+            if not confirmed:
+                raise FactError(
+                    f"deactivating {kind} hides {hidden} approved version(s) from every view; "
+                    "pass --yes to do it"
+                )
+            description = known["description"]
+            value_required = known["value_required"]
+            ignores_validity = known["ignores_validity"]
+            attrs, dims = known["required_attrs"], known["required_dims"]
         row = dict(
             kind=kind,
             description=description,
             value_required=value_required,
+            ignores_validity=ignores_validity,
             required_attrs=attrs,
             required_dims=dims,
             active=active,
@@ -473,7 +551,9 @@ class FactStore:
         self.insert(
             "curated_fact_kinds", KIND_COLUMNS, [[row[c] for c in KIND_COLUMNS]]
         )
-        return [f"{'registered' if active else 'deactivated'} {kind}"]
+        if active:
+            return [f"registered {kind}"]
+        return [f"deactivated {kind}: {hidden} approved version(s) now hidden"]
 
 
 SHOWN = (
@@ -534,52 +614,87 @@ LIST_COLUMNS = (
 
 
 def _actor(args):
-    actor = (args.actor or os.environ.get("FACTS_ACTOR") or "").strip()
+    actor = (
+        (getattr(args, "actor", None) or os.environ.get("FACTS_ACTOR") or "")
+        .strip()
+        .lower()
+    )
     if not actor:
         raise FactError("name the caller with --actor or the FACTS_ACTOR variable")
     return actor
 
 
+def _unverified_ok(args, what):
+    """The CLI cannot authenticate its actor, so decisions and kind changes need an explicit opt-in."""
+    if not args.unverified_ok:
+        raise FactError(
+            f"{what} from the CLI is unverified (the actor is a name you typed, not an authenticated "
+            "login); pass --unverified-ok for dev or seed use, or use the dashboard"
+        )
+
+
 def build_parser():
-    ap = argparse.ArgumentParser(prog="facts", description=__doc__.splitlines()[0])
-    ap.add_argument("--actor", help="who is acting; defaults to $FACTS_ACTOR")
-    ap.add_argument("--actor-kind", choices=ACTOR_KINDS, default=None)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--actor",
+        default=argparse.SUPPRESS,
+        help="who is acting; defaults to $FACTS_ACTOR",
+    )
+    common.add_argument("--actor-kind", choices=ACTOR_KINDS, default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        prog="facts",
+        parents=[common],
+        description=__doc__.splitlines()[0],
+        epilog="example: facts propose round.yaml --actor amy@example.com --dry-run",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name):
+        return sub.add_parser(name, parents=[common])
+
     for name in ("propose", "import"):
-        p = sub.add_parser(name)
+        p = add(name)
         p.add_argument("file")
         p.add_argument(
             "--dry-run", action="store_true", help="validate and print the diff only"
         )
     for name in ("approve", "reject", "retract"):
-        p = sub.add_parser(name)
+        p = add(name)
         p.add_argument("fact_id", nargs="*")
         p.add_argument(
             "--round", dest="round_id", help="every pending fact of this round"
         )
         p.add_argument("--reason", default="")
+        p.add_argument(
+            "--unverified-ok",
+            action="store_true",
+            help="acknowledge the actor is unverified (dev or seed use)",
+        )
         if name == "approve":
             p.add_argument(
                 "--self-approve",
                 action="store_true",
                 help="approve your own proposal; needs --reason",
             )
-    p = sub.add_parser("list")
+    p = add("list")
     p.add_argument("--kind")
     p.add_argument("--pending", action="store_true")
     p.add_argument("--format", choices=("table", "json"), default="table")
-    p = sub.add_parser("history")
+    p = add("history")
     p.add_argument("--slot")
     p.add_argument("--kind")
     p.add_argument("--subject")
     p.add_argument("--format", choices=("table", "json"), default="table")
-    p = sub.add_parser("kinds")
+    p = add("kinds")
     p.add_argument("action", choices=("list", "seed", "register", "deactivate"))
     p.add_argument("kind", nargs="?")
     p.add_argument("--description", default="")
     p.add_argument("--value-required", action="store_true")
+    p.add_argument("--ignores-validity", action="store_true")
     p.add_argument("--require-attr", action="append", default=[])
     p.add_argument("--require-dim", action="append", default=[])
+    p.add_argument("--unverified-ok", action="store_true")
+    p.add_argument("--yes", action="store_true", help="confirm a deactivation")
     return ap
 
 
@@ -594,11 +709,14 @@ def run(args, store):
                 "round_id": f"import-{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}",
                 **defaults,
             }
-        kind = args.actor_kind or ("service" if importing else "human")
+        kind = getattr(args, "actor_kind", None) or (
+            "service" if importing else "human"
+        )
         lines = store.propose(
             defaults, facts, actor, kind, "import" if importing else None, args.dry_run
         )
     elif args.cmd in ("approve", "reject", "retract"):
+        _unverified_ok(args, args.cmd)
         actor = _actor(args)
         ids = list(args.fact_id)
         if args.round_id:
@@ -609,7 +727,7 @@ def run(args, store):
             ids,
             args.cmd,
             actor,
-            args.actor_kind or "human",
+            getattr(args, "actor_kind", None) or "human",
             getattr(args, "self_approve", False),
             args.reason,
         )
@@ -636,16 +754,18 @@ def run(args, store):
         if not conds:
             raise FactError("name --slot, or --kind and/or --subject")
         sql = f"SELECT * FROM {store._t('v_curated_fact_history')} WHERE {' AND '.join(conds)} ORDER BY slot, as_of DESC, decided_at DESC"
-        _print_rows(store.rows(sql, params), LIST_COLUMNS, args.format)
+        _print_rows(store.rows(sql, params), LIST_COLUMNS + ("status",), args.format)
         return 0
     else:
-        actor = _actor(args) if args.action != "list" else ""
         if args.action == "list":
             _print_rows(
-                list(store.kinds().values()),
+                list(store.all_kinds().values()),
                 (
                     "kind",
+                    "active",
                     "value_required",
+                    "approved_versions",
+                    "hidden_versions",
                     "required_attrs",
                     "required_dims",
                     "description",
@@ -653,6 +773,8 @@ def run(args, store):
                 "table",
             )
             return 0
+        _unverified_ok(args, f"kinds {args.action}")
+        actor = _actor(args)
         if args.action == "seed":
             lines = store.seed_kinds(actor)
         else:
@@ -666,20 +788,32 @@ def run(args, store):
                 args.require_dim,
                 actor,
                 active=args.action == "register",
+                ignores_validity=args.ignores_validity,
+                confirmed=args.yes,
             )
     print("\n".join(lines))
     return 0
 
 
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    from .client import ClickHouse
-
-    db = ClickHouse.ENV.target_database()
+def main(argv=None, store=None):
     try:
-        return run(args, FactStore(ClickHouse.connect(database=db), db))
+        args = build_parser().parse_args(argv)
+        if store is None:
+            from .client import ClickHouse
+
+            db = ClickHouse.ENV.target_database()
+            store = FactStore(ClickHouse.connect(database=db), db)
+        return run(args, store)
     except FactError as err:
         print(f"facts: {err}", file=sys.stderr)
+        return 1
+    except (
+        Exception
+    ) as err:  # a server rejection (a CHECK, a grant) is a message, not a traceback
+        print(
+            f"facts: {type(err).__name__}: {str(err).splitlines()[0][:400]}",
+            file=sys.stderr,
+        )
         return 1
 
 

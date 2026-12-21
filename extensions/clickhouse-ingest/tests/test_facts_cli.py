@@ -129,7 +129,7 @@ def test_load_file_reads_a_list_or_a_mapping_with_defaults(tmp_path):
 
 def test_the_caller_must_be_named(tmp_path, monkeypatch):
     monkeypatch.delenv("FACTS_ACTOR", raising=False)
-    args = facts.build_parser().parse_args(["approve", "x"])
+    args = facts.build_parser().parse_args(["approve", "x", "--unverified-ok"])
     with pytest.raises(facts.FactError, match="FACTS_ACTOR"):
         facts.run(args, store=None)
 
@@ -195,8 +195,16 @@ def store():
     s.close()
 
 
-def _run(store, *argv, actor="amy@example.com"):
-    args = facts.build_parser().parse_args(["--actor", actor, *argv])
+GATED = {"approve", "reject", "retract", "kinds"}
+
+
+def _run(store, *argv, actor="amy@example.com", gate=True):
+    extra = (
+        ["--unverified-ok"]
+        if gate and argv[0] in GATED and argv[:2] != ("kinds", "list")
+        else []
+    )
+    args = facts.build_parser().parse_args(["--actor", actor, *argv, *extra])
     return facts.run(args, store)
 
 
@@ -374,3 +382,131 @@ def test_list_and_history_print_rows(store, tmp_path, capsys):
     assert "model-a" in capsys.readouterr().out
     with pytest.raises(facts.FactError):
         _run(store, "history")
+
+
+def test_actor_flags_are_accepted_before_and_after_the_subcommand():
+    ap = facts.build_parser()
+    a = ap.parse_args(["--actor", "Amy", "list"])
+    b = ap.parse_args(["list", "--actor", "Amy", "--actor-kind", "agent"])
+    assert (a.actor, getattr(a, "actor_kind", None)) == ("Amy", None)
+    assert (b.actor, b.actor_kind) == ("Amy", "agent")
+    assert not hasattr(ap.parse_args(["list"]), "actor")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "x"],
+        ["reject", "x", "--reason", "r"],
+        ["retract", "x", "--reason", "r"],
+        ["kinds", "register", "widget"],
+        ["kinds", "deactivate", "widget", "--yes"],
+        ["kinds", "seed"],
+    ],
+)
+def test_decisions_and_kind_changes_need_the_unverified_flag(store, argv):
+    with pytest.raises(facts.FactError, match="unverified"):
+        _run(store, *argv, gate=False)
+
+
+def test_values_must_be_finite_and_not_negative():
+    for bad in (float("nan"), float("inf"), "-inf", -1, "NaN"):
+        for field in ("value", "margin_pct"):
+            with pytest.raises(facts.FactError, match="finite"):
+                facts.normalize(_fact(**{field: bad}))
+
+
+def test_slots_with_the_separator_in_a_part_do_not_collide():
+    a = facts.compute_slot("projection", "a|b", "c")
+    b = facts.compute_slot("projection", "a", "b|c")
+    c = facts.compute_slot("projection", "a%7Cb", "c")
+    assert len({a, b, c}) == 3
+    assert a.startswith("projection|")
+
+
+def test_subject_case_and_spacing_are_folded_before_the_slot():
+    one = facts.normalize(_fact(subject="  Model   A "))
+    two = facts.normalize(_fact(subject="model a"))
+    assert one["subject"] == "model a"
+    assert facts.compute_slot("projection", one["subject"]) == facts.compute_slot(
+        "projection", two["subject"]
+    )
+
+
+def test_as_of_and_validity_ranges_are_checked_client_side():
+    assert any("as_of must be" in e for e in _errors(as_of="1999-01-01"))
+    assert any("as_of must be" in e for e in _errors(as_of="2999-01-01"))
+    assert any(
+        "valid_to is before" in e
+        for e in _errors(valid_from="2026-12-05", valid_to="2026-12-01")
+    )
+
+
+def test_a_whitespace_only_owner_is_missing():
+    assert any("owner is required" in e for e in _errors(owner="   "))
+
+
+def test_an_uppercase_actor_cannot_approve_its_own_proposal(store, tmp_path):
+    _run(
+        store,
+        "propose",
+        _file(tmp_path, [_fact()], round_id="r1"),
+        actor="Amy@Example.com",
+    )
+    with pytest.raises(facts.FactError, match="another approver"):
+        _run(store, "approve", "--round", "r1", actor=" AMY@example.com ")
+
+
+def test_ids_are_deduplicated_lowercased_and_checked(store, tmp_path):
+    _run(store, "propose", _file(tmp_path, [_fact()], round_id="r1"))
+    fid = str(store.rows("SELECT fact_id FROM v_curated_fact_pending")[0]["fact_id"])
+    out = store.decide([fid.upper(), fid], "approve", "bob@example.com")
+    assert len(out) == 1
+    assert len(_one(store, "SELECT * FROM curated_fact_decisions")) == 1
+    with pytest.raises(facts.FactError, match="not a fact id"):
+        store.decide(["nope"], "approve", "bob@example.com")
+
+
+def test_an_import_round_is_not_approved_by_a_service_actor(store, tmp_path):
+    _run(store, "import", _file(tmp_path, [_fact()], round_id="i1"), actor="importer")
+    _run(store, "approve", "--round", "i1", "--actor-kind", "service", actor="bot")
+    assert _one(store, "SELECT * FROM v_curated_facts") == []
+    _run(store, "approve", "--round", "i1", actor="bob@example.com")
+    assert len(_one(store, "SELECT * FROM v_curated_facts")) == 1
+
+
+def test_deactivating_a_kind_needs_yes_and_says_what_it_hides(store, tmp_path, capsys):
+    _run(store, "propose", _file(tmp_path, [_fact()], round_id="r1"))
+    _run(store, "approve", "--round", "r1", actor="bob@example.com")
+    with pytest.raises(facts.FactError, match="hides 1 approved"):
+        _run(store, "kinds", "deactivate", "projection")
+    _run(store, "kinds", "deactivate", "projection", "--yes")
+    assert "1 approved version(s) now hidden" in capsys.readouterr().out
+    assert _one(store, "SELECT * FROM v_curated_facts") == []
+    assert [
+        o["reason"] for o in _one(store, "SELECT reason FROM v_curated_fact_orphans")
+    ] == ["inactive"]
+    with pytest.raises(facts.FactError, match="not registered"):
+        _run(store, "kinds", "deactivate", "nosuch", "--yes")
+    with pytest.raises(facts.FactError, match="must match"):
+        _run(store, "kinds", "register", "Bad Name")
+
+
+def test_a_server_rejection_is_a_message_and_exit_code_1(store, monkeypatch, capsys):
+    def reject(*a, **k):
+        raise RuntimeError(
+            "Code: 469. Constraint `chk_kind` is violated at row 1\nstack trace..."
+        )
+
+    monkeypatch.setattr(store, "insert", reject)
+    rc = facts.main(
+        ["kinds", "register", "widget", "--actor", "amy", "--unverified-ok"],
+        store=store,
+    )
+    err = capsys.readouterr().err
+    assert (
+        rc == 1
+        and err.startswith("facts: RuntimeError: Code: 469")
+        and "stack trace" not in err
+    )
+    assert facts.main(["approve", "x", "--actor", "amy"], store=store) == 1
