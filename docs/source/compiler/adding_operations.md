@@ -149,6 +149,16 @@ Canonical implementations: `NameSwapHandler` in
 `_SplitOpsHandler` and `_IntermediateOpHandler` in
 [split_multi_ops.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/split_multi_ops.py).
 
+## Zero-element ops
+
+An op that produces zero elements (a write into an empty tensor, say) emits no
+kernel: it is scheduled as a `NopKernelSchedulerNode`, as upstream Inductor
+does. It has no sticks to place and no work to divide, so a pre-scheduling pass
+that walks `ComputedBuffer`s and computes layouts, sticks, or divisions must
+skip it with `op.is_no_op()`. The empty-tensor cases in `TestOps` catch a pass
+that forgets (see issue
+[#4929](https://github.com/torch-spyre/torch-spyre/issues/4929)).
+
 ## Preserving provenance in passes
 
 Each op's `debug_handle` is built at codegen from the buffer's `origins`,
