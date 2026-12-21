@@ -34,7 +34,7 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from tests.inductor.reference_perm_layout import (
     ReferencePermutationBasedLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
 from tests.inductor.sog_boxes import box as sog_box
 
 ALIGNMENT = 128

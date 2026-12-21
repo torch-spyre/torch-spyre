@@ -32,7 +32,7 @@ from torch_spyre._inductor.optimizer.cost import (
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     cost_expr_record,
     solved_bindings,
 )

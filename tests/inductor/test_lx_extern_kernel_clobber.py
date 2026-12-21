@@ -57,7 +57,7 @@ from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     _extern_kernel_in_live_range,
 )
-from torch_spyre._inductor.optimizer.greedy import first_fit
+from torch_spyre._inductor.optimizer.solver.greedy import first_fit
 
 
 DEVICE = "spyre"

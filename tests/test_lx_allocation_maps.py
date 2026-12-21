@@ -94,7 +94,7 @@ import inspect
 from pathlib import Path
 import torch
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
@@ -189,7 +189,7 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
 import sitecustomize
 import _spyre_allocation_capture as hook

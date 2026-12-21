@@ -503,7 +503,7 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
 # How LX planning (scratchpad.allocator) decides placement. Options:
-#  "bestfit":      the best_fit greedy placement routine (optimizer.greedy),
+#  "bestfit":      the best_fit greedy placement routine (optimizer.solver.greedy),
 #  "firstfit":     the first_fit greedy placement routine,
 #  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer,
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
@@ -546,7 +546,7 @@ cpsat_time_limit_seconds: float = float(
 )
 
 # The largest table, in entries, the CP-SAT cost objective's table lowering
-# (``scratchpad/cpsat_table_lowering.py``) makes.
+# (``optimizer/solver/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
 
 # What a CP-SAT solve does when the table lowering refuses its cost objective: a

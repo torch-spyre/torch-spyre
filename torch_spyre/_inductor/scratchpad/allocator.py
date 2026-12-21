@@ -87,19 +87,19 @@ from torch_spyre._inductor.optimizer.pins import (
     decide_division,
     optimization_graph,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     cost_expr_record,
     InfeasiblePlan,
     SolveError,
 )
-from torch_spyre._inductor.optimizer.greedy import best_fit, first_fit
+from torch_spyre._inductor.optimizer.solver.greedy import best_fit, first_fit
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileSpec,
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
@@ -212,11 +212,11 @@ _COST_PARAMS = CostParams(
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
 #: A solver family: the engine that solves what the pins leave open.
 Family: TypeAlias = "type[OrToolsFamily] | type[SAFamily]"
-#: A greedy placement routine (:mod:`torch_spyre._inductor.optimizer.greedy`):
+#: A greedy placement routine (:mod:`torch_spyre._inductor.optimizer.solver.greedy`):
 #: it decides every box of the graph of a lowering, whose loops the program
 #: describes, for the allocator, leaving nothing to a family.
 Pin = Callable[
@@ -1749,7 +1749,7 @@ class ScratchpadAllocator:
         ``op``."""
         from torch_spyre._inductor.cost_model import transport_dma_cost_available
         from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 
         if op is None or not any(buf.name == op.get_name() for buf in buffers):
             return False
@@ -2663,7 +2663,7 @@ class ScratchpadAllocator:
         """
         from torch_spyre._inductor.cost_model import predict_ops
         from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 
         is_lx = {dep.name: False for dep in op_read_writes(consumer_op).reads}
         is_lx[consumer_op.get_name()] = False
@@ -3129,7 +3129,7 @@ def family_for(solver: str, hardware: Hardware) -> Optional[Family]:
             "Valid options are: "
             f"{', '.join(['cpsat', *_PINS, 'simulated_annealing'])}."
         )
-    from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+    from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
     if ilp_solver_ortools.cp_model is not None:
         return ilp_solver_ortools.OrToolsFamily

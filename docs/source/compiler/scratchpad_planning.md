@@ -415,14 +415,24 @@ The optimization graph lives in `torch_spyre/_inductor/optimizer/`:
 | `optimize.py` | `optimize` (the pass), and `generate`, which builds the graph and pins what the configured solve does not decide |
 | `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve, their candidates and menus; `price_nodes` |
-| `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
 | `apply_plan.py` | `apply_plan`, which writes a decided graph into the lowering |
 | `cost.py`, `hardware.py` | `spyre_v1_cost` and its tie-break terms; `Hardware` (cost, address alignment, `span_limit`), `SPYRE_V1`, `target_hardware` |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
 | `steps.py`, `symbols.py`, `flags.py`, `nodes.py` | `Restickify` and `Relayout` steps, `Sym`, `Restriction`, node types |
 
-The allocator and the solver families live under
-`torch_spyre/_inductor/scratchpad/`:
+The solvers live in `torch_spyre/_inductor/optimizer/solver/`:
+
+| File | Responsibility |
+|---|---|
+| `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
+| `plan_solver.py` | `SolveError`, `InfeasiblePlan` and the shared solve checks |
+| `firstfit_bestfit_solver.py` | the gap engine (`free_gaps`, `first_gap`, `tightest_gap`) the greedy routines and the SA seed pack with |
+| `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
+| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
+| `sa_cooptimizer.py` | `SAFamily`, the simulated annealing co-optimizer |
+| `simulated_annealing.py` | `PackerRecord`, the packer's view of a buffer |
+
+The allocator lives under `torch_spyre/_inductor/scratchpad/`:
 
 | File | Responsibility |
 |---|---|
@@ -431,12 +441,6 @@ The allocator and the solver families live under
 | `boundary_clones.py` | loop-carry drain plans (`validated_drain_plans`) and clone helpers |
 | `coarse_tiling.py` | span-overflow menus and tilings (`span_overflow_tilings`, `apply_pinned_tilings`, `apply_chosen_tilings`) |
 | `lx_relayout.py` | relayout plans and `anchor_lx_relayout_ownership` |
-| `plan_solver.py` | `SolveError`, `InfeasiblePlan` and the shared solve checks |
-| `firstfit_bestfit_solver.py` | the gap engine (`free_gaps`, `first_gap`, `tightest_gap`) the greedy routines and the SA seed pack with |
-| `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
-| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
-| `sa_cooptimizer.py` | `SAFamily`, the simulated annealing co-optimizer |
-| `simulated_annealing.py` | `PackerRecord`, the packer's view of a buffer |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `lx_context_switching.py` | `LxContextSwitchingPass`, the post-pass that saves and restores LX around extern kernels |
@@ -759,10 +763,10 @@ need `CO_OPTIMIZING_LX_PLANNING=0`; with co-optimization on they raise
 
 ### first_fit and best_fit
 
-The greedy routines (`optimizer/greedy.py`) decide every box of a graph whose
+The greedy routines (`optimizer/solver/greedy.py`) decide every box of a graph whose
 divisions are committed: its residency, under the rules for a committed
 division, and its address, so nothing is left to solve. They pack with the
-gap engine in `scratchpad/firstfit_bestfit_solver.py`.
+gap engine in `optimizer/solver/firstfit_bestfit_solver.py`.
 
 Both routines see *all* boxes up front and place them in priority order:
 topologically (an in-place parent before its child), with ties broken by
@@ -828,10 +832,10 @@ Those two modes minimize two different objectives:
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
-  `_minimize_cost_expr` (`scratchpad/ilp_solver_ortools.py`) maps each
+  `_minimize_cost_expr` (`optimizer/solver/ilp_solver_ortools.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
   whole expression into the constraint model via `lower_cost_with_tables`
-  (`scratchpad/cpsat_table_lowering.py`): every cost value is computed in
+  (`optimizer/solver/cpsat_table_lowering.py`): every cost value is computed in
   floating point before the solve, and CP-SAT works out which entry of a
   table applies. With span-overflow menus (see
   [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),

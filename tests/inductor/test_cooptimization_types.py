@@ -35,7 +35,7 @@ from unittest import TestCase
 
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily, SAModel
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily, SAModel
 
 from sog_boxes import box, graph_of
 from cooptimization_capture_loader import (
@@ -285,7 +285,9 @@ class SpillCostTest(TestCase):
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
 
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            OrToolsFamily,
+        )
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):

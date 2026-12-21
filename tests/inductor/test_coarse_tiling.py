@@ -9040,7 +9040,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             _check_in_place_relationships,
         )
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
@@ -9077,7 +9077,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 writes={dep(op.name)},
             )
 
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
 
@@ -9142,7 +9142,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """The build checks its program before reading uses."""
         from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
 

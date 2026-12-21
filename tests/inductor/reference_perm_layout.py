@@ -32,8 +32,8 @@ from typing import Optional
 import math
 
 from torch_spyre._inductor.optimizer.graph import Box
-from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     check_in_place_parent_is_read,
 )
 

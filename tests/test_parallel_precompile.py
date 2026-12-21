@@ -476,7 +476,7 @@ def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
     from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
     from torch_spyre._inductor.scratchpad import allocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
     monkeypatch.setattr(
         OrToolsFamily,

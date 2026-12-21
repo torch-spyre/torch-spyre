@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     _check_in_place_relationships,
 )
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment

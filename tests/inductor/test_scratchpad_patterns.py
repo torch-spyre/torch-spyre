@@ -27,7 +27,7 @@ from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.allocator import (
     _lx_planning_size,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     best_fit,
     first_fit,
 )

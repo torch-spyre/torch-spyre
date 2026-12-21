@@ -331,7 +331,7 @@ def node_features(
     from torch_spyre._inductor.scratchpad.coarse_tiling import (
         try_resolve_tile_axis_loop_vars,
     )
-    from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+    from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
     from torch_spyre._inductor.work_division import _reduction_syms
 
     menu = node.span_overflow_menu

@@ -1291,7 +1291,7 @@ class TestCpSatAllocatorFallback(
         """Force the missing-ortools condition: OrToolsFamily.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1353,7 +1353,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
         condition that must drive ``plan_allocation``'s annealing fallback.
         """
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         cp_model = ilp_solver_ortools.cp_model
         original_solve = cp_model.CpSolver.Solve
@@ -1473,7 +1473,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.lx_context_switching import (
             LxContextSwitchingPass,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.plan_solver import SolveError
 
         failing, graph, fallback, logs = self._plan_failing(
             SolveError("forced"), co_optimizing=True
@@ -1498,7 +1498,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         """A solve over committed divisions with no plan falls back to the
         annealer, which solves the same graph: its divisions stay committed."""
         from torch_spyre._inductor.scratchpad.allocator import SAFamily
-        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.plan_solver import SolveError
 
         _, graph, fallback, _ = self._plan_failing(
             SolveError("forced"), co_optimizing=False
@@ -1510,7 +1510,7 @@ class TestSolveErrorFallback(unittest.TestCase):
 
     def _assert_infeasible(self, ops, expected):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.plan_solver import InfeasiblePlan
+        from torch_spyre._inductor.optimizer.solver.plan_solver import InfeasiblePlan
 
         def hinted(op):
             return op.get_name() in {"buf1", "buf3"}
@@ -1558,11 +1558,11 @@ class TestNoPlanStatus(unittest.TestCase):
     every other status without a plan is a plain :class:`SolveError`."""
 
     def test_status_maps_to_error(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             _no_plan,
             cp_model,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             InfeasiblePlan,
             SolveError,
         )
@@ -1586,8 +1586,8 @@ class TestSelectAllocator(unittest.TestCase):
     def test_dispatch_by_config(self):
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
-        from torch_spyre._inductor.optimizer.greedy import best_fit, first_fit
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.greedy import best_fit, first_fit
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
 
@@ -1643,7 +1643,7 @@ class TestSelectAllocator(unittest.TestCase):
 
         # simulated_annealing + co-optimization routes to the co-optimizing
         # allocator driven by the SA family's solve.
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
             SAFamily,
         )
 
@@ -1702,7 +1702,7 @@ class TestSelectAllocator(unittest.TestCase):
         on the host's actual ortools install) so this assertion runs the same way
         on every machine: ``cpsat`` degrades to a firstfit factory, which is not
         core-division-capable, so co-optimization must raise."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1724,8 +1724,8 @@ class TestSelectAllocator(unittest.TestCase):
         selection, so the allocator pins with first_fit."""
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.optimizer.greedy import first_fit
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver.greedy import first_fit
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
@@ -1752,10 +1752,10 @@ class TestSolverCapabilities(unittest.TestCase):
     (and ranks auto coarse tilings by the cost) or takes them off the menu."""
 
     def test_production_families(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
             SAFamily,
         )
 
@@ -1772,7 +1772,7 @@ class TestCpsatFallbackWarning(unittest.TestCase):
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")

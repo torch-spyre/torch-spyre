@@ -54,9 +54,9 @@ from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
 from torch_spyre._inductor.optimizer.cost import idle_core_tiebreak
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_module
+from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa_module
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
     DivisionConfig,
     SAFamily,
     SAModel,
@@ -73,7 +73,7 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
 from cooptimization_capture_loader import load_captures
-from torch_spyre._inductor.scratchpad.plan_solver import cost_expr_record
+from torch_spyre._inductor.optimizer.solver.plan_solver import cost_expr_record
 from torch_spyre._inductor.optimizer.steps import RelayoutCharge
 from torch_spyre._inductor.optimizer.graph import BufferType
 from torch_spyre._inductor.optimizer.tiling import (
@@ -1718,7 +1718,7 @@ sys.path.insert(0, {helper_dir!r})
 from cooptimization_capture_loader import load_captures
 from sog_boxes import graph_of
 from synthetic_cooptimization_graphs import synthetic_graphs
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 case = {case!r}
 src = load_captures() if case in load_captures() else synthetic_graphs()
 g = src[case][0]
@@ -2844,7 +2844,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
         """Only a search that generates divisions can carry a ``TileSpec``:
         CP-SAT chooses tilings too, but off the menu."""
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
 

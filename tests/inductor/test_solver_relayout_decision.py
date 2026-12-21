@@ -54,14 +54,15 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad import ilp_solver_ortools, sa_cooptimizer, utils
+from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools, sa_cooptimizer
+from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.scratchpad.allocator import (
     ScratchpadAllocator,
     _sibling_pinned_divisions,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily, SAModel
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily, SAModel
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
     FiredRelayoutGroup,
@@ -134,7 +135,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         return work_slices
 
     monkeypatch.setattr(
-        "torch_spyre._inductor.scratchpad.sa_cooptimizer._work_slices",
+        "torch_spyre._inductor.optimizer.solver.sa_cooptimizer._work_slices",
         fake_work_slices,
     )
     # _relayout_consumer_costs imports extract_op_features from cost_features

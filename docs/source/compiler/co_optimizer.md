@@ -100,7 +100,7 @@ Without `co_optimizing_lx_planning`, each solver can still be selected on its ow
 only *places* buffers against divisions some earlier pass already fixed — it never searches
 divisions itself. `"cpsat"` and `"simulated_annealing"` then solve the same graph with a
 one-entry division menu per buffer; `"firstfit"` and `"bestfit"` are greedy routines
-(`torch_spyre/_inductor/optimizer/greedy.py`) that pin every buffer's residency and address,
+(`torch_spyre/_inductor/optimizer/solver/greedy.py`) that pin every buffer's residency and address,
 so the graph is never `under_constrained` and nothing is solved.
 
 `layout_solver`'s options are `"cpsat"`, `"simulated_annealing"`, `"firstfit"`, and
@@ -380,14 +380,14 @@ hardware.
 solvers differ in what "substitute and evaluate" compiles down to:
 
 - **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
-  (`scratchpad/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
+  (`optimizer/solver/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
   decision variable (`sym_map[Sym.is_lx(t.buffer.name).name] = t.in_buffer`, and similarly for
   `Sym.core_divs`), then hands the whole expression to the constraint model
   as the objective to minimize via `lower_cost_with_tables(...)`
-  (`scratchpad/cpsat_table_lowering.py`), which computes the expression's values at the
+  (`optimizer/solver/cpsat_table_lowering.py`), which computes the expression's values at the
   decisions' candidates before the solve and hands CP-SAT exact tables of them.
 - **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
-  (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
+  (`optimizer/solver/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every
   candidate state the annealer visits — each move gets a real number back, not a symbolic
   rewrite.
@@ -401,7 +401,7 @@ Two useful flags:
   examples — it applies unchanged here, since the co-optimizer calls the same `explain()`. A
   human-readable report, meant for reading at the terminal rather than parsing.
 - `SPYRE_DUMP_COST_EXPR_FILE=<path>`: a companion machine-readable dump, one JSON line per
-  solve (`cost_expr_record` in `scratchpad/plan_solver.py`; a graph with nothing left to solve,
+  solve (`cost_expr_record` in `optimizer/solver/plan_solver.py`; a graph with nothing left to solve,
   such as an empty one, writes none), recording the objective's
   per-bundle terms as lossless `sympy.srepr` strings, the symbol bindings the solver actually
   chose, every term evaluated under those bindings, the terms the solver adds outside the

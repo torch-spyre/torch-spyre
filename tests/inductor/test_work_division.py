@@ -103,8 +103,8 @@ from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_modu
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.optimizer.greedy import first_fit
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.greedy import first_fit
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.division_frame import (
@@ -5557,7 +5557,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
         """The predicate holds exactly where ``allocator_for`` builds a
         co-optimizing allocator that chooses every split itself, and never when LX planning
         is off or the config is refused."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
         # present case runs only where ortools is installed.
@@ -6968,7 +6968,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         the SA co-optimizer's residency gate prices a disagreement as a buffer
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
             SAModel,
         )
 

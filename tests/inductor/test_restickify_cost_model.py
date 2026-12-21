@@ -433,7 +433,7 @@ def test_serialization_defaults_and_roundtrip():
 @pytest.mark.parametrize("n,trips", [(1024, 1), (1024, 128), (16384, 1)])
 def test_symbolic_cpsat_picks_measured_fast_division(n, trips):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -722,7 +722,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -770,7 +770,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -824,7 +824,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad import allocator as am
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)

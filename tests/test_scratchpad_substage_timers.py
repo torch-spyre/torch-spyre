@@ -204,7 +204,7 @@ class TestCpSatSolveStage(TestCase):
         self.addCleanup(RECORDER._reset)
 
     def test_the_solve_region_carries_the_model_size_and_the_status(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools as ilp
 
         solver_cls = ilp.OrToolsFamily
         proto = mock.Mock(variables=[0] * 1200, constraints=[0] * 900)
@@ -239,7 +239,7 @@ class TestCpSatSolveStage(TestCase):
         self.assertIs(meta["objective"], True)
 
     def test_the_solve_region_defaults_the_objective_flag_to_false(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools as ilp
 
         solver_cls = ilp.OrToolsFamily
         model = mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4))

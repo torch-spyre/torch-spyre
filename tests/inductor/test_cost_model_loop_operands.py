@@ -293,7 +293,7 @@ def test_burst_price_agrees_before_and_after_replication_is_chosen(broadcast):
 
 def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -340,11 +340,11 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     divisions, and the objective equals the concrete price for every
     division and residency."""
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
     from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -732,11 +732,11 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     from itertools import product
 
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
     from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -831,11 +831,11 @@ def test_the_stream_price_subtracts_the_burst_excess_it_overlaps():
 def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
     from torch_spyre._inductor.cost_model import _reused_operand_stream_excess_ns
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
     from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 

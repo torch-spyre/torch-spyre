@@ -48,7 +48,7 @@ from torch_spyre._inductor.cost_model import (
     predict_ops,
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 from torch_spyre._inductor.optimizer.symbols import Sym
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
@@ -76,7 +76,7 @@ class CandidateDivisionTest(TestCase):
         )
         expected = {m: 8, n: 1, kk: 2}
         with patch(
-            "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+            "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
             return_value={m: 1024, n: 1024, kk: 2048},
         ):
             self.assertEqual(_work_slices(op, division), expected)
@@ -97,7 +97,7 @@ class CandidateDivisionTest(TestCase):
         )
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
                 return_value={m: 32, n: 128, k: 64},
             ),
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
@@ -171,7 +171,7 @@ class CandidateDivisionTest(TestCase):
             with (
                 self.subTest(menu=len(menu)),
                 patch(
-                    "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                    "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
                     return_value={row: 10},
                 ),
                 patch(
@@ -413,7 +413,7 @@ class SymbolicTiledFeatureTest(TestCase):
             from ortools.sat.python import cp_model
         except ImportError:
             self.skipTest("the table lowering needs ortools")
-        from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
             lower_cost_with_tables,
         )
 
@@ -751,7 +751,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
             from ortools.sat.python import cp_model
         except ImportError:
             self.skipTest("the table lowering needs ortools")
-        from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
             lower_cost_with_tables,
         )
 

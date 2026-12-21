@@ -91,11 +91,11 @@ from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     ResidencyEdge,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     first_fit,
     fit_permutation,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,

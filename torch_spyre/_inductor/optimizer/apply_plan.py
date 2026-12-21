@@ -76,7 +76,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     apply_chosen_tilings,
     planned_splits,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     first_gap,
     free_gaps,
 )

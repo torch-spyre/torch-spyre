@@ -15,7 +15,7 @@
 """Declarative coarse tiling, applied inside the scratchpad planning pass.
 
 The tiling is stated as data (a
-:class:`~torch_spyre._inductor.scratchpad.plan_solver.TileSpec` per op) and
+:class:`~torch_spyre._inductor.optimizer.tiling.TileSpec` per op) and
 *applied* to a real graph through :func:`apply_tilings`. The
 tiling is an input here, not a search -- candidate enumeration and the solver
 that chooses among tilings live elsewhere.

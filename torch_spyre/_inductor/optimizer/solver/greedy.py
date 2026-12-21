@@ -28,7 +28,7 @@ mismatch between its users, a read by a restickify that could cross cores,
 and, for an input, a clone that cannot own the view its readers accepted, each
 keep it in HBM. A box takes a parent's slot in place only when both may reside,
 their footprints match and its users agree on its division. The boxes are then
-packed by :func:`~torch_spyre._inductor.scratchpad.firstfit_bestfit_solver._fit`
+packed by :func:`~torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver._fit`
 in the order of the graph's op outputs, then its inputs.
 """
 
@@ -43,7 +43,7 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.steps import Relayout
-from torch_spyre._inductor.scratchpad import firstfit_bestfit_solver as fit
+from torch_spyre._inductor.optimizer.solver import firstfit_bestfit_solver as fit
 from torch_spyre._inductor.scratchpad.graph_editor import (
     input_clone_view_failure,
     preview_input_clone,

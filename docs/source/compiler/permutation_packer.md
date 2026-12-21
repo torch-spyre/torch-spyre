@@ -9,9 +9,9 @@ fairly tricky, which is why this document exists.
 
 The packer and the routines around it are in the following files.
 
-- **`torch_spyre/_inductor/scratchpad/firstfit_bestfit_solver.py`** — the `first_fit`
+- **`torch_spyre/_inductor/optimizer/solver/firstfit_bestfit_solver.py`** — the `first_fit`
   and `best_fit` gap engine. The co-optimizer's seed order comes from it, and the
-  greedy placement routines in `torch_spyre/_inductor/optimizer/greedy.py` pack with
+  greedy placement routines in `torch_spyre/_inductor/optimizer/solver/greedy.py` pack with
   it. The boxes they place (`Box`, `ComputeNode`, `InputNode`) live in
   `torch_spyre/_inductor/optimizer/`.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
@@ -20,7 +20,7 @@ The packer and the routines around it are in the following files.
   `swap`/`rotate`/`resize`/`set_eligible`. Its from-scratch counterpart,
   `ReferencePermutationBasedLayoutSolver`, lives in `tests/inductor/reference_perm_layout.py` and is
   a test oracle only.
-- **`torch_spyre/_inductor/scratchpad/simulated_annealing.py`** — `PackerRecord`, the
+- **`torch_spyre/_inductor/optimizer/solver/simulated_annealing.py`** — `PackerRecord`, the
   packer's view of one buffer: plain values (size, lifetime, in-place parents by name),
   never a box.
 
