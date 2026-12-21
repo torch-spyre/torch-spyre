@@ -175,13 +175,14 @@ def test_a_poll_into_an_empty_table_then_the_views(store):
 def test_the_watermark_comes_back_tz_aware_and_the_second_poll_starts_from_it(store):
     fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
     _run(store, fake, max_catchup_days=60)
-    assert gh_prs.watermark(store, None, "h1", "org/a") == datetime(
-        2026, 2, 20, 8, 30, tzinfo=UTC
+    assert gh_prs.watermark(store, None, "h1", "org/a") == (
+        datetime(2026, 2, 20, 8, 30, tzinfo=UTC),
+        False,
     )
     fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
     _run(store, fake, now=NOW + timedelta(hours=1))
     assert fake.searches[0][1] == "2026-02-19T08:30:00Z"
-    assert gh_prs.watermark(store, None, "h1", "other/repo") is None
+    assert gh_prs.watermark(store, None, "h1", "other/repo") == (None, False)
 
 
 def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
@@ -276,9 +277,48 @@ def test_a_count_mismatch_keeps_the_poll_window_open_in_the_real_tables(store):
     )
     # The rows are stored, so max(updated_at) is Feb 25, but the next poll still starts at the failed window.
     second = FakeGitHub({"org/a": prs})
-    _run(store, second, now=NOW + timedelta(hours=1))
-    assert second.searches[0][1] == "2025-12-30T12:00:00Z"
+    _run(store, second, now=NOW + timedelta(hours=1), max_catchup_days=60)
+    assert second.searches[0][1] == "2025-12-31T12:00:00Z"
     # That clean run started before the failed window began, so the following poll is back to the watermark.
     third = FakeGitHub({"org/a": prs})
-    _run(store, third, now=NOW + timedelta(hours=2))
+    _run(store, third, now=NOW + timedelta(hours=2), max_catchup_days=60)
     assert third.searches[0][1] == "2026-02-24T00:00:00Z"
+
+
+def test_a_persistently_failing_repo_does_not_creep_back_a_day_per_run(store):
+    prs = [_pr(1, "2026-02-20T00:00:00Z")]
+    starts = []
+    for hour in range(4):
+        fake = FakeGitHub({"org/a": prs}, lie=1)
+        _run(store, fake, now=NOW + timedelta(hours=hour), max_catchup_days=60)
+        starts.append(fake.searches[0][1])
+    assert starts[1:] == [starts[0]] * 3
+    rows = store.rows(
+        "SELECT DISTINCT toString(window_from) AS w FROM gh_pr_fetch_status"
+    )
+    assert len(rows) == 1
+
+
+def test_a_renamed_repo_counts_each_pr_once_in_both_views(store):
+    # Old rows were re-pointed at the current name once (canonical_repo), as the schema comment says.
+    store.s.query(
+        "INSERT INTO gh_pull_requests (host, repo, canonical_repo, number, author_kind, state, base_ref, "
+        "head_ref_kind, created_at, merged_at, closed_at, updated_at, fetched_at, rules_version) VALUES "
+        "('h1','org/old','org/new',1,'human','merged','main','feature','2026-02-02 00:00:00','2026-02-02 05:00:00',"
+        "'2026-02-02 05:00:00','2026-02-10 00:00:00','2026-02-11 00:00:00','t1')"
+    )
+    node = _pr(1, "2026-02-12T00:00:00Z")
+    fake = FakeGitHub(
+        {"org/new": [node, _pr(2, "2026-02-13T00:00:00Z")]},
+        renamed={"org/old": "org/new"},
+        readable={"org/old", "org/new"},
+    )
+    assert _run(store, fake, cfg=_cfg([("h1", "org/old")]), max_catchup_days=60) == 0
+    assert store.rows("SELECT count() AS n FROM gh_pull_requests") == [{"n": 3}]
+    assert store.rows("SELECT repo, merged FROM v_gh_pr_merged_monthly") == [
+        {"repo": "org/new", "merged": 2}
+    ]
+    got = store.rows(
+        "SELECT merged, merged_human, ttm_h_median_human FROM v_gh_pr_velocity_monthly"
+    )
+    assert got == [{"merged": 2, "merged_human": 2, "ttm_h_median_human": 5.0}]

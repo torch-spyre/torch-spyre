@@ -21,12 +21,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import regex as re
 from gh_prs_fixture import FakeGitHub, _cfg, _node, _rules, _ts
 from spyre_clickhouse_ingest import gh_prs
 from spyre_clickhouse_ingest.gh_prs import (
     Config,
+    ConfigError,
     GraphQL,
     GraphQLError,
+    Host,
     RateStop,
     Rules,
 )
@@ -490,7 +493,9 @@ def test_a_count_mismatch_keeps_the_watermark_at_the_failed_window(inserted):
     # a failed run at bad_at that started at failed_from, never covered since
     unresolved = (bad_at, failed_from, EPOCH, None)
     _run(fake, Store(mark=mark, status=unresolved))
-    assert fake.searches[0][1] == "2026-02-09T00:00:00Z"  # failed_from - 1 day overlap
+    assert (
+        fake.searches[0][1] == "2026-02-10T00:00:00Z"
+    )  # the failed window's own start, no second overlap
     # a later clean run that started at or before the failed window resolves it
     fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
     covered = (bad_at, failed_from, bad_at + timedelta(days=1), failed_from)
@@ -505,7 +510,7 @@ def test_a_count_mismatch_keeps_the_watermark_at_the_failed_window(inserted):
         failed_from + timedelta(days=5),
     )
     _run(fake, Store(mark=mark, status=late))
-    assert fake.searches[0][1] == "2026-02-09T00:00:00Z"
+    assert fake.searches[0][1] == "2026-02-10T00:00:00Z"
 
 
 def test_a_partial_run_writes_what_it_read_and_flags_the_window(inserted):
@@ -860,3 +865,134 @@ def test_a_403_that_is_not_a_rate_limit_is_auth():
     with pytest.raises(GraphQLError) as err:
         w.query("q", {})
     assert (err.value.error_class, w.calls) == ("auth", 1)
+
+
+def test_a_failed_window_older_than_the_catchup_cap_is_an_error_not_a_creep(inserted):
+    old_from = datetime(2026, 1, 1, tzinfo=UTC)
+    status = (datetime(2026, 2, 27, tzinfo=UTC), old_from, EPOCH, None)
+    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
+    rc = _run(fake, Store(mark=old_from, status=status), max_catchup_days=35)
+    st = _status_of(inserted, "org/a")
+    assert fake.searches[0][1] == "2026-01-25T12:00:00Z"
+    assert rc == gh_prs.EXIT_UNREADABLE
+    assert (st["state"], st["error_class"], st["needs_reconcile"]) == (
+        "error",
+        "catchup_capped",
+        1,
+    )
+    assert st["rows_written"] == 1
+
+
+def test_an_idle_repo_with_an_old_watermark_is_not_capped(inserted):
+    fake = FakeGitHub({"org/a": []})
+    rc = _run(fake, Store(mark=datetime(2025, 6, 1, tzinfo=UTC)))
+    assert rc == 0 and fake.searches[0][1] == "2025-05-31T00:00:00Z"
+
+
+def test_a_non_json_200_is_a_server_error_retried_then_a_status_row(inserted):
+    w = _Wire([ValueError("<html>"), _ok()], min_interval=0)
+    assert w.query("q", {})["search"] == {"issueCount": 0}
+    assert w.calls == 2
+    w = _Wire([ValueError("<html>")] * gh_prs.RETRIES, min_interval=0)
+    status = gh_prs.run(
+        _cfg(), {"h1": w}, None, None, "poll", NOW, "s", dry_run=True, out=io.StringIO()
+    )
+    assert status == gh_prs.EXIT_UNREADABLE and w.calls == gh_prs.RETRIES
+    out = io.StringIO()
+    w = _Wire([ValueError("<html>")] * gh_prs.RETRIES, min_interval=0)
+    gh_prs.run(_cfg(), {"h1": w}, None, None, "poll", NOW, "s", dry_run=True, out=out)
+    row = json.loads(out.getvalue().splitlines()[-1])
+    assert (row["state"], row["error_class"]) == ("unreadable", "server")
+
+
+def test_other_4xx_are_client_errors_not_network():
+    for code in (400, 422, 410):
+        w = _Wire([_err(code)], min_interval=0)
+        with pytest.raises(GraphQLError) as err:
+            w.query("q", {})
+        assert (err.value.error_class, w.calls) == ("client", 1)
+
+
+def test_non_human_actor_types_come_from_the_config():
+    raw = {"rules_version": "x", "rules": {}}
+    assert Rules.from_config(raw).author_kind("Organization", "acme") == "human"
+    assert Rules.from_config(raw).author_kind("Mannequin", "imported") == "human"
+    raw["rules"]["non_human_actor_types"] = ["Bot", "Organization"]
+    rules = Rules.from_config(raw)
+    assert rules.author_kind("Organization", "acme") == "bot"
+    assert rules.author_kind("Mannequin", "imported") == "human"
+    node = _node(1, _ts(5), reviews={"totalCount": 1, "nodes": [
+        {"state": "APPROVED", "submittedAt": "2026-02-02T00:00:00Z", "author": {"__typename": "Organization", "login": "acme"}}]})  # fmt: skip
+    assert (
+        gh_prs.build_row(node, "h1", "o/a", rules, "s", NOW)["first_review_at"] is None
+    )
+
+
+def _config_file(tmp_path, text):
+    path = tmp_path / "c.yaml"
+    path.write_text(text)
+    return str(path)
+
+
+BASE = """
+rules_version: t
+hosts:
+  h1: {api: https://example.invalid/graphql, token_env: TOK}
+repos:
+  - {host: h1, repo: org/a}
+"""
+
+
+@pytest.mark.parametrize(
+    "text, needle",
+    [
+        (
+            BASE.replace("api: https://example.invalid/graphql, ", ""),
+            "host h1 is missing 'api'",
+        ),
+        (BASE.replace(", token_env: TOK", ""), "host h1 is missing 'token_env'"),
+        (BASE.replace("host: h1, ", ""), "repos[0] is missing 'host'"),
+        (BASE.replace(", repo: org/a", ""), "repos[0] is missing 'repo'"),
+        (BASE.replace("host: h1", "host: nope"), "unknown host nope"),
+        (BASE + "  - {host: h1, repo: ORG/A}\n", "org/A".replace("org/A", "ORG/A")),
+        (
+            BASE + "  - {host: h1, repo: org/old}\nrepo_aliases: {org/old: org/a}\n",
+            "org/old",
+        ),
+        (BASE.split("repos:")[0], "no repos"),
+        (BASE.replace("rules_version: t", ""), "rules_version"),
+    ],
+)
+def test_a_bad_config_names_the_key_or_repo(tmp_path, text, needle):
+    with pytest.raises(ConfigError, match=re.escape(needle)):
+        Config.load(_config_file(tmp_path, text))
+
+
+def test_the_same_repo_name_on_two_hosts_is_not_a_duplicate(tmp_path):
+    text = (
+        BASE.replace(
+            "hosts:", "hosts:\n  h2: {api: https://x.invalid/g, token_env: T2}"
+        )
+        + "  - {host: h2, repo: org/a}\n"
+    )
+    assert len(Config.load(_config_file(tmp_path, text)).repos) == 2
+
+
+def test_a_rate_stop_is_scoped_to_its_host(inserted):
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/b"), ("h2", "org/c")])
+    cfg.hosts["h2"] = Host("h2", "https://x.invalid/graphql", "T2")
+    h1 = _Skip({"org/a": [_node(1, _ts(25))], "org/b": [_node(2, _ts(25))]}, stop_at=1)
+    h2 = FakeGitHub({"org/c": [_node(3, _ts(25))]})
+    status = gh_prs.run(
+        cfg,
+        {"h1": h1, "h2": h2},
+        Store(mark=datetime(2026, 2, 1, tzinfo=UTC)),
+        "db",
+        "poll",
+        NOW,
+        "s",
+        out=io.StringIO(),
+    )
+    states = {x["repo"]: x["state"] for x in inserted["gh_pr_fetch_status"]}
+    assert states == {"org/a": "partial", "org/b": "skipped_rate_stop", "org/c": "ok"}
+    assert status == gh_prs.EXIT_BUDGET

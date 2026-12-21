@@ -116,6 +116,7 @@ class GhPullRequests(Table):
     columns = (
         "host",
         "repo",
+        "canonical_repo",
         "number",
         "author_kind",
         "author_key",
@@ -185,6 +186,10 @@ class GhPrFetchStatus(Table):
             ),
         ),
     )
+
+
+class ConfigError(ValueError):
+    """The config file is unusable; the message names the key or repo."""
 
 
 class GraphQLError(Exception):
@@ -272,6 +277,8 @@ class GraphQL:
                 http.client.IncompleteRead,
             ):
                 status, kind, wait = 0, "network", float(2**attempt)
+            except ValueError:  # a 200 that is not JSON (a proxy's HTML page)
+                status, kind, wait = 200, "server", float(2**attempt)
             else:
                 if any(
                     e.get("type") == "RATE_LIMITED" for e in body.get("errors") or []
@@ -329,7 +336,9 @@ class GraphQL:
             return "auth"
         if err.code == 401:
             return "auth"
-        return "server" if err.code >= 500 else "network"
+        if err.code >= 500:
+            return "server"
+        return "client" if 400 <= err.code < 500 else "network"
 
     def _rate_wait(self, attempt: int, retry_after) -> float:
         """Seconds to wait out a rate limit; RateStop when that is longer than max_wait."""
@@ -365,6 +374,9 @@ class Rules:
     """Classification of a PR; every pattern is a case-insensitive regex."""
 
     version: str
+    non_human_types: frozenset = frozenset(
+        {"Bot"}
+    )  # GraphQL actor types that are not people
     bot_logins: list = field(default_factory=list)
     agent_logins: list = field(default_factory=list)
     promotion: list = field(default_factory=list)  # (base pattern, head pattern) pairs
@@ -388,10 +400,11 @@ class Rules:
     def from_config(cls, raw: dict[str, Any]) -> "Rules":
         version = str(raw.get("rules_version") or "").strip()
         if not version:
-            raise ValueError("config: rules_version is required")
+            raise ConfigError("config: rules_version is required")
         rules = raw.get("rules") or {}
         out = cls(
             version=version,
+            non_human_types=frozenset(rules.get("non_human_actor_types") or ["Bot"]),
             bot_logins=cls._all(rules.get("bot_logins", [])),
             agent_logins=cls._all(rules.get("agent_logins", [])),
             promotion=[
@@ -419,7 +432,7 @@ class Rules:
             return "ghost"
         if self._hit(self.agent_logins, login):
             return "agent"
-        if typename == "Bot" or self._hit(self.bot_logins, login):
+        if typename in self.non_human_types or self._hit(self.bot_logins, login):
             return "bot"
         return "human"
 
@@ -457,25 +470,38 @@ class Config:
 
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
-        hosts = {
-            name: Host(name, h["api"], h["token_env"])
-            for name, h in (raw.get("hosts") or {}).items()
-        }
-        repos = []
-        for r in raw.get("repos") or []:
+        hosts = {}
+        for name, h in (raw.get("hosts") or {}).items():
+            for key in ("api", "token_env"):
+                if not isinstance(h, dict) or not h.get(key):
+                    raise ConfigError(f"config: host {name} is missing '{key}'")
+            hosts[name] = Host(name, h["api"], h["token_env"])
+        aliases = dict(raw.get("repo_aliases") or {})
+        repos, seen = [], set()
+        for i, r in enumerate(raw.get("repos") or []):
+            for key in ("host", "repo"):
+                if not isinstance(r, dict) or not r.get(key):
+                    raise ConfigError(f"config: repos[{i}] is missing '{key}'")
             if r["host"] not in hosts:
-                raise ValueError(
+                raise ConfigError(
                     f"config: repo {r['repo']} names unknown host {r['host']}"
                 )
+            effective = (r["host"], aliases.get(r["repo"], r["repo"]).lower())
+            if effective in seen:
+                raise ConfigError(
+                    f"config: repo {r['repo']} on {r['host']} is listed twice "
+                    "(possibly through a repo_aliases entry)"
+                )
+            seen.add(effective)
             repos.append((r["host"], r["repo"]))
         if not repos:
-            raise ValueError("config: no repos")
+            raise ConfigError("config: no repos")
         return cls(
             Rules.from_config(raw),
             hosts,
             repos,
             str(raw.get("author_salt_env") or ""),
-            dict(raw.get("repo_aliases") or {}),
+            aliases,
         )
 
 
@@ -498,7 +524,7 @@ def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
             not login
             or login.lower() == own
             or rev.get("state") not in REVIEW_STATES
-            or who.get("__typename") == "Bot"
+            or who.get("__typename") in rules.non_human_types
             or rules._hit(rules.bot_logins, login)
         ):
             continue
@@ -525,6 +551,7 @@ def build_row(
     return {
         "host": host,
         "repo": repo,
+        "canonical_repo": repo,
         "number": int(node["number"]),
         "author_kind": rules.author_kind(author.get("__typename") or "", login),
         "author_key": author_key(salt, host, login),
@@ -635,11 +662,11 @@ def collect(
     host: str,
     configured: str,
     mode: str,
-    plan: Callable[[str], tuple[list, int | None]],
+    plan: Callable[[str], tuple[list, int | None, bool]],
     salt: str,
     fetched: datetime,
 ) -> Outcome:
-    """Probe, then read every window of one repo. plan(current name) -> (windows, stored count)."""
+    """Probe, then read every window of one repo. plan(current name) -> (windows, stored count, capped)."""
     wanted = cfg.aliases.get(configured, configured)
     out = Outcome(host, wanted, mode)
     try:
@@ -661,7 +688,7 @@ def collect(
     out.repo = current
     if current.lower() != configured.lower():
         out.props["renamed_from"] = configured
-    windows, stored = plan(current)
+    windows, stored, capped = plan(current)
     out.window_from, out.window_to = windows[0][0], windows[-1][1]
     seen: dict[int, dict[str, Any]] = {}
     total = read = 0
@@ -699,6 +726,8 @@ def collect(
         out.props["stored_drift"] = len(seen) - stored
     if read != total:
         out.state, out.error_class = "error", "count_mismatch"
+    elif capped:
+        out.state, out.error_class = "error", "catchup_capped"
     return out
 
 
@@ -718,9 +747,11 @@ def _aware(value) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def watermark(client, db: str, host: str, repo: str) -> datetime | None:
-    """Where the next poll starts: the newest stored updatedAt, or the window start of a run that
-    did not finish cleanly and has not been covered since by a clean one."""
+def watermark(client, db: str, host: str, repo: str) -> tuple[datetime | None, bool]:
+    """(where the next poll starts, whether that is a failed window's own start).
+
+    The newest stored updatedAt, or the window start of a run that did not finish cleanly and has not
+    been covered since by a clean one."""
     where = "host = {h:String} AND repo = {r:String}"
     params = {"h": host, "r": repo}
     mark = _aware(
@@ -744,9 +775,9 @@ def watermark(client, db: str, host: str, repo: str) -> datetime | None:
     )
     if bad_at and bad_from:
         unresolved = not ok_at or ok_at < bad_at or (ok_from and ok_from > bad_from)
-        if unresolved:
-            return min(mark, bad_from) if mark else bad_from
-    return mark
+        if unresolved and (not mark or bad_from <= mark):
+            return bad_from, True
+    return mark, False
 
 
 def stored_in_window(client, db: str, host: str, repo: str, lo: datetime) -> int:
@@ -783,12 +814,26 @@ def run(
         for host, repo in cfg.repos
         if not only or f"{host}/{repo}" in only or repo in only
     ]
-    status = 0
-    for i, (host, repo) in enumerate(todo):
+    status, budget, stopped = 0, False, set()
+    for host, repo in todo:
+        if host in stopped:
+            skipped = Outcome(
+                host,
+                cfg.aliases.get(repo, repo),
+                mode,
+                "skipped_rate_stop",
+                error_class="rate_limit",
+            )
+            write(store, db, skipped, now, dry_run, out)
+            print(
+                f"[skip] {host}/{skipped.repo}: stopped by the rate limit",
+                file=sys.stderr,
+            )
+            continue
 
         def plan(current: str, host=host):
             if mode == "backfill":
-                return month_windows(since, now), None
+                return month_windows(since, now), None, False
             if mode == "reconcile":
                 lo = now - timedelta(days=days)
                 stored = (
@@ -796,14 +841,21 @@ def run(
                     if store is not None
                     else None
                 )
-                return [(lo, now)], stored
-            mark = watermark(store, db, host, current) if store is not None else None
-            lo = (
-                mark - timedelta(days=overlap_days)
-                if mark
-                else now - timedelta(days=max_catchup_days)
+                return [(lo, now)], stored, False
+            mark, failed = (
+                watermark(store, db, host, current)
+                if store is not None
+                else (None, False)
             )
-            return [(lo, now)], None
+            floor = now - timedelta(days=max_catchup_days)
+            if not mark:
+                return [(floor, now)], None, False
+            if (
+                failed
+            ):  # re-read from the window's own start, never one more overlap back
+                capped = mark < floor - timedelta(days=overlap_days)
+                return [(floor if capped else mark, now)], None, capped
+            return [(mark - timedelta(days=overlap_days), now)], None, False
 
         res = collect(clients[host], cfg, host, repo, mode, plan, salt, now)
         write(store, db, res, now, dry_run, out)
@@ -824,21 +876,9 @@ def run(
             status = EXIT_UNREADABLE
             print(f"[error] {label}: {res.state} {res.error_class}", file=sys.stderr)
         if res.stopped:
-            for h, r in todo[i + 1 :]:
-                skipped = Outcome(
-                    h,
-                    cfg.aliases.get(r, r),
-                    mode,
-                    "skipped_rate_stop",
-                    error_class="rate_limit",
-                )
-                write(store, db, skipped, now, dry_run, out)
-                print(
-                    f"[skip] {h}/{skipped.repo}: stopped by the rate limit",
-                    file=sys.stderr,
-                )
-            return EXIT_BUDGET
-    return status
+            stopped.add(host)
+            budget = True
+    return EXIT_BUDGET if budget else status
 
 
 def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> None:

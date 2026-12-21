@@ -16,6 +16,7 @@ repos:
   - {host: ghe.example.com, repo: example-org/beta}
 
 rules:
+  non_human_actor_types: [Bot]     # GraphQL actor types that are not people; Mannequin (imported users) stays human
   bot_logins: ['\[bot\]$', ^dependabot$]
   agent_logins: [^example-agent]
   promotion:                       # a PR from head to base that only moves already-merged work

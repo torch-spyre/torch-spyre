@@ -3,11 +3,14 @@
 -- Classification (author_kind, head_ref_kind, is_revert) is done at ingest by the collector's config rules and
 -- stamped with rules_version, so a rule change is auditable and re-derivable by re-fetching.
 -- ReplacingMergeTree(updated_at): an older view of a PR never replaces a newer one; on a tie the later insert wins.
--- Readers go through FINAL (the named views below).
+-- A rename leaves rows under the old name; the views count a PR once per (host, canonical_repo, number), newest
+-- updated_at wins ('' canonical_repo reads as repo). After a rename, point the old rows at the new name once:
+-- ALTER TABLE gh_pull_requests UPDATE canonical_repo = '<new>' WHERE host = '<host>' AND repo = '<old>'.
 CREATE TABLE IF NOT EXISTS gh_pull_requests
 (
     host            LowCardinality(String),                  -- github.com | a GitHub Enterprise host
-    repo            String,                                  -- owner/name
+    repo            String,                                  -- owner/name as read
+    canonical_repo  String DEFAULT '',                       -- the repo's current name; a rename's old rows are re-pointed to it
     number          UInt32,
     author_kind     LowCardinality(String),                  -- human | bot | agent | ghost (deleted account)
     author_key      String DEFAULT '',                       -- host-scoped HMAC of the login; '' for a ghost
@@ -62,7 +65,7 @@ CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
     rows_written    UInt32 DEFAULT 0,
     window_from     Nullable(DateTime64(3, 'UTC')),          -- updatedAt window the run covered
     window_to       Nullable(DateTime64(3, 'UTC')),
-    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | count_mismatch | truncated
+    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated | catchup_capped
     needs_reconcile UInt8 DEFAULT 0,
     props           Map(LowCardinality(String), String),     -- renamed_from, dup_prs, stored_drift
     audit_uuid      UUID DEFAULT generateUUIDv7(),
@@ -72,7 +75,7 @@ CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
     CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
     CONSTRAINT chk_state     CHECK state IN ('ok', 'unreadable', 'partial', 'error', 'truncated', 'skipped_rate_stop'),
     CONSTRAINT chk_readable  CHECK readable IN (0, 1) AND needs_reconcile IN (0, 1),
-    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'count_mismatch', 'truncated'),
+    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'client', 'count_mismatch', 'truncated', 'catchup_capped'),
     CONSTRAINT chk_ok        CHECK state != 'ok' OR (readable = 1 AND error_class = '' AND issue_count IS NOT NULL AND needs_reconcile = 0),
     CONSTRAINT chk_unreadable CHECK state NOT IN ('unreadable', 'skipped_rate_stop')
                                   OR (readable = 0 AND issue_count IS NULL AND rows_written = 0 AND error_class != ''),
@@ -88,7 +91,7 @@ ORDER BY (host, repo, fetched_at);
 CREATE VIEW IF NOT EXISTS v_gh_pr_merged_monthly AS
 SELECT
     host,
-    repo,
+    canon                                              AS repo,
     toStartOfMonth(assumeNotNull(merged_at), 'UTC')    AS month,
     count()                                            AS merged,
     countIf(author_kind = 'human')                     AS merged_human,
@@ -101,7 +104,18 @@ SELECT
     countIf(author_kind = 'human' AND head_ref_kind = 'promotion') AS merged_human_promotion,
     countIf(author_kind = 'human' AND head_ref_kind = 'backport')  AS merged_human_backport,
     groupUniqArray(rules_version)                      AS rules_versions
-FROM gh_pull_requests FINAL
+FROM
+(
+    SELECT host, if(canonical_repo = '', repo, canonical_repo) AS canon, number,
+           argMax(state, (updated_at, fetched_at))         AS state,
+           argMax(merged_at, (updated_at, fetched_at))     AS merged_at,
+           argMax(author_kind, (updated_at, fetched_at))   AS author_kind,
+           argMax(head_ref_kind, (updated_at, fetched_at)) AS head_ref_kind,
+           argMax(is_revert, (updated_at, fetched_at))     AS is_revert,
+           argMax(rules_version, (updated_at, fetched_at)) AS rules_version
+    FROM gh_pull_requests FINAL
+    GROUP BY host, canon, number
+)
 WHERE state = 'merged'
 GROUP BY host, repo, month;
 
@@ -142,7 +156,19 @@ FROM
 (
     SELECT host, toStartOfMonth(assumeNotNull(merged_at), 'UTC') AS month, author_kind, head_ref_kind, is_revert,
            rules_version, dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600. AS h
-    FROM gh_pull_requests FINAL
+    FROM
+    (
+        SELECT host, if(canonical_repo = '', repo, canonical_repo) AS canon, number,
+               argMax(state, (updated_at, fetched_at))         AS state,
+               argMax(created_at, (updated_at, fetched_at))    AS created_at,
+               argMax(merged_at, (updated_at, fetched_at))     AS merged_at,
+               argMax(author_kind, (updated_at, fetched_at))   AS author_kind,
+               argMax(head_ref_kind, (updated_at, fetched_at)) AS head_ref_kind,
+               argMax(is_revert, (updated_at, fetched_at))     AS is_revert,
+               argMax(rules_version, (updated_at, fetched_at)) AS rules_version
+        FROM gh_pull_requests FINAL
+        GROUP BY host, canon, number
+    )
     WHERE state = 'merged'
 )
 GROUP BY host, month;
