@@ -63,7 +63,7 @@ def _pr(number, hours, created="2026-01-10 00:00:00", repo="org/r1", host="h1", 
 def _status(**over):
     row = {
         "host": "h1", "repo": "org/r1", "fetched_at": "2026-02-01 00:00:00",
-        "readable": 1, "issue_count": 3, "rows_written": 3,
+        "state": "ok", "readable": 1, "issue_count": 3, "rows_written": 3,
     }  # fmt: skip
     return {**row, **over}
 
@@ -74,6 +74,7 @@ def test_pr_rows_are_validated(s):
         {"state": "closed", "merged_at": "2026-01-11 00:00:00"},
         {"state": "open", "merged_at": None, "closed_at": "2026-01-11 00:00:00"},
         {"author_kind": "robot"},
+        {"author_kind": "Human"},
         {"head_ref_kind": "hotfix"},
         {"state": "draft"},
         {"number": 0},
@@ -83,28 +84,54 @@ def test_pr_rows_are_validated(s):
             _insert(s, "gh_pull_requests", {**_pr(1, 5), **bad})
 
 
-def test_an_unreadable_repo_cannot_carry_a_count(s):
-    unreadable = {"readable": 0, "error_class": "not_found", "http_status": 404}
+def test_a_status_row_states_are_validated(s):
+    unreadable = {
+        "state": "unreadable",
+        "readable": 0,
+        "error_class": "not_found",
+        "http_status": 404,
+    }
+    unreadable |= {"issue_count": None, "rows_written": 0}
+    partial = {"state": "partial", "readable": 1, "issue_count": None, "rows_written": 2,
+               "error_class": "network", "needs_reconcile": 1}  # fmt: skip
     for bad in (
-        {**unreadable, "issue_count": 0, "rows_written": 0},
-        {**unreadable, "issue_count": None, "rows_written": 2},
-        {"readable": 0, "issue_count": None, "rows_written": 0, "error_class": ""},
+        {**unreadable, "issue_count": 0},
+        {**unreadable, "rows_written": 2},
+        {**unreadable, "error_class": ""},
+        {**unreadable, "readable": 1},
+        {**partial, "issue_count": 0},
+        {**partial, "error_class": ""},
+        {**partial, "needs_reconcile": 0},
+        {**partial, "readable": 0},
+        {"state": "ok", "issue_count": None},
+        {"state": "ok", "error_class": "server"},
+        {"state": "ok", "needs_reconcile": 1},
+        {"state": "error", "error_class": "count_mismatch", "needs_reconcile": 0},
+        {"state": "truncated", "error_class": ""},
+        {"state": "skipped_rate_stop", "readable": 1, "issue_count": None, "rows_written": 0, "error_class": "rate_limit"},
+        {"state": "mystery"},
         {"error_class": "bogus"},
         {"mode": "weekly"},
-    ):
+    ):  # fmt: skip
         with pytest.raises(Exception, match=VIOLATED):
             _insert(s, "gh_pr_fetch_status", _status(**bad))
-    _insert(
-        s,
-        "gh_pr_fetch_status",
-        _status(**unreadable, issue_count=None, rows_written=0),
-    )
+    good = [
+        unreadable,
+        partial,
+        {"state": "error", "error_class": "count_mismatch", "needs_reconcile": 1},
+        {"state": "truncated", "error_class": "truncated", "needs_reconcile": 1},
+        {"state": "skipped_rate_stop", "readable": 0, "issue_count": None, "rows_written": 0,
+         "error_class": "rate_limit"},
+        {},
+    ]  # fmt: skip
+    for i, row in enumerate(good):
+        _insert(s, "gh_pr_fetch_status", _status(repo=f"org/r{i}", **row))
     got = _rows(
-        s, "SELECT readable, issue_count, error_class, mode FROM gh_pr_fetch_status"
+        s, "SELECT state, readable, issue_count FROM gh_pr_fetch_status ORDER BY repo"
     )
-    assert got == [
-        {"readable": 0, "issue_count": None, "error_class": "not_found", "mode": "poll"}
-    ]
+    assert got[0] == {"state": "unreadable", "readable": 0, "issue_count": None}
+    assert got[1] == {"state": "partial", "readable": 1, "issue_count": None}
+    assert got[-1] == {"state": "ok", "readable": 1, "issue_count": 3}
 
 
 def test_the_newest_updated_at_wins_and_a_stale_resend_never_replaces_it(s):
@@ -141,6 +168,7 @@ def _synthetic_month(s):
         _insert(s, "gh_pull_requests", _pr(n, hours, **over))
     _insert(s, "gh_pull_requests", _pr(7, 40, repo="org/r2"))
     _insert(s, "gh_pull_requests", _pr(8, 50, repo="org/r2", head_ref_kind="other"))
+    _insert(s, "gh_pull_requests", _pr(13, 3, author_kind="ghost", author_key=""))
     # An open PR, a closed-unmerged PR, a PR merged in the next month, and another host.
     _insert(
         s,
@@ -160,7 +188,7 @@ def test_merged_monthly_counts_per_repo_with_the_rule_columns_separate(s):
     }
     r1 = got[("h1", "org/r1", "2026-01-01")]
     assert {k: r1[k] for k in r1 if k.startswith("merged")} == {
-        "merged": 6, "merged_human": 4, "merged_bot": 1, "merged_agent": 1,
+        "merged": 7, "merged_human": 4, "merged_bot": 1, "merged_agent": 1, "merged_ghost": 1,
         "merged_promotion": 1, "merged_backport": 1, "merged_revert": 1,
         "merged_human_promotion": 1, "merged_human_backport": 1,
     }  # fmt: skip
@@ -183,21 +211,22 @@ def test_velocity_per_host_medians_are_computed_from_rows(s):
         jan["merged_human"],
         jan["merged_bot"],
         jan["merged_agent"],
-    ) == (8, 6, 1, 1)
+    ) == (9, 6, 1, 1)
+    assert jan["merged_ghost"] == 1
     assert (jan["merged_promotion"], jan["merged_backport"], jan["merged_revert"]) == (
         1,
         1,
         1,
     )
-    # hours 1 5 10 20 30 40 50 100: median (20+30)/2, p90 at rank 6.3 = 50 + 0.3 * 50
-    assert jan["ttm_h_median_all"] == pytest.approx(25.0)
-    assert jan["ttm_h_p90_all"] == pytest.approx(65.0)
-    # humans: 10 20 30 40 50 100
+    # hours 1 3 5 10 20 30 40 50 100 (the ghost's 3 included): median 20, p90 = sorted[int(0.9 * 8)] = 50
+    assert jan["ttm_h_median_all"] == pytest.approx(20.0)
+    assert jan["ttm_h_p90_all"] == pytest.approx(50.0)
+    # humans, ghost left out: 10 20 30 40 50 100 -> median 35, p90 = sorted[int(0.9 * 5)] = 50
     assert jan["ttm_h_median_human"] == pytest.approx(35.0)
-    assert jan["ttm_h_p90_human"] == pytest.approx(75.0)
-    # humans without the 100 h promotion: 10 20 30 40 50
+    assert jan["ttm_h_p90_human"] == pytest.approx(50.0)
+    # humans without the 100 h promotion: 10 20 30 40 50 -> median 30, p90 = sorted[int(0.9 * 4)] = 40
     assert jan["ttm_h_median_human_excl_promotion"] == pytest.approx(30.0)
-    assert jan["ttm_h_p90_human_excl_promotion"] == pytest.approx(46.0)
+    assert jan["ttm_h_p90_human_excl_promotion"] == pytest.approx(40.0)
     # the per-repo medians (r1: 17.5 h, r2: 45 h) are not the host's
     assert got[("h1", "2026-02-01")]["merged"] == 1
     assert got[("h2", "2026-01-01")]["ttm_h_median_all"] == pytest.approx(2.0)
@@ -220,8 +249,8 @@ def test_an_unreadable_repo_adds_a_status_row_and_never_a_zero_row(s):
         s,
         "gh_pr_fetch_status",
         _status(
-            repo="org/hidden", readable=0, issue_count=None, rows_written=0,
-            error_class="not_found", http_status=404,
+            repo="org/hidden", state="unreadable", readable=0, issue_count=None,
+            rows_written=0, error_class="not_found", http_status=404,
         ),
     )  # fmt: skip
     for view in ("v_gh_pr_merged_monthly",):
@@ -236,3 +265,42 @@ def test_an_unreadable_repo_adds_a_status_row_and_never_a_zero_row(s):
         "SELECT readable, issue_count FROM gh_pr_fetch_status WHERE repo = 'org/hidden'",
     )
     assert got == [{"readable": 0, "issue_count": None}]
+
+
+def test_the_p90_is_the_lower_rank_and_the_median_averages_the_middle_two(s):
+    """Same convention as sorted(hours)[int(0.9 * (n - 1))] and statistics.median."""
+    import statistics
+
+    for n in (1, 2, 3, 4, 7, 10, 11):
+        s.query("TRUNCATE TABLE gh_pull_requests")
+        hours = [float(3 * i * i % 17 + i) for i in range(1, n + 1)]
+        for i, h in enumerate(hours, 1):
+            _insert(s, "gh_pull_requests", _pr(i, h))
+        row = _rows(s, "SELECT * FROM v_gh_pr_velocity_monthly")[0]
+        ordered = sorted(hours)
+        assert row["ttm_h_p90_human"] == pytest.approx(ordered[int(0.9 * (n - 1))])
+        assert row["ttm_h_median_human"] == pytest.approx(statistics.median(hours))
+
+
+def test_a_cut_with_no_rows_is_nan_not_zero(s):
+    _insert(s, "gh_pull_requests", _pr(1, 5, author_kind="bot"))
+    row = _rows(
+        s, "SELECT ttm_h_p90_human, ttm_h_p90_all FROM v_gh_pr_velocity_monthly"
+    )[0]
+    assert row["ttm_h_p90_all"] == 5.0
+    assert (
+        row["ttm_h_p90_human"] != row["ttm_h_p90_human"]
+        or row["ttm_h_p90_human"] is None
+    )
+
+
+def test_a_rules_version_change_flows_to_the_views(s):
+    _insert(s, "gh_pull_requests", _pr(1, 5, rules_version="v1"))
+    assert _rows(s, "SELECT rules_versions FROM v_gh_pr_merged_monthly") == [
+        {"rules_versions": ["v1"]}
+    ]
+    _insert(s, "gh_pull_requests", _pr(1, 5, rules_version="v2", author_kind="bot"))
+    got = _rows(
+        s, "SELECT merged_human, merged_bot, rules_versions FROM v_gh_pr_merged_monthly"
+    )
+    assert got == [{"merged_human": 0, "merged_bot": 1, "rules_versions": ["v2"]}]

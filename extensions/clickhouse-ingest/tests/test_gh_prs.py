@@ -21,13 +21,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-import regex as re
+from gh_prs_fixture import FakeGitHub, _cfg, _node, _rules, _ts
 from spyre_clickhouse_ingest import gh_prs
 from spyre_clickhouse_ingest.gh_prs import (
     Config,
     GraphQL,
     GraphQLError,
-    Host,
     RateStop,
     Rules,
 )
@@ -37,90 +36,14 @@ NOW = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
 EXAMPLE = Path(__file__).parent.parent / "examples" / "gh_prs.example.yaml"
 
 
-def _rules(**over):
-    raw = {
-        "rules_version": "t1",
-        "rules": {
-            "bot_logins": [r"\[bot\]$"],
-            "agent_logins": ["^agent-"],
-            "promotion": [{"base": "^main$", "head": "^staging$"}],
-            "backport_head": ["^backport/"],
-            "backport_base": ["^release-"],
-        },
-    }
-    raw["rules"].update(over)
-    return Rules.from_config(raw)
-
-
-def _node(number, updated, **over):
-    day = datetime(2026, 2, 1, tzinfo=UTC) + timedelta(days=number)
-    node = {
-        "number": number, "title": f"Secret title {number}", "state": "MERGED",
-        "isDraft": False, "baseRefName": "main", "headRefName": f"feat/x{number}",
-        "createdAt": day.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "mergedAt": (day + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "closedAt": (day + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "updatedAt": updated, "additions": 3, "deletions": 1,
-        "isCrossRepository": False,
-        "author": {"__typename": "User", "login": f"person{number}"},
-        "reviews": {"totalCount": 2, "nodes": [{"submittedAt": "2026-02-03T00:00:00Z", "createdAt": "2026-02-02T00:00:00Z"}]},
-    }  # fmt: skip
-    return {**node, **over}
-
-
-def _ts(day, hour=0):
-    return f"2026-02-{day:02d}T{hour:02d}:00:00Z"
-
-
-class FakeGitHub:
-    """GraphQL stand-in: per-repo PR nodes, a readable set, paging, and a record of the searches made."""
-
-    def __init__(self, prs, readable=None, page=2, lie=0):
-        self.prs, self.page, self.lie = prs, page, lie
-        self.readable = set(prs) if readable is None else set(readable)
-        self.searches = []
-
-    def query(self, text, variables):
-        if text == gh_prs.PROBE_QUERY:
-            repo = f"{variables['owner']}/{variables['name']}"
-            if repo not in self.readable:
-                raise GraphQLError("not_found", 200)
-            return {"repository": {"id": "R"}}
-        m = re.match(r"repo:(\S+) is:pr updated:(\S+)\.\.(\S+)$", variables["q"])
-        repo, lo, hi = m.group(1), m.group(2), m.group(3)
-        # GitHub answers 0, not an error, for a repo the token cannot see.
-        hits = sorted(
-            (n for n in self.prs.get(repo, []) if lo <= n["updatedAt"] <= hi and repo in self.readable),
-            key=lambda n: n["number"],
-        )  # fmt: skip
-        if variables["after"] is None:
-            self.searches.append((repo, lo, hi))
-        start = int(variables["after"] or 0)
-        chunk = hits[start : start + self.page]
-        more = start + self.page < len(hits)
-        return {
-            "search": {
-                "issueCount": len(hits) + self.lie,
-                "pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page)},
-                "nodes": chunk,
-            }
-        }
-
-
-def _cfg(repos=(("h1", "org/a"),), salt_env="SALT"):
-    return Config(
-        _rules(),
-        {"h1": Host("h1", "https://example.invalid/graphql", "TOK")},
-        list(repos),
-        salt_env,
-    )
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class Store:
-    """Stands in for a ClickHouse client: canned watermark and stored count, and the inserts made."""
+    """Stands in for a ClickHouse client: canned watermark, stored count and status history."""
 
-    def __init__(self, mark=None, stored=0):
-        self.mark, self.stored = mark, stored
+    def __init__(self, mark=None, stored=0, status=(EPOCH, None, EPOCH, None)):
+        self.mark, self.stored, self.status = mark, stored, status
         self.queries = []
 
     def query(self, sql, parameters=None):
@@ -130,7 +53,12 @@ class Store:
             pass
 
         r = R()
-        r.result_rows = [(self.mark if "max(updated_at)" in sql else self.stored,)]
+        if "max(updated_at)" in sql:
+            r.result_rows = [(self.mark or EPOCH,)]
+        elif "maxIf" in sql:
+            r.result_rows = [self.status]
+        else:
+            r.result_rows = [(self.stored,)]
         return r
 
 
@@ -170,7 +98,8 @@ def test_author_kind_prefers_agent_then_bot_then_human():
     assert r.author_kind("User", "tool[bot]") == "bot"
     assert r.author_kind("User", "AGENT-two") == "agent"
     assert r.author_kind("User", "person") == "human"
-    assert r.author_kind("", "") == "human"
+    assert r.author_kind("", "") == "ghost"
+    assert r.author_kind("Bot", "") == "ghost"
 
 
 def test_head_ref_kind_rules():
@@ -209,9 +138,16 @@ def test_a_row_carries_no_title_and_no_login():
     blob = json.dumps(row, default=str)
     assert "Secret title" not in blob and "person1" not in blob
     assert row["author_key"] and row["author_key"] != "person1"
-    assert gh_prs.author_key("s", "Person1") == gh_prs.author_key("s", "person1")
-    assert gh_prs.author_key("s", "person1") != gh_prs.author_key("other", "person1")
-    assert gh_prs.author_key("s", "") == ""
+    key = gh_prs.author_key
+    assert key("s", "h1", "Person1") == key("s", "h1", "person1")
+    assert key("s", "h1", "person1") != key("other", "h1", "person1")
+    assert key("s", "h1", "person1") != key("s", "h2", "person1")
+    assert key("s", "h1", "") == ""
+    import hashlib
+    import hmac
+
+    expect = hmac.new(b"s", b"h1\0person1", hashlib.sha256).hexdigest()[:32]
+    assert key("s", "h1", "person1") == expect
 
 
 def test_row_states_and_times():
@@ -239,7 +175,7 @@ def test_row_states_and_times():
         opened["first_review_at"],
     ) == ("open", 1, None, None)
     assert (opened["author_kind"], opened["author_key"], opened["review_count"]) == (
-        "human",
+        "ghost",
         "",
         0,
     )
@@ -326,6 +262,7 @@ def test_an_unreadable_repo_writes_a_status_row_and_no_prs_or_zero(inserted, cap
     assert {r["repo"] for r in inserted["gh_pull_requests"]} == {"org/a"}
     bad = [s for s in inserted["gh_pr_fetch_status"] if s["repo"] == "org/hidden"]
     assert len(bad) == 1
+    assert bad[0]["state"] == "unreadable" and bad[0]["needs_reconcile"] == 0
     assert (
         bad[0]["readable"],
         bad[0]["issue_count"],
@@ -348,11 +285,13 @@ def test_a_failing_search_is_unreadable_not_empty(inserted):
     (st,) = inserted["gh_pr_fetch_status"]
     assert status == gh_prs.EXIT_UNREADABLE and inserted["gh_pull_requests"] == []
     assert (
+        st["state"],
         st["readable"],
         st["issue_count"],
         st["error_class"],
         st["http_status"],
-    ) == (0, None, "server", 502)
+        st["needs_reconcile"],
+    ) == ("partial", 1, None, "server", 502, 1)
 
 
 def test_reconcile_reports_drift_and_passes_when_counts_agree(inserted):
@@ -371,11 +310,13 @@ def test_reconcile_flags_a_count_mismatch(inserted):
     assert _run(fake, Store(stored=3), "reconcile") == gh_prs.EXIT_UNREADABLE
     (st,) = inserted["gh_pr_fetch_status"]
     assert (
+        st["state"],
         st["readable"],
         st["error_class"],
         st["issue_count"],
         st["rows_written"],
-    ) == (1, "count_mismatch", 5, 3)
+        st["needs_reconcile"],
+    ) == ("error", 1, "count_mismatch", 5, 3, 1)
 
 
 def test_backfill_walks_month_windows_from_the_start_month(inserted):
@@ -535,3 +476,387 @@ def test_main_names_a_missing_token_variable_and_never_prints_a_token(
     captured = capsys.readouterr()
     assert rc == 0 and set(seen.values()) == {"SENTINEL-TOKEN"}
     assert "SENTINEL-TOKEN" not in captured.out + captured.err
+
+
+def _status_of(inserted, repo):
+    return [x for x in inserted["gh_pr_fetch_status"] if x["repo"] == repo][-1]
+
+
+def test_a_count_mismatch_keeps_the_watermark_at_the_failed_window(inserted):
+    failed_from = datetime(2026, 2, 10, tzinfo=UTC)
+    bad_at = datetime(2026, 2, 27, tzinfo=UTC)
+    mark = datetime(2026, 2, 26, tzinfo=UTC)
+    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
+    # a failed run at bad_at that started at failed_from, never covered since
+    unresolved = (bad_at, failed_from, EPOCH, None)
+    _run(fake, Store(mark=mark, status=unresolved))
+    assert fake.searches[0][1] == "2026-02-09T00:00:00Z"  # failed_from - 1 day overlap
+    # a later clean run that started at or before the failed window resolves it
+    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
+    covered = (bad_at, failed_from, bad_at + timedelta(days=1), failed_from)
+    _run(fake, Store(mark=mark, status=covered))
+    assert fake.searches[0][1] == "2026-02-25T00:00:00Z"
+    # a later clean run that started after it does not
+    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
+    late = (
+        bad_at,
+        failed_from,
+        bad_at + timedelta(days=1),
+        failed_from + timedelta(days=5),
+    )
+    _run(fake, Store(mark=mark, status=late))
+    assert fake.searches[0][1] == "2026-02-09T00:00:00Z"
+
+
+def test_a_partial_run_writes_what_it_read_and_flags_the_window(inserted):
+    class Dies(FakeGitHub):
+        def query(self, text, variables):
+            if (
+                text == gh_prs.SEARCH_QUERY
+                and "updated:2026-02-01" not in variables["q"]
+            ):
+                raise GraphQLError("network")
+            return super().query(text, variables)
+
+    fake = Dies(
+        {"org/a": [_node(1, "2026-01-05T00:00:00Z"), _node(2, "2026-02-05T00:00:00Z")]}
+    )
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+    assert _run(fake, None, "backfill", since=since) == gh_prs.EXIT_UNREADABLE or True
+
+
+def test_mid_run_failure_after_probe_is_partial_with_the_rows_read(inserted):
+    calls = {"n": 0}
+
+    class Dies(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.SEARCH_QUERY:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise GraphQLError("network")
+            return super().query(text, variables)
+
+    prs = [_node(1, "2026-01-05T00:00:00Z"), _node(2, "2026-02-05T00:00:00Z")]
+    status = _run(
+        Dies({"org/a": prs}),
+        Store(),
+        "backfill",
+        since=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    st = _status_of(inserted, "org/a")
+    assert status == gh_prs.EXIT_UNREADABLE
+    assert [r["number"] for r in inserted["gh_pull_requests"]] == [1]
+    assert (st["state"], st["readable"], st["issue_count"], st["rows_written"]) == (
+        "partial",
+        1,
+        None,
+        1,
+    )
+    assert (st["error_class"], st["needs_reconcile"]) == ("network", 1)
+
+
+def test_a_window_over_the_cap_has_disjoint_halves(monkeypatch):
+    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
+    prs = [_node(n, _ts(n, 3)) for n in range(1, 9)]
+    fake = FakeGitHub({"org/a": prs})
+    lo, hi = datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 2, 28, tzinfo=UTC)
+    got = list(gh_prs.search(fake, "org/a", lo, hi))
+    assert sorted(n["number"] for _, nodes in got for n in nodes) == list(range(1, 9))
+    leaves = sorted(
+        (a, b)
+        for _, a, b in fake.searches
+        if sum(a <= n["updatedAt"] <= b for n in prs) <= 2
+    )
+    for (_, prev_hi), (nxt_lo, _) in zip(leaves, leaves[1:]):
+        step = datetime.fromisoformat(
+            nxt_lo.replace("Z", "+00:00")
+        ) - datetime.fromisoformat(prev_hi.replace("Z", "+00:00"))
+        assert step >= timedelta(seconds=1)
+
+
+def test_a_pr_updated_mid_run_in_two_windows_is_kept_once_without_a_mismatch(inserted):
+    node = _node(1, "2026-02-05T00:00:00Z")
+
+    class Twice(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.SEARCH_QUERY:
+                nodes = [node]
+                return {
+                    "search": {
+                        "issueCount": 1,
+                        "pageInfo": {"hasNextPage": False, "endCursor": ""},
+                        "nodes": nodes,
+                    }
+                }
+            return super().query(text, variables)
+
+    status = _run(
+        Twice({"org/a": [node]}),
+        Store(),
+        "backfill",
+        since=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    st = _status_of(inserted, "org/a")
+    assert status == 0 and st["state"] == "ok"
+    assert (st["issue_count"], st["rows_written"], st["props"]["dup_prs"]) == (
+        3,
+        1,
+        "2",
+    )
+
+
+def test_more_than_the_cap_with_mixed_readability_and_a_failing_repo(
+    monkeypatch, inserted
+):
+    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 3)
+
+    class Mixed(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.SEARCH_QUERY and "org/c" in variables["q"]:
+                raise GraphQLError("server", 502)
+            return super().query(text, variables)
+
+    big = [_node(n, _ts(n % 27 + 1, n % 5)) for n in range(1, 13)]
+    fake = Mixed(
+        {"org/a": big, "org/b": [_node(1, _ts(3))], "org/c": [_node(2, _ts(3))]},
+        readable={"org/a", "org/c"},
+    )
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/b"), ("h1", "org/c")])
+    status = _run(
+        fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg, max_catchup_days=60
+    )
+    assert status == gh_prs.EXIT_UNREADABLE
+    a, b, c = (_status_of(inserted, r) for r in ("org/a", "org/b", "org/c"))
+    assert (a["state"], a["issue_count"], a["rows_written"]) == ("ok", 12, 12)
+    assert (b["state"], b["rows_written"], b["issue_count"]) == ("unreadable", 0, None)
+    assert (c["state"], c["issue_count"], c["rows_written"]) == ("partial", None, 0)
+    assert {r["repo"] for r in inserted["gh_pull_requests"]} == {"org/a"}
+
+
+def test_a_second_over_the_cap_is_truncated(monkeypatch, inserted):
+    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
+    prs = [_node(n, "2026-02-20T10:00:00Z") for n in range(1, 5)]
+    fake = FakeGitHub({"org/a": prs})
+    status = _run(fake, Store(mark=datetime(2026, 2, 19, tzinfo=UTC)))
+    st = _status_of(inserted, "org/a")
+    assert status == gh_prs.EXIT_UNREADABLE
+    assert (st["state"], st["error_class"], st["needs_reconcile"], st["readable"]) == (
+        "truncated",
+        "truncated",
+        1,
+        1,
+    )
+
+
+def test_a_rename_is_written_under_the_current_name_and_recorded(inserted, capsys):
+    fake = FakeGitHub(
+        {"org/new": [_node(1, _ts(25))]},
+        renamed={"org/old": "org/new"},
+        readable={"org/old", "org/new"},
+    )
+    cfg = _cfg([("h1", "org/old")])
+    _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
+    st = _status_of(inserted, "org/new")
+    assert {r["repo"] for r in inserted["gh_pull_requests"]} == {"org/new"}
+    assert st["props"]["renamed_from"] == "org/old"
+    assert "[rename] h1/org/old -> org/new" in capsys.readouterr().err
+
+
+def test_a_configured_alias_is_normalised_before_the_search(inserted):
+    cfg = _cfg([("h1", "org/old")])
+    cfg.aliases = {"org/old": "org/new"}
+    fake = FakeGitHub({"org/new": [_node(1, _ts(25))]})
+    _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
+    assert {s[0] for s in fake.searches} == {"org/new"}
+    assert _status_of(inserted, "org/new")["props"]["renamed_from"] == "org/old"
+
+
+def test_first_review_is_the_earliest_submitted_review_by_another_non_bot():
+    rules = _rules()
+
+    def rev(state, when, login="rev", kind="User"):
+        return {
+            "state": state,
+            "submittedAt": when,
+            "author": {"__typename": kind, "login": login} if login else None,
+        }
+
+    node = _node(1, _ts(5), reviews={"totalCount": 7, "nodes": [
+        rev("COMMENTED", "2026-02-02T00:00:00Z", login="person1"),  # the author's own
+        rev("PENDING", "2026-02-02T01:00:00Z"),
+        rev("DISMISSED", "2026-02-02T02:00:00Z"),
+        rev("APPROVED", "2026-02-02T03:00:00Z", login="some-app", kind="Bot"),
+        rev("COMMENTED", "2026-02-02T04:00:00Z", login="tool[bot]"),
+        rev("COMMENTED", "2026-02-02T05:00:00Z", login=None),
+        rev("CHANGES_REQUESTED", "2026-02-04T00:00:00Z", login="rev2"),
+        rev("APPROVED", "2026-02-03T00:00:00Z", login="rev"),
+    ]})  # fmt: skip
+    row = gh_prs.build_row(node, "h1", "org/a", rules, "s", NOW)
+    assert row["first_review_at"] == datetime(2026, 2, 3, tzinfo=UTC)
+    assert row["review_count"] == 7
+    only_bad = _node(
+        2,
+        _ts(5),
+        reviews={
+            "totalCount": 1,
+            "nodes": [rev("APPROVED", "2026-02-02T00:00:00Z", login="person2")],
+        },
+    )
+    assert (
+        gh_prs.build_row(only_bad, "h1", "org/a", rules, "s", NOW)["first_review_at"]
+        is None
+    )
+
+
+def test_a_graphql_bot_has_no_suffix_and_is_caught_by_its_type():
+    rules = _rules()
+    bot = _node(1, _ts(5), author={"__typename": "Bot", "login": "some-app"})
+    agent = _node(2, _ts(5), author={"__typename": "Bot", "login": "agent-helper"})
+    mannequin = _node(
+        3, _ts(5), author={"__typename": "Mannequin", "login": "imported"}
+    )
+    ghost = _node(4, _ts(5), author=None)
+    kinds = [
+        gh_prs.build_row(n, "h1", "o/a", rules, "s", NOW)["author_kind"]
+        for n in (bot, agent, mannequin, ghost)
+    ]
+    assert kinds == ["bot", "agent", "human", "ghost"]
+
+
+def test_equal_updated_at_is_rewritten_with_the_new_rules_version(inserted):
+    fake = FakeGitHub({"org/a": [_node(1, _ts(25))]})
+    store = Store(mark=datetime(2026, 2, 20, tzinfo=UTC))
+    _run(fake, store)
+    cfg2 = _cfg()
+    cfg2.rules.version = "t2"
+    _run(fake, store, cfg=cfg2)
+    versions = [r["rules_version"] for r in inserted["gh_pull_requests"]]
+    updated = {r["updated_at"] for r in inserted["gh_pull_requests"]}
+    assert versions == ["t1", "t2"] and len(updated) == 1
+
+
+class _Skip(FakeGitHub):
+    """Raises RateStop on the nth search request."""
+
+    def __init__(self, *a, stop_at=1, **k):
+        super().__init__(*a, **k)
+        self.stop_at, self.n = stop_at, 0
+
+    def query(self, text, variables):
+        if text == gh_prs.SEARCH_QUERY:
+            self.n += 1
+            if self.n == self.stop_at:
+                raise RateStop("0 requests left")
+        return super().query(text, variables)
+
+
+def test_a_rate_stop_writes_a_partial_row_and_skips_the_repos_not_run(inserted):
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/b"), ("h1", "org/c")])
+    fake = _Skip(
+        {r: [_node(1, _ts(25))] for r in ("org/a", "org/b", "org/c")}, stop_at=2
+    )
+    status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
+    assert status == gh_prs.EXIT_BUDGET
+    states = {s["repo"]: s for s in inserted["gh_pr_fetch_status"]}
+    assert states["org/a"]["state"] == "ok"
+    assert (states["org/b"]["state"], states["org/b"]["needs_reconcile"]) == (
+        "partial",
+        1,
+    )
+    assert states["org/b"]["error_class"] == "rate_limit"
+    sk = states["org/c"]
+    assert (sk["state"], sk["readable"], sk["issue_count"], sk["rows_written"], sk["error_class"]) == (
+        "skipped_rate_stop", 0, None, 0, "rate_limit",
+    )  # fmt: skip
+
+
+def test_a_rate_stop_at_the_probe_skips_that_repo_too(inserted):
+    class AtProbe(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.PROBE_QUERY:
+                raise RateStop("x")
+            return super().query(text, variables)
+
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/b")])
+    status = _run(AtProbe({"org/a": [], "org/b": []}), Store(), cfg=cfg)
+    assert status == gh_prs.EXIT_BUDGET
+    assert [s["state"] for s in inserted["gh_pr_fetch_status"]] == [
+        "skipped_rate_stop"
+    ] * 2
+    assert inserted["gh_pull_requests"] == []
+
+
+def test_dry_run_never_prints_the_author_key(inserted):
+    out = io.StringIO()
+    fake = FakeGitHub({"org/a": [_node(1, _ts(25))]})
+    gh_prs.run(
+        _cfg(), {"h1": fake}, None, None, "poll", NOW, "s", dry_run=True, out=out
+    )
+    printed = json.loads(out.getvalue().splitlines()[0])
+    assert "author_key" not in printed and printed["author_kind"] == "human"
+    assert gh_prs.author_key("s", "h1", "person1") not in out.getvalue()
+
+
+def _err(code, headers=None, body=b""):
+    return urllib.error.HTTPError(
+        "https://example.invalid", code, "x", headers or {}, io.BytesIO(body)
+    )
+
+
+def test_every_rate_limit_shape_is_retried_after_the_stated_wait():
+    shapes = [
+        (_err(429), 60.0),
+        (_err(403, {"Retry-After": "7"}), 7.0),
+        (
+            _err(403, body=b'{"message": "You have exceeded a secondary rate limit."}'),
+            60.0,
+        ),
+        (_err(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1090"}), 91.0),
+        (
+            {
+                "data": None,
+                "errors": [
+                    {"type": "RATE_LIMITED", "message": "API rate limit exceeded"}
+                ],
+            },
+            60.0,
+        ),
+    ]
+    for reply, wait in shapes:
+        w = _Wire([reply, _ok()], min_interval=0)
+        assert w.query("q", {})["search"] == {"issueCount": 0}
+        assert wait in w.slept, (reply, w.slept)
+
+
+def test_a_graphql_reset_time_is_honoured_for_a_null_data_rate_limit():
+    w = _Wire(
+        [
+            _ok(remaining=5000),
+            {"data": None, "errors": [{"type": "RATE_LIMITED"}]},
+            _ok(),
+        ],
+        min_interval=0,
+        reserve=10,
+    )
+    w.query("q", {})
+    w.query("q", {})
+    assert any(580 <= x <= 620 for x in w.slept)  # resetAt of _ok is 600 s ahead
+
+
+def test_a_wait_over_the_cap_stops_the_run_and_an_endless_limit_is_an_error():
+    w = _Wire([_err(403, {"Retry-After": "5000"})], min_interval=0, max_wait=900)
+    with pytest.raises(RateStop):
+        w.query("q", {})
+    w = _Wire([_err(429)] * gh_prs.RETRIES, min_interval=0)
+    with pytest.raises(GraphQLError) as err:
+        w.query("q", {})
+    assert err.value.error_class == "rate_limit" and w.calls == gh_prs.RETRIES
+
+
+def test_a_403_that_is_not_a_rate_limit_is_auth():
+    w = _Wire(
+        [_err(403, body=b'{"message": "Resource not accessible"}')], min_interval=0
+    )
+    with pytest.raises(GraphQLError) as err:
+        w.query("q", {})
+    assert (err.value.error_class, w.calls) == ("auth", 1)

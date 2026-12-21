@@ -23,22 +23,39 @@ The config (YAML or JSON) names the hosts, the repos and the classification rule
 `examples/gh_prs.example.yaml`. Tokens are read from the environment variables the config NAMES
 (`token_env`), never from the config or the command line, and are never printed.
 
-poll       GraphQL search `repo:R is:pr updated:A..B`, A = the repo's newest stored updatedAt minus
-           --overlap-days (or --max-catchup-days back with no row yet), B = now.
-reconcile  the last --days days re-read whole; GitHub's issueCount must equal the PRs read, and the
-           drift against what was stored is reported. A mismatch is a status row and exit 2.
+poll       GraphQL search `repo:R is:pr updated:A..B sort:updated-asc`, A = the repo's newest stored
+           updatedAt minus --overlap-days (or --max-catchup-days back with no row yet), B = now. A run
+           that did not finish cleanly (status needs_reconcile=1) keeps A at its own window start, so
+           the next poll re-covers it.
+reconcile  the last --days days re-read whole; every PR GitHub counts must be delivered (a PR updated
+           mid-run may appear in two windows and is kept once), and the drift against what was stored
+           is reported. A mismatch is a status row (state error) and exit 2.
 backfill   every PR updated since --from, in month windows.
 
-A window GitHub would truncate (search lists at most 1000) is split in halves until it fits. Rows
-replace by (host, repo, number) with the newest updatedAt. A repo that cannot be read gets a
-readable=0 status row and no PR rows: GitHub search answers 0 for a repo the token cannot see, so a
-readability probe runs first and an unreadable repo is never a zero.
+A window GitHub would truncate (search lists at most 1000) is split in halves until it fits; one
+second that still exceeds it is state truncated. Rows replace by (host, repo, number) with the
+newest updatedAt. The readability probe runs first, because GitHub search answers 0 for a repo the
+token cannot see: a failed probe is state unreadable, a failure after it is state partial (rate
+limit, 5xx, network), and neither writes a count. A repo renamed on the host (probe's nameWithOwner
+differs, or a config repo_aliases entry) is written under its current name, with props.renamed_from.
 
-Exit status: 0 done, 2 a repo unreadable or a count mismatch, 4 stopped at the rate-limit reserve.
+Authors: a PR with no author (deleted account) is `ghost`, never `human`. author_key is an
+HMAC-SHA256 keyed by the salt over host and login, so it is host-scoped (the same login on two hosts
+differs) and rotating the salt breaks author continuity. first_review_at is the earliest submitted
+APPROVED, CHANGES_REQUESTED or COMMENTED review by another, non-bot account among the first 20.
+
+Rate limits: HTTP 429, 403 with Retry-After or "rate limit" in the message, and a 200 with a
+RATE_LIMITED error are retried after the Retry-After or reset time; a wait longer than --max-wait
+stops the run (exit 4), as does reaching --reserve without --wait-for-reset. The rows already read
+are written as a partial status, and each repo not yet run gets a skipped_rate_stop status row.
+
+Exit status: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
+rate limit.
 """
 
 import argparse
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -61,6 +78,8 @@ SEARCH_CAP = 1000
 PAGE = 100
 RETRIES = 5
 INSERT_ROWS = 500
+REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
+RUN_STATES = "('ok', 'partial', 'error', 'truncated')"
 DEFAULT_FEATURE_HEAD = (
     r"^(feat|feature|fix|chore|docs|refactor|test|ci|perf|build|style)[/-]"
 )
@@ -69,7 +88,7 @@ _FIELDS = """
 number title state isDraft baseRefName headRefName createdAt mergedAt closedAt updatedAt
 additions deletions isCrossRepository
 author { __typename login }
-reviews(first: 1) { totalCount nodes { submittedAt createdAt } }
+reviews(first: 20) { totalCount nodes { state submittedAt author { __typename login } } }
 """
 SEARCH_QUERY = f"""
 query($q: String!, $after: String) {{
@@ -84,7 +103,7 @@ query($q: String!, $after: String) {{
 PROBE_QUERY = """
 query($owner: String!, $name: String!) {
   rateLimit { remaining resetAt }
-  repository(owner: $owner, name: $name) { id }
+  repository(owner: $owner, name: $name) { id nameWithOwner }
 }
 """
 
@@ -120,7 +139,7 @@ class GhPullRequests(Table):
     )
     required = ("host", "repo", "number", "rules_version")
     enums = (
-        ("author_kind", frozenset({"human", "bot", "agent"})),
+        ("author_kind", frozenset({"human", "bot", "agent", "ghost"})),
         ("state", frozenset({"open", "closed", "merged"})),
         (
             "head_ref_kind",
@@ -130,7 +149,7 @@ class GhPullRequests(Table):
 
 
 class GhPrFetchStatus(Table):
-    """What one collector run saw of one repo; an unreadable repo is readable=0, never a zero count."""
+    """What one collector run saw of one repo; an unreadable or failed repo has no count, never a zero."""
 
     name = "gh_pr_fetch_status"
     columns = (
@@ -138,6 +157,7 @@ class GhPrFetchStatus(Table):
         "repo",
         "fetched_at",
         "mode",
+        "state",
         "readable",
         "http_status",
         "issue_count",
@@ -145,10 +165,26 @@ class GhPrFetchStatus(Table):
         "window_from",
         "window_to",
         "error_class",
+        "needs_reconcile",
         "props",
     )
     required = ("host", "repo")
-    enums = (("mode", frozenset({"poll", "reconcile", "backfill"})),)
+    enums = (
+        ("mode", frozenset({"poll", "reconcile", "backfill"})),
+        (
+            "state",
+            frozenset(
+                {
+                    "ok",
+                    "unreadable",
+                    "partial",
+                    "error",
+                    "truncated",
+                    "skipped_rate_stop",
+                }
+            ),
+        ),
+    )
 
 
 class GraphQLError(Exception):
@@ -161,6 +197,14 @@ class GraphQLError(Exception):
 
 class RateStop(Exception):
     """The rate-limit reserve was reached and the run was told not to wait for the reset."""
+
+
+class Truncated(Exception):
+    """One second of updates that GitHub search would still cap."""
+
+    def __init__(self, count: int):
+        super().__init__(f"{count} PRs in one second")
+        self.count = count
 
 
 class Client(Protocol):
@@ -190,12 +234,13 @@ class GraphQL:
         min_interval: float = 1.0,
         reserve: int = 100,
         wait_for_reset: bool = False,
+        max_wait: float = 900.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
     ):
         self.url, self._token = url, token
         self.min_interval, self.reserve = min_interval, reserve
-        self.wait_for_reset = wait_for_reset
+        self.wait_for_reset, self.max_wait = wait_for_reset, max_wait
         self._sleep, self._clock = sleep, clock
         self._last = 0.0
         self.remaining: int | None = None
@@ -204,37 +249,52 @@ class GraphQL:
     def query(self, text: str, variables: dict[str, Any]) -> dict[str, Any]:
         for attempt in range(RETRIES):
             self._pace()
+            status, kind = 200, "rate_limit"
             try:
                 body = self._post(text, variables)
             except urllib.error.HTTPError as err:
-                kind = self._classify(err)
-                if kind in ("server", "rate_limit") and attempt < RETRIES - 1:
-                    self._sleep(self._backoff(err, attempt))
-                    continue
-                raise GraphQLError(kind, err.code) from None
+                status, kind = err.code, self._classify(err)
+                if kind == "rate_limit":
+                    reset = (err.headers or {}).get("X-RateLimit-Reset")
+                    if reset and str(reset).isdigit():
+                        self.reset_at = float(reset)
+                    wait = self._rate_wait(
+                        attempt, (err.headers or {}).get("Retry-After")
+                    )
+                elif kind == "server":
+                    wait = float(2**attempt)
+                else:
+                    raise GraphQLError(kind, err.code) from None
             except (
                 urllib.error.URLError,
                 TimeoutError,
                 ConnectionError,
                 http.client.IncompleteRead,
             ):
-                if attempt < RETRIES - 1:
-                    self._sleep(2**attempt)
-                    continue
-                raise GraphQLError("network") from None
-            data = body.get("data") or {}
-            limit = data.get("rateLimit") or {}
-            if limit:
-                self.remaining = int(limit["remaining"])
-                reset = _ts(limit.get("resetAt"))
-                self.reset_at = reset.timestamp() if reset else 0.0
-            if body.get("errors") and not data.get("repository", data.get("search")):
-                types = {e.get("type") for e in body["errors"]}
-                raise GraphQLError(
-                    "not_found" if "NOT_FOUND" in types else "server", 200
-                )
-            return data
+                status, kind, wait = 0, "network", float(2**attempt)
+            else:
+                if any(
+                    e.get("type") == "RATE_LIMITED" for e in body.get("errors") or []
+                ):
+                    wait = self._rate_wait(attempt, None)
+                else:
+                    return self._data(body)
+            if attempt == RETRIES - 1:
+                raise GraphQLError(kind, status)
+            self._sleep(wait)
         raise GraphQLError("server")
+
+    def _data(self, body: dict[str, Any]) -> dict[str, Any]:
+        data = body.get("data") or {}
+        limit = data.get("rateLimit") or {}
+        if limit:
+            self.remaining = int(limit["remaining"])
+            reset = _ts(limit.get("resetAt"))
+            self.reset_at = reset.timestamp() if reset else 0.0
+        if body.get("errors") and not data.get("repository", data.get("search")):
+            types = {e.get("type") for e in body["errors"]}
+            raise GraphQLError("not_found" if "NOT_FOUND" in types else "server", 200)
+        return data
 
     def _post(self, text: str, variables: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -252,24 +312,47 @@ class GraphQL:
     def _classify(err: urllib.error.HTTPError) -> str:
         if err.code == 404:
             return "not_found"
-        if err.code == 429 or (
-            err.code == 403 and (err.headers or {}).get("Retry-After")
-        ):
+        if err.code == 429:
             return "rate_limit"
-        if err.code in (401, 403):
+        if err.code == 403:
+            headers = err.headers or {}
+            try:
+                message = err.read().decode("utf-8", "replace").lower()
+            except Exception:  # noqa: BLE001 -- an unreadable body is just no message
+                message = ""
+            if (
+                headers.get("Retry-After")
+                or str(headers.get("X-RateLimit-Remaining")) == "0"
+                or "rate limit" in message
+            ):
+                return "rate_limit"
+            return "auth"
+        if err.code == 401:
             return "auth"
         return "server" if err.code >= 500 else "network"
 
-    def _backoff(self, err: urllib.error.HTTPError, attempt: int) -> float:
-        retry = (err.headers or {}).get("Retry-After")
-        return float(retry) if retry and retry.isdigit() else float(2**attempt)
+    def _rate_wait(self, attempt: int, retry_after) -> float:
+        """Seconds to wait out a rate limit; RateStop when that is longer than max_wait."""
+        now = self._clock()
+        if retry_after and str(retry_after).isdigit():
+            wait = float(retry_after)
+        elif self.reset_at > now:
+            wait = self.reset_at - now + 1
+        else:
+            wait = 60.0 * (attempt + 1)
+        if wait > self.max_wait:
+            raise RateStop(f"rate limited for {int(wait)}s, over --max-wait")
+        return wait
 
     def _pace(self) -> None:
         """One request per min_interval; at the reserve, wait for the reset or stop the run."""
         if self.remaining is not None and self.remaining <= self.reserve:
             if not self.wait_for_reset:
                 raise RateStop(f"{self.remaining} requests left")
-            self._sleep(max(0.0, self.reset_at - self._clock()) + 1)
+            wait = max(0.0, self.reset_at - self._clock()) + 1
+            if wait > self.max_wait:
+                raise RateStop(f"reset in {int(wait)}s, over --max-wait")
+            self._sleep(wait)
             self.remaining = None
         gap = self._last + self.min_interval - self._clock()
         if gap > 0:
@@ -331,7 +414,9 @@ class Rules:
         return any(p.search(text or "") for p in patterns)
 
     def author_kind(self, typename: str, login: str) -> str:
-        """agent beats bot: an agent account is often a bot-typed app."""
+        """ghost: no account; agent beats bot (an agent account is often a bot-typed app)."""
+        if not login:
+            return "ghost"
         if self._hit(self.agent_logins, login):
             return "agent"
         if typename == "Bot" or self._hit(self.bot_logins, login):
@@ -364,6 +449,7 @@ class Config:
     hosts: dict[str, Host]
     repos: list  # (host, owner/name)
     salt_env: str
+    aliases: dict = field(default_factory=dict)  # old owner/name -> current owner/name
 
     @classmethod
     def load(cls, path: str) -> "Config":
@@ -385,15 +471,41 @@ class Config:
         if not repos:
             raise ValueError("config: no repos")
         return cls(
-            Rules.from_config(raw), hosts, repos, str(raw.get("author_salt_env") or "")
+            Rules.from_config(raw),
+            hosts,
+            repos,
+            str(raw.get("author_salt_env") or ""),
+            dict(raw.get("repo_aliases") or {}),
         )
 
 
-def author_key(salt: str, login: str) -> str:
-    """Salted hash that tells authors apart without naming them; '' when there is no author."""
+def author_key(salt: str, host: str, login: str) -> str:
+    """Host-scoped HMAC-SHA256 of the login, to tell authors apart without naming them; '' for none."""
     if not login:
         return ""
-    return hashlib.sha256(f"{salt}\0{login.lower()}".encode()).hexdigest()[:32]
+    msg = f"{host}\0{login.lower()}".encode()
+    return hmac.new(salt.encode(), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
+    """Earliest submitted review of another, non-bot account among those fetched."""
+    own = ((node.get("author") or {}).get("login") or "").lower()
+    best = None
+    for rev in (node.get("reviews") or {}).get("nodes") or []:
+        who = rev.get("author") or {}
+        login = who.get("login") or ""
+        if (
+            not login
+            or login.lower() == own
+            or rev.get("state") not in REVIEW_STATES
+            or who.get("__typename") == "Bot"
+            or rules._hit(rules.bot_logins, login)
+        ):
+            continue
+        when = _ts(rev.get("submittedAt"))
+        if when and (best is None or when < best):
+            best = when
+    return best
 
 
 def build_row(
@@ -410,13 +522,12 @@ def build_row(
     merged, closed = _ts(node.get("mergedAt")), _ts(node.get("closedAt"))
     state = "merged" if merged else "open" if node["state"] == "OPEN" else "closed"
     reviews = node.get("reviews") or {}
-    first = (reviews.get("nodes") or [{}])[0] or {}
     return {
         "host": host,
         "repo": repo,
         "number": int(node["number"]),
         "author_kind": rules.author_kind(author.get("__typename") or "", login),
-        "author_key": author_key(salt, login),
+        "author_key": author_key(salt, host, login),
         "state": state,
         "is_draft": int(bool(node.get("isDraft"))),
         "base_ref": node.get("baseRefName") or "",
@@ -426,7 +537,7 @@ def build_row(
         "created_at": _ts(node["createdAt"]),
         "merged_at": merged,
         "closed_at": None if state == "open" else closed,
-        "first_review_at": _ts(first.get("submittedAt") or first.get("createdAt")),
+        "first_review_at": first_review(node, rules),
         "additions": node.get("additions"),
         "deletions": node.get("deletions"),
         "is_revert": int(
@@ -441,12 +552,14 @@ def build_row(
     }
 
 
-def probe(client: Client, repo: str) -> None:
-    """Raise GraphQLError(not_found) unless the token can read the repo."""
+def probe(client: Client, repo: str) -> str:
+    """The repo's current name, or GraphQLError(not_found) when the token cannot read it."""
     owner, _, name = repo.partition("/")
     data = client.query(PROBE_QUERY, {"owner": owner, "name": name})
-    if not data.get("repository"):
+    found = data.get("repository")
+    if not found:
         raise GraphQLError("not_found", 200)
+    return found.get("nameWithOwner") or repo
 
 
 def search(
@@ -454,14 +567,17 @@ def search(
 ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
     """(issueCount, PR nodes) of every PR updated in [lo, hi], splitting a window GitHub would cap.
 
-    The count of a split window is the sum of its halves', yielded with each half's own nodes.
+    Halves are disjoint ([lo, mid] and [mid + 1 s, hi]); one second still over the cap is Truncated.
     """
-    q = f"repo:{repo} is:pr updated:{_stamp(lo)}..{_stamp(hi)}"
+    lo, hi = lo.replace(microsecond=0), hi.replace(microsecond=0)
+    q = f"repo:{repo} is:pr updated:{_stamp(lo)}..{_stamp(hi)} sort:updated-asc"
     first = client.query(SEARCH_QUERY, {"q": q, "after": None})["search"]
     count = first["issueCount"]
-    if count > SEARCH_CAP and hi - lo >= timedelta(seconds=2):
-        mid = lo + (hi - lo) / 2
-        mid = mid.replace(microsecond=0)
+    if count > SEARCH_CAP:
+        span = int((hi - lo).total_seconds())
+        if span < 1:
+            raise Truncated(count)
+        mid = lo + timedelta(seconds=span // 2)
         yield from search(client, repo, lo, mid)
         yield from search(client, repo, mid + timedelta(seconds=1), hi)
         return
@@ -482,30 +598,34 @@ class Outcome:
     host: str
     repo: str
     mode: str
+    state: str = "ok"
     rows: list = field(default_factory=list)
-    readable: bool = True
     http_status: int = 0
     issue_count: int | None = None
     error_class: str = ""
     window_from: datetime | None = None
     window_to: datetime | None = None
-    drift: int | None = None
+    props: dict = field(default_factory=dict)
+    stopped: bool = False
 
     def status_row(self, fetched: datetime) -> dict[str, Any]:
-        ok = self.readable
+        readable = self.state not in ("unreadable", "skipped_rate_stop")
+        counted = self.state in ("ok", "error", "truncated")
         return {
             "host": self.host,
             "repo": self.repo,
             "fetched_at": fetched,
             "mode": self.mode,
-            "readable": int(ok),
+            "state": self.state,
+            "readable": int(readable),
             "http_status": self.http_status,
-            "issue_count": self.issue_count if ok else None,
-            "rows_written": len(self.rows) if ok else 0,
+            "issue_count": self.issue_count if counted else None,
+            "rows_written": len(self.rows) if readable else 0,
             "window_from": self.window_from,
             "window_to": self.window_to,
             "error_class": self.error_class,
-            "props": {} if self.drift is None else {"stored_drift": str(self.drift)},
+            "needs_reconcile": int(self.state in ("partial", "error", "truncated")),
+            "props": {k: str(v) for k, v in self.props.items()},
         }
 
 
@@ -513,46 +633,72 @@ def collect(
     client: Client,
     cfg: Config,
     host: str,
-    repo: str,
+    configured: str,
     mode: str,
-    windows: list,
+    plan: Callable[[str], tuple[list, int | None]],
     salt: str,
     fetched: datetime,
-    stored_count: int | None = None,
 ) -> Outcome:
-    """Read every window of one repo; an unreadable repo yields no rows, a failed one is flagged."""
-    out = Outcome(host, repo, mode, window_from=windows[0][0], window_to=windows[-1][1])
+    """Probe, then read every window of one repo. plan(current name) -> (windows, stored count)."""
+    wanted = cfg.aliases.get(configured, configured)
+    out = Outcome(host, wanted, mode)
     try:
-        probe(client, repo)
+        current = probe(client, wanted)
     except GraphQLError as err:
-        out.readable, out.error_class, out.http_status = (
-            False,
+        out.state, out.error_class, out.http_status = (
+            "unreadable",
             err.error_class,
             err.status,
         )
         return out
+    except RateStop:
+        out.state, out.error_class, out.stopped = (
+            "skipped_rate_stop",
+            "rate_limit",
+            True,
+        )
+        return out
+    out.repo = current
+    if current.lower() != configured.lower():
+        out.props["renamed_from"] = configured
+    windows, stored = plan(current)
+    out.window_from, out.window_to = windows[0][0], windows[-1][1]
     seen: dict[int, dict[str, Any]] = {}
-    total = 0
+    total = read = 0
     try:
         for lo, hi in windows:
-            for count, nodes in search(client, repo, lo, hi):
+            for count, nodes in search(client, current, lo, hi):
                 total += count
+                read += len(nodes)
                 for node in nodes:
-                    seen[int(node["number"])] = build_row(
-                        node, host, repo, cfg.rules, salt, fetched
-                    )
+                    row = build_row(node, host, current, cfg.rules, salt, fetched)
+                    prev = seen.get(row["number"])
+                    if prev is None or row["updated_at"] >= prev["updated_at"]:
+                        seen[row["number"]] = row
+    except Truncated as err:
+        out.state, out.error_class, out.issue_count = (
+            "truncated",
+            "truncated",
+            total + err.count,
+        )
+    except RateStop:
+        out.state, out.error_class, out.stopped = "partial", "rate_limit", True
     except GraphQLError as err:
-        out.readable, out.error_class, out.http_status = (
-            False,
+        out.state, out.error_class, out.http_status = (
+            "partial",
             err.error_class,
             err.status,
         )
+    out.rows = list(seen.values())
+    if out.state != "ok":
         return out
-    out.rows, out.issue_count = list(seen.values()), total
-    if stored_count is not None:
-        out.drift = total - stored_count
-    if len(seen) != total:
-        out.error_class = "count_mismatch"
+    out.issue_count = total
+    if read > len(seen):
+        out.props["dup_prs"] = read - len(seen)
+    if stored is not None:
+        out.props["stored_drift"] = len(seen) - stored
+    if read != total:
+        out.state, out.error_class = "error", "count_mismatch"
     return out
 
 
@@ -566,23 +712,50 @@ def month_windows(start: datetime, end: datetime) -> list:
     return out
 
 
-def watermark(client, db: str, host: str, repo: str) -> datetime | None:
-    row = client.query(
-        f"SELECT max(updated_at) FROM {GhPullRequests.qualified(db)} "
-        "WHERE host = {h:String} AND repo = {r:String}",
-        parameters={"h": host, "r": repo},
-    ).result_rows[0][0]
-    if not row or row.year <= 1970:
+def _aware(value) -> datetime | None:
+    if not value or value.year <= 1970:
         return None
-    return row if row.tzinfo else row.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def watermark(client, db: str, host: str, repo: str) -> datetime | None:
+    """Where the next poll starts: the newest stored updatedAt, or the window start of a run that
+    did not finish cleanly and has not been covered since by a clean one."""
+    where = "host = {h:String} AND repo = {r:String}"
+    params = {"h": host, "r": repo}
+    mark = _aware(
+        client.query(
+            f"SELECT max(updated_at) FROM {GhPullRequests.qualified(db)} WHERE {where}",
+            parameters=params,
+        ).result_rows[0][0]
+    )
+    bad = "needs_reconcile = 1 AND state IN " + RUN_STATES
+    bad_at, bad_from, ok_at, ok_from = client.query(
+        f"SELECT maxIf(fetched_at, {bad}), argMaxIf(window_from, fetched_at, {bad}), "
+        "maxIf(fetched_at, state = 'ok'), argMaxIf(window_from, fetched_at, state = 'ok') "
+        f"FROM {GhPrFetchStatus.qualified(db)} WHERE {where}",
+        parameters=params,
+    ).result_rows[0]
+    bad_at, bad_from, ok_at, ok_from = (
+        _aware(bad_at),
+        _aware(bad_from),
+        _aware(ok_at),
+        _aware(ok_from),
+    )
+    if bad_at and bad_from:
+        unresolved = not ok_at or ok_at < bad_at or (ok_from and ok_from > bad_from)
+        if unresolved:
+            return min(mark, bad_from) if mark else bad_from
+    return mark
 
 
 def stored_in_window(client, db: str, host: str, repo: str, lo: datetime) -> int:
     return int(
         client.query(
             f"SELECT count() FROM {GhPullRequests.qualified(db)} FINAL "
-            "WHERE host = {h:String} AND repo = {r:String} AND updated_at >= {lo:DateTime64(3, 'UTC')}",
-            parameters={"h": host, "r": repo, "lo": lo},
+            "WHERE host = {h:String} AND repo = {r:String} "
+            "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')",
+            parameters={"h": host, "r": repo, "lo": int(lo.timestamp() * 1000)},
         ).result_rows[0][0]
     )
 
@@ -605,46 +778,66 @@ def run(
     out=sys.stdout,
 ) -> int:
     """Collect every configured repo; store is a ClickHouse client or None. Returns the exit status."""
+    todo = [
+        (host, repo)
+        for host, repo in cfg.repos
+        if not only or f"{host}/{repo}" in only or repo in only
+    ]
     status = 0
-    for host, repo in cfg.repos:
-        if only and f"{host}/{repo}" not in only and repo not in only:
-            continue
-        stored = None
-        if mode == "backfill":
-            windows = month_windows(since, now)
-        elif mode == "reconcile":
-            lo = now - timedelta(days=days)
-            windows = [(lo, now)]
-            if store is not None:
-                stored = stored_in_window(store, db, host, repo, lo)
-        else:
-            mark = watermark(store, db, host, repo) if store is not None else None
+    for i, (host, repo) in enumerate(todo):
+
+        def plan(current: str, host=host):
+            if mode == "backfill":
+                return month_windows(since, now), None
+            if mode == "reconcile":
+                lo = now - timedelta(days=days)
+                stored = (
+                    stored_in_window(store, db, host, current, lo)
+                    if store is not None
+                    else None
+                )
+                return [(lo, now)], stored
+            mark = watermark(store, db, host, current) if store is not None else None
             lo = (
                 mark - timedelta(days=overlap_days)
                 if mark
                 else now - timedelta(days=max_catchup_days)
             )
-            windows = [(lo, now)]
-        try:
-            res = collect(
-                clients[host], cfg, host, repo, mode, windows, salt, now, stored
-            )
-        except RateStop as stop:
-            print(f"[stop] {host}/{repo}: rate limit reserve ({stop})", file=sys.stderr)
-            return EXIT_BUDGET
+            return [(lo, now)], None
+
+        res = collect(clients[host], cfg, host, repo, mode, plan, salt, now)
         write(store, db, res, now, dry_run, out)
-        if not res.readable or res.error_class:
-            status = EXIT_UNREADABLE
+        label = f"{host}/{res.repo}"
+        if "renamed_from" in res.props:
             print(
-                f"[error] {host}/{repo}: {res.error_class or 'unreadable'}",
+                f"[rename] {host}/{res.props['renamed_from']} -> {res.repo}",
+                file=sys.stderr,
+            )
+        if res.state == "ok":
+            drift = res.props.get("stored_drift")
+            tail = "" if drift is None else f", drift vs stored {drift:+d}"
+            print(
+                f"[ok] {label}: {len(res.rows)} PRs of {res.issue_count}{tail}",
                 file=sys.stderr,
             )
         else:
-            drift = "" if res.drift is None else f", drift vs stored {res.drift:+d}"
-            print(
-                f"[ok] {host}/{repo}: {len(res.rows)} PRs of {res.issue_count}{drift}",
-                file=sys.stderr,
-            )
+            status = EXIT_UNREADABLE
+            print(f"[error] {label}: {res.state} {res.error_class}", file=sys.stderr)
+        if res.stopped:
+            for h, r in todo[i + 1 :]:
+                skipped = Outcome(
+                    h,
+                    cfg.aliases.get(r, r),
+                    mode,
+                    "skipped_rate_stop",
+                    error_class="rate_limit",
+                )
+                write(store, db, skipped, now, dry_run, out)
+                print(
+                    f"[skip] {h}/{skipped.repo}: stopped by the rate limit",
+                    file=sys.stderr,
+                )
+            return EXIT_BUDGET
     return status
 
 
@@ -653,15 +846,15 @@ def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> None:
     status = res.status_row(now)
     if dry_run or store is None:
         for row in res.rows:
+            shown = {k: v for k, v in row.items() if k != "author_key"}
             print(
-                json.dumps({"table": "gh_pull_requests", **row}, default=str), file=out
+                json.dumps({"table": "gh_pull_requests", **shown}, default=str),
+                file=out,
             )
         print(
             json.dumps({"table": "gh_pr_fetch_status", **status}, default=str), file=out
         )
         return
-    # A count mismatch leaves its rows unwritten only in the sense that the status says so:
-    # the rows are real PRs, and rewriting them is idempotent.
     for i in range(0, len(res.rows), INSERT_ROWS):
         GhPullRequests.insert(store, res.rows[i : i + INSERT_ROWS], db=db)
     GhPrFetchStatus.insert(store, [status], db=db)
@@ -687,6 +880,12 @@ def main(argv=None) -> int:
         "--reserve", type=int, default=100, help="stop at this many requests left"
     )
     parser.add_argument("--wait-for-reset", action="store_true")
+    parser.add_argument(
+        "--max-wait",
+        type=float,
+        default=900.0,
+        help="stop (exit 4) rather than wait longer than this many seconds for a rate limit",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("poll")
     p.add_argument("--overlap-days", type=float, default=1.0)
@@ -712,6 +911,7 @@ def main(argv=None) -> int:
             args.min_interval,
             args.reserve,
             args.wait_for_reset,
+            args.max_wait,
         )
     salt = os.environ.get(cfg.salt_env, "") if cfg.salt_env else ""
     if not salt and not args.dry_run:

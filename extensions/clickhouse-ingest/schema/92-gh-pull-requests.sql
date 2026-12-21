@@ -9,8 +9,8 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     host            LowCardinality(String),                  -- github.com | a GitHub Enterprise host
     repo            String,                                  -- owner/name
     number          UInt32,
-    author_kind     LowCardinality(String),                  -- human | bot | agent
-    author_key      String DEFAULT '',                       -- salted hash of the login; '' when the author is gone
+    author_kind     LowCardinality(String),                  -- human | bot | agent | ghost (deleted account)
+    author_key      String DEFAULT '',                       -- host-scoped HMAC of the login; '' for a ghost
     state           LowCardinality(String),                  -- open | closed | merged
     is_draft        UInt8 DEFAULT 0,
     base_ref        String,
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
     CONSTRAINT chk_host          CHECK host != '' AND repo != '' AND number != 0,
-    CONSTRAINT chk_author_kind   CHECK author_kind IN ('human', 'bot', 'agent'),
+    CONSTRAINT chk_author_kind   CHECK author_kind IN ('human', 'bot', 'agent', 'ghost'),
     CONSTRAINT chk_state         CHECK state IN ('open', 'closed', 'merged'),
     CONSTRAINT chk_head_ref_kind CHECK head_ref_kind IN ('promotion', 'backport', 'feature', 'other'),
     CONSTRAINT chk_merged        CHECK (state = 'merged') = (merged_at IS NOT NULL),
@@ -43,31 +43,41 @@ ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (host, repo, number);
 
 
--- One row per repo per collector run. issue_count is GitHub's own count for the window and is NULL for a repo that
--- could not be read: an unreadable repo is a missing figure, never a zero (GitHub search answers 0 for a repo the
--- token cannot see).
+-- One row per repo per collector run. state: ok | unreadable (the readability probe failed) | partial (a failure
+-- after the probe: the rows written are real, the window is not complete) | error (count_mismatch) | truncated (a
+-- window GitHub caps) | skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there
+-- means "not confirmed this run"). issue_count is GitHub's own count and is NULL when none was obtained: an
+-- unreadable or failed repo is a missing figure, never a zero (GitHub search answers 0 for a repo the token cannot
+-- see). needs_reconcile=1 keeps the poll watermark at window_from, so the next poll re-covers the window.
 CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
 (
     host            LowCardinality(String),
-    repo            String,
+    repo            String,                                  -- the current name after a rename
     fetched_at      DateTime64(3, 'UTC'),
     mode            LowCardinality(String) DEFAULT 'poll',   -- poll | reconcile | backfill
+    state           LowCardinality(String) DEFAULT 'ok',
     readable        UInt8,
     http_status     UInt16 DEFAULT 0,                        -- 0 when no response came back
     issue_count     Nullable(UInt32),
     rows_written    UInt32 DEFAULT 0,
     window_from     Nullable(DateTime64(3, 'UTC')),          -- updatedAt window the run covered
     window_to       Nullable(DateTime64(3, 'UTC')),
-    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | count_mismatch
-    props           Map(LowCardinality(String), String),
+    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | count_mismatch | truncated
+    needs_reconcile UInt8 DEFAULT 0,
+    props           Map(LowCardinality(String), String),     -- renamed_from, dup_prs, stored_drift
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
     CONSTRAINT chk_host      CHECK host != '' AND repo != '',
     CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
-    CONSTRAINT chk_readable  CHECK readable IN (0, 1),
-    CONSTRAINT chk_unreadable CHECK readable = 1 OR (issue_count IS NULL AND rows_written = 0 AND error_class != ''),
-    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'count_mismatch')
+    CONSTRAINT chk_state     CHECK state IN ('ok', 'unreadable', 'partial', 'error', 'truncated', 'skipped_rate_stop'),
+    CONSTRAINT chk_readable  CHECK readable IN (0, 1) AND needs_reconcile IN (0, 1),
+    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'count_mismatch', 'truncated'),
+    CONSTRAINT chk_ok        CHECK state != 'ok' OR (readable = 1 AND error_class = '' AND issue_count IS NOT NULL AND needs_reconcile = 0),
+    CONSTRAINT chk_unreadable CHECK state NOT IN ('unreadable', 'skipped_rate_stop')
+                                  OR (readable = 0 AND issue_count IS NULL AND rows_written = 0 AND error_class != ''),
+    CONSTRAINT chk_partial   CHECK state != 'partial' OR (readable = 1 AND issue_count IS NULL AND error_class != '' AND needs_reconcile = 1),
+    CONSTRAINT chk_failed    CHECK state NOT IN ('error', 'truncated') OR (readable = 1 AND error_class != '' AND needs_reconcile = 1)
 )
 ENGINE = MergeTree()
 ORDER BY (host, repo, fetched_at);
@@ -84,6 +94,7 @@ SELECT
     countIf(author_kind = 'human')                     AS merged_human,
     countIf(author_kind = 'bot')                       AS merged_bot,
     countIf(author_kind = 'agent')                     AS merged_agent,
+    countIf(author_kind = 'ghost')                     AS merged_ghost,
     countIf(head_ref_kind = 'promotion')               AS merged_promotion,
     countIf(head_ref_kind = 'backport')                AS merged_backport,
     countIf(is_revert = 1)                             AS merged_revert,
@@ -96,32 +107,42 @@ GROUP BY host, repo, month;
 
 
 -- Merged PRs and hours from creation to merge per host and month. A per-host median cannot be built from per-repo
--- medians, so it is computed from the rows; quantileExactInclusive interpolates (the mean of the two middle values on
--- an even count). Each median/p90 pair is one named cut: the cuts a reader may want cannot be derived from each other.
+-- medians, so both come from the rows. Median: quantileExactInclusive, the mean of the two middle values on an even
+-- count (statistics.median). p90: the lower-rank value at index int(0.9 * (n - 1)) of the sorted hours, no
+-- interpolation (the convention of the hand-run snapshots this replaces). A cut with no rows reads nan. Each
+-- median/p90 pair is one named cut: the cuts a reader may want cannot be derived from each other.
 CREATE VIEW IF NOT EXISTS v_gh_pr_velocity_monthly AS
 SELECT
     host,
-    toStartOfMonth(assumeNotNull(merged_at), 'UTC')    AS month,
+    month,
     count()                                            AS merged,
     countIf(author_kind = 'human')                     AS merged_human,
     countIf(author_kind = 'bot')                       AS merged_bot,
     countIf(author_kind = 'agent')                     AS merged_agent,
+    countIf(author_kind = 'ghost')                     AS merged_ghost,
     countIf(head_ref_kind = 'promotion')               AS merged_promotion,
     countIf(head_ref_kind = 'backport')                AS merged_backport,
     countIf(is_revert = 1)                             AS merged_revert,
     countIf(author_kind = 'human' AND head_ref_kind = 'promotion') AS merged_human_promotion,
     countIf(author_kind = 'human' AND head_ref_kind = 'backport')  AS merged_human_backport,
-    quantileExactInclusive(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.)  AS ttm_h_median_all,
-    quantileExactInclusive(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.)  AS ttm_h_p90_all,
-    quantileExactInclusiveIf(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
-                                  author_kind = 'human')                                           AS ttm_h_median_human,
-    quantileExactInclusiveIf(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
-                                  author_kind = 'human')                                           AS ttm_h_p90_human,
-    quantileExactInclusiveIf(0.5)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
-                                  author_kind = 'human' AND head_ref_kind != 'promotion')          AS ttm_h_median_human_excl_promotion,
-    quantileExactInclusiveIf(0.9)(dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600.,
-                                  author_kind = 'human' AND head_ref_kind != 'promotion')          AS ttm_h_p90_human_excl_promotion,
+    quantileExactInclusive(0.5)(h)                                       AS ttm_h_median_all,
+    if(count() = 0, nan, arraySort(groupArray(h))[toUInt32(0.9 * (count() - 1)) + 1]) AS ttm_h_p90_all,
+    quantileExactInclusiveIf(0.5)(h, author_kind = 'human')              AS ttm_h_median_human,
+    if(countIf(author_kind = 'human') = 0, nan,
+       arraySort(groupArrayIf(h, author_kind = 'human'))[toUInt32(0.9 * (countIf(author_kind = 'human') - 1)) + 1])
+                                                                         AS ttm_h_p90_human,
+    quantileExactInclusiveIf(0.5)(h, author_kind = 'human' AND head_ref_kind != 'promotion')
+                                                                         AS ttm_h_median_human_excl_promotion,
+    if(countIf(author_kind = 'human' AND head_ref_kind != 'promotion') = 0, nan,
+       arraySort(groupArrayIf(h, author_kind = 'human' AND head_ref_kind != 'promotion'))
+           [toUInt32(0.9 * (countIf(author_kind = 'human' AND head_ref_kind != 'promotion') - 1)) + 1])
+                                                                         AS ttm_h_p90_human_excl_promotion,
     groupUniqArray(rules_version)                      AS rules_versions
-FROM gh_pull_requests FINAL
-WHERE state = 'merged'
+FROM
+(
+    SELECT host, toStartOfMonth(assumeNotNull(merged_at), 'UTC') AS month, author_kind, head_ref_kind, is_revert,
+           rules_version, dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600. AS h
+    FROM gh_pull_requests FINAL
+    WHERE state = 'merged'
+)
 GROUP BY host, month;

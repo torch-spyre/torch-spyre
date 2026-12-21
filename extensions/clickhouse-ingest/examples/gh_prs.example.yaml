@@ -23,3 +23,6 @@ rules:
   backport_head: ['^backport[/-]']
   backport_base: ['^release[/-]']
   # feature_head, revert_title and revert_head default to common conventions
+
+repo_aliases:                      # old name -> current name, for a repo renamed on the host
+  example-org/alpha-old: example-org/alpha

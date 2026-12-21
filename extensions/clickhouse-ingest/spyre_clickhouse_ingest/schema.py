@@ -942,7 +942,6 @@ DISPATCH_REQUESTS = DispatchRequests
 ARTIFACT_DISPATCHES = ArtifactDispatches
 DISPATCH_TARGETS = DispatchTargets
 
-
 TABLES = {
     t.name: t
     for t in (

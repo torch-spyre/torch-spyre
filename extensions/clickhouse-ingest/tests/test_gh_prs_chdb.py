@@ -1,0 +1,284 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The collector writing into real chdb tables, with no insert patched out and no fake store: tz-aware
+datetimes into DateTime64(3, 'UTC'), Map and Nullable columns, the watermark and window queries, an empty
+table's 1970 epoch, then both views."""
+
+import io
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import regex as re
+from gh_prs_fixture import FakeGitHub, _cfg, _node
+from spyre_clickhouse_ingest import gh_prs
+from spyre_clickhouse_ingest.apply_schema import SCHEMA_DIR, SchemaApplier
+
+UTC = timezone.utc
+NOW = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+
+
+class ChdbStore:
+    """The slice of the ClickHouse client the collector and Table.insert use, over an in-process engine.
+
+    Datetimes must arrive tz-aware (as clickhouse_connect needs for DateTime64(3, 'UTC')) and come back
+    tz-aware.
+    """
+
+    def __init__(self, session):
+        self.s = session
+
+    @staticmethod
+    def _bind(sql, parameters):
+        def sub(m):
+            value, kind = (parameters or {})[m.group(1)], m.group(2)
+            if kind == "String":
+                return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+            assert kind == "Int64", kind
+            return str(int(value))
+
+        return re.sub(r"\{(\w+):(\w+)\}", sub, sql)
+
+    def query(self, sql, parameters=None, **_):
+        raw = self.s.query(self._bind(sql, parameters), "JSONCompact").data()
+        doc = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+        kinds = [c["type"] for c in doc["meta"]]
+
+        def value(v, kind):
+            if v is not None and "DateTime64" in kind:
+                return datetime.strptime(v, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=UTC)
+            return v
+
+        class Result:
+            result_rows = [
+                tuple(value(v, k) for v, k in zip(row, kinds)) for row in doc["data"]
+            ]
+
+        return Result()
+
+    def insert(self, table, rows, column_names=None, database=None, **_):
+        def cell(v):
+            if isinstance(v, datetime):
+                assert v.tzinfo is not None, "naive datetime into DateTime64(3, 'UTC')"
+                return v.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            return v
+
+        body = "\n".join(
+            json.dumps({c: cell(v) for c, v in zip(column_names, row)}) for row in rows
+        )
+        self.s.query(f"INSERT INTO {table} FORMAT JSONEachRow\n{body}")
+
+    def rows(self, sql):
+        raw = self.s.query(sql, "JSONEachRow").data()
+        raw = raw.decode() if isinstance(raw, bytes) else raw
+        return [json.loads(line) for line in raw.splitlines()]
+
+
+@pytest.fixture
+def store():
+    session = pytest.importorskip("chdb.session")
+    sess = session.Session()
+    for stmt in SchemaApplier.statements(
+        (SCHEMA_DIR / "92-gh-pull-requests.sql").read_text()
+    ):
+        sess.query(stmt)
+    yield ChdbStore(sess)
+    sess.close()
+
+
+def _pr(n, updated, hours=5, **over):
+    node = _node(n, updated)
+    return {**node, **over}
+
+
+def _run(store, fake, mode="poll", cfg=None, now=NOW, **kw):
+    return gh_prs.run(
+        cfg or _cfg(),
+        {"h1": fake},
+        store,
+        None,
+        mode,
+        now,
+        "salt",
+        out=io.StringIO(),
+        **kw,
+    )
+
+
+def test_a_poll_into_an_empty_table_then_the_views(store):
+    # Nodes 1..4 merge in Feb (created Feb n, merged 5 h later); 5 is open.
+    prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
+    prs.append(
+        _pr(
+            4, "2026-02-20T00:00:00Z", author={"__typename": "Bot", "login": "some-app"}
+        )
+    )
+    prs.append(_pr(5, "2026-02-21T00:00:00Z", author=None))
+    prs.append(
+        _pr(6, "2026-02-22T00:00:00Z", state="OPEN", mergedAt=None, closedAt=None)
+    )
+    fake = FakeGitHub({"org/a": prs}, page=4)
+    # An empty table: max(updated_at) is the 1970 epoch, so the poll catches up from the limit.
+    assert _run(store, fake, max_catchup_days=60) == 0
+    assert fake.searches[0][1] == "2025-12-31T12:00:00Z"
+    got = store.rows(
+        "SELECT number, author_kind, state, toString(created_at) AS c, merged_at IS NULL AS no_merge, "
+        "length(author_key) AS k, review_count, toString(first_review_at) AS fr "
+        "FROM gh_pull_requests FINAL ORDER BY number"
+    )
+    assert [(r["number"], r["author_kind"], r["state"]) for r in got] == [
+        (1, "human", "merged"), (2, "human", "merged"), (3, "human", "merged"),
+        (4, "bot", "merged"), (5, "ghost", "merged"), (6, "human", "open"),
+    ]  # fmt: skip
+    assert got[0]["c"].startswith("2026-02-02 00:00:00")
+    assert (
+        got[0]["fr"].startswith("2026-02-03 00:00:00") and got[0]["review_count"] == 2
+    )
+    assert [r["k"] for r in got] == [32, 32, 32, 32, 0, 32]
+    status = store.rows(
+        "SELECT state, readable, issue_count, rows_written, needs_reconcile, props FROM gh_pr_fetch_status"
+    )
+    assert status == [
+        {
+            "state": "ok",
+            "readable": 1,
+            "issue_count": 6,
+            "rows_written": 6,
+            "needs_reconcile": 0,
+            "props": {},
+        }
+    ]
+    view = store.rows(
+        "SELECT merged, merged_human, merged_bot, merged_ghost, ttm_h_median_human, ttm_h_p90_human "
+        "FROM v_gh_pr_velocity_monthly"
+    )
+    assert view == [
+        {"merged": 5, "merged_human": 3, "merged_bot": 1, "merged_ghost": 1,
+         "ttm_h_median_human": 5.0, "ttm_h_p90_human": 5.0}
+    ]  # fmt: skip
+    monthly = store.rows("SELECT repo, month, merged FROM v_gh_pr_merged_monthly")
+    assert monthly == [{"repo": "org/a", "month": "2026-02-01", "merged": 5}]
+
+
+def test_the_watermark_comes_back_tz_aware_and_the_second_poll_starts_from_it(store):
+    fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
+    _run(store, fake, max_catchup_days=60)
+    assert gh_prs.watermark(store, None, "h1", "org/a") == datetime(
+        2026, 2, 20, 8, 30, tzinfo=UTC
+    )
+    fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
+    _run(store, fake, now=NOW + timedelta(hours=1))
+    assert fake.searches[0][1] == "2026-02-19T08:30:00Z"
+    assert gh_prs.watermark(store, None, "h1", "other/repo") is None
+
+
+def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
+    prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
+    _run(store, FakeGitHub({"org/a": prs[:2]}), max_catchup_days=60)
+    lo = NOW - timedelta(days=30)
+    assert gh_prs.stored_in_window(store, None, "h1", "org/a", lo) == 2
+    assert (
+        gh_prs.stored_in_window(
+            store, None, "h1", "org/a", datetime(2026, 2, 11, 0, 0, 1, tzinfo=UTC)
+        )
+        == 1
+    )
+    _run(store, FakeGitHub({"org/a": prs}), "reconcile")
+    last = store.rows(
+        "SELECT props, mode FROM gh_pr_fetch_status ORDER BY fetched_at DESC, mode LIMIT 1"
+    )
+    assert any(
+        r["props"].get("stored_drift") == "1"
+        for r in store.rows("SELECT props FROM gh_pr_fetch_status")
+    )
+    assert last
+
+
+def test_equal_updated_at_and_a_new_rules_version_reach_the_views(store):
+    prs = [_pr(1, "2026-02-20T00:00:00Z")]
+    _run(store, FakeGitHub({"org/a": prs}), max_catchup_days=60)
+    assert store.rows("SELECT rules_versions FROM v_gh_pr_merged_monthly") == [
+        {"rules_versions": ["t1"]}
+    ]
+    cfg = _cfg()
+    cfg.rules.version = "t2"
+    cfg.rules.bot_logins = [re.compile("^person1$")]
+    _run(store, FakeGitHub({"org/a": prs}), "reconcile", cfg=cfg)
+    assert store.rows("SELECT count() AS n FROM gh_pull_requests") == [{"n": 2}]
+    got = store.rows(
+        "SELECT merged_human, merged_bot, rules_versions FROM v_gh_pr_merged_monthly"
+    )
+    assert got == [{"merged_human": 0, "merged_bot": 1, "rules_versions": ["t2"]}]
+
+
+def test_an_older_view_of_a_pr_never_replaces_a_newer_one(store):
+    new = _pr(1, "2026-02-20T00:00:00Z")
+    old = _pr(1, "2026-02-18T00:00:00Z", state="OPEN", mergedAt=None, closedAt=None)
+    _run(store, FakeGitHub({"org/a": [new]}), max_catchup_days=60)
+    _run(
+        store,
+        FakeGitHub({"org/a": [old]}),
+        "backfill",
+        since=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    assert store.rows("SELECT state FROM gh_pull_requests FINAL") == [
+        {"state": "merged"}
+    ]
+
+
+def test_an_unreadable_repo_leaves_no_rows_and_no_zero_in_the_views(store):
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/hidden")])
+    fake = FakeGitHub(
+        {
+            "org/a": [_pr(1, "2026-02-20T00:00:00Z")],
+            "org/hidden": [_pr(2, "2026-02-20T00:00:00Z")],
+        },
+        readable={"org/a"},
+    )
+    assert _run(store, fake, cfg=cfg, max_catchup_days=60) == gh_prs.EXIT_UNREADABLE
+    assert store.rows("SELECT DISTINCT repo FROM gh_pull_requests") == [
+        {"repo": "org/a"}
+    ]
+    assert store.rows("SELECT DISTINCT repo FROM v_gh_pr_merged_monthly") == [
+        {"repo": "org/a"}
+    ]
+    bad = store.rows(
+        "SELECT state, readable, issue_count, rows_written FROM gh_pr_fetch_status WHERE repo = 'org/hidden'"
+    )
+    assert bad == [
+        {"state": "unreadable", "readable": 0, "issue_count": None, "rows_written": 0}
+    ]
+
+
+def test_a_count_mismatch_keeps_the_poll_window_open_in_the_real_tables(store):
+    prs = [_pr(1, "2026-02-20T00:00:00Z"), _pr(2, "2026-02-25T00:00:00Z")]
+    first = FakeGitHub({"org/a": prs}, lie=1)
+    assert _run(store, first, max_catchup_days=60) == gh_prs.EXIT_UNREADABLE
+    st = store.rows(
+        "SELECT state, needs_reconcile, toString(window_from) AS wf FROM gh_pr_fetch_status"
+    )[0]
+    assert (st["state"], st["needs_reconcile"], st["wf"]) == (
+        "error",
+        1,
+        "2025-12-31 12:00:00.000",
+    )
+    # The rows are stored, so max(updated_at) is Feb 25, but the next poll still starts at the failed window.
+    second = FakeGitHub({"org/a": prs})
+    _run(store, second, now=NOW + timedelta(hours=1))
+    assert second.searches[0][1] == "2025-12-30T12:00:00Z"
+    # That clean run started before the failed window began, so the following poll is back to the watermark.
+    third = FakeGitHub({"org/a": prs})
+    _run(store, third, now=NOW + timedelta(hours=2))
+    assert third.searches[0][1] == "2026-02-24T00:00:00Z"
