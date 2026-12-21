@@ -1160,6 +1160,13 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     hints so that coordinate expressions are structurally identical to static-shape
     compilation while loop variable symbols are preserved.
 
+    A symbol declared with ``tensor.to("spyre", dynamic=...)`` becomes its
+    declared maximum instead, as in :func:`concretize_expr`. A declared dim that
+    is not the outermost one is in the strides of the dims outside it
+    (``s0 * H * x0`` for ``[B, L, H]``), and the input's layout holds those
+    strides at the maximum. Built at the size of the first call instead, the two
+    would disagree, and the access would read another batch's rows.
+
     Raises:
         Unsupported: the index's start offset, the part left when every loop
             variable is zero, depends on a dimension declared with
@@ -1198,6 +1205,8 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     if not size_syms:
         return index
     _refuse_declared_start_offset(index, size_syms)
+    index = substitute_declared_max(index)
+    size_syms &= index.free_symbols
     # Try each symbol individually
     subs = {}
     for s in size_syms:

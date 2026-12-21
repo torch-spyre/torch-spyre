@@ -52,10 +52,10 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     the current (warmup) shape, so a later in-place resize up to `max`
     (via aten::resize_ / spyre_resize_) never reallocates and never
     changes the SpyreTensorLayout the recompile guard compares against.
-    Scope for now: exactly one dim, and it must be dim 0 (the native
-    allocator rejects any other) -- reserving other or several dims is a
-    later layer. `granularity` is optional; omitting it means "no step
-    restriction" (equivalent to granularity=1).
+    Scope for now: exactly one dim, and not the innermost (stick) one; with
+    device_layout= only dim 0. The native allocator rejects the rest.
+    Reserving several dims is a later layer. `granularity` is optional;
+    omitting it means "no step restriction" (equivalent to granularity=1).
 
     A pure function of its arguments -- no device, no real tensor beyond
     its size -- so it can be unit-tested without hardware.

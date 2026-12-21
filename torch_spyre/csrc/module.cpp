@@ -762,6 +762,12 @@ PYBIND11_MODULE(_C, m) {
       });
 
   m.def("get_spyre_tensor_layout", &spyre::get_spyre_tensor_layout);
+  m.def("get_layout_in_current_strides", &spyre::get_layout_in_current_strides,
+        py::arg("tensor"),
+        "The tensor's device layout with its stride_map in the tensor's "
+        "current strides. Differs from get_spyre_tensor_layout only for a "
+        "tensor.to(\"spyre\", dynamic=...) reservation of a dim other than 0, "
+        "below its max.");
   m.def("get_device_size_in_bytes",
         py::overload_cast<const spyre::SpyreTensorLayout&>(
             &spyre::get_device_size_in_bytes),

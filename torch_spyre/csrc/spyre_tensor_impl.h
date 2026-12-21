@@ -345,10 +345,12 @@ class SpyreTensorImpl : public at::TensorImpl {
    * resizes to a smaller/larger (but still within [min, max] and a
    * multiple of granularity) concrete shape never require reallocation
    * or invalidate the compiled graph's layout guard. Scope today: at most
-   * one entry (dim 0). This field and spyre_resize_()'s guard already
-   * loop per-dim and are ready for more; spyre_empty_reserved() still
-   * takes a single scalar `dim`, so adding a second reserved dim needs a
-   * signature change there, not here. See spyre_empty_reserved() and
+   * one entry, on any dim but the innermost. Padding a dim other than 0
+   * leaves the stride_map with strides at the max; see
+   * get_layout_in_current_strides(). This field and spyre_resize_()'s guard
+   * already loop per-dim and are ready for more; spyre_empty_reserved()
+   * still takes a single scalar `dim`, so adding a second reserved dim needs
+   * a signature change there, not here. See spyre_empty_reserved() and
    * spyre_resize_() in spyre_mem.cpp.
    */
   std::map<int64_t, ReservedDimInfo> reserved_dims;

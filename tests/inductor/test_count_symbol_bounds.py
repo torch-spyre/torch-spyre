@@ -1036,6 +1036,25 @@ class TestAStartOffsetOnADeclaredDimIsRefused(unittest.TestCase):
 
         self.assertEqual(result, TILE * (256 - TILE) + TILE * self.x0 + self.x1)
 
+    def test_a_declared_stride_is_built_at_the_maximum(self):
+        """``[B, n, H]`` with ``n`` declared (#2434): the stride of B is ``n * H``.
+
+        The input's layout holds it at the declared maximum. Built at the hint
+        (256) instead, the read would land in another batch.
+        """
+        index = _sym() * TILE * self.x0 + self.x1
+        with declared_dims({SYM: (TILE, MAX, TILE)}), V.set_graph_handler(self.graph):
+            result = concretize_index(index, self.loop_vars)
+
+        self.assertEqual(result, MAX * TILE * self.x0 + self.x1)
+
+    def test_an_undeclared_stride_keeps_the_hint(self):
+        index = _sym() * TILE * self.x0 + self.x1
+        with V.set_graph_handler(self.graph):
+            result = concretize_index(index, self.loop_vars)
+
+        self.assertEqual(result, 256 * TILE * self.x0 + self.x1)
+
 
 if __name__ == "__main__":
     unittest.main()

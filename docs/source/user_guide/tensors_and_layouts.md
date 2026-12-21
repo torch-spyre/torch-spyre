@@ -459,7 +459,7 @@ need a new allocation and a new layout, and a compiled graph would see a layout
 change and recompile.
 
 The `dynamic=` argument of `to()` avoids this by reserving the device buffer at
-the **maximum** size of its first dimension, up front. This is the allocation
+the **maximum** size of one dimension, up front. This is the allocation
 half of dynamic-shape support: it keeps the buffer and the device layout fixed
 across sizes. The compile half is a `for_each_tile` loop over the declared
 dimension, which is built once for the whole range and runs for the current size
@@ -473,7 +473,7 @@ y = x.to("spyre", dynamic={0: {"min": 70, "max": 630, "granularity": 70}})
 print(y.shape)  # torch.Size([560, 1024])
 ```
 
-The argument maps the dimension (currently always `0`) to its declaration:
+The argument maps the dimension (any one but the innermost) to its declaration:
 
 - `max` (required): the largest size the dimension may ever have. The buffer and
   the device layout are sized for it.
@@ -482,7 +482,7 @@ The argument maps the dimension (currently always `0`) to its declaration:
   `max` must be a multiple of it too.
 
 The call allocates the buffer and device layout for `max` and copies the real
-data into the front of the buffer. The tensor still reports its real shape
+data into the buffer. The tensor still reports its real shape
 (`560` above, not `630`), and `torch._dynamo.mark_dynamic` is applied to the
 dimension, so `torch.compile` treats it as symbolic from the first trace. The
 `min`/`max` range itself is not passed to Dynamo; it is enforced when the tensor
@@ -508,7 +508,8 @@ stay the same, otherwise `resize_` raises.
 
 #### Declaring with an explicit device layout
 
-`dynamic=` can be combined with `device_layout=`. The layout then describes the
+`dynamic=` can be combined with `device_layout=`. Only dimension 0 can be
+declared this way. The layout then describes the
 reserved buffer, so it is the layout of the tensor at `max`, not at its current
 size:
 
@@ -604,13 +605,16 @@ about 15 ms with the derived layout.
   host before the transfer); a non-default `memory_format` is rejected.
   `non_blocking=True` returns before the transfer completes (see "Non-blocking
   host-to-device copies" in the runtime docs).
-- Only dimension 0, the outermost dimension, can be reserved, and only one
-  dimension per tensor. Negative dimensions are accepted if they resolve to
-  dimension 0 (`-2` on a 2-D tensor). Reserving any other dimension raises an
-  error: padding it changes the host stride of every dimension outside it, which
-  the host-to-device copy does not handle. This also covers the innermost (stick)
-  dimension, which additionally changes the `stride_map` of every outer
-  dimension.
+- Only one dimension per tensor can be reserved, and not the innermost (stick)
+  one, so a 1-D tensor cannot be declared. Negative dimensions are accepted.
+- Reserving a dimension other than 0 makes the layout disagree with the tensor's
+  strides below `max`, for every dimension outside it. For `[B, L, H]` with `L`
+  declared, the layout's `stride_map` has `max * H` for `B` at every size, while
+  `y.stride(0)` is `L * H`.
+  `torch_spyre._C.get_layout_in_current_strides(y)` returns the layout in the
+  tensor's current strides. Two things are refused for such a tensor: an
+  explicit `device_layout=`, and a copy of a view of it between host and device
+  (copy the whole tensor instead).
 - The declaration must be valid: `min`, `max` and `granularity` are positive
   integers, `min <= max`, and `max` is a multiple of `granularity`.
 - `min` must be at least `min_reserved_dim_size` (default 8), and
@@ -730,8 +734,8 @@ is refused with an error naming the symbol. The declaration bounds the index
 values by the maximum, not by the pool's current size, so an index at or past
 the current size reads whatever the reserved rows hold at that moment and no
 error is raised. Keeping every index below the current size is the caller's
-contract. Only one declared dimension per pool is supported, since a tensor
-declares only dimension 0 today (see the reservation rules above).
+contract. A pool can have one declared dimension, and it has to be dimension 0:
+a pool declared on another dimension has not been tested.
 
 #### A trip count read on the device: `active_count`
 

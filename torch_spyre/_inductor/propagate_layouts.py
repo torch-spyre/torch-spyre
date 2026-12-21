@@ -60,6 +60,7 @@ from torch_spyre._C import (
     carries_reservation,
     get_device_dtype,
     get_elem_in_stick,
+    get_layout_in_current_strides,
 )
 from .dtype_ops import (
     bool_equivalent_dtype,
@@ -102,6 +103,7 @@ from .pass_utils import (
     compute_restickify_target_layout,
     compute_size1_restickify_target,
     concretize_expr,
+    declared_dims_in,
     dense_relocation_serves_read,
     find_matmul_generated_var,
     find_reduction_var,
@@ -3809,6 +3811,25 @@ def _resolve_copy_back_candidates(
         remove_op(operations, op)
 
 
+def _graph_input_stl(
+    real_input: torch.Tensor, ptl: FixedLayout
+) -> "SpyreTensorLayout | None":
+    """The device layout of a graph input, in the strides this compile uses.
+
+    For a tensor declared with ``.to("spyre", dynamic=...)`` on a dim other than
+    0, the stored layout has the strides of the declared maximum. That fits a
+    compile over the declared symbol, whose indices are built at the maximum too
+    (``concretize_index``). In a compile for one size, such as every eager op,
+    the indices have the tensor's current strides, so the layout must as well:
+    matched against the stored one, they read other rows with no error.
+    """
+    if not carries_reservation(real_input):
+        return real_input.device_tensor_layout()
+    if any(declared_dims_in(s) for s in (*ptl.size, *ptl.stride)):
+        return real_input.device_tensor_layout()
+    return get_layout_in_current_strides(real_input)
+
+
 def _eager_view_input_layout(
     real_input: torch.Tensor,
     ptl: FixedLayout,
@@ -3875,7 +3896,8 @@ def _eager_view_input_layout(
     # has to be asked in device space.  Admission is left to the passes that
     # own the policy; this function sees only the input's own dims, while a
     # consumer enumerates candidates over its output dims.
-    stl = real_input.device_tensor_layout()
+    stl = _graph_input_stl(real_input, ptl)
+    assert stl is not None  # the caller skips inputs without a Spyre layout
     elem_in_stick = get_elem_in_stick(ptl.dtype)
     rank = len(real_input.shape)
     ivars = sympy.symbols(f"_offset_check_i0:{rank}", integer=True, nonnegative=True)
@@ -4188,6 +4210,8 @@ def propagate_spyre_tensor_layouts(
                         raise Unsupported(
                             f"graph input {name} does not have a FixedLayout"
                         )
+                    if name in reserved_inputs:
+                        stl = _graph_input_stl(real_input, ptl)
                     new_layout = _eager_view_input_layout(real_input, ptl, name)
                     if new_layout is not None:
                         # Keeps stride and offset, so readers' memoized

@@ -209,14 +209,22 @@ class TestReservationBoundaries(TestCase):
         explicit = x.to(DEVICE, dynamic={0: {"min": 8, "max": 32, "granularity": 1}})
         self.assertEqual(get_reserved_dims(omitted), get_reserved_dims(explicit))
 
-    def test_non_leading_dim_reservation_rejected(self) -> None:
-        # Padding a middle dim changes the host stride of every dim outside
-        # it (here dim 0: 560*1024 -> 630*1024), so the layout's stride_map
-        # would disagree with the real data's strides and the H2D copy could
-        # write past the buffer. Must be refused up front, not attempted.
+    def test_non_leading_dim_stays_in_place(self) -> None:
+        # Reserving a middle dim: the layout has the strides at the max (dim 0:
+        # 630*1024), the tensor its real ones (560*1024). Neither the buffer nor
+        # the layout moves on resize_.
+        # tests/tensor/test_reserved_middle_dim.py checks the data.
         x = torch.rand(4, 560, 1024, dtype=torch.float16)
-        with self.assertRaisesRegex(RuntimeError, "only dim 0"):
-            x.to(DEVICE, dynamic={1: {"min": 70, "max": 630, "granularity": 70}})
+        x_dev = x.to(DEVICE, dynamic={1: {"min": 70, "max": 630, "granularity": 70}})
+        ptr = x_dev.untyped_storage().data_ptr()
+        layout = str(get_spyre_tensor_layout(x_dev))
+        self.assertEqual(x_dev.stride(), (560 * 1024, 1024, 1))
+
+        for rows in (140, DIM_MAX):
+            x_dev.resize_((4, rows, 1024))
+            self.assertEqual(x_dev.stride(), (rows * 1024, 1024, 1))
+            self.assertEqual(x_dev.untyped_storage().data_ptr(), ptr)
+            self.assertEqual(str(get_spyre_tensor_layout(x_dev)), layout)
 
     def test_leading_dim_of_3d_tensor_stays_in_place(self) -> None:
         # The supported case on a rank-3 tensor: reserve dim 0. Inner strides
