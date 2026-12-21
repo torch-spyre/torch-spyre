@@ -1,9 +1,46 @@
 # Proposal: a portable results schema for LLM serving benchmarks
 
-**Status:** Draft, for review
+**Status:** Draft v2, revised after the first review round
 **Audience:** spyre-bench maintainers, spyre-dashboard maintainers, and any team uploading
-LLM-serving benchmark results (vLLM, SGLang, custom wrappers)
+benchmark results (vLLM, SGLang, llm-d/BR producers, custom wrappers)
 **Scope:** the file a producing team writes, and what spyre-bench accepts. No store or table change.
+
+## The constraint that governs every decision below
+
+**One result store for every source.** Every producer — vLLM, SGLang, llm-d Benchmark Report
+imports, op micro-benchmarks — lands in the existing `benchmarks` / `benchmark_runs` open prop maps.
+No per-source or per-framework copies of the same benchmark data, and no new result-row shape.
+
+Comparability comes from rows sharing one store, one identity and one set of canonical names, so
+**canonicalisation happens in the resolver, at write time**. Rows stored under producer-specific
+names would sit in the same table and still not compare, which is the failure this exists to
+prevent. Where a read-side need appears later (units or definitions on the dashboard), a view over
+the existing tables comes before any new table.
+
+Everything that follows is authoring-side structure and resolver behaviour. None of it changes a
+stored row's shape.
+
+## What changed in v2, and what did not
+
+The first review compared this with llm-d's Benchmark Report (BR) v0.2, OpenTelemetry GenAI semconv,
+AIPerf, MLPerf, the PyTorch OSS benchmark DB and others. The identity rule was kept as the core; the
+record format around it grew. Disposition of each point:
+
+| Review point | Disposition |
+|---|---|
+| One result store for every source | **Accepted as the governing constraint** (above) |
+| 1. Metric registry (name, unit, `higher_is_better`, definition, aliases) | **Accepted** — new `MetricRegistry`, resolver rewrites aliases at write time |
+| 2. Interoperate with BR rather than compete | **Accepted** — BR becomes a `ResultsAdapter`, with the identity mapping as the real work |
+| 3. Split `props` into `system` / `load`, add `native` | **Accepted, authoring-side only** — the resolver flattens to the same prop maps |
+| 4. Record semantics for risky dimensions | **Accepted** — load model, token-count source and warmup are required for serving |
+| 5. Typed system block | **Accepted**, with accelerator model/count as identity and image digest as context |
+| 6. Stability level and deprecation per registry name | **Accepted**, with strict mode making unknown names an error |
+| 7. Do not default `fold: mean` over percentiles | **Accepted, and the default changed** to `samples` |
+| 8. Add a benchmark kind with per-kind required dimensions | **Accepted** — `run_mode` is promoted to that role and given an enum |
+| 9. Vendor-neutral names; `backend` is ambiguous | **Accepted** — `backend` split, parallelism and `role` added |
+| 10. Provenance and validity | **Accepted** as `run_props` keys |
+
+Nothing in the list required a store change, which is why all of it could be taken.
 
 ## The problem
 
@@ -63,6 +100,68 @@ and are not where new dimensions go.
 
 The `generic` profile has no fixed list — "the keys are the sorted prop names the block gives" —
 and is the only extensible identity model we have. **This proposal standardises on `generic`.**
+
+## Prior art
+
+### llm-d Benchmark Report (BR) v0.2 — the closest thing that exists
+
+BR solves the same problem and is already emitted by `guidellm`, `inferencemax`, `inference-perf`,
+`vllm-benchmark` and others
+([README](https://github.com/llm-d/llm-d-benchmark/blob/main/benchmark-report/README.md)). It has a
+header shared by every artifact kind (`kind`, `version`, `run`, `producer`, `derived_from`); a
+`scenario.stack[]` whose components split into `metadata`, `standardized` (vendor-neutral `tool`,
+`role`, `replicas`, `model.name`, `accelerator{model,count,parallelism}`) and `native` (the tool's
+own CLI args and env); metrics as `Statistics` objects with a validated `units` string; `run.eid`
+grouping reports of one experiment; a `validate()` returning rule-based issues; and a published JSON
+Schema beside its Pydantic models.
+
+**Four things it does better than v1 of this proposal**, all adopted below: a typed system and load
+description instead of one flat bag; a `native` block so raw harness flags are kept without being
+promoted to identity just to survive; units on every metric rather than inside the name
+(`mean_ttft_ms`); and a published schema plus validation rules that a non-Python producer can check
+against.
+
+**Why we do not simply adopt it.** These are gaps against this proposal's goals, read from its
+README — not a claim that BR could not be extended:
+
+- **No identity or comparability model.** BR describes no rule for which fields make two runs the
+  same benchmark. For trend lines that is the hard part, and it is exactly what the `props` /
+  `run_props` rule supplies. BR is a record format; this is also a keying scheme.
+- **A fixed schema, so a new axis is a schema change.** A team's `kv_cache_dtype` or a
+  speculative-decoding setting either waits for a schema revision or goes into `native`, where it
+  cannot be keyed or compared. The open map plus a registry is better for precisely the problem that
+  started this.
+- **Additive-only minor versions make mistakes permanent** — a wrong unit survives until a new minor
+  line. Per-name stability levels let an early name be corrected without a version break.
+- **Stack-centric**, so op/kernel micro-benchmarks, training and accuracy evals are not obviously
+  covered.
+- **Per-stage reports instead of folded repeats**: repeats are grouped by `run.eid` across separate
+  files, where `fold` keeps one file self-describing and therefore easier to upload.
+- **No alias mechanism** — nothing maps `tp` / `tp_size` to `tensor_parallel`, so every converter
+  hard-codes its own.
+
+**Conclusion: a hybrid.** Take BR's record structure and units; keep the identity rule, the open map
+and the registry. Treat BR as an input and output format (see the interop section), not a rival.
+
+### What the wider ecosystem contributes
+
+| Ecosystem | Borrowed here |
+|---|---|
+| [OTel GenAI semconv](https://github.com/open-telemetry/semantic-conventions-genai) | metric names with fixed units and written definitions; stability levels, renames only through schema files. Its GenAI metrics are still *Development*, so cited, not depended on |
+| [NVIDIA AIPerf](https://docs.nvidia.com/aiperf/v0.15.0/reference/json-export-schema) | `schema_version` with a documented bump policy; authoritative per-metric `unit`; `count`/`sum` beside the percentiles; redacted `cli_command`; invalid-run reasons |
+| [MLPerf Endpoints](https://docs.mlcommons.org/endpoints-submission-docs/understand/what-is-mlperf-endpoints) | removing semantic drift by definition: fixed percentile, fixed reference tokenizer, `concurrency` defined as target in-flight queries |
+| [MLPerf system JSON](https://docs.mlcommons.org/inference/system-info) | a flat, typed hardware description with stable field names |
+| [PyTorch OSS benchmark DB](https://github.com/pytorch/pytorch/wiki/PyTorch-OSS-benchmark-infra) | one minimal core across training, inference and micro-benchmarks; immutable results |
+| [inference-perf comparability](https://raw.githubusercontent.com/kubernetes-sigs/inference-perf/main/docs/comparability.md) | that tool defaults "compare three different workloads", and closed- and open-loop load "are not comparable at any rate" |
+| [GuideLLM](https://raw.githubusercontent.com/vllm-project/guidellm/main/docs/guides/outputs.md) | metrics split by successful, incomplete and errored requests |
+| [vllm-ascend proposal](https://github.com/vllm-project/vllm-ascend/issues/24594) | baselines compared only on matching hardware, image, model revision and config |
+| [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/result_schema.py) | per-task version, `higher_is_better`, stderr beside each score |
+| [HF optimum-benchmark](https://huggingface.co/datasets/optimum-benchmark/cpu) | a structured environment block with library versions and commits |
+
+The cross-cutting patterns worth stating once: standardised fields **plus** a native escape hatch;
+metric names and units standardised, not only dimensions; **matching names do not give matching
+semantics**; a typed hardware description; percentiles stored precomputed and never averaged; and
+validity and provenance recorded explicitly.
 
 ## Proposal
 
@@ -166,30 +265,45 @@ Schema and validation from the machinery that already exists (`spyre-bench gen-s
 {
   "apiVersion": "bench/v1alpha1",
   "kind": "BenchmarkResults",
-  "producer": {
-    "harness": "vllm",
-    "command": "vllm bench serve --model ... --max-concurrency 5"
-  },
+  "registry_version": "2026.12",
+  "producer": { "tool": "vllm", "tool_version": "0.11.0", "command": "vllm bench serve --max-concurrency 5" },
   "defaults": {
-    "backend": "spyre",
-    "props": {
-      "model": "unsloth/gpt-oss-20b-BF16",
-      "run_mode": "serving",
-      "tensor_parallel": 4,
+    "run_mode": "serving",
+    "system": {
+      "model": { "name": "unsloth/gpt-oss-20b-BF16", "revision": "a1b2c3d" },
+      "accelerator": { "vendor": "ibm", "model": "spyre", "count": 4, "memory_gib": 128 },
+      "parallelism": { "tensor": 4, "pipeline": 1, "expert": 1 },
+      "engine": "vllm",
+      "attention_backend": "flash",
+      "role": "aggregate",
+      "machine_config": "spyre-4card",
+      "quantization": "w8a8",
+      "kv_cache_dtype": "fp8",
       "max_model_len": 32768,
-      "max_num_seqs": 32,
+      "max_num_seqs": 32
+    },
+    "load": {
+      "model_type": "closed_loop",
       "dataset": "trace-aiops",
-      "machine_config": "spyre-4card"
+      "input_len": 200,
+      "token_count_source": "server",
+      "warmup_included": 0
+    },
+    "native": {
+      "vllm": { "--enable-chunked-prefill": "true", "--scheduling-policy": "fcfs" }
     },
     "run_props": {
       "arch": "s390x",
       "machine": "spyre-node7",
-      "machine_notes": "warm cache"
+      "image": "quay.io/…@sha256:9f8e…",
+      "ci_run_url": "https://…/runs/13749",
+      "seed": 1234
     }
   },
+  "fold": "samples",
   "cases": [
     {
-      "props": { "concurrency": 5, "num_prompts": 200 },
+      "load": { "concurrency": 5, "num_prompts": 200 },
       "measurements": {
         "request_throughput": [0.6075],
         "output_throughput": [39.485],
@@ -199,13 +313,74 @@ Schema and validation from the machinery that already exists (`spyre-bench gen-s
       "iterations": 200
     },
     {
-      "props": { "concurrency": 16, "num_prompts": 200 },
+      "load": { "concurrency": 16, "num_prompts": 200 },
       "measurements": { "request_throughput": [1.81], "mean_ttft_ms": [812.0] },
       "iterations": 200
     }
   ]
 }
 ```
+
+#### `system`, `load` and `native` are authoring-side grouping only
+
+Taken from BR, with one difference that matters: **the resolver flattens them back to the same open
+`props` / `run_props` maps**, dot-joining the path. So the envelope above resolves to props
+
+```text
+system.model.name=unsloth/gpt-oss-20b-BF16   system.accelerator.model=spyre
+system.accelerator.count=4                   system.parallelism.tensor=4
+load.model_type=closed_loop                  load.concurrency=5   …
+```
+
+and the stored row shape, the identity hash and the tables are **exactly** as they are today. The
+grouping exists so a human can see at a glance which facts describe the system and which the load —
+not because the store gains a nested type. `native` resolves into `run_props` under
+`native.<tool>.<flag>`, never into identity: raw harness flags are kept without being promoted to
+keys just to survive, which is the BR idea worth having.
+
+A flat `props` block remains accepted for a producer that prefers it, and `props` and the grouped
+blocks may not both name the same dimension.
+
+#### Consequence found while writing the v2 examples: name derivation must be registry-driven
+
+Renaming `tensor_parallel` to `system.parallelism.tensor` **silently empties the derived name**.
+`case_name` looks up a hard-coded list of v1 prop spellings, so against a v2 envelope it finds none
+of them and both cases of the sweep resolve to the same bare `serving_gpt-oss-20b-bf16` — distinct
+identities (the props differ) with identical names, which collides on fan-out and gives a name that
+describes nothing.
+
+The fix is to move the name into the registry too: each dimension carries `name_token`,
+`name_token_style` and `name_order`, and the resolver builds the name from those. The registry then
+owns the name as well as the spelling, which is where it belongs — and the v1 format is reproduced
+exactly, `serving_<model>_ds-<dataset>_mc-<config>_tp4_c5_n200_len32768_seqs32_in200`, so names do
+not change for anyone.
+
+This is the kind of breakage the rename invites, and it argues for doing the rename **once**, with
+the registry in place, rather than incrementally.
+
+#### `run_mode` is the benchmark kind, and it decides what is required
+
+Promoted from "a prop that happens to exist" to the discriminator, with an enum —
+`serving`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
+per kind. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
+`load.{model_type,concurrency|request_rate,dataset}`, `load.token_count_source` and
+`load.warmup_included`. A kind the registry does not know is rejected rather than guessed, because
+every current example is serving and silence there is how a training run would land mis-keyed.
+
+#### Semantics, not just dimensions
+
+Two runs can agree on every dimension above and still not be comparable, so three fields are
+**required** for serving rather than optional:
+
+- **`load.model_type`** — `closed_loop` (a fixed number of in-flight requests) or `open_loop`
+  (a target arrival rate). inference-perf's own comparability note says these "are not comparable at
+  any rate", and `concurrency` means something different in each.
+- **`load.token_count_source`** — `server` or `client_retokenized`. A client that re-tokenises
+  reports different token counts for the same run, so every per-token metric shifts.
+- **`load.warmup_included`** — whether the measured window includes warmup. A cold first request
+  moves TTFT percentiles far more than most of the dimensions that *are* identity.
+
+All three are identity: a run differing in any of them is not the same measurement.
 
 The design decisions worth arguing about:
 
@@ -233,14 +408,31 @@ A producer therefore never writes the repeat count: `run.*` is rejected by the s
 folded. A file cannot claim three repeats while carrying one. See
 `portable-results-schema/examples/resolved/` for the authored-versus-emitted pair.
 
-**`fold: mean` is approximate for dispersion metrics, and the spec should say so.** A serving run
-reports `std_*`, `p99_*` and `p100_*` alongside the means, and the mean of three runs' `std_ttft_ms`
-is **not** the standard deviation of the pooled 600 requests — nor is the mean of three p99s the p99
-of the pooled set. The arithmetic is applied uniformly because the raw per-request samples are not
-in the file to do better. This is what `convert-vllm --repeats` already does today, so it is not a
-new behaviour, but a reader comparing `std_*` across a folded and an unfolded row should know they
-are not the same statistic. Where the spread across repeats is the thing of interest, `fold:
-samples` keeps every repeat's value and lets the store compute over them.
+**The default is `fold: samples`, not `mean` — changed in v2.** A serving run reports `std_*`,
+`p99_*` and `p100_*` alongside the means, and the mean of three runs' `std_ttft_ms` is **not** the
+standard deviation of the pooled 600 requests, nor is the mean of three p99s the p99 of the pooled
+set. v1 applied the arithmetic uniformly and merely warned about it. That was the wrong default:
+**percentiles should be stored precomputed and never averaged**, which is the settled practice
+everywhere this was compared against.
+
+So `samples` is the default. It keeps every repeat's value in the metric's array — which is what the
+array is *for*, being documented as a metric's samples — and lets the store aggregate. The headline
+number a reader sees is unchanged, because the store means a multi-sample metric for display; the
+spread survives; and no statistic is silently redefined.
+
+`mean` remains available, for a producer that has already aggregated and cannot do better. Two
+further ways to keep the arithmetic recoverable, both optional:
+
+- emit `count` and `sum` as ordinary metric names, so a true pooled mean can be recomputed later;
+- point at the raw per-request artifact with a `run_props` key, for anyone who needs the
+  distribution.
+
+No histogram storage is proposed: that would need a new row shape, which the governing constraint
+rules out.
+
+**Note this differs from `convert-vllm --repeats`, which defaults to `mean` and has shipped.** The
+two defaults should converge on `samples`; doing so changes the content of rows that command writes,
+so it is called out as review question 7 rather than assumed.
 
 #### What a team's post-process actually has to do
 
@@ -421,6 +613,57 @@ problem this proposal exists to remove, and the upload already names the artifac
 pins the build. A team that wants it anyway writes `run_props: {"harness_version": "0.11.0"}`,
 which needs no schema change: that is what open dicts are for.
 
+## Two registries: dimensions and metrics
+
+v1 had a dimension registry only, which left the harder half unstandardised. **Standardising
+dimension names while leaving metric names and units to the producer is half a solution**: one
+producer's `mean_ttft_ms` is another's `ttft_s`, and nothing records whether TTFT includes queueing.
+
+So a second registry, in the same form — a data file, read by **both** the resolver and the
+dashboard, so there is one source of truth:
+
+```json
+{ "name": "mean_ttft_ms", "unit": "ms", "higher_is_better": false, "stability": "stable",
+  "aliases": ["ttft_ms", "mean_ttft", "time_to_first_token_ms"],
+  "definition": "Mean time from request submission to the first output token, including time queued
+                 at the server. Excludes client-side request construction." }
+```
+
+How it is used, and what it deliberately does not do:
+
+- **The resolver rewrites a known alias to its canonical name at write time.** This is where
+  canonicalisation has to happen: rows stored under producer-specific names would sit in the same
+  table and still not compare.
+- **The row records the registry version it was resolved against** (`registry_version`, a
+  `run_props` key), so a later rename can be told apart from old rows rather than guessed at.
+- **Stored metric names stay exactly as they are today.** Unit, definition and direction are
+  registry *metadata* — they are not new columns on a result row, and no existing row or trend line
+  is touched. The dashboard reads the registry to label an axis; it does not need the store to
+  change.
+- **Unit lives in the registry, not only in the name.** `mean_ttft_ms` keeps its suffix because it
+  is already stored that way; the registry is what makes `ttft_s` from another producer land on the
+  same series, converted.
+
+The definition field is the part that earns its keep. MLPerf Endpoints removes drift by *defining*
+the percentile, the reference tokenizer and what `concurrency` counts; a one-line written definition
+per metric does the same work here, and is the only defence against two producers reporting
+different things under one name.
+
+### Stability levels, so an early mistake is fixable
+
+Both registries carry a `stability` per name — `development`, `stable`, `deprecated` — plus
+`renamed_to` for a name that moved. This is the lesson from BR's additive-only minor versions, where
+a wrong field or unit survives until the next minor line.
+
+- `development`: may change. Unknown names resolve here, with a warning.
+- `stable`: may not change meaning; a correction happens by deprecating and renaming.
+- `deprecated` + `renamed_to`: rewritten by the resolver, with a warning, until removal.
+
+And the v1 "warn, never fail" rule is **narrowed**: warn-only invites exactly the drift the registry
+exists to stop. An unknown name warns by default, but a **`--strict` resolve fails** on it, and a
+name colliding with a `stable` one in a different spelling fails always. CI uploads should run
+strict; a person exploring should not be blocked.
+
 ## A vocabulary, not a restriction
 
 Open props solve extensibility and create a new problem: three teams spelling one dimension
@@ -436,15 +679,83 @@ proposal ships a **registry of well-known names** — a data file, not code:
 Rules:
 
 - A well-known name is **canonical**; a known alias is rewritten to it with a warning.
-- An **unknown** name is accepted and warned, never rejected — a team is never blocked waiting on us.
+- An **unknown** name warns by default and **fails under `--strict`** (narrowed in v2 — see stability
+  levels above). A person exploring is not blocked; a CI upload is.
 - A team-private dimension uses a `x-<team>.` prefix (`x-aiops.trace_window`) so it can never
   collide with a future standard name.
 - Adding a well-known name is a one-line registry entry and a review, not a release of three repos.
 
-Seed vocabulary: `model`, `run_mode`, `backend`, `tensor_parallel`, `pipeline_parallel`,
-`data_parallel`, `max_model_len`, `max_num_seqs`, `concurrency`, `num_prompts`, `num_requests`,
-`input_len`, `output_len`, `dataset`, `machine_config`, `quantization`, `kv_cache_dtype`,
-`speculative_tokens`, `prefill_chunk_size`.
+### Naming fixed in v2
+
+Three problems the review found in the v1 seed list:
+
+**`backend` was ambiguous** — it meant the engine (vLLM/SGLang), the attention backend, or the
+device, depending on who wrote it. Split into `system.engine`, `system.attention_backend` and the
+device, which `system.accelerator.{vendor,model}` already carries. The existing stored `backend`
+column keeps its current meaning (the stack measured) and is unaffected.
+
+**Parallelism was under-specified** — `tensor_parallel` alone. Now `system.parallelism.{tensor,
+pipeline,expert,data}`, with `parallelism.tp`, `tp`, `tp_size` and `tensor_parallel_size` all
+aliasing to the canonical name, plus `system.role` (`prefill`, `decode`, `aggregate`) for
+disaggregated serving, which BR models and v1 could not express at all.
+
+**`machine_config` and `run_mode` were undefined.** `run_mode` is now the benchmark kind with an
+enum (above). `machine_config` is defined as *a named hardware configuration of the deployment*
+(`spyre-4card`) and is deliberately redundant with `system.accelerator.count` — it stays because
+existing rows use it, and the registry marks it `stable` with a note that
+`system.accelerator.{model,count}` is the precise form for new producers.
+
+### Which system facts are identity
+
+The review's sharpest question. Decided here, rather than left to each producer:
+
+| Fact | Identity? | Why |
+|---|---|---|
+| `system.accelerator.{vendor,model,count}` | **yes** | Ascend and TPU baselines treat the chip as identity, and v1 left it unhashed — a 4-card and an 8-card number are not one series |
+| `system.parallelism.*`, `max_model_len`, `max_num_seqs`, `quantization`, `kv_cache_dtype` | **yes** | change what is being measured |
+| `system.model.{name,revision}` | **yes** | a model revision changes the weights |
+| `system.engine`, `system.attention_backend`, `system.role` | **yes** | two engines are two implementations |
+| `load.*` except its notes | **yes** | the workload is the benchmark |
+| `machine`, `image`, `ci_run_url`, `seed`, `producer.*`, `invalid_reasons` | no | provenance: which run, not which measurement |
+
+`image` is the deliberate judgement call: a build is a **trend axis**, so hashing it would make every
+build its own series and destroy the comparison the dashboard exists for. The vllm-ascend proposal
+reaches the opposite conclusion for *baselines*, which is consistent — a baseline is pinned to a
+build, a trend line is not.
+
+Seed dimension vocabulary: `run_mode`, `system.model.{name,revision}`,
+`system.accelerator.{vendor,model,count,memory_gib}`,
+`system.parallelism.{tensor,pipeline,expert,data}`, `system.{engine,attention_backend,role}`,
+`system.{max_model_len,max_num_seqs,quantization,kv_cache_dtype,prefill_chunk_size,speculative_tokens,machine_config}`,
+`load.{model_type,concurrency,request_rate,num_prompts,num_requests,input_len,output_len,dataset,token_count_source,warmup_included}`.
+
+### Provenance and validity
+
+Recorded as `run_props` keys, so none of it splits a series: `producer.{tool,tool_version}`, a
+**redacted** `command`, `seed`, `image` digest, `ci_run_url`, and `invalid_reasons` — a list of why a
+run should not be trusted, which AIPerf carries and v1 had no place for. GuideLLM's split of metrics
+by successful / incomplete / errored requests is the related idea on the measurement side; it is
+expressible today as metric names and needs no schema change.
+
+Immutability after ingest is a **policy for the receiving path**, not a schema field, and is already
+how the store behaves.
+
+## Interoperating with llm-d Benchmark Report
+
+Review point 2, and the item with the most leverage: BR already has producers, so an importer means
+`guidellm`, `inference-perf` and `inferencemax` output uploads **with no team-written post-process
+at all**.
+
+- **Import**: a `ResultsAdapter` for BR, mapping `scenario.stack[].standardized` to `system.*`,
+  `scenario.load.standardized` to `load.*`, the `native` blocks to `native.*`, and BR `Statistics`
+  to `measurements` with units converted through the metric registry. Repeats arrive as separate
+  reports sharing `run.eid`, so the adapter groups on it and folds.
+- **Export**: emit BR from stored rows, so results measured here are usable by that ecosystem.
+- **The real design work is the identity mapping** — which BR fields are identity — because BR
+  itself does not say. The table above is the answer for the fields that overlap; the rest is the
+  open question below.
+
+Export is lower priority than import, and neither changes the store.
 
 ## Typing traps to spell out in the spec
 
@@ -527,11 +838,32 @@ reintroduce the manual entry this proposal removes, which is why the harness ver
    it has been uploaded — a validator warning, or a refusal, when a later upload of the same name
    carries a prop the earlier ones did not? That turns a silent trend-line restart into a visible
    one, at the cost of blocking a team mid-stream.
-3. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
-   keeps the vocabulary clean.
+3. ~~Should an unknown prop name warn or fail?~~ **Settled in v2:** warn by default, fail under
+   `--strict`, always fail on a different spelling of a `stable` name.
 4. Is `x-<team>.` the right escape hatch for private dimensions, or should everything be registered?
-5. Do we want `fold` in the envelope, or should repeat handling stay a converter flag?
-6. Who owns the well-known-name registry, and what is the SLA for adding one?
+5. ~~Do we want `fold` in the envelope?~~ **Settled in v2:** yes, defaulting to `samples`.
+6. Who owns the two registries, and what is the SLA for adding a name? The metric registry needs an
+   owner who can write the one-line *definitions*, which is the part that actually prevents drift
+   and the part nobody enjoys.
+
+Opened by the v2 revision:
+
+1. **`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.** Should
+   the shipped converter's default change to match? It alters the content of rows that command
+   writes — one sample becomes three — so it is a deliberate change, not a tidy-up. Recommendation:
+   change it, in the same release as the resolver, and say so in the release note.
+2. **Is the metric registry in scope here, or a follow-up?** It is the highest-value item in the
+   review and the largest: writing a defensible one-line definition for every serving metric is the
+   work, not the file format. A credible split is the *mechanism* here (registry file, alias
+   rewriting, `registry_version` on the row) with the *content* filled in incrementally.
+3. **Canonical wire format: this envelope with a BR converter, or BR with an identity layer added?**
+   The v2 answer is the former, because BR has no identity model and a fixed schema — but if BR
+   gains an identity layer upstream, that calculus changes, and taking their format would cost us
+   less than maintaining ours.
+4. **Which BR fields are identity**, beyond the overlap already decided above?
+5. **Should `image` really be run context?** It is called out as a judgement call because baselines
+    (vllm-ascend) treat the build as identity while trend lines cannot. If both are wanted, the
+    answer may be that a *baseline* pins the image in its own record, not that the row hashes it.
 
 ## Appendix
 

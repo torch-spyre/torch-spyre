@@ -12,7 +12,12 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | `examples/sglang-serve-repeats.json` | an SGLang run measured three times, kept as samples rather than meaned |
 | `examples/run-metadata-sidecar.json` | the `RunMetadata` sidecar a launch script writes beside raw harness output |
 | `examples/sglang-adapter.json` | a `ResultsAdapter`: reading a new harness shape as a data file, not a converter change |
-| `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names and aliases, so one dimension is not spelled three ways |
+| `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names, aliases, identity-or-context, stability levels, and the name tokens the derived name is built from |
+| **v2, added after the first review** | |
+| `examples/v2-vllm-serve-grouped.json` | the grouped envelope: `system` / `load` / `native` blocks, `run_mode` as the benchmark kind, the three required semantics fields, provenance, and `fold: samples` |
+| `examples/metric-registry.json` | seed `MetricRegistry` — canonical metric names with `unit`, `higher_is_better`, aliases and a written one-line **definition** each |
+| `examples/llm-d-br-adapter.json` | importing an llm-d Benchmark Report, with the identity mapping BR itself does not define |
+| `examples/resolved/v2-vllm-serve-grouped.json` | the grouped envelope flattened to `system.*` / `load.*` props — same row shape, same tables |
 | `examples/resolved/*.json` | **what spyre-bench emits** for three of the above: the ingest-ready `benchmarks` rows, so input and output can be read side by side |
 
 **A team uploads the `BenchmarkResults` file — never a `resolved/` one.** The resolved rows are an
@@ -112,5 +117,19 @@ across repeats is approximate — see the `fold` discussion in the proposal.
 The last row is the one that matters for adoption: a team moving to this format keeps uploading to
 the **same** benchmark, so existing trend lines continue rather than restarting. Repeating a run, or
 not repeating it, does not change the identity either.
+
+### What v2's grouped example was checked against
+
+- `examples/v2-vllm-serve-grouped.json` resolves through the real `offline.benchmark_entries` into
+  **2 rows with 26 identity keys**, every `system.*` and `load.*` key flattened from the nested
+  blocks, and `native.*`, `producer.*`, `image`, `ci_run_url`, `seed` and `registry_version` all in
+  `run_props` where nothing hashes them.
+- `fold: "samples"` keeps all three repeat values per metric (`p99_ttft_ms: [1608.01, 1701.44,
+  1572.9]`) instead of averaging percentiles, with `iterations` 600.
+- The derived names come out in the **v1 format**,
+  `serving_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200`, built
+  from the registry's `name_token`/`name_order` rather than hard-coded prop spellings. Without that,
+  the v2 rename empties the name — both sweep points came out as bare `serving_gpt-oss-20b-bf16` on
+  the first attempt, which is how the problem was found.
 
 No converter or dashboard code is included: this is the format only.

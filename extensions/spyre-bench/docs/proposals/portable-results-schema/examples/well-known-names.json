@@ -2,57 +2,454 @@
   "apiVersion": "bench/v1alpha1",
   "kind": "DimensionRegistry",
   "metadata": {
-    "description": "DRAFT seed. Canonical dimension names for LLM-serving results, so two teams do not spell one dimension three ways and produce three incomparable series. A name here is canonical; a listed alias is rewritten to it with a warning; an unlisted name is accepted with a warning and never rejected. Adding a name is a one-line entry and a review, not a release."
+    "version": "2026.12",
+    "description": "DRAFT seed, v2. Canonical dimension names, so two teams do not spell one dimension three ways and produce three incomparable series. `role` says whether a name is identity (hashed) or context (recorded only). `stability` lets an early mistake be corrected without a version break: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict; a different spelling of a stable name always fails. `name_token`/`name_order` make the derived benchmark name registry-driven: v1 hard-coded the v1 prop spellings in case_name, so the v2 rename would silently drop every token from the name. The registry now owns the name as well as the spelling."
   },
   "dimensions": [
-    { "name": "model", "type": "string", "role": "identity",
-      "aliases": ["model_id", "model_path", "model_name"],
-      "description": "the served model, as the harness names it" },
-    { "name": "run_mode", "type": "string", "role": "identity",
-      "enum": ["serving", "latency", "throughput"],
-      "description": "which measurement this is" },
-    { "name": "tensor_parallel", "type": "integer", "role": "identity",
-      "aliases": ["tp", "tp_size", "tensor_parallel_size"],
-      "description": "cards the server shards the model across" },
-    { "name": "pipeline_parallel", "type": "integer", "role": "identity",
-      "aliases": ["pp", "pp_size", "pipeline_parallel_size"] },
-    { "name": "data_parallel", "type": "integer", "role": "identity",
-      "aliases": ["dp", "dp_size"] },
-    { "name": "max_model_len", "type": "integer", "role": "identity",
-      "aliases": ["context_len", "max_seq_len"] },
-    { "name": "max_num_seqs", "type": "integer", "role": "identity",
-      "aliases": ["max_batch_size", "max_running_requests"] },
-    { "name": "concurrency", "type": "integer", "role": "identity",
-      "aliases": ["max_concurrency", "num_concurrent"] },
-    { "name": "num_prompts", "type": "integer", "role": "identity",
-      "aliases": ["num_requests_sent"] },
-    { "name": "num_requests", "type": "integer", "role": "identity",
-      "description": "a throughput run's own count field; not a name token" },
-    { "name": "input_len", "type": "integer", "role": "identity",
-      "aliases": ["prompt_len", "random_input_len"] },
-    { "name": "output_len", "type": "integer", "role": "identity",
-      "aliases": ["gen_len", "random_output_len"] },
-    { "name": "dataset", "type": "string", "role": "identity",
-      "aliases": ["dataset_name"],
-      "description": "where the prompts came from; see `spyre-bench catalogs --datasets`" },
-    { "name": "machine_config", "type": "string", "role": "identity",
-      "aliases": ["hw_config", "hardware_config"],
-      "description": "the hardware configuration measured, e.g. spyre-4card" },
-    { "name": "quantization", "type": "string", "role": "identity",
-      "aliases": ["quant", "quant_method"] },
-    { "name": "kv_cache_dtype", "type": "string", "role": "identity" },
-    { "name": "speculative_tokens", "type": "integer", "role": "identity",
-      "aliases": ["num_speculative_tokens"] },
-    { "name": "prefill_chunk_size", "type": "integer", "role": "identity",
-      "aliases": ["chunked_prefill_size", "max_num_batched_tokens"] },
-
-    { "name": "arch", "type": "string", "role": "context",
-      "description": "where it ran, e.g. s390x" },
-    { "name": "machine", "type": "string", "role": "context",
-      "aliases": ["host", "hostname", "node"],
-      "description": "the host that measured it; two hosts of one configuration stay one series" },
-    { "name": "machine_notes", "type": "string", "role": "context" },
-    { "name": "image", "type": "string", "role": "context",
-      "description": "the build measured; the upload already names an artifact or image, so this is rarely authored" }
+    {
+      "name": "run_mode",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "serving",
+        "offline_throughput",
+        "latency",
+        "kernel",
+        "training",
+        "accuracy"
+      ],
+      "description": "The benchmark kind. Decides which dimensions are required: a kind the registry does not know is rejected, not guessed."
+    },
+    {
+      "name": "system.model.name",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "model",
+        "model_id",
+        "model_path",
+        "model_name"
+      ],
+      "description": "The served model, as the harness names it."
+    },
+    {
+      "name": "system.model.revision",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "model_revision",
+        "model_commit"
+      ],
+      "description": "Weights revision. A different revision is different weights, so it is identity."
+    },
+    {
+      "name": "system.accelerator.vendor",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable"
+    },
+    {
+      "name": "system.accelerator.model",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "accelerator",
+        "device",
+        "chip"
+      ],
+      "description": "The chip measured. Identity: Ascend and TPU baselines treat the chip this way, and v1 of this proposal left it unhashed."
+    },
+    {
+      "name": "system.accelerator.count",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "num_cards",
+        "num_devices",
+        "device_count"
+      ],
+      "description": "Accelerators in the deployment. A 4-card and an 8-card number are not one series."
+    },
+    {
+      "name": "system.accelerator.memory_gib",
+      "type": "number",
+      "role": "identity",
+      "stability": "development"
+    },
+    {
+      "name": "system.parallelism.tensor",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "tensor_parallel",
+        "tp",
+        "tp_size",
+        "tensor_parallel_size",
+        "parallelism.tp"
+      ],
+      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here.",
+      "name_token": "tp",
+      "name_token_style": "num",
+      "name_order": 30
+    },
+    {
+      "name": "system.parallelism.pipeline",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "pipeline_parallel",
+        "pp",
+        "pp_size",
+        "pipeline_parallel_size",
+        "parallelism.pp"
+      ]
+    },
+    {
+      "name": "system.parallelism.expert",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "expert_parallel",
+        "ep",
+        "ep_size",
+        "parallelism.ep"
+      ],
+      "description": "Expert parallelism for MoE models; v1 could not express it."
+    },
+    {
+      "name": "system.parallelism.data",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "data_parallel",
+        "dp",
+        "dp_size",
+        "parallelism.dp"
+      ]
+    },
+    {
+      "name": "system.engine",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "inference_engine",
+        "serving_engine"
+      ],
+      "description": "vllm, sglang, trt-llm. Split out of the v1 `backend`, which meant the engine, the attention backend or the device depending on who wrote it."
+    },
+    {
+      "name": "system.attention_backend",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "attn_backend"
+      ],
+      "description": "flash, paged, xformers. The other thing v1's `backend` was used for."
+    },
+    {
+      "name": "system.role",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "prefill",
+        "decode",
+        "aggregate"
+      ],
+      "description": "Disaggregated serving role. BR models this; v1 could not express it at all."
+    },
+    {
+      "name": "system.replicas",
+      "type": "integer",
+      "role": "identity",
+      "stability": "development"
+    },
+    {
+      "name": "system.max_model_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "max_model_len",
+        "context_len",
+        "max_seq_len"
+      ],
+      "name_token": "len",
+      "name_token_style": "num",
+      "name_order": 60
+    },
+    {
+      "name": "system.max_num_seqs",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "max_num_seqs",
+        "max_batch_size",
+        "max_running_requests"
+      ],
+      "name_token": "seqs",
+      "name_token_style": "num",
+      "name_order": 70
+    },
+    {
+      "name": "system.quantization",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "quantization",
+        "quant",
+        "quant_method"
+      ]
+    },
+    {
+      "name": "system.kv_cache_dtype",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "kv_cache_dtype"
+      ]
+    },
+    {
+      "name": "system.prefill_chunk_size",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "prefill_chunk_size",
+        "chunked_prefill_size",
+        "max_num_batched_tokens"
+      ]
+    },
+    {
+      "name": "system.speculative_tokens",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "speculative_tokens",
+        "num_speculative_tokens"
+      ]
+    },
+    {
+      "name": "system.machine_config",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "machine_config",
+        "hw_config",
+        "hardware_config"
+      ],
+      "description": "A named hardware configuration of the deployment, e.g. spyre-4card. Deliberately redundant with system.accelerator.{model,count}, which is the precise form for a new producer; kept because existing rows use it.",
+      "name_token": "mc",
+      "name_token_style": "slug",
+      "name_order": 20
+    },
+    {
+      "name": "load.model_type",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "closed_loop",
+        "open_loop"
+      ],
+      "aliases": [
+        "load_type"
+      ],
+      "description": "REQUIRED for serving. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. inference-perf's comparability note states these are not comparable at any rate, and `concurrency` means something different in each."
+    },
+    {
+      "name": "load.token_count_source",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "server",
+        "client_retokenized"
+      ],
+      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason."
+    },
+    {
+      "name": "load.warmup_included",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "description": "REQUIRED for serving. 1 when the measured window includes warmup. A cold first request moves TTFT percentiles more than most dimensions that are identity."
+    },
+    {
+      "name": "load.concurrency",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "concurrency",
+        "max_concurrency",
+        "num_concurrent"
+      ],
+      "description": "Target in-flight requests, per the MLPerf Endpoints definition. Meaningful only when load.model_type is closed_loop.",
+      "name_token": "c",
+      "name_token_style": "num",
+      "name_order": 40
+    },
+    {
+      "name": "load.request_rate",
+      "type": "number",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "request_rate",
+        "qps",
+        "rps"
+      ],
+      "description": "Target arrival rate. Meaningful only when load.model_type is open_loop.",
+      "name_token": "r",
+      "name_token_style": "num",
+      "name_order": 45
+    },
+    {
+      "name": "load.num_prompts",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "num_prompts",
+        "num_requests_sent"
+      ],
+      "name_token": "n",
+      "name_token_style": "num",
+      "name_order": 50
+    },
+    {
+      "name": "load.num_requests",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "description": "An offline throughput run's own count field; not a name token."
+    },
+    {
+      "name": "load.input_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "input_len",
+        "prompt_len",
+        "random_input_len",
+        "input_tokens"
+      ],
+      "name_token": "in",
+      "name_token_style": "num",
+      "name_order": 80
+    },
+    {
+      "name": "load.output_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "output_len",
+        "gen_len",
+        "random_output_len",
+        "output_tokens"
+      ],
+      "name_token": "out",
+      "name_token_style": "num",
+      "name_order": 90
+    },
+    {
+      "name": "load.dataset",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "dataset",
+        "dataset_name"
+      ],
+      "description": "Where the prompts came from; see `spyre-bench catalogs --datasets`.",
+      "name_token": "ds",
+      "name_token_style": "slug",
+      "name_order": 10
+    },
+    {
+      "name": "arch",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Host architecture, e.g. s390x."
+    },
+    {
+      "name": "machine",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "aliases": [
+        "host",
+        "hostname",
+        "node"
+      ],
+      "description": "The host that measured it; two hosts of one configuration stay one series."
+    },
+    {
+      "name": "machine_notes",
+      "type": "string",
+      "role": "context",
+      "stability": "stable"
+    },
+    {
+      "name": "image",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Build digest. CONTEXT, not identity: a build is the trend axis, so hashing it would make every build its own series and destroy the comparison. A baseline pins the image in its own record instead."
+    },
+    {
+      "name": "ci_run_url",
+      "type": "string",
+      "role": "context",
+      "stability": "stable"
+    },
+    {
+      "name": "seed",
+      "type": "integer",
+      "role": "context",
+      "stability": "development"
+    },
+    {
+      "name": "invalid_reasons",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Why this run should not be trusted; AIPerf carries these and v1 had no place for them."
+    },
+    {
+      "name": "registry_version",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Which registry release the row was resolved against, so a later rename can be told apart from older rows."
+    },
+    {
+      "name": "backend",
+      "type": "string",
+      "role": "identity",
+      "stability": "deprecated",
+      "renamed_to": "system.engine",
+      "description": "Ambiguous: meant the engine, the attention backend, or the device. The stored `backend` COLUMN keeps its current meaning (the stack measured) and is unaffected; this entry deprecates `backend` as an authored prop name."
+    }
   ]
 }

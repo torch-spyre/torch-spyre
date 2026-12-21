@@ -1,0 +1,60 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "ResultsAdapter",
+  "metadata": {
+    "name": "llm-d-benchmark-report-v0.2",
+    "description": "Imports an llm-d Benchmark Report (BR) v0.2 artifact. BR is already emitted by guidellm, inferencemax, inference-perf and vllm-benchmark, so this adapter is the single highest-leverage item in the proposal: those tools upload with no team-written post-process at all. What BR does not provide is an identity model -- its README states no rule for which fields make two runs the same benchmark -- so the `props` mapping below IS the design work, not boilerplate.",
+    "reference": "https://github.com/llm-d/llm-d-benchmark/blob/main/benchmark-report/README.md"
+  },
+  "detect": {
+    "all_of": ["kind", "version", "run", "scenario"],
+    "equals": { "kind": "BenchmarkReport" }
+  },
+  "run_mode": "serving",
+  "records": "$.results[*]",
+
+  "_comment_identity": "BR splits each stack component into metadata / standardized / native. Only `standardized` is vendor-neutral, so only it is eligible for identity; `native` is carried as run context verbatim.",
+  "system": [
+    { "key": "model.name", "from": "$.scenario.stack[?(@.standardized.role=='inference-engine')].standardized.model.name" },
+    { "key": "accelerator.model", "from": "$.scenario.stack[*].standardized.accelerator.model" },
+    { "key": "accelerator.count", "from": "$.scenario.stack[*].standardized.accelerator.count" },
+    { "key": "parallelism.tensor", "from": "$.scenario.stack[*].standardized.accelerator.parallelism.tp" },
+    { "key": "parallelism.pipeline", "from": "$.scenario.stack[*].standardized.accelerator.parallelism.pp" },
+    { "key": "engine", "from": "$.scenario.stack[*].standardized.tool" },
+    { "key": "role", "from": "$.scenario.stack[*].standardized.role" },
+    { "key": "replicas", "from": "$.scenario.stack[*].standardized.replicas" }
+  ],
+  "load": [
+    { "key": "model_type", "from": "$.scenario.load.standardized.load_type" },
+    { "key": "concurrency", "from": "$.scenario.load.standardized.concurrency" },
+    { "key": "request_rate", "from": "$.scenario.load.standardized.request_rate" },
+    { "key": "num_prompts", "from": "$.scenario.load.standardized.num_requests" },
+    { "key": "dataset", "from": "$.scenario.load.standardized.dataset.name" },
+    { "key": "input_len", "from": "$.scenario.load.standardized.input_tokens" },
+    { "key": "output_len", "from": "$.scenario.load.standardized.output_tokens" }
+  ],
+
+  "_comment_native": "BR's own `native` blocks, carried whole into run context so nothing is lost and nothing is promoted to a key just to survive.",
+  "native_from": ["$.scenario.stack[*].native", "$.scenario.load.native"],
+
+  "_comment_metrics": "BR metrics are Statistics objects with a validated `units` string. The adapter reads the unit from the artifact and converts through the MetricRegistry rather than trusting the name, which is the whole reason units belong in a registry.",
+  "measurements": {
+    "from": "$.metrics",
+    "statistics_shape": true,
+    "unit_from": "units",
+    "take": ["mean", "p50", "p90", "p99", "count", "sum"]
+  },
+
+  "_comment_repeats": "BR groups repeats of one experiment across SEPARATE reports via run.eid. The adapter collects reports sharing an eid into one envelope, where they become cases of identical identity and fold per the envelope's `fold`.",
+  "group_repeats_by": "$.run.eid",
+  "fold": "samples",
+
+  "run_props": [
+    { "key": "producer.tool", "from": "$.producer.name" },
+    { "key": "producer.tool_version", "from": "$.producer.version" },
+    { "key": "br_version", "from": "$.version" },
+    { "key": "br_run_eid", "from": "$.run.eid" },
+    { "key": "derived_from", "from": "$.derived_from" }
+  ],
+  "iterations": { "from": "$.metrics.request_throughput.count" }
+}

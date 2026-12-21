@@ -4,18 +4,41 @@
   "title": "BenchmarkResults",
   "description": "DRAFT, for review. A portable benchmark results envelope: harness-agnostic cases whose identity dimensions (props) and run context (run_props) are open maps, so a new dimension is a key in a file rather than a code change. Converts to the generic `benchmarks` results shape the ingest already validates.",
   "type": "object",
-  "required": ["apiVersion", "kind", "cases"],
+  "required": [
+    "apiVersion",
+    "kind",
+    "cases"
+  ],
   "additionalProperties": false,
   "properties": {
-    "apiVersion": { "const": "bench/v1alpha1" },
-    "kind": { "const": "BenchmarkResults" },
+    "apiVersion": {
+      "const": "bench/v1alpha1"
+    },
+    "kind": {
+      "const": "BenchmarkResults"
+    },
+    "registry_version": {
+      "description": "The dimension/metric registry release this file was authored against. Recorded on the row as run context, so a later rename can be told apart from older rows rather than guessed at.",
+      "type": "string",
+      "maxLength": 32
+    },
     "producer": {
       "description": "What measured this. Recorded as run context; never identity.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "tool": {
+          "description": "The benchmark client, e.g. vllm, sglang, guidellm, inference-perf, or a team's wrapper. Named `tool` to match the llm-d Benchmark Report header.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "tool_version": {
+          "type": "string",
+          "maxLength": 64
+        },
         "harness": {
-          "description": "The benchmark client, e.g. vllm, sglang, trt-llm, or a team's wrapper.",
+          "description": "Deprecated alias of `tool`, kept for files written against v1 of this schema.",
           "type": "string",
           "minLength": 1,
           "maxLength": 64
@@ -26,7 +49,7 @@
           "maxLength": 128
         },
         "command": {
-          "description": "The command line, for a reader. Redact secrets and internal hostnames.",
+          "description": "The command line, for a reader. Redact secrets and internal hostnames before writing it.",
           "type": "string",
           "maxLength": 4096
         }
@@ -37,22 +60,51 @@
       "$ref": "#/$defs/caseDefaults"
     },
     "fold": {
-      "description": "What to do with cases that resolve to one identity (the same benchmark measured more than once): mean them, keep every value as samples, or leave them as separate rows for the store to merge.",
-      "enum": ["mean", "samples", "separate"],
-      "default": "mean"
+      "description": "What to do with cases that resolve to one identity (the same benchmark measured more than once). Default `samples`: keep every repeat's value in the metric's array and let the store aggregate -- percentiles and standard deviations must never be averaged across repeats, since the mean of three p99s is not the p99 of the pooled set. `mean` is for a producer that has already aggregated and cannot do better. `separate` leaves them as rows for the writer to merge.",
+      "enum": [
+        "mean",
+        "samples",
+        "separate"
+      ],
+      "default": "samples"
     },
     "cases": {
       "type": "array",
       "minItems": 1,
       "maxItems": 10000,
-      "items": { "$ref": "#/$defs/case" }
+      "items": {
+        "$ref": "#/$defs/case"
+      }
     }
   },
   "$defs": {
     "propValue": {
       "description": "A string or a number; never a boolean (the ingest refuses them) and never null. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark.",
-      "type": ["string", "number"],
-      "not": { "type": "boolean" }
+      "type": [
+        "string",
+        "number"
+      ],
+      "not": {
+        "type": "boolean"
+      }
+    },
+    "propTree": {
+      "description": "A nested authoring block (system, load, native). The resolver flattens it to the SAME open prop map the flat `props` form produces, dot-joining the path: {\"accelerator\": {\"count\": 4}} under `system` becomes the prop `system.accelerator.count`. The grouping is for a human reading the file; the stored row shape and the identity hash are unchanged by it.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/propName"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/propValue"
+          },
+          {
+            "$ref": "#/$defs/propTree"
+          }
+        ]
+      },
+      "maxProperties": 64
     },
     "propName": {
       "description": "A well-known name from the registry, or any other name (accepted with a warning). A team-private dimension takes an `x-<team>.` prefix so it cannot collide with a future standard name. `run.*` is the engine's namespace and `run.trust` is assigned by the receiving channel, never by an uploader.",
@@ -64,15 +116,23 @@
     "props": {
       "description": "Identity. Two cases differing in any prop are two benchmarks, because the ingest hashes every prop in sorted order. A fact belongs here when two runs differing in it are NOT comparable.",
       "type": "object",
-      "propertyNames": { "$ref": "#/$defs/propName" },
-      "additionalProperties": { "$ref": "#/$defs/propValue" },
+      "propertyNames": {
+        "$ref": "#/$defs/propName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/propValue"
+      },
       "maxProperties": 64
     },
     "runProps": {
       "description": "Run context. Recorded on the run row and never hashed, so two runs differing in these stay one series. A fact belongs here when two runs differing in it ARE still comparable.",
       "type": "object",
-      "propertyNames": { "$ref": "#/$defs/propName" },
-      "additionalProperties": { "$ref": "#/$defs/propValue" },
+      "propertyNames": {
+        "$ref": "#/$defs/propName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/propValue"
+      },
       "maxProperties": 64
     },
     "caseDefaults": {
@@ -87,16 +147,48 @@
         "tags": {
           "description": "Identity tags, hashed as a deduplicated set. Most producers write none.",
           "type": "array",
-          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+          },
           "maxItems": 32
         },
-        "props": { "$ref": "#/$defs/props" },
-        "run_props": { "$ref": "#/$defs/runProps" }
+        "props": {
+          "$ref": "#/$defs/props"
+        },
+        "run_props": {
+          "$ref": "#/$defs/runProps"
+        },
+        "run_mode": {
+          "description": "The benchmark kind, which decides the required dimensions: serving, offline_throughput, latency, kernel, training, accuracy. Resolved as the `run_mode` prop.",
+          "enum": [
+            "serving",
+            "offline_throughput",
+            "latency",
+            "kernel",
+            "training",
+            "accuracy"
+          ]
+        },
+        "system": {
+          "description": "What was measured: model, accelerator, parallelism, engine, limits. Flattened to `system.*` props -- identity.",
+          "$ref": "#/$defs/propTree"
+        },
+        "load": {
+          "description": "The workload: load model, concurrency or rate, dataset, token-count source, warmup. Flattened to `load.*` props -- identity.",
+          "$ref": "#/$defs/propTree"
+        },
+        "native": {
+          "description": "Raw harness flags, kept verbatim. Flattened to `native.<tool>.<flag>` RUN props, never identity: nothing has to be promoted to a key just to survive.",
+          "$ref": "#/$defs/nativeTree"
+        }
       }
     },
     "case": {
       "type": "object",
-      "required": ["measurements"],
+      "required": [
+        "measurements"
+      ],
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -105,28 +197,52 @@
           "minLength": 1,
           "maxLength": 200
         },
-        "backend": { "type": "string", "maxLength": 64 },
+        "backend": {
+          "type": "string",
+          "maxLength": 64
+        },
         "tags": {
           "type": "array",
-          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+          },
           "maxItems": 32
         },
-        "props": { "$ref": "#/$defs/props" },
-        "run_props": { "$ref": "#/$defs/runProps" },
+        "props": {
+          "$ref": "#/$defs/props"
+        },
+        "run_props": {
+          "$ref": "#/$defs/runProps"
+        },
         "measurements": {
           "description": "metric -> samples. A single value is one sample. Aggregates only: the raw per-request arrays a harness emits (latencies, ttfts, itls, generated_texts) are never measurements.",
           "type": "object",
           "minProperties": 1,
           "maxProperties": 256,
-          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
           "additionalProperties": {
             "oneOf": [
-              { "type": "number", "not": { "type": "boolean" } },
+              {
+                "type": "number",
+                "not": {
+                  "type": "boolean"
+                }
+              },
               {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 10000,
-                "items": { "type": "number", "not": { "type": "boolean" } }
+                "items": {
+                  "type": "number",
+                  "not": {
+                    "type": "boolean"
+                  }
+                }
               }
             ]
           }
@@ -135,24 +251,79 @@
           "description": "The n behind the aggregates: requests completed, or latency iterations. Summed when repeats are folded.",
           "type": "integer",
           "minimum": 0
+        },
+        "system": {
+          "description": "What was measured: model, accelerator, parallelism, engine, limits. Flattened to `system.*` props -- identity.",
+          "$ref": "#/$defs/propTree"
+        },
+        "load": {
+          "description": "The workload: load model, concurrency or rate, dataset, token-count source, warmup. Flattened to `load.*` props -- identity.",
+          "$ref": "#/$defs/propTree"
+        },
+        "native": {
+          "description": "Raw harness flags, kept verbatim. Flattened to `native.<tool>.<flag>` RUN props, never identity: nothing has to be promoted to a key just to survive.",
+          "$ref": "#/$defs/nativeTree"
         }
       }
+    },
+    "nativeName": {
+      "description": "A raw harness flag or env name, kept verbatim: leading dashes are expected ('--enable-chunked-prefill'). Still never a `run.` key, and these resolve into RUN props, so no native name can reach identity.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!run\\.)[A-Za-z0-9_-][A-Za-z0-9_.:@/-]*$"
+    },
+    "nativeTree": {
+      "description": "`native` only: the tool's own flags, nested by tool. Flattened to `native.<tool>.<flag>` run props.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nativeName"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/propValue"
+          },
+          {
+            "$ref": "#/$defs/nativeTree"
+          }
+        ]
+      },
+      "maxProperties": 128
     }
   },
   "examples": [
     {
       "apiVersion": "bench/v1alpha1",
       "kind": "BenchmarkResults",
-      "producer": { "harness": "vllm" },
+      "producer": {
+        "harness": "vllm"
+      },
       "defaults": {
         "backend": "spyre",
-        "props": { "model": "unsloth/gpt-oss-20b-BF16", "run_mode": "serving", "tensor_parallel": 4 },
-        "run_props": { "arch": "s390x" }
+        "props": {
+          "model": "unsloth/gpt-oss-20b-BF16",
+          "run_mode": "serving",
+          "tensor_parallel": 4
+        },
+        "run_props": {
+          "arch": "s390x"
+        }
       },
       "cases": [
         {
-          "props": { "concurrency": 5, "num_prompts": 200 },
-          "measurements": { "request_throughput": [0.6075], "mean_ttft_ms": [379.49] },
+          "props": {
+            "concurrency": 5,
+            "num_prompts": 200
+          },
+          "measurements": {
+            "request_throughput": [
+              0.6075
+            ],
+            "mean_ttft_ms": [
+              379.49
+            ]
+          },
           "iterations": 200
         }
       ]
