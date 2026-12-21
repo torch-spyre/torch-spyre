@@ -167,8 +167,10 @@ def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
     """Whether buffer ``name`` is an FP8 matmul RHS that already holds K rounded up
     to a stick, with zero rows past ``k_val``: a ``spyre.qfp8wt`` over a zero
     ``constant_pad_nd`` of dim -2 from ``k_val`` rows (``_pad_fp8_matmul_rhs``
-    builds these, #2831).  An FP8 matmul reading an unpadded rank-2 one with
-    N > stick off a stick multiple raises ``Unsupported`` (#5924).
+    builds these, #2831).  For an unpadded rank-2 one with N > stick off a stick
+    multiple it raises ``Unsupported`` instead: insert_bmm_padding calls it only
+    for a matmul whose K needs padding, and padding K cannot make that N right
+    (#5924).
 
     Read from the graph, not from a mark on the buffer.  This is the one place to
     follow FP8 data-movement ops between a qfp8wt and its matmul; none can sit
@@ -185,7 +187,8 @@ def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
         size = V.graph.get_buffer(name).get_size()
         n, stick = concretize_expr(size[-1]), get_elem_in_stick(torch.float8_e4m3fn)
         if len(size) == 2 and n > stick and n % stick != 0:  # noqa: PLR2004
-            # The FP8 matmul gives wrong values at this N, even with K aligned.
+            # The FP8 matmul gives wrong values at this N (#5924); padding K
+            # would not change that.
             raise Unsupported(
                 f"FP8 matmul RHS with N={n}: N > {stick} must be a multiple of {stick} (#5924)"
             )
@@ -207,14 +210,14 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
     many ops read it.  The qfp8wt is rewritten in place: a rank-2 RHS keeps its
     row stride, so the index each reader built at lowering still holds.  An RHS
     the graph returns keeps its [K, N] shape, as a padded one reads back wrong
-    (#6213), and so does one an op outside Inductor's loops reads; the other
+    (#6213), and so does one an extern kernel or fallback reads; the other
     readers then read one padded copy.  insert_bmm_padding skips a padded RHS
     (``_qfp8wt_padded_k``).
 
     Only a static, row-major, rank-2 RHS that no for_each_tile loop produces is
     padded here; the others keep the generic path (#7422, #7423, #7424).  An
-    RHS with N > stick off a stick multiple is left to the matmul, which refuses
-    it (#5924).
+    RHS with N > stick off a stick multiple is not padded: an FP8 matmul that
+    would need its K padded refuses it (#5924).
     """
     patch_env(V.graph)
     stick = get_elem_in_stick(torch.float8_e4m3fn)
@@ -242,6 +245,14 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
         ):
             continue
         readers = [r for r in flat_view(graph.operations) if name in r.get_read_names()]
+        # A qfp8wt no FP8 matmul reads (an index_copy_ source, say) keeps its shape.
+        if not any(
+            isinstance(r, ComputedBuffer)
+            and isinstance(r.data, Reduction)
+            and r.data.reduction_type == BATCH_MATMUL_FP8_OP
+            for r in readers
+        ):
+            continue
         # An extern kernel or fallback reads the buffer as it is: keep it [K, N],
         # like a graph output, and give the other readers the padded copy.
         keep = name in graph.get_output_names() or any(
@@ -251,6 +262,13 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
         if keep and not readers:
             continue
         size = [round_up_to_stick(k, torch.float8_e4m3fn), n]
+        logger.debug(
+            "insert_bmm_padding: padding FP8 matmul RHS %s K=%d -> K=%d (%s)",
+            name,
+            k,
+            size[0],
+            "padded copy" if keep else "in place",
+        )
         device, src = op.get_device(), q_fx.args[0]
         assert isinstance(src, torch.fx.Node)
         padded, new_ops = lower_pad_sequence(
@@ -860,6 +878,9 @@ def _y_read_view(
 def insert_bmm_padding(graph: GraphLowering) -> None:
     """
     Pad y's K (row) dimension for each BATCH_MATMUL_OP to a stick boundary.
+
+    An FP8 matmul RHS is first padded at its ``spyre.qfp8wt`` producer
+    (``_pad_fp8_matmul_rhs``); the matmuls that read it padded are skipped here.
 
     Mutates ``operations`` in place.  New buffers for y are inserted immediately
     before the matmul that consumes them to preserve topological order.

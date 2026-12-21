@@ -677,16 +677,19 @@ class TestFP8AlignedShapes:
 
 
 class TestFP8UnalignedShapes:
-    """K%128!=0: insert_bmm_padding pads the weight's fp16 input to a multiple of 128
-    and quantizes that copy (#2831)."""
+    """K%128!=0: insert_bmm_padding pads the FP8 matmul RHS at its qfp8wt producer,
+    quantizing its fp16 input padded along K to a multiple of 128 (#2831)."""
 
     def setup_method(self):
         torch._dynamo.reset()
 
-    @pytest.mark.parametrize("M, K, N", [(1, 130, 128), (2, 3, 5), (2, 3, 64)])
+    @pytest.mark.parametrize(
+        "M, K, N", [(1, 130, 128), (2, 3, 5), (2, 3, 64), (8, 110, 110), (8, 130, 256)]
+    )
     def test_unaligned_k_small_and_m1(self, M, K, N):
         """#2831's own shape (2, 3, 5) and its N=64 variant (odd K inside one stick),
-        and M=1, which takes a different planner path than M>1."""
+        M=1, which takes a different planner path than M>1, N between 64 and 128,
+        and N > 128 on a stick multiple."""
         one = _st16(1.0, DEVICE)
         a, w = _make_rand_inputs(M, K, N, device=DEVICE)
         ref = _pipeline_ref(a, w, 1.0, 1.0, FP16)
