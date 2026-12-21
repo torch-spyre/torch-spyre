@@ -160,9 +160,10 @@
           "$ref": "#/$defs/runProps"
         },
         "run_mode": {
-          "description": "The benchmark kind, which decides the required dimensions. `serve` is the serving kind: it is the spelling the live rows use, so it is canonical.",
+          "description": "The benchmark kind, which decides the required dimensions. `serve` is the serving kind and the value that gets STORED. `serving` is accepted here and normalised to `serve` by the resolver (DimensionRegistry value_aliases), so a producer may write either; rows already stored as `serving` are not affected.",
           "enum": [
             "serve",
+            "serving",
             "offline_throughput",
             "latency",
             "kernel",

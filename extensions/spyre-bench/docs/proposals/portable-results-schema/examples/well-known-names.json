@@ -3,7 +3,7 @@
   "kind": "DimensionRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed, v2.1. Canonical dimension names, so two teams do not spell one dimension three ways. IMPORTANT: a canonical name is the FLAT prop name the store already hashes (`tensor_parallel`), and the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it. Storing the dotted path instead would give every existing serving benchmark a new benchmark_id and orphan its history -- measured: a8cd9900-4e75-53a7-8efa-9a928f43b46f becomes 32a001e0-9701-5e79-a889-293eed0b95f7. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict. `name_token`/`name_order` drive the derived benchmark name."
+    "description": "DRAFT seed, v2.1. Canonical dimension names, so two teams do not spell one dimension three ways. IMPORTANT: a canonical name is the FLAT prop name the store already hashes (`tensor_parallel`), and the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it. Storing the dotted path instead would give every existing serving benchmark a new benchmark_id and orphan its history -- measured: a8cd9900-4e75-53a7-8efa-9a928f43b46f becomes 32a001e0-9701-5e79-a889-293eed0b95f7. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict. `name_token`/`name_order` drive the derived benchmark name. `value_aliases` rewrite a VALUE, not a name: for an enum dimension whose values diverged, the resolver maps the alias to the canonical value as it writes. Like name aliases this applies only to new writes -- stored rows are never rewritten, because their benchmark_id was hashed at write time and is immutable."
   },
   "dimensions": [
     {
@@ -19,7 +19,10 @@
         "training",
         "accuracy"
       ],
-      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. `serve` is the serving kind -- the spelling the live rows carry. NOTE: convert-vllm's own default writes `serving` instead (RUN_MODE_OF_SCHEMA), so that default should change to `serve` in the same release, or rows from the two paths stay separate benchmarks."
+      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. `serve` is the stored value for serving -- what core/metric-context.yaml declares and all 10 shipped suites use. `serving` is ACCEPTED as input and rewritten to `serve` at write time (see value_aliases), so an envelope or a --run-mode flag may say either and only one value is ever stored. Rewriting is write-time ONLY: rows already written as `serving` keep their benchmark_id and their history, and nothing migrates them.",
+      "value_aliases": {
+        "serving": "serve"
+      }
     },
     {
       "name": "model",

@@ -12,6 +12,7 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | `examples/v2-vllm-serve-grouped.json` | the fullest example: every v2 block, the required semantics fields, provenance, `fold: samples` |
 | `examples/sglang-serve-repeats.json` | SGLang, 3 repeats kept as samples, with its own `native` flags |
 | `examples/vllm-serve-sweep.json` | a 3-point sweep in the **flat** `props` form, still accepted |
+| `examples/vllm-serve-legacy-run-mode.json` | the same run authored with the legacy `run_mode: serving`, to show the value alias resolving to identical rows |
 | `examples/llm-d-br-imported.json` | what the BR adapter produces from the artifact below |
 | `examples/run-metadata-sidecar.json` | optional sidecar: launch params beside raw harness output |
 | **Inputs and reference data** | |
@@ -141,5 +142,9 @@ alone would have been off by 1000×.
 - Real `vllm bench serve` output carries **no version field** (checked against an actual
   `bench_allseq_c5.json` and `vllm/benchmarks/serve.py`), which is why the format has no
   harness-version field: nothing produces it, so it could only be hand-fed.
-- `run_mode` is `serve` everywhere, matching the live rows. `convert-vllm`'s default still writes
-  `serving`, which should change in the same release — see review question 6.
+- `run_mode` stores `serve`, matching the live rows and `core/metric-context.yaml`, while `serving`
+  is accepted on input and rewritten through the registry's `value_aliases`.
+  `examples/vllm-serve-legacy-run-mode.json` authors the legacy spelling and resolves to rows that
+  are **byte-identical** to `examples/vllm-serve-single.json` — same `benchmark_id`, verified with
+  `diff`. Accepting both spellings therefore costs nothing, and no stored row is touched: a
+  `benchmark_id` is hashed at write time, so the alias only ever affects new writes.

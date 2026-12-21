@@ -384,12 +384,39 @@ Promoted from "a prop that happens to exist" to the discriminator, with an enum 
 `serve`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
 per kind.
 
-**`serve` is the canonical serving spelling**, because it is what the live rows carry. One loose end
-follows from that and should be fixed in the same release: `convert-vllm`'s own default writes
-`serving` instead (`RUN_MODE_OF_SCHEMA`), so until that default changes to `serve`, rows from the
-converter's default path and rows from an envelope are separate benchmarks. A one-line change, but
-it has to be deliberate, because `run_mode` is identity and rewriting it re-keys whatever used the
-old value. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
+**`serve` is the stored serving value** — what `core/metric-context.yaml` declares and all ten
+shipped suites use — and **`serving` is accepted on input and rewritten to it**. Both spellings keep
+working for whoever types them; exactly one is ever written.
+
+This is the first *value* alias, as opposed to the name aliases (`tp` → `tensor_parallel`) the
+registry already carries, so the mechanism is stated explicitly:
+
+```json
+{ "name": "run_mode", "enum": ["serve", …], "value_aliases": { "serving": "serve" } }
+```
+
+**Nothing migrates.** A `benchmark_id` is hashed at write time and stored on the row, so rewriting
+applies only to writes from then on: rows already recorded as `serving` keep their id, their series
+and their history, untouched. The two concerns are independent, and it is worth separating them
+plainly because they are easy to conflate:
+
+| Goal | What it takes | Touches stored rows? |
+|---|---|---|
+| Existing `serving` rows keep working | nothing | no |
+| Stop the split growing | the value alias, applied at write time | **no** |
+| Both spellings usable by producers | the value alias | no |
+| The two series shown as one | a read-side view grouping both values | no — read-only |
+| The two series *become* one | backfill onto one id | **yes** — the only option that does |
+
+So keeping both spellings and stopping the divergence are not in tension: accept both, store one,
+migrate nothing. If the older `serving` history needs to appear on the same chart, that is a
+read-side view — which the governing constraint already prefers over touching tables.
+
+`examples/vllm-serve-legacy-run-mode.json` is the same run as `examples/vllm-serve-single.json`
+authored with the legacy spelling, and resolves to **byte-identical** rows and the same
+`benchmark_id`. One loose end remains for implementation, not for this proposal: `convert-vllm`'s
+own default currently emits `serving` (`RUN_MODE_OF_SCHEMA`), and the dashboard's "Detected from the
+file" option takes that path, so the default should resolve through the alias too. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
 `load.{model_type,concurrency|request_rate,dataset}`, `load.token_count_source` and
 `load.warmup_included`. A kind the registry does not know is rejected rather than guessed, because
 every current example is serving and silence there is how a training run would land mis-keyed.
@@ -891,10 +918,9 @@ Opened by the v2 revision:
 5. **Should `image` really be run context?** It is called out as a judgement call because baselines
     (vllm-ascend) treat the build as identity while trend lines cannot. If both are wanted, the
     answer may be that a *baseline* pins the image in its own record, not that the row hashes it.
-6. **Confirm the `run_mode` loose end.** `serve` is canonical here; `convert-vllm`'s default still
-    writes `serving`. Changing that default is the intended fix — the question is only whether rows
-    already written as `serving` get backfilled onto the `serve` id, or are left as a series that
-    stops where the switch happens.
+6. ~~What to do about `serve` versus `serving`?~~ **Settled:** accept both on input, store `serve`,
+    migrate nothing. The only question left is whether the older `serving` history should be shown
+    beside the new rows — which is a read-side view, decided whenever someone wants it, not now.
 
 ## Appendix
 
