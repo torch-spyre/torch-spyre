@@ -154,6 +154,7 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                                    const SpyreStream& stream) const {
   std::vector<const flex::CompositeAddress*> tensor_allocs;
   if (bind_io_addresses_) {
+    tensor_allocs.reserve(ctx.inputs_outputs.size());
     for (auto& tensor : ctx.inputs_outputs) {
       tensor_allocs.push_back(get_composite_address(tensor));
     }
@@ -263,6 +264,44 @@ std::vector<flex::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArgs(
   return resolved;
 }
 
+SymbolicArgPayload::SymbolicArgPayload(std::vector<SymbolicArg> args)
+    : args_(std::move(args)) {
+  // Mirror, launch-independently, what loopCorrectionPrefix decided per
+  // launch: exactly one kDimension; it must carry outermost_loop, a positive
+  // granularity and max_value, a non-negative tensor_id, and a positive
+  // max_value / granularity. The checks that need the launch's tensors
+  // (tensor_id < inputs_outputs.size(), dim_index within the rank, the trip
+  // count) stay in loopCorrectionPrefix.
+  int dimensions = 0;
+  size_t slot = 0;
+  bool usable = true;
+  for (size_t i = 0; i < args_.size(); ++i) {
+    const SymbolicArg& arg = args_[i];
+    if (arg.kind != SymbolicArgKind::kDimension) {
+      continue;
+    }
+    ++dimensions;
+    slot = i;
+    if (!arg.outermost_loop || arg.granularity <= 0 || arg.max_value <= 0 ||
+        arg.tensor_id < 0) {
+      usable = false;
+    }
+  }
+  if (dimensions == 1 && usable) {
+    const SymbolicArg& arg = args_[slot];
+    const int64_t max_count = arg.max_value / arg.granularity;
+    if (max_count > 0) {
+      loop_slot_ = slot;
+      loop_max_count_ = max_count;
+    }
+  }
+}
+
+const SymbolicArgPayload& SymbolicArgPayload::none() {
+  static const SymbolicArgPayload kNone{std::vector<SymbolicArg>{}};
+  return kNone;
+}
+
 bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
                                                   size_t* bytes) const {
   // TODO(#3629): move the correction upload to the per-stream correction
@@ -270,9 +309,10 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   if (!prefix_candidate_) {
     return false;
   }
-  // The loop dimension's slot and maximum live on the SymbolicArg, which
-  // arrives with the launch, so this lookup is the part of the gate that stays
-  // on the launch path. Exactly one loop dimension argument. Loops nested over
+  // The loop dimension's slot and maximum were settled when the payload was
+  // bound (SymbolicArgPayload's constructor); only the checks against this
+  // launch's tensors and the trip count stay on the launch path. Exactly one
+  // loop dimension argument. Loops nested over
   // that one dimension share it, and their copies are laid out per outer
   // iteration, so the first n copies hold every inner copy those iterations
   // run. Two different dimensions multiply the slots in an order this step
@@ -284,39 +324,29 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // loops the backend keeps is its own choice, so the compiler marks the
   // argument only when no loop at all encloses the dimension's loops
   // (outermost_loop), and an argument without the mark stays whole.
-  int dimensions = 0;
-  size_t slot = 0;
-  int64_t count = 0;
-  int64_t max_count = 0;
-  for (size_t i = 0; i < ctx.symbolic_args.size(); ++i) {
-    const SymbolicArg& arg = ctx.symbolic_args[i];
-    if (arg.kind != SymbolicArgKind::kDimension) {
-      continue;
-    }
-    ++dimensions;
-    slot = i;
-    if (!arg.outermost_loop) {
-      return false;
-    }
-    if (arg.granularity <= 0 || arg.max_value <= 0 || arg.tensor_id < 0 ||
-        static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
-      return false;
-    }
-    const at::Tensor& tensor = ctx.inputs_outputs[arg.tensor_id];
-    if (arg.dim_index < 0 || arg.dim_index >= tensor.dim()) {
-      return false;
-    }
-    // The trip count the device derives, MIN(DIV_CEIL(dim, G), N).
-    // resolveSymbolicArgs has refused a size off the granularity for this
-    // launch, so this equals dim / G. Using the device's own formula keeps the
-    // two from drifting: an upload that rounded down while the device rounded
-    // up would leave the last trip reading a copy this launch did not send.
-    max_count = arg.max_value / arg.granularity;
-    count = std::min(
-        (tensor.size(arg.dim_index) + arg.granularity - 1) / arg.granularity,
-        max_count);
+  const std::optional<size_t> slot_opt = ctx.symbolic.loop_slot();
+  if (!slot_opt) {
+    return false;
   }
-  if (dimensions != 1 || count <= 0 || max_count <= 0) {
+  const size_t slot = *slot_opt;
+  const SymbolicArg& arg = ctx.symbolic.args()[slot];
+  if (static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
+    return false;
+  }
+  const at::Tensor& tensor = ctx.inputs_outputs[arg.tensor_id];
+  if (arg.dim_index < 0 || arg.dim_index >= tensor.dim()) {
+    return false;
+  }
+  // The trip count the device derives, MIN(DIV_CEIL(dim, G), N).
+  // resolveSymbolicArgs has refused a size off the granularity for this
+  // launch, so this equals dim / G. Using the device's own formula keeps the
+  // two from drifting: an upload that rounded down while the device rounded
+  // up would leave the last trip reading a copy this launch did not send.
+  const int64_t max_count = ctx.symbolic.loop_max_count();
+  const int64_t count = std::min(
+      (tensor.size(arg.dim_index) + arg.granularity - 1) / arg.granularity,
+      max_count);
+  if (count <= 0) {
     return false;
   }
   // This check carries the gate. The loop's own correction is the step whose
@@ -424,9 +454,9 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // Cases 1 and 2 need no address args, input_buffer_ and ishape_ carry
   // the distinction into HostComputeParams directly.
   if (input_buffer_ == nullptr && !(ishape_.size() == 1 && ishape_[0] == 0)) {
-    if (!ctx.symbolic_args.empty()) {
+    if (!ctx.symbolic.empty()) {
       // Case 3a: typed symbolic args — delegate to resolveSymbolicArgs.
-      args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic_args);
+      args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic.args());
       symbolic = true;
     } else {
       // Case 3b: legacy: one Address arg per context tensor in order.

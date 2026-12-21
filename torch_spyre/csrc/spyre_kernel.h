@@ -48,4 +48,12 @@ void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
 void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
                    std::vector<SymbolicArg> symbolic_args = {});
 
+// The same two entry points with a payload bound once (SymbolicArgPayload),
+// borrowed for the call only; the per-launch path of SpyreSDSCKernelRunner.
+void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
+                   const SpyreStream& stream,
+                   const SymbolicArgPayload& symbolic_args);
+void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
+                   const SymbolicArgPayload& symbolic_args);
+
 }  // namespace spyre
