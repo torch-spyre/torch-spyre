@@ -71,6 +71,18 @@ on:
         required: false
         type: boolean
         default: false
+      route:
+        description: >-
+          Which ingest records this run, as hf-adapters spells it. xml hands the case reports to the
+          unchanged XML ingest (the legacy rows, per-kernel breakdowns included); native seals the
+          engine's own Results as a bench bundle instead, the only thing that records cleanliness,
+          placement and CPU bandwidth. Exclusive, because one leg has one derived run id: running
+          both would write two rows under the same (run, benchmark) key. native drops the per-kernel
+          breakdown rows, so it is for testing the bundle path, not yet for the nightly.
+        required: false
+        type: choice
+        options: [xml, native]
+        default: xml
       smoke:
         description: Card-free dry run with the stub engine on a hosted runner; nothing is measured or ingested
         required: false
@@ -328,6 +340,18 @@ jobs:
           fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
+          # Shared runner: cleanliness `none` is a value, not a gap.
+          python3 - "${BENCH_RESULTS_DIR}/bench-env.json" <<'PY'
+          import json, os, socket, sys
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+          PY
+          # Exported: the engine reads it from the environment.
+          export BENCH_ENV_FILE="${BENCH_RESULTS_DIR}/bench-env.json"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
@@ -379,7 +403,7 @@ jobs:
       # Same ingest implementation the perf job uses, run inline: the rows never pass through a workflow artifact.
       - name: Ingest into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
         id: ingest
-        if: ${{ steps.collect.outputs.ready == 'true' }}
+        if: ${{ inputs.route != 'native' && steps.collect.outputs.ready == 'true' }}
         continue-on-error: true
         uses: ./.github/actions/ingest-xml-to-clickhouse
         with:
@@ -403,6 +427,41 @@ jobs:
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
           # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
+            }}
+
+      # Records how the run was EXECUTED: cleanliness, placement,
+      # CPU bandwidth, validity, purpose. Advisory, as every stage here.
+      # Instead of the XML ingest, never beside it: one leg derives one
+      # run id, so both would collide on benchmark_runs' sort key.
+      - name: Ingest the Results as a bench bundle (${{ env.BENCH_CLICKHOUSE_ENV }})
+        id: ingest_bundle
+        if: ${{ inputs.route == 'native' && steps.collect.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          bench-dir: ${{ env.BENCH_RESULTS_DIR }}
+          # ci is accepted only on push, schedule and workflow_dispatch, which this is; it is what
+          # lets the engine's own purpose, validity and clean claims be kept rather than downgraded.
+          channel-trust: ci
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No `purpose:` here. The ingest accepts it for the report.xml kind only and errors rather
+          # than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE when the case ran.
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
           clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
           clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
