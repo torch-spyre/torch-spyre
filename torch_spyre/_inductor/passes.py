@@ -556,7 +556,7 @@ class CustomPreSchedulingPasses:
             # The optimizer: span-overflow tiling, work division and LX
             # planning, in one pass that is the same for every configuration.
             # What the configured solve does not decide is pinned when the
-            # optimizer generates its graph (optimizer.optimizer.Generate). It
+            # optimizer generates its graph (optimizer.optimizer.generate). It
             # needs every buffer's FixedTiledLayout.device_layout (device_size,
             # stride_map, elems_per_stick) for physical span arithmetic, so it
             # runs after all the layout passes.

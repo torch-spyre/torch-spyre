@@ -874,9 +874,9 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
         mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(optimizer_module, "Builder") as builder,
-        mock_patch.object(optimizer_module.Generate, "_run_impl") as generate,
-        mock_patch.object(optimizer_module.Decide, "_run_impl") as decide,
-        mock_patch.object(optimizer_module, "apply_plan") as apply_plan,
+        mock_patch.object(optimizer_module, "generate", autospec=True) as generate,
+        mock_patch.object(optimizer_module, "decide", autospec=True) as decide,
+        mock_patch.object(optimizer_module, "apply_plan", autospec=True) as apply_plan,
         mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
         # ``graph`` has no ops for these to read.
         mock_patch.object(optimizer_module, "LoopProgram"),
@@ -894,7 +894,7 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         build.assert_called_once()
         assert build.call_args.args == (generate.return_value, graph)
         decide.assert_called_once()
-        apply_plan.assert_called_once_with(generate.return_value, graph)
+        apply_plan.assert_called_once_with(graph, generate.return_value)
     else:
         elide.assert_called_once_with(graph)
         anchor.assert_not_called()

@@ -15,10 +15,11 @@
 """The LX planner's substage timers: the regions each state of a plan records.
 
 A run of the optimizer (``torch_spyre/_inductor/optimizer/optimizer.py``) runs
-its steps in order. Each is a ``TimedStep``, timed as ``stage:optimize:<step>`` under
-its class name in snake case, and some time a part of their own work inside that as ``stage:Scratchpad:<part>``. The nightly sweep
-keeps one series per region name, so a region that is renamed or dropped is a metric
-that disappears with nothing raised.
+its steps in order. Each is a function, which ``timed_block`` times as
+``stage:optimize:<name of the function>``, and some time a part of their own work
+inside that as ``stage:Scratchpad:<part>``. The nightly sweep keeps one series per
+region name, so a region that is renamed or dropped is a metric that disappears with
+nothing raised.
 
 So the tests below run the real optimizer, with the work of its steps mocked, and
 compare **every** region it records, by name, order and enclosing region. A rename
@@ -131,7 +132,8 @@ class TestStepRegions(TestCase):
     def run_optimizer(self, solver, *, annealer=None, timing=True):
         """Run the optimizer with ``solver``. ``annealer`` is the family that
         plans after a failed solve. Return the mocked work, by name."""
-        work = {name: mock.MagicMock() for name in _WORK}
+        # Some are steps, and a step is timed under its name.
+        work = {name: mock.MagicMock(__name__=name) for name in _WORK}
         # The built graph leaves something for a family to solve.
         work["build_optimization_graph"].return_value.under_constrained = True
         tilings = SpanOverflowTilings(
@@ -147,7 +149,7 @@ class TestStepRegions(TestCase):
             ),
             mock.patch.multiple(
                 optimizer_module,
-                span_overflow_tilings=lambda lowering: tilings,
+                span_overflow_tilings=lambda graph, lowering: tilings,
                 SAFamily=annealer or optimizer_module.SAFamily,
                 **work,
             ),

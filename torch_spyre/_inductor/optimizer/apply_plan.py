@@ -113,7 +113,7 @@ from torch_spyre._inductor.optimizer.pins import (
 logger = get_inductor_logger("scratchpad.allocator")
 
 
-def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+def apply_plan(lowering: GraphLowering, graph: SpyreOptimizationGraph) -> None:
     """Write the solved ``graph`` into ``lowering``: the relayouts the solve
     committed, then the tilings, divisions and LX views it chose, then the
     spill reasons, the allocation (:func:`_push_allocation`) and the pinning
@@ -305,7 +305,7 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     Runs on the tiled graph, where ``planned_splits`` restates each
     division. One it cannot restate raises ``Unsupported``, not
     ``SolveError``: the tilings are already applied, so the annealer
-    that plans again after a failed solve (``optimizer.Replan``) would plan a
+    that plans again after a failed solve (``optimizer.replan``) would plan a
     graph it did not see.
 
     An op whose work division was left to this solve (``divide_later``)

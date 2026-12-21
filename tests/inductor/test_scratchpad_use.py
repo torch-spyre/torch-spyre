@@ -1436,7 +1436,7 @@ def _configured_solver():
 class TestSolveErrorFallback(unittest.TestCase):
     """A solve that ends without a plan: a proof of infeasibility fails the
     compile, any other ending is solved again with the simulated annealing
-    family (``optimizer.Replan``), which still switches LX context
+    family (``optimizer.replan``), which still switches LX context
     where the failed solver would have. Pure dispatch, no device needed."""
 
     def _plan_failing(self, error, *, co_optimizing):
@@ -1455,7 +1455,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         sog = SimpleNamespace(nodes=[], under_constrained=True)
         built = []
 
-        def build_options(self, lowering, graph, hardware, solver, menus):
+        def build_options(lowering, graph, hardware, solver, menus):
             assert graph is sog
             built.append((lowering, solver, menus))
             # The second plan has nothing open, so its solve is not run.
@@ -1469,9 +1469,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ignore_work_division_hints=False,
                 _cpsat_warn_on_cost_expr=False,
             ),
-            patch.object(optimizer_module.Generate, "_run_impl", return_value=sog),
+            patch.object(optimizer_module, "generate", autospec=True, return_value=sog),
             patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
-            patch.object(optimizer_module.BuildOptions, "_run_impl", build_options),
+            patch.object(optimizer_module, "build_options", build_options),
             patch.object(OrToolsFamily, "__init__", return_value=None),
             patch.object(
                 optimizer_module, "solve", autospec=True, side_effect=error
@@ -1481,7 +1481,7 @@ class TestSolveErrorFallback(unittest.TestCase):
                 "apply_pinned_tilings",
                 wraps=optimizer_module.apply_pinned_tilings,
             ) as tiled,
-            patch.object(optimizer_module, "apply_plan"),
+            patch.object(optimizer_module, "apply_plan", autospec=True),
             patch.object(optimizer_module, "LxContextSwitchingPass") as switching,
             self.assertLogs(optimizer_module.logger, level="INFO") as logs,
         ):

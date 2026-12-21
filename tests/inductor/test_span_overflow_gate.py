@@ -537,10 +537,11 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     with config.patch({**on, "layout_solver": "cpsat"}):
         solver = configured_solver()
         with (
-            mock.patch.object(optimizer_module.Generate, "_run_impl"),
+            mock.patch.object(optimizer_module, "generate", autospec=True),
             mock.patch.object(
-                optimizer_module.TilingMenus,
-                "_run_impl",
+                optimizer_module,
+                "tiling_menus",
+                autospec=True,
                 side_effect=RuntimeError("asked for menus"),
             ),
             pytest.raises(RuntimeError, match="asked for menus"),
@@ -945,12 +946,16 @@ _OPTIMIZER_STEPS = (
 def test_the_optimizer_pins_what_the_solve_does_not_decide(
     solver, generated, planned_first
 ):
-    """``Generate`` pins the tilings and the divisions unless the solve decides
+    """``generate`` pins the tilings and the divisions unless the solve decides
     them. The planning after it starts with the menus of tilings where the solve
     picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
     calls.build_optimization_graph.return_value = SimpleNamespace(nodes=[])
     stop = RuntimeError("the first step of the planning")
+    steps = (*_OPTIMIZER_STEPS, "tiling_menus", "build_options")
+    for name in steps:
+        # A step is timed under its name, which a mock does not have.
+        getattr(calls, name).__name__ = name
     calls.tiling_menus.side_effect = calls.build_options.side_effect = stop
     with (
         config.patch({"ignore_span_overflow_hints": False}),
@@ -958,13 +963,7 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
             optimizer_module,
             configured_solver=lambda: solver,
             anchor_lx_relayout_ownership=mock.DEFAULT,
-            **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
-        ),
-        mock.patch.object(
-            optimizer_module.TilingMenus, "_run_impl", calls.tiling_menus
-        ),
-        mock.patch.object(
-            optimizer_module.BuildOptions, "_run_impl", calls.build_options
+            **{name: getattr(calls, name) for name in steps},
         ),
         pytest.raises(RuntimeError, match=str(stop)),
     ):
@@ -978,17 +977,26 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
 
 
 def test_every_step_plans_on_the_graph_generate_returns():
-    """``Generate`` returns the graph and ``optimize`` hands it to each step. It
+    """``generate`` returns the graph and ``optimize`` hands it to each step. It
     is not kept on the lowering."""
     lowering = SimpleNamespace(operations=[_stand_in("buf0")])
     handed = []
 
-    def step(result=None):
-        def run_impl(self, lowering, graph, *args):
+    def step(name):
+        def run(lowering, graph, *args):
             handed.append(graph)
-            return result
+            return {}
 
-        return run_impl
+        run.__name__ = name
+        return run
+
+    steps = (
+        "plan_sharded_hbm",
+        "tiling_menus",
+        "build_options",
+        "decide",
+        "apply_plan",
+    )
 
     solver = SolverType(family=ilp_solver_ortools.OrToolsFamily, divides_work=True)
     with (
@@ -996,19 +1004,15 @@ def test_every_step_plans_on_the_graph_generate_returns():
         mock.patch.multiple(
             optimizer_module,
             configured_solver=lambda: solver,
-            plan_sharded_hbm=lambda graph, lowering: handed.append(graph),
             report_output_layouts=lambda lowering: None,
+            **{name: step(name) for name in steps},
         ),
-        mock.patch.object(optimizer_module.TilingMenus, "_run_impl", step({})),
-        mock.patch.object(optimizer_module.BuildOptions, "_run_impl", step()),
-        mock.patch.object(optimizer_module.Decide, "_run_impl", step()),
-        mock.patch.object(optimizer_module.ApplyPlan, "_run_impl", step()),
     ):
         optimizer_module.optimize(lowering)
     graph = handed[0]
     assert isinstance(graph, SpyreOptimizationGraph)
     assert [node.name for node in graph.nodes] == ["buf0"]
-    assert len(handed) == 5 and all(each is graph for each in handed)
+    assert len(handed) == len(steps) and all(each is graph for each in handed)
     assert not any(
         isinstance(value, SpyreOptimizationGraph) for value in vars(lowering).values()
     )
@@ -1060,11 +1064,11 @@ def _cpsat_solver():
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT the plan starts with ``TilingMenus``, which runs the
+    """Under CP-SAT the plan starts with ``tiling_menus``, which runs the
     span-overflow planner. It tiles the kept groups with the planner's tilings
-    and passes the menus of the others on. If the solve fails, ``Replan`` tiles
+    and passes the menus of the others on. If the solve fails, ``replan`` tiles
     those groups too, then plans the graph with the simulated annealing solver.
-    Without ``TilingMenus`` the solve gets no menus."""
+    Without ``tiling_menus`` the solve gets no menus."""
     graph = SimpleNamespace(operations=[])
     sog = SimpleNamespace(under_constrained=False)
     solver = _cpsat_solver()
@@ -1076,7 +1080,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         calls = MagicMock()
         calls.solve.side_effect = error
 
-        def build_options(self, lowering, graph, hardware, solver, menus):
+        def build_options(lowering, graph, hardware, solver, menus):
             assert graph is sog
             annealing = solver.family is SAFamily
             record = calls.fallback if annealing else calls.solve
@@ -1089,12 +1093,12 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 span_overflow_tilings=lambda sog, g: tilings,
                 apply_pinned_tilings=calls.tile,
                 anchor_lx_relayout_ownership=mock.DEFAULT,
-                apply_plan=mock.DEFAULT,
+                build_options=build_options,
             ),
-            mock.patch.object(optimizer_module.Generate, "_run_impl", return_value=sog),
             mock.patch.object(
-                optimizer_module.BuildOptions, "_run_impl", build_options
+                optimizer_module, "generate", autospec=True, return_value=sog
             ),
+            mock.patch.object(optimizer_module, "apply_plan", autospec=True),
             mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
         ):
             optimizer_module.optimize_for(graph, SPYRE_V1, solver)
@@ -1136,9 +1140,7 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
         # Work division is left to the solve, which builds the candidates.
         sog = pins.build_optimization_graph(graph)
         pins.divide_later(sog, [])
-        optimizer_module.BuildOptions().run(
-            graph, sog, SPYRE_V1, _cpsat_solver(), menus
-        )
+        optimizer_module.build_options(graph, sog, SPYRE_V1, _cpsat_solver(), menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 

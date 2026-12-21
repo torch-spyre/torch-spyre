@@ -981,7 +981,7 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the graph generation (optimizer.optimizer.Generate) pins no
+# Under CP-SAT the graph generation (optimizer.optimizer.generate) pins no
 # span-overflow tiling. Its tiling_menus step runs the planner instead, before
 # the options are built (span_overflow_tilings). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
@@ -1215,7 +1215,7 @@ def span_overflow_tilings(
     """Run the span-overflow planner on ``sog``, the graph of ``graph``, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    The optimizer calls this before the joint solve (``optimizer.TilingMenus``), when the
+    The optimizer calls this before the joint solve (``optimizer.tiling_menus``), when the
     solve picks the tilings (``SolverType.plans_span_overflow``). A group whose
     every op has a menu (:func:`_span_overflow_menu`) is left to the solve, and
     its pins say so. A group is left only whole, because it is one loop nest.

@@ -1562,7 +1562,7 @@ def _require_sharded_pointwise_read(
     )
 
 
-def plan_sharded_hbm(sog: SpyreOptimizationGraph, graph: GraphLowering) -> None:
+def plan_sharded_hbm(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Pin on ``sog``, the graph of ``graph``, the work split of ops on sharded
     operands to their shard plan.
 
