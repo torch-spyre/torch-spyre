@@ -993,10 +993,9 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             reasons.setdefault(name, set()).add(reason)
             return reason
 
-        def record_build(self, *args, **kwargs):
-            graph = orig_build(self, *args, **kwargs)
+        def record_build(self, graph, *args, **kwargs):
+            orig_build(self, graph, *args, **kwargs)
             built.update({b.name: b.served_reads for b in graph.boxes})
-            return graph
 
         def record_push(graph, *args, **kwargs):
             placed.update(b.name for b in graph.boxes if b.address is not None)

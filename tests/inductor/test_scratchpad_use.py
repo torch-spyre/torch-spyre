@@ -2021,12 +2021,12 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
         captured = []
         original = DivisionCandidates.division_map
 
-        def capture(candidates, graph, **kwargs):
-            division_map = original(candidates, graph, **kwargs)
+        def capture(candidates, lowering, **kwargs):
+            division_map = original(candidates, lowering, **kwargs)
             divisions = division_map.divisions
             offset_writes = [
                 i
-                for i, op in enumerate(flat_view(graph.operations))
+                for i, op in enumerate(flat_view(lowering.operations))
                 if _writes_at_constant_offset(op)
             ]
             if offset_writes:
@@ -2035,7 +2035,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                 captured.append(
                     any(
                         len(divisions[op.name]) > 1
-                        for op in flat_view(graph.operations)[: min(offset_writes)]
+                        for op in flat_view(lowering.operations)[: min(offset_writes)]
                         if _is_matmul_op(op)
                     )
                 )
@@ -2145,10 +2145,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         with patch.object(Builder, "build_pass", spy):
             # This test targets the build over committed divisions; with
@@ -2197,10 +2196,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
@@ -2430,10 +2428,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2509,10 +2506,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2577,10 +2573,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2713,10 +2708,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         captured: list[list] = []
         orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            graph = orig(self, *a, **k)
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
             captured.append(list(graph.boxes))
-            return graph
 
         with patch.object(Builder, "build_pass", spy):
             # As in the positive sibling: this targets the build over committed
@@ -2868,10 +2862,9 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
         checked: set[str] = set()
         orig = Builder.build_pass
 
-        def spy(inner_self, *args, **kwargs):
-            graph = orig(inner_self, *args, **kwargs)
+        def spy(inner_self, graph, *args, **kwargs):
+            orig(inner_self, graph, *args, **kwargs)
             self._check_buffers(graph.boxes, checked)
-            return graph
 
         with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
