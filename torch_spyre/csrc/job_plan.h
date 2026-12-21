@@ -287,6 +287,53 @@ struct SymbolicArg {
 };
 
 /**
+ * @brief A SymbolicArg payload bound once, for launches that reuse it.
+ *
+ * The runner's descriptor vector is invariant across launches of one compiled
+ * kernel: what varies is what each slot reads (addresses, logical sizes,
+ * shards), and resolveSymbolicArgs reads those at launch. Binding the vector
+ * here once spares each launch a Python-list conversion, and the constructor
+ * also settles the launch-independent half of the loop-correction gate
+ * (which slot is the one loop dimension, and its maximum trip count).
+ *
+ * Immutable after construction: no setters, so concurrent launches of the
+ * same kernel on different streams may share one instance without locking.
+ */
+class SymbolicArgPayload {
+ public:
+  explicit SymbolicArgPayload(std::vector<SymbolicArg> args);
+
+  const std::vector<SymbolicArg>& args() const noexcept {
+    return args_;
+  }
+  bool empty() const noexcept {
+    return args_.empty();
+  }
+  size_t size() const noexcept {
+    return args_.size();
+  }
+
+  /// The slot of the only kDimension argument when it carries a usable
+  /// contract and the compiler's outermost_loop mark; nullopt otherwise
+  /// (no dimension, two or more, or one the gate would refuse statically).
+  std::optional<size_t> loop_slot() const noexcept {
+    return loop_slot_;
+  }
+  /// max_value / granularity of that slot; 0 when loop_slot() is nullopt.
+  int64_t loop_max_count() const noexcept {
+    return loop_max_count_;
+  }
+
+  /// The shared empty payload (legacy address loop), for callers with none.
+  static const SymbolicArgPayload& none();
+
+ private:
+  std::vector<SymbolicArg> args_;
+  std::optional<size_t> loop_slot_;
+  int64_t loop_max_count_ = 0;
+};
+
+/**
  * @brief Context passed to JobPlanStep::construct() at launch time
  *
  * Carries runtime data available at LaunchKernel time that was not available
@@ -300,18 +347,23 @@ struct LaunchContext {
   const std::vector<at::Tensor>& inputs_outputs;
 
   /**
-   * @brief Per-argument typed symbolic payload (optional).
+   * @brief Per-argument typed symbolic payload (may be empty), bound by the
+   * caller and borrowed for this launch only.
    *
-   * When non-empty, JobPlanStepHostCompute::construct uses this vector to
+   * When non-empty, JobPlanStepHostCompute::construct uses its args() to
    * drive Case 3 resolution instead of the legacy tensor-iteration loop.
    * Each entry maps one correction-vector slot to a tensor and a resolution
-   * kind.  The vector is consumed positionally: slot i ↔ symbolic_args[i].
+   * kind.  The vector is consumed positionally: slot i ↔ symbolic.args()[i].
+   *
+   * Steps read it synchronously inside construct(); nothing may keep a
+   * pointer or reference to it past SpyreStream::launch (it is the caller's,
+   * and may be freed afterwards).
    *
    * Empty means "use today's behavior" — the legacy loop over all context
    * tensors, treating each as an address source.  This preserves back-compat
    * for existing callers that pass no payload.
    */
-  std::vector<SymbolicArg> symbolic_args;
+  const SymbolicArgPayload& symbolic;
   bool batch_program_corrections = false;
   std::vector<flex::ProgramCorrection> program_corrections;
 

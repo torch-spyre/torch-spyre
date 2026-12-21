@@ -16,6 +16,7 @@ import torch
 from torch_spyre._C import (
     SymbolicArg,
     SymbolicArgKind,
+    SymbolicArgPayload,
     launch_jobplan,
     prepare_kernel,
     register_kernel_provenance,
@@ -167,6 +168,15 @@ class SpyreSDSCKernelRunner:
                 self._symbolic_args = [_symbolic_arg(sk, 0) for sk in self.symbol_kinds]
         else:
             self._symbolic_args = None
+        # The same payload bound once into an immutable C++ object, so a launch
+        # passes it by reference instead of pybind converting the list to a
+        # std::vector<SymbolicArg> on every call. _symbolic_args stays the
+        # Python list: tests and diagnostics read it.
+        self._bound_symbolic_args: SymbolicArgPayload | None = (
+            SymbolicArgPayload(self._symbolic_args)
+            if self._symbolic_args is not None
+            else None
+        )
 
     @property
     def jobplan(self):
@@ -196,7 +206,7 @@ class SpyreSDSCKernelRunner:
     def run(self, *args):
         logger.info("RUN: %s %s", self.kernel_name, self.code_dir)
         with torch.profiler.record_function(f"launch_jobplan:{self.kernel_name}"):
-            if self._symbolic_args is not None:
-                launch_jobplan(self.jobplan, args, self._symbolic_args)
+            if self._bound_symbolic_args is not None:
+                launch_jobplan(self.jobplan, args, self._bound_symbolic_args)
             else:
                 launch_jobplan(self.jobplan, args)

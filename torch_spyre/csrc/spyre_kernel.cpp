@@ -50,4 +50,16 @@ void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
   launchJobPlan(job_plan, args, stream, std::move(symbolic_args));
 }
 
+void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
+                   const SpyreStream& stream,
+                   const SymbolicArgPayload& symbolic_args) {
+  stream.launch(job_plan, args, symbolic_args);
+}
+
+void launchJobPlan(const JobPlan& job_plan, const std::vector<at::Tensor>& args,
+                   const SymbolicArgPayload& symbolic_args) {
+  auto stream = getCurrentStream(c10::Device(c10::DeviceType::PrivateUse1, -1));
+  launchJobPlan(job_plan, args, stream, symbolic_args);
+}
+
 }  // namespace spyre
