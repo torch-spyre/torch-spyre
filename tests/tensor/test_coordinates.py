@@ -1711,9 +1711,22 @@ class TestAlignScatterIndirectSymbol(TestCase):
         inputs = build_alignment_inputs(
             {d0: (sympy.Integer(4), 1), d1: (sympy.Integer(32), 1)},
             [
-                {"size": [1, 4, 32], "coordinates": [zero, d0, d1]},  # idx, int32
-                {"size": [1, 4, 64], "coordinates": [zero, d0, d1]},  # src, fp16
-                {"size": [1, 4, 64], "coordinates": [zero, d0, tmp0]},  # dst
+                # idx is int32, 32 elements per stick; src and dst are fp16, 64.
+                {
+                    "elems_per_stick": 32,
+                    "size": [1, 4, 32],
+                    "coordinates": [zero, d0, d1],
+                },
+                {
+                    "elems_per_stick": 64,
+                    "size": [1, 4, 64],
+                    "coordinates": [zero, d0, d1],
+                },
+                {
+                    "elems_per_stick": 64,
+                    "size": [1, 4, 64],
+                    "coordinates": [zero, d0, tmp0],
+                },
             ],
             indirect_sizes={tmp0: sympy.Integer(64)},
         )
