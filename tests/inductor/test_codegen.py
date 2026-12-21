@@ -674,10 +674,19 @@ class TestQfp8wtLoopAdvance(InductorTestCase):
         )
 
     def test_k_step_is_halved(self):
-        """128 K rows are 64 sticks (8192 elements), also for a p.t() weight."""
-        for stride_map in (None, [131072, 1, 1024]):
-            with self.subTest(stride_map=stride_map):
-                spec = self._spec([4, 1024, 128], 16384 * self.step, stride_map)
+        """128 K rows are 64 sticks (8192 elements), also for a p.t() weight and
+        from row 512 (the last trip starts at row 896 of 1024)."""
+        k, n = self.k, self.n
+        from_512 = [sympy.floor(n / 128), k + 512, sympy.Mod(n, 128)]
+        for stride_map, coordinates in (
+            (None, None),
+            ([131072, 1, 1024], None),
+            (None, from_512),
+        ):
+            with self.subTest(stride_map=stride_map, coordinates=coordinates):
+                spec = self._spec(
+                    [4, 1024, 128], 16384 * self.step, stride_map, coordinates
+                )
                 sdsc_spec, _ = parse_op_spec(spec)
                 advances = [
                     int(coeff_through_floor(arg.device_tile_advance_expr, self.step))
@@ -706,15 +715,27 @@ class TestQfp8wtLoopAdvance(InductorTestCase):
 
     @expects_raise
     def test_loop_past_the_last_group_is_rejected(self):
-        """Steps of 2 groups: the 4th trip starts at group 6 of 4."""
-        spec = self._spec([4, 1024, 128], 2 * 131072 * self.step)
-        self._assert_rejected(spec, "runs past the 4 groups")
+        """The 4th trip starts at group 6 (steps of 2) or 5 (from group 2) of 4."""
+        k, n = self.k, self.n
+        from_2 = [sympy.floor(n / 128) + 2, k, sympy.Mod(n, 128)]
+        for groups, coordinates, last in ((2, None, 6), (1, from_2, 5)):
+            with self.subTest(last=last):
+                spec = self._spec(
+                    [4, 1024, 128], groups * 131072 * self.step, None, coordinates
+                )
+                self._assert_rejected(spec, f"group {last} runs past the 4 groups")
 
     @expects_raise
     def test_loop_past_the_k_rows_is_rejected(self):
-        """Steps of 512 rows: the 4th trip starts at row 1536 of 1024."""
-        spec = self._spec([4, 1024, 128], 512 * 128 * self.step)
-        self._assert_rejected(spec, "runs past the 1024 rows")
+        """The 4th trip starts at row 1536 (steps of 512) or 1024 (128 from 640)."""
+        k, n = self.k, self.n
+        from_640 = [sympy.floor(n / 128), k + 640, sympy.Mod(n, 128)]
+        for rows, coordinates, last in ((512, None, 1536), (128, from_640, 1024)):
+            with self.subTest(last=last):
+                spec = self._spec(
+                    [4, 1024, 128], rows * 128 * self.step, None, coordinates
+                )
+                self._assert_rejected(spec, f"row {last} runs past the 1024 rows")
 
     @expects_raise
     def test_group_and_k_step_at_once_is_rejected(self):

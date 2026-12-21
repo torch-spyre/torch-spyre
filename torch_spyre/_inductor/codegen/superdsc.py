@@ -1500,14 +1500,22 @@ def _check_qfp8wt_loop_layout(arg: TensorArg) -> None:
         )
 
 
+def _qfp8wt_origin(coord: Expr) -> int:
+    """coord with every symbol at 0; 0 for an indirect or symbolic one."""
+    if isinstance(coord, IndirectAccess):
+        return 0
+    origin = coord.xreplace({s: Integer(0) for s in coord.free_symbols})
+    return int(origin) if origin.is_Integer else 0
+
+
 def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
     """arg's per-trip advance with the K part halved (#6741).
 
     The layout counts one stick per K row but a stick holds two, so a K step is
     halved; 128-column group steps are already right. Loops that run once are
     left as they are. Refused: a step inside a 128-column group, past the last
-    group, or of groups and rows at once, and a loop whose last trip starts past
-    the last group or past one strip's K rows.
+    group, or of groups and rows at once, and a loop nest whose last trip starts,
+    from the slice start, past the last group or past one strip's K rows.
     """
     expr = arg.device_tile_advance_expr
     if expr is None:
@@ -1525,10 +1533,9 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
     sizes = [int(s) for s in arg.device_size]
     stick, k_extent = sizes[-1], sizes[-2]
     groups = math.prod(sizes[:-2])
+    # The last trip's start, from the slice start (the coordinates' origin).
+    last_group, last_row = (_qfp8wt_origin(c) for c in arg.device_coordinates[-3:-1])
     result = expr.subs({sym: 0 for sym in symbols})
-    start = int(result) if result.is_Integer else 0
-    start_group = start // (stick * k_extent)
-    start_k_sticks = start // stick % k_extent // _QFP8WT_ROWS_PER_STICK
     for sym in symbols:
         coeff = int(coeff_through_floor(expr, sym))
         if sym not in moving:
@@ -1554,20 +1561,21 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
             )
         k_sticks = _qfp8wt_k_sticks(k_rows, "a loop step")
         trips = op_spec.tiled_symbol_trip_counts.get(sym)
-        # A symbolic trip count is not bounded here.
+        # A symbolic trip count is at least 1, so it adds nothing to the bound.
         if isinstance(trips, (int, Integer)):
-            last = int(trips) - 1
-            if start_group + group_step * last >= groups:
-                raise Unsupported(
-                    f"a loop of {trips} trips of {group_step} 128-column groups "
-                    f"runs past the {groups} groups of a QFP8WT weight"
-                )
-            if start_k_sticks + k_sticks * last >= k_extent // _QFP8WT_ROWS_PER_STICK:
-                raise Unsupported(
-                    f"a loop of {trips} trips of {k_rows} rows runs past the "
-                    f"{k_extent} rows of a QFP8WT weight"
-                )
+            last_group += group_step * max(int(trips) - 1, 0)
+            last_row += k_rows * max(int(trips) - 1, 0)
         result += (group_step * k_extent + k_sticks) * stick * sym
+    if last_group >= groups:
+        raise Unsupported(
+            f"a loop whose last trip starts at 128-column group {last_group} runs "
+            f"past the {groups} groups of a QFP8WT weight"
+        )
+    if last_row >= k_extent:
+        raise Unsupported(
+            f"a loop whose last trip starts at row {last_row} runs past the "
+            f"{k_extent} rows of a QFP8WT weight"
+        )
     return result
 
 
