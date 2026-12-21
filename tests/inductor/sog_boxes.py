@@ -16,7 +16,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 from torch_spyre._inductor.optimizer.builder import connect, set_division_pairs
 from torch_spyre._inductor.optimizer.graph import Box, DataEdge, SpyreOptimizationGraph
@@ -121,12 +121,17 @@ def in_place(child: Box, *parents: Box) -> Box:
 
 
 def graph_of(
-    boxes: Iterable[Box], size: int, alignment: Optional[int] = None
+    boxes: Iterable[Box],
+    size: int,
+    alignment: Optional[int] = None,
+    *,
+    lowering: Any = None,
 ) -> SpyreOptimizationGraph:
     """A graph of ``boxes`` with ``size`` bytes of LX, on the Spyre card, or
-    on one like it with another ``alignment``."""
+    on one like it with another ``alignment``. A step that reads or edits the
+    program needs its ``lowering`` too."""
     hardware = SPYRE_V1 if alignment is None else replace(SPYRE_V1, alignment=alignment)
-    return SpyreOptimizationGraph(list(boxes), size, hardware)
+    return SpyreOptimizationGraph(lowering, list(boxes), size, hardware)
 
 
 def solve_with_cost(solver, cost_expr):

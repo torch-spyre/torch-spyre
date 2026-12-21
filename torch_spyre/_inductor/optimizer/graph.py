@@ -18,7 +18,8 @@ Plain data types. This module imports no solver.
 """
 
 import copy
-from collections.abc import Sequence
+import functools
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Generic, Optional, TYPE_CHECKING, TypeVar
@@ -29,12 +30,13 @@ from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSp
 if TYPE_CHECKING:
     import sympy
     from torch._inductor.dependencies import Dep
+    from torch._inductor.graph import GraphLowering
     from torch._inductor.ir import Operation
 
     from torch_spyre._C import SpyreTensorLayout
     from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.optimizer.nodes import ComputeNode
-    from torch_spyre._inductor.optimizer.steps import Restickify, Step
+    from torch_spyre._inductor.optimizer.steps import Restickify
     from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -108,7 +110,11 @@ class Pins:
     """What the optimizer decided for one op before the solve: the device
     layout of its output (``layout``), a slice write it moves onto its target's
     alternate layout (``relocated_write``), the shard plan's split, the
-    planner's tiling, and the op's work division.
+    planner's tiling, the restickifies of its reads (``restickifies``), and
+    the op's work division.
+
+    Each restickify is pinned with the read it serves, until
+    ``insert_restickify`` inserts it and takes the pin off.
 
     ``divide_later`` marks a division left to the joint solve and still
     undecided: the solve may choose it, and :func:`~.pins.decide_division`
@@ -120,6 +126,7 @@ class Pins:
     relocated_write: Optional[Pin[RelocatedWrite]] = None
     shard: Optional[ShardPin] = None
     tiling: Optional[TilingPin] = None
+    restickifies: list[tuple["Dep", "Restickify"]] = field(default_factory=list)
     division: Optional[dict["sympy.Symbol", int]] = None
     divide_later: bool = False
 
@@ -181,12 +188,10 @@ class DataEdge:
     solver picks tilings, off its split space or off the menu). Each is on every read of the parent it was built
     for; ``None`` where the allocator built none.
 
-    ``dep`` is the read of the child's op this edge stands for, as the graph
-    build (:func:`~.pins.build_optimization_graph`) joined it; ``None`` on a
-    read a solve's build adds, of a loop carry's storage through an alias.
-    ``steps`` are the boxes the value passes through on it, such as a pinned
-    :class:`Restickify`. A solve's build sets the other fields, and
-    :meth:`SpyreOptimizationGraph.clear_solve` clears them.
+    ``dep`` is the read of the child's op this edge stands for; ``None`` on a
+    read of a loop carry's storage through an alias, which the op does not
+    name. A solve's build makes the edges
+    (:meth:`SpyreOptimizationGraph.start_solve`) and sets the other fields.
     """
 
     src: OutPort = field(repr=False)
@@ -198,7 +203,6 @@ class DataEdge:
     tile_reads: Optional["TileReads"] = None
     chosen_relayout: Optional["ChosenRelayout"] = None
     dep: Optional["Dep"] = None
-    steps: list["Step"] = field(default_factory=list, repr=False)
 
     @property
     def parent(self) -> "Box":
@@ -345,9 +349,6 @@ class Box:
     # of the box shares both.
     op: Any = field(default=None, repr=False, compare=False)
     pins: Pins = field(default_factory=Pins, repr=False, compare=False)
-    # Set by the graph build (``pins.build_optimization_graph``): the op is a
-    # device kernel work division divides (``work_division.divisible``).
-    divisible: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.out is None:
@@ -425,8 +426,17 @@ class Box:
             new.in_place = tuple(edges[id(e)] for e in box.in_place)
         return memo[id(self)]
 
+    @functools.cached_property
+    def divisible(self) -> bool:
+        """Whether the node's op is a device kernel work division divides."""
+        from torch_spyre._inductor.work_division import divisible
+
+        return divisible(self.op)
+
     def reads(self) -> list[DataEdge]:
-        """This box's reads, in read order, drained ones included."""
+        """This box's reads, in read order, drained ones included, as the
+        solve's build joined them. Before that build a node has none:
+        :meth:`SpyreOptimizationGraph.reads` reads them off its op."""
         return [port.edge for port in self.in_ports if port.edge is not None]
 
     def read_of(self, name: str) -> Optional[DataEdge]:
@@ -557,15 +567,19 @@ class Box:
 
 @dataclass
 class SpyreOptimizationGraph:
-    """The optimization graph of one compile (:mod:`.pins`): a node per op,
-    given by :meth:`node` (:attr:`nodes` in program order), and what one solve
-    plans over. ``divides_later`` is set once work division is left to the
-    joint solve; ``tiling_groups`` counts the planner groups pinned.
+    """The optimization graph of ``lowering``: a node per op, given by
+    :meth:`node`, which holds what was decided for it (``Box.pins``), and what
+    one solve plans over. ``divides_later`` is set once work division is left to
+    the joint solve; ``tiling_groups`` counts the planner groups pinned.
+
+    The lowering is the program. The graph keeps no copy of its ops or of their
+    reads: :attr:`nodes` and :meth:`reads` look at the lowering each time, so a
+    pass that edits the lowering has nothing to update here.
 
     ``boxes`` are the nodes a solve plans over, plus the relayout copies it may
     fire, in the order the builder made them, which is the order every solver
     visits them in (CP-SAT creates its variables in it). ``capacity`` is the
-    per-core LX budget in bytes.
+    per-core LX budget in bytes. ``hardware`` is by default the target card.
 
     ``bundles`` and ``cost_error`` are what the builder priced for the card's
     cost (``Hardware.cost``): the kernels the priced nodes are expected to fuse
@@ -573,28 +587,65 @@ class SpyreOptimizationGraph:
     built. ``bundles`` is None where nothing was priced.
     """
 
-    boxes: list[Box]
-    capacity: int
-    hardware: "Hardware"
+    # None on a graph of boxes alone (:meth:`of_boxes`), which has no nodes.
+    lowering: "GraphLowering | None" = field(repr=False)
+    boxes: list[Box] = field(default_factory=list)
+    capacity: int = 0
+    hardware: "Hardware" = None  # type: ignore[assignment]
     bundles: "tuple[tuple[ComputeNode | Restickify, ...], ...] | None" = None
     cost_error: Exception | None = None
     divides_later: bool = False
     tiling_groups: int = 0
     # Each node by ``id`` of its op, which the node holds and so keeps alive.
     _nodes: dict[int, Box] = field(default_factory=dict, repr=False)
-    # The ops in program order, as the graph build last found them.
-    _ops: list[Any] = field(default_factory=list, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.hardware is None:
+            from torch_spyre._inductor.optimizer.hardware import target_hardware
+
+            self.hardware = target_hardware()
+
+    @classmethod
+    def of_boxes(
+        cls,
+        boxes: Iterable[Box],
+        capacity: int,
+        hardware: "Hardware",
+        *,
+        divides_later: bool = False,
+    ) -> "SpyreOptimizationGraph":
+        """A graph of ``boxes`` alone, of no lowering, for a solver to place."""
+        return cls(None, list(boxes), capacity, hardware, divides_later=divides_later)
 
     @property
     def nodes(self) -> list[Box]:
-        """The op nodes in program order, as the graph build last found them."""
-        return [self.node(op) for op in self._ops]
+        """The node of each op the lowering has now, in program order."""
+        from torch_spyre._inductor.loop_node import all_ops
+
+        assert self.lowering is not None, "a graph of boxes alone has no op nodes"
+        return [self.node(op) for op in all_ops(self.lowering.operations)]
+
+    def reads(self, node: Box) -> "list[tuple[Box, Dep]]":
+        """Each read ``node``'s op makes now of a buffer or graph input, in read
+        order, with the node it reads. A read of a lowering constant has no
+        node and is left out."""
+        from torch_spyre._inductor.pass_utils import op_read_writes
+
+        lowering = self.lowering
+        assert lowering is not None, "a graph of boxes alone has no op nodes"
+        reads = []
+        for dep in op_read_writes(node.op).reads:
+            source = lowering.name_to_buffer.get(dep.name)
+            if source is None:
+                source = lowering.graph_inputs.get(dep.name)
+            if source is not None:
+                reads.append((self.node(source), dep))
+        return reads
 
     def node(self, op: Any, cls: "type[Box] | None" = None) -> Box:
         """``op``'s node, made when it has none (of ``cls``, by default the
         class the card's factory gives ``op``). Asked for another ``cls``, a
-        node of it replaces the one there, keeping its pins, facts and
-        edges."""
+        node of it replaces the one there, keeping its pins and edges."""
         from torch_spyre._inductor.optimizer.hardware import OpFactory
 
         node = self._nodes.get(id(op))
@@ -603,42 +654,23 @@ class SpyreOptimizationGraph:
         cls = cls or OpFactory(self.hardware).box_class(op)
         new = cls(op.get_name(), 0, [], pins=Pins(), op=op)
         if node is not None:
-            new.pins, new.divisible = node.pins, node.divisible
-            new.out, new.in_ports = node.out, node.in_ports
+            new.pins, new.out, new.in_ports = node.pins, node.out, node.in_ports
             new.out.node = new
             for port in new.in_ports:
                 port.node = new
         self._nodes[id(op)] = new
         return new
 
-    def clear_solve(self) -> None:
-        """Take the last solve's build off the graph: no boxes, and each node
-        and read as the graph build made it, with its op, pins, edges and
-        steps, and no read of a loop carry's storage."""
+    def start_solve(self) -> None:
+        """Make the graph ready for a solve's build, taking the last one's off
+        it: no boxes, each node with only its op and pins, and the nodes of the
+        lowering's ops joined by an edge per read, in program order."""
         self.boxes = []
         for node in self._nodes.values():
-            for edge in node.reads():
-                if edge.dep is None:
-                    edge.parent.out.edges.remove(edge)
-            type(node).__init__(
-                node,
-                node.name,
-                0,
-                [],
-                out=node.out,
-                in_ports=[
-                    port
-                    for port in node.in_ports
-                    if port.edge is not None and port.edge.dep is not None
-                ],
-                op=node.op,
-                pins=node.pins,
-                divisible=node.divisible,
-            )
-            for edge in node.reads():
-                DataEdge.__init__(
-                    edge, edge.src, edge.dst, dep=edge.dep, steps=edge.steps
-                )
+            type(node).__init__(node, node.name, 0, [], op=node.op, pins=node.pins)
+        for node in self.nodes:
+            for parent, dep in self.reads(node):
+                connect(parent, node).dep = dep
 
     def find(self, op: Any) -> Optional[Box]:
         """``op``'s node, ``None`` while it has none."""

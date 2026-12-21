@@ -49,11 +49,11 @@ class Restickify(Step):
     and divided like a node's. It is a kernel, so the rules every kernel is held
     to hold for it too.
 
-    Before it is inserted it is a step pinned on the read it serves
-    (``DataEdge.steps``): ``target`` is the layout it writes, and its pinned
-    layout names who decided it. It serves the ``occurrence``-th load of the
-    read's parent at ``index``, or every load when ``index`` is ``None``.
-    ``insert_restickify`` gives it the op's name.
+    Before it is inserted it is pinned on the node whose read it serves
+    (``Pins.restickifies``), under the name of the buffer it reads: ``target``
+    is the layout it writes, and its pinned layout names who decided it. It
+    serves the ``occurrence``-th load of that buffer at ``index``, or every load
+    when ``index`` is ``None``.
     """
 
     RESTRICTIONS: ClassVar[Restriction] = (

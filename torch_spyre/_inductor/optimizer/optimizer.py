@@ -44,10 +44,7 @@ from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.cost_record import dump_solve
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import Hardware, target_hardware
-from torch_spyre._inductor.optimizer.pins import (
-    build_optimization_graph,
-    divide_later,
-)
+from torch_spyre._inductor.optimizer.pins import divide_later
 from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.optimizer.solver.solver_type import (
@@ -130,9 +127,8 @@ def optimize_for(
 
     Every buffer must have its final device layout (``FixedTiledLayout``), and
     the ops must be in topological order, as GraphLowering guarantees.
-    :func:`generate` makes the optimization graph from the ops as they are now,
-    and every later step takes it as an argument: nothing outside this call holds
-    it.
+    :func:`generate` makes the optimization graph of ``lowering``, and every
+    later step takes it as an argument: nothing outside this call holds it.
     """
     with timed_block(generate) as block:
         graph = block.run(lowering, solver)
@@ -186,15 +182,14 @@ def _plan(
 def generate(
     lowering: GraphLowering, solver: SolverType | None
 ) -> SpyreOptimizationGraph:
-    """Build the optimization graph, and pin on it every decision the solve
+    """Make the optimization graph, and pin on it every decision the solve
     does not take itself. Return it.
 
     Under CP-SAT the solve takes both the span-overflow tilings and the work
     divisions, the annealer the work divisions, and the greedy placement (or no
     LX planning) neither. The shard plan is pinned for all of them.
     """
-    with timed_block(build_optimization_graph) as block:
-        graph = block.run(lowering)
+    graph = SpyreOptimizationGraph(lowering)
     if solver is None or not solver.plans_span_overflow:
         with timed_block(tile_span_overflow) as block:
             block.run(lowering, graph)

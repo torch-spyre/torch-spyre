@@ -131,7 +131,8 @@ from torch_spyre._inductor.optimizer.rules import (
     overlapping_coordinate_extents,
 )
 from torch_spyre._inductor.optimizer.flags import Restriction
-from torch_spyre._inductor.optimizer.pins import build_optimization_graph, divide_later
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.pins import divide_later
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
@@ -4146,7 +4147,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
-        sog = build_optimization_graph(graph)
+        sog = SpyreOptimizationGraph(graph)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4627,7 +4628,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
-            built = graph_of([], 0)
+            built = graph_of([], 0, lowering=graph)
             Builder(card(4096), solver).build_pass(
                 built,
                 graph,
@@ -5386,8 +5387,9 @@ class TestJointWorkDivision(unittest.TestCase):
                 ),
                 self.assertRaises(Unsupported) as caught,
             ):
+                lowering = MagicMock(operations=[op])
                 apply_plan_module.commit_divisions(
-                    graph_of([], 0), MagicMock(operations=[op])
+                    graph_of([], 0, lowering=lowering), lowering
                 )
             message = str(caught.exception)
             self.assertIn("chosen split {i0: 4, i1: 1} violates hard domain", message)
@@ -5424,7 +5426,9 @@ class TestJointWorkDivision(unittest.TestCase):
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            apply_plan_module.commit_divisions(graph_of(allocation, 0), graph)
+            apply_plan_module.commit_divisions(
+                graph_of(allocation, 0, lowering=graph), graph
+            )
         message = str(caught.exception)
         self.assertIn("chosen split {batch: 4} violates hard domain", message)
         self.assertIn("fails span floors {batch: 8}", message)
@@ -5442,8 +5446,9 @@ class TestJointWorkDivision(unittest.TestCase):
             ),
             self.assertRaisesRegex(Unsupported, violation),
         ):
+            lowering = MagicMock(operations=[])
             apply_plan_module.commit_divisions(
-                graph_of([], 0), MagicMock(operations=[])
+                graph_of([], 0, lowering=lowering), lowering
             )
 
     def test_no_enumerable_candidates_keeps_legal_fixed_division(self):
@@ -5836,7 +5841,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
                     "torch_spyre._inductor.pass_utils.commit_iteration_space_ownership"
                 ) as commit,
             ):
-                coarse_tiling.apply_chosen_tilings(graph_of(allocation, 0), graph)
+                coarse_tiling.apply_chosen_tilings(
+                    graph_of(allocation, 0, lowering=graph), graph
+                )
                 yield SimpleNamespace(
                     graph=graph, allocation=allocation, op=op, commit=commit
                 )
@@ -5850,7 +5857,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
 
     def _committed(self, applied):
         apply_plan_module.commit_divisions(
-            graph_of(applied.allocation, 0), applied.graph
+            graph_of(applied.allocation, 0, lowering=applied.graph), applied.graph
         )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])

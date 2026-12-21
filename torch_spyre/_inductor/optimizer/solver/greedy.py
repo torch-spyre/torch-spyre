@@ -132,8 +132,8 @@ def _place(
             and footprints[edge.parent.name].size == child.size
         )
     pack(
-        SpyreOptimizationGraph(
-            list(footprints.values()), graph.capacity, graph.hardware
+        SpyreOptimizationGraph.of_boxes(
+            footprints.values(), graph.capacity, graph.hardware
         )
     )
     for b in graph.boxes:

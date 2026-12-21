@@ -862,15 +862,13 @@ def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> b
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
     divides it, so it joins the ops whose work division is still to do.
     """
-    from ..optimizer.pins import sync_graph
-
     choices = chosen_tilings(graph, sog.boxes)
     if not choices:
         return False
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
     op_count = len(graph.operations)
-    sync_graph(sog, graph)
+    before = set(sog.nodes)
     try:
         apply_tilings(choices, graph)
     except Unsupported as exc:
@@ -882,26 +880,26 @@ def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> b
     assert len(graph.operations) >= op_count, (
         "coarse tiling apply must not drop operations"
     )
-    _divide_added_later(sog, graph, lambda op: not is_looped(op))
+    _divide_added_later(sog, before, lambda op: not is_looped(op))
     return True
 
 
 def _divide_added_later(
-    sog: SpyreOptimizationGraph, graph: GraphLowering, admits: Callable
+    sog: SpyreOptimizationGraph, before: set[Box], admits: Callable
 ) -> None:
-    """Build the nodes of the ops a tiling added. When work division is left
-    to the solve, leave it the division of those that are pointwise and
-    reduction ops ``admits``, as the ops it was left for."""
-    from ..optimizer.pins import divide_later, sync_graph
+    """When work division is left to the solve, leave it the division of the
+    ops a tiling added, those whose node is not in ``before``: of the pointwise
+    and reduction ops ``admits``, as the ops it was left for."""
+    from ..optimizer.pins import divide_later
 
-    added = sync_graph(sog, graph)
     if sog.divides_later:
         divide_later(
             sog,
             [
                 node
-                for node in added
-                if isinstance(node.op, ComputedBuffer)
+                for node in sog.nodes
+                if node not in before
+                and isinstance(node.op, ComputedBuffer)
                 and isinstance(node.op.data, (Pointwise, Reduction))
                 and admits(node.op)
             ],
@@ -1313,8 +1311,6 @@ def apply_pinned_tilings(
     solve, or, once that solve failed, those too. The ops the tiling adds are
     left to the solve to divide, as the ops the pass added were, if work
     division was left to it."""
-    from ..optimizer.pins import sync_graph
-
     members: dict[int, list[tuple[int, Box]]] = {}
     for node in sog.nodes:
         pin = node.pins.tiling
@@ -1334,6 +1330,6 @@ def apply_pinned_tilings(
             node.op.dim_hints = pin.dim_hints
             pin.applied = True
         groups.append(_planned_group(nodes))
-    sync_graph(sog, graph)
+    before = set(sog.nodes)
     _tile_planner_groups(graph, groups)
-    _divide_added_later(sog, graph, lambda op: True)
+    _divide_added_later(sog, before, lambda op: True)

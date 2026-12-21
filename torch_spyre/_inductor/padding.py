@@ -115,8 +115,7 @@ from .loop_node import (
     top_level_entry,
 )
 from .op_spec import IndirectAccess
-from .optimizer.graph import Box
-from .optimizer.pins import build_optimization_graph, sync_graph
+from .optimizer.graph import Box, SpyreOptimizationGraph
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -933,20 +932,21 @@ def _write_dep(op):
     return writes[0]
 
 
-def _single_read(node: Box):
+def _single_read(sog: SpyreOptimizationGraph, node: Box):
     """Return ``(in_dep, in_buf, in_layout)`` for ``node``'s one read, or
     ``(None, None, None)`` unless it has exactly one read, of a buffer or graph
     input with a FixedTiledLayout.
     """
-    # A read of a lowering constant has no edge, so the op's own reads count it.
-    reads = node.reads()
+    # A read of a lowering constant has no node, so the op's own reads count it.
+    reads = sog.reads(node)
     if len(reads) != 1 or len(op_read_writes(node.op).reads) != 1:
         return None, None, None
-    in_buf = reads[0].parent.op
+    parent, in_dep = reads[0]
+    in_buf = parent.op
     in_layout = in_buf.get_layout()
     if not isinstance(in_layout, FixedTiledLayout):
         return None, None, None
-    return reads[0].dep, in_buf, in_layout
+    return in_dep, in_buf, in_layout
 
 
 def _host_dim_carrying_sym(host_coords: list[Expr], sym) -> int | None:
@@ -1014,7 +1014,9 @@ def _stick_symbol(stl: SpyreTensorLayout, dep) -> object | None:
     return next(iter(syms))
 
 
-def _split_sliced_restickify(node: Box, graph: GraphLowering) -> bool:
+def _split_sliced_restickify(
+    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+) -> bool:
     """Split a restickify written straight into a slice of another buffer (the
     pieces of a ``torch.cat``) into a restickify into a fresh buffer, then a
     plain copy of that buffer into the slice (#6163).
@@ -1061,7 +1063,7 @@ def _split_sliced_restickify(node: Box, graph: GraphLowering) -> bool:
     if not isinstance(layout, MutationLayoutSHOULDREMOVE):
         return False
     real = layout.real_layout()
-    in_dep, _in_buf, in_layout = _single_read(node)
+    in_dep, _in_buf, in_layout = _single_read(sog, node)
     if in_dep is None or not isinstance(real, FixedTiledLayout):
         return False
     write_dep = _write_dep(op)
@@ -1431,7 +1433,7 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     )
 
 
-def _pad_restickify_output(node: Box) -> None:
+def _pad_restickify_output(sog: SpyreOptimizationGraph, node: Box) -> None:
     """Pad the output dim carrying the input's old stick to a stick boundary, so
     the second+ stick block and every batch plane land at the correct offset.
 
@@ -1450,7 +1452,7 @@ def _pad_restickify_output(node: Box) -> None:
     """
     op = node.op
     assert isinstance(op, ComputedBuffer)
-    in_dep, _in_buf, in_layout = _single_read(node)
+    in_dep, _in_buf, in_layout = _single_read(sog, node)
     assert in_dep is not None  # op is a confirmed restickify
     # The old stick is the INPUT's own stick symbol (None when it collapsed to a
     # size-1 device dim).
@@ -1827,7 +1829,9 @@ def _clone_input_for_padding(
     return clone_buf
 
 
-def _pad_restickify_input(node: Box, graph: GraphLowering) -> None:
+def _pad_restickify_input(
+    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+) -> None:
     """Pad a restickify input's non-stick dim to cover codegen's stick-boundary
     read window.
 
@@ -1852,7 +1856,7 @@ def _pad_restickify_input(node: Box, graph: GraphLowering) -> None:
     """
     op = node.op
     assert isinstance(op, ComputedBuffer)
-    in_dep, in_buf, in_layout = _single_read(node)
+    in_dep, in_buf, in_layout = _single_read(sog, node)
     assert in_dep is not None  # op is a confirmed restickify
 
     # --- Gates: decide whether (and how) to pad BEFORE mutating the graph. ---
@@ -1965,14 +1969,12 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     is first split into a restickify into a fresh buffer, padded here, and a
     plain copy into the slice (``_split_sliced_restickify``).
     """
-    sog = build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     for node in sog.nodes:
-        if _split_sliced_restickify(node, graph):
-            sync_graph(sog, graph)  # the split op's write moved
+        _split_sliced_restickify(sog, node, graph)
         if is_restickify_op(node.op, graph):
-            _pad_restickify_output(node)
-            _pad_restickify_input(node, graph)
-            sync_graph(sog, graph)  # a clone of a padded input may replace reads
+            _pad_restickify_output(sog, node)
+            _pad_restickify_input(sog, node, graph)
 
 
 # --------------------------------------------------------------------------- #
@@ -2195,7 +2197,9 @@ def _pad_upcast_output(
     )
 
 
-def _pad_single_stick_shuffle_input(node: Box, graph: GraphLowering) -> None:
+def _pad_single_stick_shuffle_input(
+    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+) -> None:
     """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
 
     A copy into ``DL16_TO_FP32`` (the shuffle ``insert_ea_shuffle`` inserts) writes
@@ -2208,7 +2212,7 @@ def _pad_single_stick_shuffle_input(node: Box, graph: GraphLowering) -> None:
     op = node.op
     if not isinstance(op.data, Pointwise):
         return
-    in_dep, in_buf, in_layout = _single_read(node)
+    in_dep, in_buf, in_layout = _single_read(sog, node)
     if in_dep is None:
         return
     in_stl = in_layout.device_layout
@@ -2251,7 +2255,8 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for node in build_optimization_graph(graph).nodes:
+    sog = SpyreOptimizationGraph(graph)
+    for node in sog.nodes:
         op = node.op
         if not isinstance(op, ComputedBuffer):
             continue
@@ -2264,11 +2269,11 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
-            _pad_single_stick_shuffle_input(node, graph)
+            _pad_single_stick_shuffle_input(sog, node, graph)
             continue
 
         # Single-input ops: typecasts and copies out of DL16_TO_FP32.
-        in_dep, in_buf, in_layout = _single_read(node)
+        in_dep, in_buf, in_layout = _single_read(sog, node)
         if in_dep is None:
             continue
         in_stl = in_layout.device_layout

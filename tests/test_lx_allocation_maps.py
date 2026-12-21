@@ -208,7 +208,7 @@ def one_output(divides_later):
         operations=[op], graph_input_names=[], env={},
         try_get_buffer=lambda _: None,
     )
-    graph = SpyreOptimizationGraph(
+    graph = SpyreOptimizationGraph.of_boxes(
         [buffer], 8192, SPYRE_V1, divides_later=divides_later
     )
     return OrToolsFamily(graph), lowering

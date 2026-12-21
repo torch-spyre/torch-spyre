@@ -46,7 +46,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.views import UnalignedStickSplit
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, target_hardware
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 
 
 class TestDimOrderCompliance(unittest.TestCase):
@@ -367,7 +367,7 @@ class TestMaterializeUnalignedScatterSourceSkipsDense(unittest.TestCase):
             ),
         ):
             with self.assertRaises(UnalignedStickSplit) as raised:
-                sog = SpyreOptimizationGraph([], 0, target_hardware())
+                sog = SpyreOptimizationGraph(graph)
                 eial._materialize_unaligned_scatter_source(sog, graph, op, set())
         # Nothing resolves the split, so the original error comes back.
         self.assertIs(raised.exception, error)

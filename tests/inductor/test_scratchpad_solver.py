@@ -1100,7 +1100,8 @@ bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5)]
 connect(bufs[0], bufs[2])
 connect(bufs[1], bufs[2])
 set_in_place(bufs[2], ["pA", "pB"])
-graph = SpyreOptimizationGraph(bufs, 10_000, replace(SPYRE_V1, alignment=1))
+hardware = replace(SPYRE_V1, alignment=1)
+graph = SpyreOptimizationGraph.of_boxes(bufs, 10_000, hardware)
 placement(graph)
 print("RESULT " + json.dumps({{x.name: x.address for x in bufs}}))
 """

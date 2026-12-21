@@ -61,7 +61,6 @@ from torch_spyre._inductor.optimizer.matches import (
     parent_residency_edges,
 )
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
-from torch_spyre._inductor.optimizer.pins import sync_graph
 from torch_spyre._inductor.optimizer.pricing import (
     direct_read_candidates_priced,
     pricing_operations,
@@ -697,8 +696,7 @@ class BuildPass:
         """Put on the graph every box, with the facts of its reads, then the
         relayout copies the solve may fire."""
         graph = self.graph
-        graph.clear_solve()
-        sync_graph(graph, self.lowering)
+        graph.start_solve()
         self.add_boxes()
         boxes = {box.name: box for box in self.boxes}
         for name in self.mem_usage:
@@ -716,7 +714,6 @@ class BuildPass:
         fields.update(
             op=node.op,
             pins=node.pins,
-            divisible=node.divisible,
             out=node.out,
             in_ports=node.in_ports,
         )

@@ -162,7 +162,6 @@ run, and which decisions the first one pins:
 
 ```
 generate
-  build_optimization_graph            # a node per op
   span_overflow_groups                # pin span-overflow tilings and apply them,
     + apply_pinned_tilings            #   unless the solve picks them
   plan_sharded_hbm                    # pin the shard plan's splits
@@ -183,26 +182,30 @@ optimization graph (`pin_work_divisions`, through `optimizer/pins.py`), or
 marks the ops for the LX solve to divide (`divide_later`) when the solve
 chooses the splits itself (see below).
 
-The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) has a
-node per op in program order, each joined to the buffers it reads by data
-edges. Decisions are recorded on it as pins (`Pins`, `optimizer/graph.py`; the
+The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) of a
+lowering has a node per op. It keeps no copy of the program: `nodes` (the ops in
+program order) and `reads` (what an op reads) look at the lowering each time, so
+a step edits the lowering alone and there is nothing to bring up to date. Data
+edges between the nodes are made when a solve's boxes are built
+(`start_solve`).
+
+Decisions are recorded on the graph as pins (`Pins`, `optimizer/graph.py`; the
 helpers are in `optimizer/pins.py`), layout decisions and restickify steps
-tagged with the pass that decided them (`PinSource`). The optimizer builds its
-own graph from the ops as the layout passes left them (`generate`), and each
-later step takes it as an argument. The layout passes before it share an earlier
-graph for their own pins: `CustomPreSchedulingPasses` (`passes.py`) makes it for
-each run and hands it to each of them (`layout_passes`) after the lowering.
-Neither graph is kept on the `GraphLowering`.
+tagged with the pass that decided them (`PinSource`). The optimizer makes its
+own graph (`generate`), and each later step takes it as an argument. The layout
+passes before it share an earlier graph for their own pins:
+`CustomPreSchedulingPasses` (`passes.py`) makes it for each run and hands it to
+each of them (`layout_passes`) after the lowering. Neither graph is kept on the
+`GraphLowering`.
 
 On that earlier graph, layout propagation pins a slice write it moves onto its
 target's alternate layout, the restickify beam search and
 `reorder_nonstick_dims` pin each op's device layout, `insert_restickify` and
-`enforce_indirect_access_layout` pin a `Restickify` step on each read that
-needs one. On the optimizer's, the span-overflow planner pins tilings,
-`plan_sharded_hbm` pins the shard plan's splits and work division pins core
-divisions (`pin_division`), and LX planning reads them. A step that edits the
-program syncs the graph to its ops (`sync_graph`), and existing nodes keep
-their pins.
+`enforce_indirect_access_layout` pin a `Restickify` step for each read that
+needs one, on the node of the op that reads. On the optimizer's, the
+span-overflow planner pins tilings, `plan_sharded_hbm` pins the shard plan's
+splits and work division pins core divisions (`pin_division`), and LX planning
+reads them. A node keeps its pins as long as its op is in the program.
 
 Every candidate split the planner considers must keep each op's per-core
 span under 256 MB. Those minimum splits, the
@@ -432,7 +435,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
-| `pins.py` | `build_optimization_graph`, `sync_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
+| `pins.py` | `pinned_layout`, `pin_restickify`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve and the facts of their reads; `price_nodes` |
 | `divisions.py` | `DivisionCandidates`: the core divisions and tilings each op may take |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |

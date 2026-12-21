@@ -28,8 +28,8 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
-from .optimizer.graph import DataEdge, PinSource, SpyreOptimizationGraph
-from .optimizer.pins import pin_restickify, pinned_layout, sync_graph
+from .optimizer.graph import Box, PinSource, SpyreOptimizationGraph
+from .optimizer.pins import pin_restickify, pinned_layout
 from .optimizer.steps import Restickify
 from .loop_node import OpsView, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
@@ -42,7 +42,7 @@ from .pass_utils import (
     place_copy_in_consumer_loops,
     set_inner_fn,
 )
-from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
+from torch._inductor.dependencies import Dep, MemoryDep, index_vars_squeeze
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -463,23 +463,23 @@ def _create_per_trip_restickify_node(
 
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
-    steps: list[tuple[DataEdge, Restickify]],
+    steps: list[tuple[Dep, Restickify]],
     operations: list[Operation] | OpsView,
 ) -> None:
-    """Insert each restickify step pinned on a read of op before op, and patch
-    op's inner_fn in place to read the new buffer names. op stays the same
-    instance, so its memoized read/writes (``op_read_writes``) are dropped.
-    Each step takes the name of the op it became.
+    """Insert each restickify step of ``steps``, each with the read of op it
+    serves, before op, and patch op's inner_fn in place to read the new buffer
+    names. op stays the same instance, so its memoized read/writes
+    (``op_read_writes``) are dropped.
     """
     existing_record = getattr(op, "_read_copy_elision_record", None)
     edge_swaps: list[tuple] = []
     name_map: dict[str, str] = {}
     moved_terms: dict[str, sympy.Expr] = {}
-    for edge, step in steps:
-        assert step.target is not None and edge.dep is not None
-        old_name, target = edge.dep.name, step.target
-        looped = enclosing_loops(op) and isinstance(edge.dep, MemoryDep)
-        read = edge.dep if looped else None
+    for dep, step in steps:
+        assert step.target is not None
+        old_name, target = dep.name, step.target
+        looped = enclosing_loops(op) and isinstance(dep, MemoryDep)
+        read = dep if looped else None
         piece = _per_trip_slice(op, read, old_name, target)
         if piece is None:
             restick_buff = _create_restickify_node(old_name, target)
@@ -488,7 +488,6 @@ def insert_restickify_on_node_inputs(
         old_name_buf = V.graph.try_get_buffer(old_name)
         source_record = getattr(old_name_buf, "_read_copy_elision_record", None)
         new_name = restick_buff.get_name()
-        step.name = new_name
         if step.index is not None:
             edge_swaps.append((old_name, step.index, step.occurrence, new_name))
         else:
@@ -582,6 +581,14 @@ def insert_restickify_on_node_inputs(
         )
 
 
+def insert_pinned_restickifies(node: Box, operations: OpsView) -> None:
+    """Insert the restickifies pinned on ``node``'s reads, and take them off:
+    each is an op of the lowering now."""
+    steps, node.pins.restickifies = node.pins.restickifies, []
+    if steps:
+        insert_restickify_on_node_inputs(node.op, steps, operations)
+
+
 def insert_restickify(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Insert the restickifies finalize_layouts pinned on the reads of each op.
 
@@ -589,16 +596,8 @@ def insert_restickify(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None
     No scheduler state is touched.
     """
     operations = flat_view(graph.operations)
-    sync_graph(sog, graph)
     for node in sog.nodes:
-        steps = [
-            (read, step)
-            for read in node.reads()
-            for step in read.steps
-            if isinstance(step, Restickify)
-        ]
-        if steps:
-            insert_restickify_on_node_inputs(node.op, steps, operations)
+        insert_pinned_restickifies(node, operations)
 
 
 def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
@@ -609,9 +608,8 @@ def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     - Commit: wrap each op's pinned STL in a FixedTiledLayout and assign it to
       op.layout; clean up optimizer-only attributes (layouts, restick_cost_fn).
     - Schedule restickifies: for each input edge where the committed input STL is
-      incompatible with what the op requires, pin a restickify step on the read.
+      incompatible with what the op requires, pin a restickify of the read.
     """
-    sync_graph(sog, graph)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -719,9 +717,8 @@ def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
                 accum_layout = mut_target_buf.get_layout()
                 if isinstance(accum_layout, FixedTiledLayout):
                     committed = accum_layout.device_layout
-        reads = node.reads()
-        for read in reads:
-            read.steps = []
+        reads = [dep for _, dep in sog.reads(node)]
+        node.pins.restickifies = []
         edge_occurrences: dict[tuple, int] = {}
         for edge, target_stl in cost_fn.required_input_stls(committed):
             name = edge.dep.name
@@ -779,14 +776,15 @@ def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
                 f"Injecting restickify on {op.get_name()} input {edge.dep.name}: "
                 f"{list(in_stl.stride_map)} -> {list(target_stl.stride_map)}"
             )
-            same = [read for read in reads if read.dep and read.dep.name == name]
-            read = next((read for read in same if read.dep == edge.dep), same[0])
+            same = [dep for dep in reads if dep.name == name]
+            read = next((dep for dep in same if dep == edge.dep), same[0])
             if name == mut_target_name:
                 raise AssertionError(
                     f"restickify inserted on mutation target buffer {name!r} "
                     f"as input to its own mutation op {op.get_name()!r}"
                 )
             pin_restickify(
+                node,
                 read,
                 restick_target,
                 PinSource.BEAM_SEARCH,
@@ -942,7 +940,6 @@ def insert_post_mutation_restickify(
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
     operations = flat_view(graph.operations)
-    sync_graph(sog, graph)
     tagged = [
         (node, node.pins.relocated_write)
         for node in sog.nodes

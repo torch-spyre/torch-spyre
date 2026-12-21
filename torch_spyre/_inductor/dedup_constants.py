@@ -23,8 +23,12 @@ from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
-from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
-from .optimizer.pins import build_optimization_graph
+from .pass_utils import (
+    NameSwapHandler,
+    invalidate_op_read_writes,
+    op_read_writes,
+    set_inner_fn,
+)
 from .provenance import merge_provenance
 
 logger = get_inductor_logger("dedup_constants")
@@ -74,6 +78,18 @@ def _patch_inner_fn(consumer: ComputedBuffer, name_map: dict[str, str]) -> None:
     invalidate_op_read_writes(consumer)
 
 
+def _consumers_by_name(
+    operations: OpsView, names: set[str]
+) -> dict[str, list[Operation]]:
+    """The ops that read each buffer of ``names``, each once, in program order."""
+    consumers: dict[str, list[Operation]] = {name: [] for name in names}
+    for op in operations:
+        for name in dict.fromkeys(dep.name for dep in op_read_writes(op).reads):
+            if name in consumers:
+                consumers[name].append(op)
+    return consumers
+
+
 def _redirect_consumers(
     consumers: list[Operation],
     dup: SpyreConstantFallback,
@@ -81,10 +97,9 @@ def _redirect_consumers(
 ) -> None:
     """Rewrite every ComputedBuffer consumer of dup to read canonical instead.
 
-    ``consumers`` are the children of ``dup``'s node in the optimization
-    graph, synced once before the redirect loop begins: they are the reads
-    that were live before any rewrite. Consuming each duplicate's list once
-    is safe because processing dup1 -> C1 only wraps the consumer's
+    ``consumers`` are the ops that read ``dup`` (``_consumers_by_name``),
+    looked up for every duplicate at once, before any rewrite. Consuming each
+    duplicate's list once is safe because processing dup1 -> C1 only wraps the consumer's
     ``inner_fn`` in an additional ``NameSwapHandler({D1: C1})`` layer -- it
     does not affect any other buffer name a later dup2 -> C2 would
     translate. If a single consumer reads two duplicates D1 and D2, the pass
@@ -99,7 +114,7 @@ def _redirect_consumers(
     #
     # This guard is redundant when reached via ``dedup_and_promote_constants``
     # -- that entry point pre-filters graph-output duplicates out of
-    # ``duplicate_names`` before reading consumers off the graph, so the
+    # ``duplicate_names`` before looking their consumers up, so the
     # consumer list arriving here is always empty for an output-name
     # duplicate. The guard is retained here for direct callers and to
     # keep the pristine behavior obvious at the redirect site.
@@ -151,15 +166,14 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
 
     Steps:
       1. Group SpyreConstantFallback ops by (value, dtype, device).
-      2. If any group has >1 instance, sync the optimization graph once: a
-         duplicate's consumers are the children of its node. For each
-         duplicate, rewrite its ComputedBuffer consumers to read from
-         canonical, then drop the duplicate using the removed_buffers
-         convention.
+      2. If any group has >1 instance, look up the consumers of every
+         duplicate in one sweep over the ops. For each duplicate, rewrite its
+         ComputedBuffer consumers to read from canonical, then drop the
+         duplicate using the removed_buffers convention.
       3. Move all surviving SpyreConstantFallback ops to the front of
          operations, preserving relative order.
 
-    Mutates operations in place. The graph is synced only when there is a
+    Mutates operations in place. The sweep runs only when there is a
     duplicate to redirect for, so a graph without one reads no op's
     dependencies.
     """
@@ -198,19 +212,21 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
 
     # --- Step 2: dedup, whenever any duplicate group exists ---
     if has_duplicates:
-        # Only sync the graph when there is a non-output duplicate to
+        # Only sweep the ops when there is a non-output duplicate to
         # redirect for. When every duplicate is a graph output,
-        # ``duplicate_names`` is empty and the sync (which reads each op's
+        # ``duplicate_names`` is empty and the sweep (which reads each op's
         # dependencies) is skipped -- but Step 2 still iterates so
         # ``_drop_constant`` runs for those output-name duplicates.
-        sog = build_optimization_graph(graph) if duplicate_names else None
+        consumers_by_name = (
+            _consumers_by_name(operations, duplicate_names) if duplicate_names else {}
+        )
         for key, group in groups.items():
             if len(group) <= 1:
                 continue
             canonical = group[0]
             for dup in group[1:]:
                 # ``consumers`` is ``[]`` for output-name duplicates
-                # (whose name was filtered out of the sync's scope) and
+                # (whose name was filtered out of the lookup) and
                 # for non-output duplicates that have no live readers.
                 # ``_redirect_consumers`` handles both cases: for
                 # output-name duplicates its explicit output-name
@@ -218,16 +234,7 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
                 # zero-consumer non-output duplicates the loop body
                 # simply doesn't execute. Neither case affects
                 # ``_drop_constant`` below.
-                consumers = (
-                    []
-                    if sog is None or dup.get_name() not in duplicate_names
-                    else list(
-                        {
-                            id(edge.child): edge.child.op
-                            for edge in sog.node(dup).out.edges
-                        }.values()
-                    )
-                )
+                consumers = consumers_by_name.get(dup.get_name(), [])
                 _redirect_consumers(consumers, dup, canonical)
                 _drop_constant(operations, dup, canonical)
 

@@ -79,7 +79,6 @@ def generate(*, tiles):
     itself, because the solve does not pick them."""
     return step(
         "generate",
-        "stage:optimize:build_optimization_graph",
         *(["stage:optimize:tile_span_overflow"] if tiles else []),
         "stage:optimize:plan_sharded_hbm",
         "stage:optimize:divide_work",
@@ -97,10 +96,10 @@ _WORK = (
     "Builder",
     "LoopProgram",
     "LxContextSwitchingPass",
+    "SpyreOptimizationGraph",
     "anchor_lx_relayout_ownership",
     "apply_pinned_tilings",
     "apply_plan",
-    "build_optimization_graph",
     "divide_later",
     "elide_proven_read_copies",
     "pin_work_divisions",
@@ -134,8 +133,8 @@ class TestStepRegions(TestCase):
         plans after a failed solve. Return the mocked work, by name."""
         # Some are steps, and a step is timed under its name.
         work = {name: mock.MagicMock(__name__=name) for name in _WORK}
-        # The built graph leaves something for a family to solve.
-        work["build_optimization_graph"].return_value.under_constrained = True
+        # The graph leaves something for a family to solve.
+        work["SpyreOptimizationGraph"].return_value.under_constrained = True
         tilings = SpanOverflowTilings(
             {"buf0": (), "buf1": ()}, left=[["buf0", "buf1"]], kept=[["buf2"]]
         )

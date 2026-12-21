@@ -106,7 +106,6 @@ from torch_spyre._inductor.scratchpad.utils import (
 from torch_spyre._inductor.optimizer.pins import (
     decide_left_divisions,
     pin_division,
-    sync_graph,
 )
 
 # The allocator's logger: the logs keep the name they are filtered by.
@@ -136,7 +135,7 @@ def apply_plan(lowering: GraphLowering, graph: SpyreOptimizationGraph) -> None:
         # Work division left to this solve (``divide_later``): an op the
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
-        decide_left_divisions(graph, lowering)
+        decide_left_divisions(graph)
         check_completed_reduction_plans(lowering, accepted_lx_relayouts)
         commit_lx_views(graph, lowering, accepted_lx_relayouts)
         if _chose_divisions(graph):
@@ -316,7 +315,6 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     if violations:
         raise Unsupported("; ".join(violations))
     commits: list[tuple[Box, dict[sympy.Symbol, int]]] = []
-    sync_graph(graph, lowering)
     for node in graph.nodes:
         op = node.op
         op_splits = splits.get(op.name)

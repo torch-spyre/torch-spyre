@@ -51,14 +51,14 @@ from .constants import (
 from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
-    insert_restickify_on_node_inputs,
+    insert_pinned_restickifies,
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
 from .optimizer.graph import PinSource, SpyreOptimizationGraph
-from .optimizer.pins import pin_restickify, sync_graph
+from .optimizer.pins import pin_restickify
 from .pass_utils import (
     AlignmentAccess,
     _fixed_read_layout,
@@ -98,18 +98,17 @@ def _insert_relayout_copy(
     consumer_op, and patch consumer_op's inner_fn to read the new buffer.
 
     Returns the reconstructed ComputedBuffer that replaced consumer_op in
-    graph.operations (insert_restickify_on_node_inputs invalidates the
+    graph.operations (insert_pinned_restickifies invalidates the
     original instance).
     """
     operations = flat_view(graph.operations)
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
     before = {o.get_name() for o in operations}
-    sync_graph(sog, graph)
-    reads = sog.node(consumer_op).reads()
-    read = next(read for read in reads if read.dep and read.dep.name == arg_name)
-    step = pin_restickify(read, required_layout, PinSource.INDIRECT_ACCESS)
-    insert_restickify_on_node_inputs(consumer_op, [(read, step)], operations)
+    node = sog.node(consumer_op)
+    read = next(dep for _, dep in sog.reads(node) if dep.name == arg_name)
+    pin_restickify(node, read, required_layout, PinSource.INDIRECT_ACCESS)
+    insert_pinned_restickifies(node, operations)
     # Nothing about a restickify copy says it feeds an indirect access, so mark
     # what this call inserted. The consumer keeps its name, so only the copy is
     # new here.
@@ -462,7 +461,7 @@ def _spread_small_gather_index(
     Works the same inside a counted loop when the loop body computes the index
     itself (a per-token MoE step packing routing ids into a stick, say): the copy
     joins the gather's loop as a tiled member (``place_copy_in_consumer_loops``,
-    through ``_insert_relayout_copy``'s ``insert_restickify_on_node_inputs``) and
+    through ``_insert_relayout_copy``'s ``insert_pinned_restickifies``) and
     runs once per trip, since the index changes every trip (``_index_made_each_trip``).
     Left alone: a loop-invariant index, and a per-trip slice of a larger index
     table (left to the companion issue, #7036).

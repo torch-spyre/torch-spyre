@@ -83,7 +83,6 @@ from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
 from .optimizer.graph import SpyreOptimizationGraph
-from .optimizer.hardware import target_hardware
 from .optimizer.optimizer import optimize
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .fusion import sink_collective_waits, spyre_fuse_nodes
@@ -688,7 +687,7 @@ class CustomPreSchedulingPasses:
         installed = id(graph.operations)
         # The layout passes' graph lives for this run only: this instance is
         # reused across compiles, so it is not kept on self.
-        layout_graph = SpyreOptimizationGraph([], 0, target_hardware())
+        layout_graph = SpyreOptimizationGraph(graph)
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
             self._run_one_pass(graph, layout_graph, pipeline, pass_fn, pass_name)

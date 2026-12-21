@@ -36,7 +36,6 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import flat_view
-from torch_spyre._inductor.optimizer.pins import sync_graph
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -61,15 +60,13 @@ def _compute_cost(restickifies):
     return sum(math.prod(int(s) for s in target.size) for _, target in restickifies)
 
 
-def _pinned_restickifies(graph, sog):
+def _pinned_restickifies(sog):
     """``(source name, target layout)`` of each restickify finalize_layouts pinned
-    on ``sog``, the optimization graph of ``graph``."""
-    sync_graph(sog, graph)
+    on ``sog``."""
     return [
-        (read.dep.name, step.target)
+        (read.name, step.target)
         for node in sog.nodes
-        for read in node.reads()
-        for step in read.steps
+        for read, step in node.pins.restickifies
     ]
 
 
@@ -81,7 +78,7 @@ def _compile_and_run_plan_capture(fn, *args):
 
     def capturing_finalize_layouts(graph, sog):
         finalize_layouts(graph, sog)
-        captured["plan"] = _pinned_restickifies(graph, sog)
+        captured["plan"] = _pinned_restickifies(sog)
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
@@ -97,7 +94,7 @@ def _compile_and_run_nonstick_capture(fn, *args):
 
     def capturing_finalize_layouts(graph, sog):
         finalize_layouts(graph, sog)
-        captured["plan"] = _pinned_restickifies(graph, sog)
+        captured["plan"] = _pinned_restickifies(sog)
         captured["nonstick_log"] = dict(getattr(V.graph, "nonstick_reorder_log", {}))
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
@@ -130,10 +127,10 @@ def _strict_size1_input_arm(fn, x, expected_arm):
     arms = []
     orig = _padding._pad_restickify_input
 
-    def capturing(node, graph):
-        _in_dep, in_buf, _in_layout = _padding._single_read(node)
+    def capturing(sog, node, graph):
+        _in_dep, in_buf, _in_layout = _padding._single_read(sog, node)
         arms.append("producer" if isinstance(in_buf, ComputedBuffer) else "clone")
-        return orig(node, graph)
+        return orig(sog, node, graph)
 
     with patch.object(_padding, "_pad_restickify_input", capturing):
         spyre = _compile_and_run(fn, (x,), DEVICE)

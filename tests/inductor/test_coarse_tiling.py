@@ -9112,7 +9112,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(builder_module, "parent_matches", return_value={}),
             patch.object(builder_module, "parent_relayouts", return_value={}),
         ):
-            sog = graph_of([], 0)
+            sog = graph_of([], 0, lowering=graph)
             build = builder_module.BuildPass(
                 builder_module.Builder(card(4096), SolverType(family=OrToolsFamily)),
                 sog,
@@ -9153,7 +9153,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
             Builder(card(4096), SolverType(family=OrToolsFamily)).build_pass(
-                graph_of([], 0),
+                graph_of([], 0, lowering=graph),
                 graph,
                 program=program,
                 division_map=SimpleNamespace(divisions={}),

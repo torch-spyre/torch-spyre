@@ -580,7 +580,7 @@ def test_a_group_is_left_to_the_solve_only_whole():
     spec = TileSpec((TileAxis(host_dim=0, count=2),))
     ops = [_stand_in(name) for name in ("buf0", "buf1", "buf2")]
     graph = SimpleNamespace(operations=ops)
-    sog = pins.build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     groups = _pin_groups(sog, [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])])
 
     def menu(node, ctx):
@@ -783,7 +783,7 @@ def test_tiling_with_the_planner_applies_its_pinned_tilings():
     added.get_name.return_value = "coarse_tile_copy_buf2"
     a, b, c = _stand_in("buf1"), _stand_in("buf2"), _stand_in("buf3")
     graph = SimpleNamespace(operations=[a, b, c])
-    sog = pins.build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     pins.divide_later(sog, [sog.node(op) for op in (a, b, c)])
     levels, solve_levels = [(10001, 2)], [(10002, 2)]
     _pin_groups(sog, [([a, b], levels)])
@@ -879,7 +879,7 @@ def test_a_k_tilings_fill_is_left_to_work_division():
         return op
 
     graph = SimpleNamespace(operations=[_stand_in("buf0")])
-    sog = pins.build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     pins.divide_later(sog, [])
     new_ops = [added("coarse_tile_fill_buf0"), added("coarse_tile_combine_buf0")]
 
@@ -902,7 +902,6 @@ def test_a_k_tilings_fill_is_left_to_work_division():
 
 
 _OPTIMIZER_STEPS = (
-    "build_optimization_graph",
     "span_overflow_groups",
     "apply_pinned_tilings",
     "plan_sharded_hbm",
@@ -950,7 +949,6 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
     them. The planning after it starts with the menus of tilings where the solve
     picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
-    calls.build_optimization_graph.return_value = SimpleNamespace(nodes=[])
     stop = RuntimeError("the first step of the planning")
     steps = (*_OPTIMIZER_STEPS, "tiling_menus", "build_options")
     for name in steps:
@@ -969,7 +967,6 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
     ):
         optimizer_module.optimize(SimpleNamespace(operations=[]))
     assert [call[0] for call in calls.mock_calls] == [
-        "build_optimization_graph",
         *generated,
         "report_output_layouts",
         planned_first,
@@ -1025,7 +1022,7 @@ def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
 
     ops = [_stand_in("buf0"), _stand_in("buf1")]
     graph = SimpleNamespace(operations=ops, _spyre_sharded_placements={"x": object()})
-    sog = pins.build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     groups = _pin_groups(sog, [(ops, [(10000, 2)])])
     reads = {"buf0": _reads("x"), "buf1": _reads("buf0")}
     with (
@@ -1138,7 +1135,7 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
     ):
         graph = SimpleNamespace(operations=[])
         # Work division is left to the solve, which builds the candidates.
-        sog = pins.build_optimization_graph(graph)
+        sog = SpyreOptimizationGraph(graph)
         pins.divide_later(sog, [])
         optimizer_module.build_options(graph, sog, SPYRE_V1, _cpsat_solver(), menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus

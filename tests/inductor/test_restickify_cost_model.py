@@ -614,12 +614,10 @@ def staged_transport_graph():
 def _dividing_later(graph):
     """A new optimization graph of ``graph`` that leaves work division to the
     solve, as under co-optimization."""
-    from torch_spyre._inductor.optimizer.pins import (
-        build_optimization_graph,
-        divide_later,
-    )
+    from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+    from torch_spyre._inductor.optimizer.pins import divide_later
 
-    sog = build_optimization_graph(graph)
+    sog = SpyreOptimizationGraph(graph)
     divide_later(sog, [])
     return sog
 

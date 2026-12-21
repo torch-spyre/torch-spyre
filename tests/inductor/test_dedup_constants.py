@@ -121,7 +121,6 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
             flat_view,
         )
         from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-        from torch_spyre._inductor.optimizer.hardware import target_hardware
         from torch_spyre._inductor.passes import _operations_have_spyre_device
 
         if not _operations_have_spyre_device(flat_view(graph.operations)):
@@ -147,7 +146,7 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         # gets the real list back.
         guard = GuardedOperations(graph.operations)
         graph.operations = guard
-        layout_graph = SpyreOptimizationGraph([], 0, target_hardware())
+        layout_graph = SpyreOptimizationGraph(graph)
         try:
             for pass_fn in pass_list[:dedup_idx]:
                 self.run_pass(graph, layout_graph, pass_fn)
@@ -986,11 +985,11 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
         ``ComputedBuffer.get_read_writes`` is called at most once per
         candidate op during dedup -- not D times.
 
-        Dedup reads consumers off the optimization graph, synced once, so
-        it is an O(N) single sweep. If a regression re-introduced a
+        Dedup looks up the consumers of every duplicate in one sweep over
+        the ops, so it is O(N). If a regression re-introduced a
         per-duplicate scan, this test would observe a call count of
-        roughly N*D and fail. Reads the graph already holds are not read
-        again, so the count may be lower than N.
+        roughly N*D and fail. ``op_read_writes`` remembers each op's reads
+        until the op is rewritten, so the count may be lower than N.
         """
         dtype = torch.float16
         stick_size = get_elem_in_stick(dtype)

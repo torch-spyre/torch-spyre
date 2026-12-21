@@ -68,7 +68,6 @@ from .pass_utils import (
 )
 from .nonstick_dim_order import redirect_deferred_reorders
 from .optimizer.graph import Box, SpyreOptimizationGraph
-from .optimizer.pins import sync_graph
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -113,18 +112,20 @@ def _committed_stl(node: Box) -> SpyreTensorLayout | None:
     return None if layout is None else layout.device_layout
 
 
-def _operands(node: Box) -> dict[str, Box]:
+def _operands(sog: SpyreOptimizationGraph, node: Box) -> dict[str, Box]:
     """The node each read of ``node`` reads, by the name its op loads."""
-    return {read.parent.name: read.parent for read in node.reads()}
+    return {dep.name: parent for parent, dep in sog.reads(node)}
 
 
-def _operand_stls(node: Box, indirect_names) -> dict[str, SpyreTensorLayout]:
+def _operand_stls(
+    sog: SpyreOptimizationGraph, node: Box, indirect_names
+) -> dict[str, SpyreTensorLayout]:
     """Committed layout of each non-indirect operand of ``node``, in read order."""
     stls: dict[str, SpyreTensorLayout] = {}
-    for read in node.reads():
-        name = read.parent.name
-        if isinstance(read.dep, MemoryDep) and name not in indirect_names:
-            if name not in stls and (stl := _committed_stl(read.parent)) is not None:
+    for parent, dep in sog.reads(node):
+        name = dep.name
+        if isinstance(dep, MemoryDep) and name not in indirect_names:
+            if name not in stls and (stl := _committed_stl(parent)) is not None:
                 stls[name] = stl
     return stls
 
@@ -597,7 +598,6 @@ def _mark_mismatched_ea(
     from .padding import is_restickify_op
 
     marked = []
-    sync_graph(sog, graph)
     for node in sog.nodes:
         op = node.op
         if not (
@@ -607,8 +607,8 @@ def _mark_mismatched_ea(
             continue
         out_stl = _committed_stl(node)
         indirect_names = indirect_info_from_op(op).layout_side.names
-        operands = _operands(node)
-        stls = _operand_stls(node, indirect_names)
+        operands = _operands(sog, node)
+        stls = _operand_stls(sog, node, indirect_names)
         if out_stl is None:
             continue
 
@@ -785,9 +785,9 @@ def insert_ea_shuffle(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None
         looped = is_looped(op)
         name_map: dict[str, str] = {}
         moved_terms: dict = {}
-        # A shuffle inserted for an earlier node may have rebuilt an operand.
-        sync_graph(sog, graph)
-        operands = _operands(sog.node(op))
+        # Not the operands it was marked with: a shuffle inserted for an earlier
+        # node may have rebuilt one.
+        operands = _operands(sog, node)
         for src, ea in targets.items():
             key = (src, ea, op.get_name() if looped else None)
             if key not in shuffles:
