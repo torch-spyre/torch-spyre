@@ -873,7 +873,6 @@ _OPTIMIZER_STEPS = (
     "pin_work_divisions",
     "report_output_layouts",
     "plan_allocation",
-    "elide_proven_read_copies",
 )
 
 
@@ -924,7 +923,6 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
         *generated,
         "report_output_layouts",
         "plan_allocation",
-        "elide_proven_read_copies",
     ]
 
 
@@ -950,7 +948,6 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
             plan_sharded_hbm=lambda graph: None,
             report_output_layouts=lambda graph: None,
             plan_allocation=plan,
-            elide_proven_read_copies=lambda graph: None,
         ),
         raises if error is not None else contextlib.nullcontext(),
     ):

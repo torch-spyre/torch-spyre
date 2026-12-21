@@ -285,6 +285,7 @@ class TestApplyPlanStages(TestCase):
             "_warn_spilled_carries",
             "_push_allocation",
             "_log_lx_pinning",
+            "elide_proven_read_copies",
         )
         with contextlib.ExitStack() as stack:
             stack.enter_context(config.patch({"timing": True}))
@@ -309,6 +310,7 @@ class TestApplyPlanStages(TestCase):
                 "stage:Scratchpad:spill_reasons",
                 "stage:Scratchpad:push_allocation",
                 "stage:Scratchpad:log_pinning",
+                "stage:Scratchpad:elide_read_copies",
             ],
         )
 

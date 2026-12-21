@@ -24,7 +24,8 @@ the LX views, then input and output clones, post-loop drains, each buffer's LX
 allocation, and the relayouts the solve committed. Where work division was
 left to the solve (``divides_later``) it may also stage a spilled matmul result
 for its collective in LX the solve left unused, and it logs the decisions and
-the loop carries left in HBM.
+the loop carries left in HBM. Last, it removes the read copies whose consumer
+is proven to read the source directly under the plan.
 """
 
 import logging
@@ -61,6 +62,7 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
     origin_in_graph,
 )
+from torch_spyre._inductor.read_copy_elision import elide_proven_read_copies
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
     _clear_loop_membership_metadata,
@@ -111,7 +113,7 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
     """Write the solved ``graph`` into ``lowering``: the relayouts the solve
     committed, then the tilings, divisions and LX views it chose, then the
     spill reasons, the allocation (:func:`_push_allocation`) and the pinning
-    log.
+    log, and last the removal of the read copies the plan made unnecessary.
 
     Each step reads only what was decided. Divisions are committed only where
     work division was left to the solve (``divides_later``); elsewhere every
@@ -143,6 +145,10 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
         _push_allocation(graph, lowering, accepted_lx_relayouts)
     with timing_recorder.stage("stage:Scratchpad:log_pinning"):
         _log_lx_pinning(lowering, reasons)
+    # Last: whether a consumer may read its source directly depends on the
+    # division and the layouts written above.
+    with timing_recorder.stage("stage:Scratchpad:elide_read_copies"):
+        elide_proven_read_copies(lowering)
 
 
 def _chose_divisions(graph: SpyreOptimizationGraph) -> bool:

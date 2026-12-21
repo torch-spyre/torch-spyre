@@ -865,18 +865,23 @@ def _allocation_graph(*operation_names):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_lx_anchor_pass_respects_planning_switch(enabled):
+    """With LX planning off there is no plan to apply, and so no ``apply_plan`` to
+    remove the proven read copies; ``plan_allocation`` does it itself."""
     graph = SimpleNamespace()
     with (
         config.patch({"lx_planning": enabled}),
         mock_patch.object(allocator_module, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(allocator_module, "_plan_with") as allocate,
         mock_patch.object(allocator_module, "allocator_for") as build,
+        mock_patch.object(allocator_module, "elide_proven_read_copies") as elide,
     ):
         allocator_module.plan_allocation(graph)
     if enabled:
+        elide.assert_not_called()
         anchor.assert_called_once_with(graph)
         allocate.assert_called_once_with(graph, build.return_value)
     else:
+        elide.assert_called_once_with(graph)
         anchor.assert_not_called()
         allocate.assert_not_called()
 

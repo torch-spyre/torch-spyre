@@ -167,7 +167,6 @@ generate
   pin_work_divisions or divide_later  # work division: pin each split, or leave it (*)
 report_output_layouts
 plan_allocation                       # ← LX PLANNING, gated by config.lx_planning
-elide_proven_read_copies
 ```
 
 (*) Work division pins each op's division on its node of the
@@ -495,9 +494,10 @@ When the solve plans span-overflow tilings (`allocator_plans_span_overflow`),
    view, the matmul outputs staged before a collective, then
    (`_push_allocation`) input and output clones, post-loop drains of loop
    carries, each buffer's LX allocation (`layout.allocation["lx"] = addr` on
-   its `FixedTiledLayout`) and the relayout copies the solve fired, and last
-   the pinning log. A greedy routine fires no relayout and chooses no tiling
-   or division.
+   its `FixedTiledLayout`) and the relayout copies the solve fired, the
+   pinning log, and last the removal of the read copies whose direct read is
+   proven equivalent (`elide_proven_read_copies`). A greedy routine fires no
+   relayout and chooses no tiling or division.
 6. **Post-passes.** The `post_optimization_passes`, such as
    `LxContextSwitchingPass`.
 

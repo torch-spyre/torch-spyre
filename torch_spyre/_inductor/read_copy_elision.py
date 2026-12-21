@@ -547,7 +547,7 @@ def _prove_matmul_direct_read(
 def project_transport_read_copies(graph, division_splits, *, relayout_sources=()):
     """Non-mutating cost view of transport copies removable for every candidate.
 
-    The allocator still plans the original buffers, and the normal late pass
+    The allocator still plans the original buffers, and ``apply_plan``
     still validates and performs removal. Pricing a removable staging copy's
     own division is misleading: the executed direct read uses its consumer's
     division instead. Reuse the full address/ownership/loop proof for *every*

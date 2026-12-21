@@ -45,7 +45,6 @@ from torch_spyre._inductor.scratchpad.allocator import (
 from torch_spyre._inductor.scratchpad.coarse_tiling import apply_pinned_tilings
 from torch_spyre._inductor.loop_checker import check_loops
 from torch_spyre._inductor.loop_node import build_pending_loop_nodes
-from torch_spyre._inductor.read_copy_elision import elide_proven_read_copies
 from torch_spyre._inductor.wsr.coarse_tile_span_overflow import span_overflow_groups
 
 if TYPE_CHECKING:
@@ -69,10 +68,6 @@ def optimize(lowering: "GraphLowering") -> None:
             report_output_layouts(lowering)
         with _step(lowering, "plan_allocation"):
             plan_allocation(lowering)
-        # Copies are kept through physical planning; then only those whose
-        # direct-read form is proven equivalent are removed.
-        with _step(lowering, "elide_proven_read_copies"):
-            elide_proven_read_copies(lowering)
     finally:
         drop_optimization_graph(lowering)
 

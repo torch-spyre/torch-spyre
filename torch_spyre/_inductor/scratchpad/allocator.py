@@ -153,7 +153,10 @@ from torch_spyre._inductor.loop_node import (
     is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
+from torch_spyre._inductor.read_copy_elision import (
+    ReadCopyElisionRecord,
+    elide_proven_read_copies,
+)
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
@@ -3296,6 +3299,8 @@ def plan_allocation(lowering: GraphLowering) -> None:
     in topological order as guaranteed by GraphLowering.
     """
     if not config.lx_planning:
+        # No plan to apply, and so no apply_plan to remove the read copies.
+        elide_proven_read_copies(lowering)
         return
     anchor_lx_relayout_ownership(lowering)
     family = family_for(config.layout_solver, target_hardware())
