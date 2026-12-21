@@ -3,7 +3,7 @@
   "kind": "MetricRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed. Canonical metric names, units, direction and -- the part that actually prevents drift -- a written one-line definition. The resolver rewrites a known alias to its canonical name at write time. RULE: a name is aliased only ACROSS PRODUCERS, never over a name that already appears in the store. `requests_per_second`, `tokens_per_second`, `completed`, `failed` and `itl_ms` are therefore NOT aliases -- convert_vllm emits them and stored runs carry them, so rewriting them would rename live data. A cross-producer alias that changes unit must declare `from_unit` and `factor`; an alias whose statistic or vantage point differs is not an alias at all. Unit, definition and direction are registry metadata read by the resolver and the dashboard: they are not new columns, and no stored row changes."
+    "description": "DRAFT seed. Canonical metric names, units, direction and -- the part that actually prevents drift -- a written one-line definition. The resolver rewrites a known alias to its canonical name at write time. RULE: a name is aliased only ACROSS PRODUCERS, never over a name that already appears in the store. `requests_per_second`, `tokens_per_second`, `completed`, `failed` and `itl_ms` are therefore NOT aliases -- convert_vllm emits them and stored runs carry them, so rewriting them would rename live data. A cross-producer alias that changes unit must declare `from_unit` and `factor`; an alias whose statistic or vantage point differs is not an alias at all. Unit, definition and direction are registry metadata read by the resolver and the dashboard: they are not new columns, and no stored row changes. `unit_aliases` carry `from_unit` and `factor`: a cross-producer name in a different unit is converted, not just renamed. An alias whose STATISTIC or VANTAGE POINT differs is never an alias -- OTel's gen_ai.server.time_to_first_token is a server-side histogram in seconds and is cited as prior art only."
   },
   "metrics": [
     {
@@ -49,7 +49,17 @@
         "time_to_first_token_ms"
       ],
       "definition": "Mean time from request submission to its first output token, INCLUDING time queued at the server. Excludes client-side request construction. OTel's gen_ai.server.time_to_first_token is the same quantity in seconds.",
-      "alias_note": "Dropped alias(es) gen_ai.server.time_to_first_token, mean_ttft, ttft_ms: already stored under that name, and aliasing would rename live data."
+      "alias_note": "Dropped alias(es) gen_ai.server.time_to_first_token, mean_ttft, ttft_ms: already stored under that name, and aliasing would rename live data.",
+      "unit_aliases": {
+        "ttft_s": {
+          "from_unit": "s",
+          "factor": 1000
+        },
+        "mean_ttft_s": {
+          "from_unit": "s",
+          "factor": 1000
+        }
+      }
     },
     {
       "name": "p99_ttft_ms",
@@ -71,7 +81,7 @@
         "inter_token_latency_ms",
         "mean_inter_token_latency_ms"
       ],
-      "definition": "Mean time between consecutive output tokens after the first, per request, averaged over requests. Distinct from tpot: itl is measured between tokens, tpot is derived from total generation time.",
+      "definition": "Mean of EVERY inter-token gap, pooled across all requests -- vLLM accumulates `itls += outputs[i].itl` into one flat list and takes np.mean over it, so a request with many tokens weighs more than a short one. NOT the mean of per-request averages. Contrast mean_tpot_ms, which is averaged per request first.",
       "alias_note": "Dropped alias(es) itl_ms: already stored under that name, and aliasing would rename live data."
     },
     {
@@ -83,7 +93,7 @@
         "tpot_ms",
         "time_per_output_token_ms"
       ],
-      "definition": "Mean (end-to-end latency minus TTFT) divided by (output tokens minus one), per request. Derived, not measured between tokens."
+      "definition": "Mean over REQUESTS of (end-to-end latency minus TTFT) / (output tokens - 1). vLLM appends one tpot per request and means those, so every request weighs the same. Derived from totals, not measured between tokens -- which is why it differs from mean_itl_ms even on the same run."
     },
     {
       "name": "mean_e2el_ms",
@@ -91,11 +101,11 @@
       "higher_is_better": false,
       "stability": "stable",
       "aliases": [
-        "e2el_ms",
         "end_to_end_latency_ms",
-        "mean_latency_ms"
+        "mean_e2e_latency_ms"
       ],
-      "definition": "Mean time from request submission to its last output token, including queueing."
+      "definition": "Mean time from request submission to its last output token, including queueing.",
+      "alias_note": "mean_e2e_latency_ms is SGLang's spelling (verified against its bench_serving)."
     },
     {
       "name": "count",
@@ -127,7 +137,13 @@
       "aliases": [
         "average_latency_s"
       ],
-      "definition": "`vllm bench latency` mean iteration latency, in SECONDS. Named without a unit suffix because that is how it is already stored; the unit here is what prevents it being read as milliseconds."
+      "definition": "`vllm bench latency` mean iteration latency, in SECONDS. Named without a unit suffix because that is how it is already stored; the unit here is what prevents it being read as milliseconds.",
+      "unit_aliases": {
+        "avg_latency_ms": {
+          "from_unit": "ms",
+          "factor": 0.001
+        }
+      }
     },
     {
       "name": "elapsed_time",

@@ -3,7 +3,14 @@
   "kind": "DimensionRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed. Canonical dimension names, so two teams do not spell one dimension three ways. A canonical name is the FLAT prop name the store already hashes (`tensor_parallel`); the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it, and is never stored. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to`. An unknown name warns by default and fails under --strict. `name_token`/`name_order` drive the derived benchmark name. `default` + `omit_if_default` mean a value equal to the default is NOT written as a prop: that is how a newly-required dimension can be stated in a file without re-keying a benchmark that was already implicitly running with that value. Every rewrite here is write-time; stored rows are never touched, because their benchmark_id was hashed when they were written."
+    "description": "DRAFT seed. Canonical dimension names, so two teams do not spell one dimension three ways. A canonical name is the FLAT prop name the store already hashes (`tensor_parallel`); the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it, and is never stored. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to`. An unknown name warns by default and fails under --strict. `name_token`/`name_order` drive the derived benchmark name. `default` + `omit_if_default` mean a value equal to the default is NOT written as a prop: that is how a newly-required dimension can be stated in a file without re-keying a benchmark that was already implicitly running with that value. Every rewrite here is write-time; stored rows are never touched, because their benchmark_id was hashed when they were written.",
+    "disagreements_with_metric_context": {
+      "note": "core/metric-context.yaml is the authority and these must be reconciled IN that file, not forked here.",
+      "tensor_parallel": "spelled `tp` there, key system.tp",
+      "request_rate": "declared `ident: prop` there (recorded, not hashed); identity here, because an open-loop rate changes the workload and two rates are not comparable",
+      "kv_cache_dtype": "present there; confirm its ident class before relying on this entry",
+      "accelerator_count": "device count is a label there, identity here"
+    }
   },
   "dimensions": [
     {
@@ -106,10 +113,11 @@
         "tp",
         "tp_size"
       ],
-      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here.",
+      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here. core/metric-context.yaml spells this facet `tp` with key `system.tp`; the two must be reconciled in that file rather than kept as rival spellings.",
       "name_token": "tp",
       "name_token_style": "num",
-      "name_order": 30
+      "name_order": 30,
+      "metric_context_name": "tp"
     },
     {
       "name": "pipeline_parallel",
@@ -259,9 +267,10 @@
       "stability": "stable",
       "aliases": [
         "chunked_prefill_size",
-        "max_num_batched_tokens",
+        "long_prefill_token_threshold",
         "system.prefill_chunk_size"
-      ]
+      ],
+      "description": "Per-request prefill chunk cap: SGLang's --chunked-prefill-size, vLLM's long_prefill_token_threshold. NOT max_num_batched_tokens, which is the per-step budget for the whole batch and is its own dimension -- an earlier draft conflated them."
     },
     {
       "name": "speculative_tokens",
@@ -314,7 +323,7 @@
         "server",
         "client_retokenized"
       ],
-      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason.",
+      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason. SGLang reports both, as total_output_tokens and total_output_tokens_retokenized, so an adapter can state this rather than assume it.",
       "aliases": [
         "load.token_count_source"
       ],
@@ -495,6 +504,16 @@
       "stability": "deprecated",
       "renamed_to": "engine",
       "description": "Ambiguous: meant the engine, the attention backend, or the device. The stored `backend` COLUMN keeps its current meaning (the stack measured) and is unaffected; this entry deprecates `backend` as an authored prop name."
+    },
+    {
+      "name": "max_num_batched_tokens",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "system.max_num_batched_tokens"
+      ],
+      "description": "The per-step token budget for the whole batch. Distinct from prefill_chunk_size, which caps one request's prefill chunk."
     }
   ]
 }

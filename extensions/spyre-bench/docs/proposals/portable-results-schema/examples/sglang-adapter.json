@@ -2,26 +2,109 @@
   "apiVersion": "bench/v1alpha1",
   "kind": "ResultsAdapter",
   "metadata": {
-    "name": "sglang-serve",
-    "description": "python -m sglang.bench_serving --output-file JSON -> BenchmarkResults cases. A new harness is this file plus an example, never a converter change."
+    "name": "sglang-bench-serving",
+    "description": "Imports SGLang's bench_serving output. Field names verified against sgl-project/sglang benchmark/hicache/bench_serving.py: the result dict is APPENDED to a JSONL file ('# Append results to a JSONL file', open(..., 'a')), so one file holds many runs, one object per line -- not a single JSON object.",
+    "verified_against": "sgl-project/sglang @ main, benchmark/hicache/bench_serving.py"
   },
+  "_comment_format": "JSON Lines: each line is one run, so a sweep arrives as one file whose lines become cases.",
+  "format": "jsonl",
+  "records": "$[*]",
+  "_comment_detect": "SGLang and vLLM share backend/request_throughput/max_concurrency, so those cannot discriminate. total_output_tokens_retokenized and input_throughput are SGLang-only; model_id and endpoint_type are vLLM-only.",
   "detect": {
-    "all_of": ["backend", "request_throughput", "output_throughput"],
-    "none_of": ["avg_latency"]
+    "all_of": [
+      "total_output_tokens_retokenized",
+      "input_throughput",
+      "request_throughput"
+    ],
+    "none_of": [
+      "model_id",
+      "endpoint_type"
+    ]
   },
   "run_mode": "serve",
-  "records": "$",
-  "measurements": {
-    "include": ["request_throughput", "output_throughput", "total_token_throughput"],
-    "include_pattern": "^(?:mean|median|std|p\\d+)_(?:ttft|tpot|itl|e2el)_ms$",
-    "exclude": ["input_lens", "output_lens", "ttfts", "itls", "generated_texts", "errors"]
-  },
-  "props": [
-    { "key": "model", "from": "$.model_path" },
-    { "key": "concurrency", "from": "$.max_concurrency" },
-    { "key": "num_prompts", "from": "$.num_prompts" },
-    { "key": "dataset", "from": "$.dataset_name" },
-    { "key": "run_mode", "value": "serve" }
+  "_comment_model": "bench_serving does not write the model into its result dict -- it is only the --model argument. So the model cannot be extracted and must be supplied, the same gap vLLM's own output has.",
+  "system": [
+    {
+      "key": "model.name",
+      "required_from_flag": true
+    },
+    {
+      "key": "prefill_chunk_size",
+      "from": "$.chunked_prefill_size",
+      "optional": true
+    }
   ],
-  "iterations": { "from": "$.completed" }
+  "load": [
+    {
+      "key": "model_type",
+      "value": "open_loop",
+      "when": {
+        "$.request_rate": {
+          "finite": true
+        }
+      }
+    },
+    {
+      "key": "model_type",
+      "value": "closed_loop",
+      "otherwise": true
+    },
+    {
+      "key": "concurrency",
+      "from": "$.max_concurrency"
+    },
+    {
+      "key": "request_rate",
+      "from": "$.request_rate",
+      "optional": true
+    },
+    {
+      "key": "num_prompts",
+      "from": "$.completed"
+    },
+    {
+      "key": "dataset",
+      "from": "$.dataset_name"
+    },
+    {
+      "key": "input_len",
+      "from": "$.random_input_len",
+      "optional": true
+    },
+    {
+      "key": "output_len",
+      "from": "$.random_output_len",
+      "optional": true
+    },
+    {
+      "key": "token_count_source",
+      "value": "server"
+    }
+  ],
+  "_comment_metrics": "The percentile set varies by release (p90/p95/p99 all appear), so percentiles match by shape. SGLang names end-to-end latency mean_e2e_latency_ms, which the MetricRegistry aliases onto the canonical mean_e2el_ms.",
+  "measurements": {
+    "include": [
+      "request_throughput",
+      "input_throughput",
+      "output_throughput",
+      "total_input_tokens",
+      "total_output_tokens",
+      "duration",
+      "completed"
+    ],
+    "include_pattern": "^(?:mean|median|std|p\\d+)_(?:ttft|tpot|itl|e2e_latency)_ms$",
+    "exclude": [
+      "generated_texts",
+      "errors"
+    ]
+  },
+  "run_props": [
+    {
+      "key": "sglang.total_output_tokens_retokenized",
+      "from": "$.total_output_tokens_retokenized"
+    }
+  ],
+  "iterations": {
+    "from": "$.completed"
+  }
 }

@@ -1,30 +1,41 @@
 {
-  "_review_note": "ILLUSTRATIVE INPUT, not an output of this proposal. An llm-d Benchmark Report v0.2 artifact as the review described it (header + scenario.stack[]/load with metadata/standardized/native + Statistics metrics with units + run.eid). The field names follow the BR README as summarised in review and have NOT been checked against the live BR schema, so treat the exact spellings as provisional -- the adapter's job is to absorb whatever they are. Paired with llm-d-br-adapter.json and llm-d-br-imported.json.",
-
-  "kind": "BenchmarkReport",
+  "_review_note": "ILLUSTRATIVE INPUT, not an output of this proposal. Corrected per review: kind is `benchmark-report`, producer carries name/version, run.uid is required, and v0.2 results live under results.request_performance. run.eid groups the STAGES of one run, not repeats -- so repeats are separate reports and an importer must not treat one eid as a repeat set. Spellings follow the BR README as reported in review and are still not checked against the live schema.",
+  "kind": "benchmark-report",
   "version": "0.2",
   "run": {
+    "uid": "01JF8Z3K9Q7R2M4N6P8S0T2V4W",
     "eid": "exp-7f3a21",
-    "id": "run-002-of-003",
+    "stage": "steady-state",
     "started_at": "2026-12-18T09:14:02Z"
   },
-  "producer": { "name": "guidellm", "version": "0.3.1" },
+  "producer": {
+    "name": "guidellm",
+    "version": "0.3.1"
+  },
   "derived_from": [],
-
   "scenario": {
     "stack": [
       {
-        "metadata": { "component": "engine-0" },
+        "metadata": {
+          "component": "engine-0",
+          "kind": "inference_engine"
+        },
         "standardized": {
           "tool": "vllm",
           "tool_version": "0.11.0",
           "role": "aggregate",
           "replicas": 1,
-          "model": { "name": "meta-llama/Llama-3.1-8B-Instruct", "revision": "0e9e39f" },
+          "model": {
+            "name": "meta-llama/Llama-3.1-8B-Instruct",
+            "revision": "0e9e39f"
+          },
           "accelerator": {
             "model": "spyre",
             "count": 2,
-            "parallelism": { "tp": 2, "pp": 1 }
+            "parallelism": {
+              "tp": 2,
+              "pp": 1
+            }
           }
         },
         "native": {
@@ -33,28 +44,64 @@
             "--max-num-seqs": "16",
             "--kv-cache-dtype": "fp8"
           },
-          "env": { "VLLM_ATTENTION_BACKEND": "FLASH" }
+          "env": {
+            "VLLM_ATTENTION_BACKEND": "FLASH"
+          }
         }
       }
     ],
     "load": {
-      "metadata": { "generator": "guidellm" },
+      "metadata": {
+        "generator": "guidellm"
+      },
       "standardized": {
         "load_type": "closed_loop",
         "concurrency": 8,
         "num_requests": 200,
         "input_tokens": 512,
         "output_tokens": 128,
-        "dataset": { "name": "sharegpt" }
+        "dataset": {
+          "name": "sharegpt"
+        }
       },
-      "native": { "--rate-type": "concurrent", "--max-seconds": "600" }
+      "native": {
+        "--rate-type": "concurrent",
+        "--max-seconds": "600"
+      }
     }
   },
-
-  "metrics": {
-    "request_throughput": { "units": "req/s", "mean": 1.204, "p50": 1.21, "p99": 1.26, "count": 200, "sum": 240.8 },
-    "output_throughput": { "units": "tok/s", "mean": 87.9, "p50": 88.1, "p99": 92.4, "count": 200 },
-    "time_to_first_token": { "units": "s", "mean": 0.4021, "p50": 0.3804, "p90": 0.5512, "p99": 1.2077, "count": 200 },
-    "inter_token_latency": { "units": "ms", "mean": 118.4, "p50": 117.2, "p99": 142.8, "count": 200 }
+  "results": {
+    "request_performance": {
+      "request_throughput": {
+        "units": "req/s",
+        "mean": 1.204,
+        "p50": 1.21,
+        "p99": 1.26,
+        "count": 200,
+        "sum": 240.8
+      },
+      "output_throughput": {
+        "units": "tok/s",
+        "mean": 87.9,
+        "p50": 88.1,
+        "p99": 92.4,
+        "count": 200
+      },
+      "time_to_first_token": {
+        "units": "s",
+        "mean": 0.4021,
+        "p50": 0.3804,
+        "p90": 0.5512,
+        "p99": 1.2077,
+        "count": 200
+      },
+      "inter_token_latency": {
+        "units": "ms",
+        "mean": 118.4,
+        "p50": 117.2,
+        "p99": 142.8,
+        "count": 200
+      }
+    }
   }
 }

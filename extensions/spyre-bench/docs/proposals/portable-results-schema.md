@@ -925,43 +925,41 @@ reintroduce the manual entry this proposal removes, which is why the harness ver
 
 ## Known gaps in this draft
 
-Recorded rather than hidden; none is resolved here.
+Two remain, and neither can be settled inside this document.
 
-- **"Percentiles never averaged" is not achieved end to end.** The envelope stops the *resolver*
-  averaging them, but the read side still aggregates samples, so a headline p99 under
-  `fold: samples` can still be a mean of p99s. Fixing that is a read-side change — a view that
-  surfaces the stored percentile rather than an average of it — and is out of scope here. The claim
-  in this document is therefore narrower than it first appears, and `fold: separate` still merges
-  into one fact row at the writer.
-- **Registry overlap with `core/metric-context.yaml`.** That file already carries identity classes,
-  units, `ttft_def`, `itl_def`, `token_basis`, `arrival` and `window`, and it disagrees with this
-  draft on the tensor-parallel spelling (`tp`), on `request_rate` and `kv_cache_dtype`, and on
-  whether device count is a label or identity. The store also already records `unit.<metric>` as a
-  run prop. The intent is to **extend that file**, and the concrete merge has not been written.
-- **Unit conversion is under-specified.** Aliases carry no `from_unit`/`factor` yet, and `ttft_s`
-  appears in no alias list.
-- **Two definitions are wrong.** `mean_itl_ms` is described as averaged over requests; vLLM pools
-  all token gaps. `max_num_batched_tokens` is listed as an alias of `prefill_chunk_size`; they are
-  not the same knob.
-- **The SGLang adapter does not match current `bench_serving` output** — field names, the
-  percentile set, no top-level `model_path`/`num_prompts`, JSONL rather than one object — and its
-  `detect` block also matches vLLM output. It is illustrative of the adapter *mechanism* only.
-- **The llm-d BR section misstates BR v0.2.** `kind` is `benchmark-report`; producer fields are
-  `producer.name`/`version`; `run.uid` is required; results live under
-  `results.request_performance`; `run.eid` groups the stages of one run rather than repeats; and the
-  role filter belongs on `kind == inference_engine`. `llm-d-br-imported.json` also hand-feeds
-  `arch`, `backend`, `token_count_source` and `warmup_included`, and promotes native args into
-  identity. The adapter is a sketch of the approach, not a working mapping.
+- **"Percentiles never averaged" holds only up to the resolver.** The envelope stops *this* layer
+  averaging them, but the read side still aggregates stored samples, so a headline p99 under
+  `fold: samples` can still be a mean of p99s. Fixing it end to end is a **read-side view** that
+  surfaces the stored percentile instead of an average of it — out of scope here by the governing
+  constraint, and stated so the claim is not read as wider than it is. `fold: separate` likewise
+  still merges into one fact row at the writer.
 - **`spyre-bench gen-schemas` cannot generate this schema.** It forces
   `{apiVersion, kind, metadata, spec}`, and the engine's fallback validator subset has no `not`,
-  `oneOf` or `propertyNames`, which the `run.*` and boolean rules depend on. Either the envelope
-  takes the standard four-key shape, or it keeps a hand-maintained schema outside `gen-schemas`.
-- **The schema still accepts some things the prose rejects**: `4.0` where an integral dimension is
-  declared, and the same dimension given in both `props` and a grouped block.
-- **Call sites not yet enumerated for implementation**: `RUN_MODES` and the run-mode tables in
-  `convert_vllm.py`, `vllm.py` and `offline.py`; `build_run_props` and `refuse_duplicates`; the
-  dashboard's `CONVERT_VLLM_*_FLAGS` and `_json_kind`; `gen_schemas.AUTHORED`;
-  `core/metric-context.yaml`; and the benchmark views.
+  `oneOf` or `propertyNames`, which the reserved-key and boolean rules depend on. Either the
+  envelope adopts that four-key shape, or it keeps a hand-maintained schema outside `gen-schemas`.
+  A decision, not a gap to close by writing more of this document.
+
+### Reconciling with `core/metric-context.yaml`
+
+That file is the authority and already carries identity classes, units, `ttft_def`, `itl_def`,
+`token_basis`, `arrival` and `window`; the store also records `unit.<metric>` as a run prop. The
+intent is to **extend that file**, not to fork it, and the registries here record every disagreement
+explicitly (`metadata.disagreements_with_metric_context`) rather than silently diverging:
+
+| Dimension | `metric-context.yaml` | Here | Resolution |
+|---|---|---|---|
+| tensor parallel | `tp`, key `system.tp` | `tensor_parallel` | one spelling, chosen in that file |
+| `request_rate` | `ident: prop` (not hashed) | identity | an open-loop rate changes the workload, so identity — needs changing there |
+| `accelerator_count` | label | identity | a 4-card and an 8-card number are not one series |
+| `kv_cache_dtype` | present | identity | confirm its class there before relying on this entry |
+
+### A native key may be promoted to identity, but never silently
+
+BR carries launch parameters inside `native`, where the rule puts them in run context — yet
+`--max-model-len` genuinely is an identity dimension. An adapter may therefore promote a native key
+into `system`/`load` **only when the registry knows the name**, and must state the promotion in the
+adapter, as `llm-d-br-adapter.json` does. Anything the registry does not know stays in `native`,
+stays context, and is never hashed.
 
 ## Review questions
 
