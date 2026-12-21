@@ -874,8 +874,8 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
         mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(optimizer_module, "Builder") as builder,
-        mock_patch.object(optimizer_module, "generate"),
-        mock_patch.object(optimizer_module, "decide") as decide,
+        mock_patch.object(optimizer_module.Generate, "_run_impl"),
+        mock_patch.object(optimizer_module.Decide, "_run_impl") as decide,
         mock_patch.object(optimizer_module, "apply_plan") as apply_plan,
         mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
         # ``graph`` has no ops for these to read.

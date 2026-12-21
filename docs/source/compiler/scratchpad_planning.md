@@ -425,7 +425,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 
 | File | Responsibility |
 |---|---|
-| `optimizer.py` | `optimize` (the pass), `optimize_for` and its steps |
+| `optimizer.py` | `optimize` (the pass), `optimize_for`, `TimedStep` and its subclasses, the steps |
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
@@ -494,10 +494,13 @@ def optimize(lowering):
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
 `optimize_for` drops the graph the layout passes shared, calls the steps below
-in order, and drops its own graph at the end. After each step it builds the loop
-nodes the step asked for and checks the loop tree. Each step is timed as
+in order, and drops its own graph at the end. Each step is a `TimedStep` subclass
+that does its work in `_run_impl`. `TimedStep.run` times it as
 `stage:optimize:<step>` (see [Environment
-variables](../user_guide/profiling/environment_variables.md)).
+variables](../user_guide/profiling/environment_variables.md)), builds the loop
+nodes the step asked for and checks the loop tree. `<step>` is the class name
+in snake case, which is also how this page names the steps: `build_options` is
+`BuildOptions`.
 
 `generate`
 : Builds the optimization graph and pins on it every decision the solve does not

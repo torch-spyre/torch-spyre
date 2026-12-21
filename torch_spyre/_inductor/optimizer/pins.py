@@ -18,7 +18,7 @@ its reads (a :class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`),
 and applied to the lowering. A pin replaces the one before it.
 
 There are two such spans. The layout passes share one graph for their layout
-pins. The optimizer (:func:`~.optimize.optimize`) drops it, builds its own from
+pins. The optimizer (:func:`~.optimizer.optimize`) drops it, builds its own from
 the ops as the layout passes left them, and drops that one when it returns.
 """
 

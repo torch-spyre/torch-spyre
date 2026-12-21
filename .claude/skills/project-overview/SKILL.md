@@ -125,7 +125,7 @@ torch.compile(model)
 | `customops.py` | `spyre::*` custom op definitions (compact, swap, slice, gelu, etc.) |
 | `propagate_layouts.py` | Layout propagation pass — assigns FixedTiledLayout to each node |
 | `work_division.py` | Multi-core work division planning (up to 32 cores) |
-| `optimizer/` | The `optimize` pass: `optimizer.py` (the states), the optimization graph and its pins, the builder, the cost, the solvers (`solver/`) and `apply_plan` |
+| `optimizer/` | The `optimize` pass: `optimizer.py` (the steps), the optimization graph and its pins, the builder, the cost, the solvers (`solver/`) and `apply_plan` |
 | `scratchpad/` | What LX planning (2MB on-chip, `LX_PLANNING=1`, on by default) edits the graph with: residency rules, boundary clones, coarse tiling, relayouts, context switching |
 | `passes.py` | `CustomPreSchedulingPasses`, the ordered pre-scheduling pass list |
 | `spyre_kernel.py` | `SpyreKernel` — translates LoopLevelIR to `OpSpec` |

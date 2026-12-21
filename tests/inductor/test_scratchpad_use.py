@@ -1436,7 +1436,7 @@ def _configured_solver():
 class TestSolveErrorFallback(unittest.TestCase):
     """A solve that ends without a plan: a proof of infeasibility fails the
     compile, any other ending is solved again with the simulated annealing
-    family (``optimizer.replan``), which still switches LX context
+    family (``optimizer.Replan``), which still switches LX context
     where the failed solver would have. Pure dispatch, no device needed."""
 
     def _plan_failing(self, error, *, co_optimizing):
@@ -1454,7 +1454,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         graph = SimpleNamespace(operations=[])
         built = []
 
-        def build_options(lowering, hardware, solver, menus):
+        def build_options(self, lowering, hardware, solver, menus):
             built.append((lowering, solver, menus))
             # The second plan has nothing open, so its solve is not run.
             return SimpleNamespace(under_constrained=len(built) == 1), None
@@ -1467,9 +1467,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ignore_work_division_hints=False,
                 _cpsat_warn_on_cost_expr=False,
             ),
-            patch.object(optimizer_module, "generate"),
+            patch.object(optimizer_module.Generate, "_run_impl"),
             patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
-            patch.object(optimizer_module, "build_options", build_options),
+            patch.object(optimizer_module.BuildOptions, "_run_impl", build_options),
             patch.object(OrToolsFamily, "__init__", return_value=None),
             patch.object(
                 optimizer_module, "solve", autospec=True, side_effect=error

@@ -1121,7 +1121,7 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
         graph = SimpleNamespace(operations=[])
         # Work division is left to the solve, which builds the candidates.
         pins.divide_later(pins.optimization_graph(graph), [])
-        optimizer_module.build_options(graph, SPYRE_V1, _cpsat_solver(), menus)
+        optimizer_module.BuildOptions().run(graph, SPYRE_V1, _cpsat_solver(), menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 

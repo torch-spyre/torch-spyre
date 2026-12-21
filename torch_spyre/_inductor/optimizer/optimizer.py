@@ -16,21 +16,23 @@
 
 :func:`optimize_for` calls the steps in order: generate the optimization graph,
 build what the solver decides over, decide, and apply the plan to the lowering.
+Each step is a :class:`TimedStep`.
 
 The pass list (``passes.CustomPreSchedulingPasses``) is the same for every
 configuration. What depends on it is the solver type
 (:func:`~torch_spyre._inductor.optimizer.solver.solver_type.configured_solver`):
-which decisions :func:`generate` pins on the graph, and which it leaves to the
+which decisions :class:`Generate` pins on the graph, and which it leaves to the
 solve.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, TypeVar
 
+import regex as re
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config, timing_recorder
@@ -77,6 +79,37 @@ if TYPE_CHECKING:
 # The allocator's: the logs keep the name they are filtered by.
 logger = get_inductor_logger("scratchpad.allocator")
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+class TimedStep(ABC, Generic[P, R]):
+    """One step of the optimizer: ``TimedStep[[<types of its arguments after the
+    lowering>], <type of its result>]``. A subclass does its work in
+    :meth:`_run_impl`; callers call :meth:`run`.
+    """
+
+    def run(self, lowering: "GraphLowering", *args: P.args, **kwargs: P.kwargs) -> R:
+        """Time the step and leave the loop tree whole after it: the loops it
+        lowered become nodes, and a broken tree is reported by step."""
+        name = self.name()
+        with timing_recorder.stage(f"stage:optimize:{name}"):
+            result = self._run_impl(lowering, *args, **kwargs)
+            build_pending_loop_nodes(lowering)
+        check_loops(lowering, where=f"optimize:{name}")
+        return result
+
+    @classmethod
+    def name(cls) -> str:
+        """The name the step is timed under: its class name, in snake case."""
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", cls.__name__).lower()
+
+    @abstractmethod
+    def _run_impl(
+        self, lowering: "GraphLowering", *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        """The step's work on ``lowering``."""
+
 
 def optimize(lowering: "GraphLowering") -> None:
     """Pre-scheduling pass: tile, divide and place ``lowering``'s ops, for the
@@ -99,27 +132,20 @@ def optimize_for(
     """
     drop_optimization_graph(lowering)
     try:
-        with _step(lowering, "generate"):
-            generate(lowering, solver)
+        Generate().run(lowering, solver)
 
         if solver is None:
             # There is no plan to apply, and so no apply_plan to remove the read
             # copies: remove them here.
-            with _step(lowering, "elide_read_copies"):
-                elide_proven_read_copies(lowering)
+            ElideReadCopies().run(lowering)
             return
 
         try:
             menus: Mapping[str, tuple[TileSpec, ...]] = {}
             if solver.plans_span_overflow:
-                with _step(lowering, "tiling_menus"):
-                    menus = tiling_menus(lowering)
-            with _step(lowering, "build_options"):
-                # The canonical owner order of the LX-relayout sources.
-                anchor_lx_relayout_ownership(lowering)
-                graph, program = build_options(lowering, hardware, solver, menus)
-            with _step(lowering, "decide"):
-                decide(lowering, solver, graph, program)
+                menus = TilingMenus().run(lowering)
+            graph, program = BuildOptions().run(lowering, hardware, solver, menus)
+            Decide().run(lowering, solver, graph, program)
         except InfeasiblePlan as error:
             raise InfeasiblePlan(_infeasible_message(error, lowering)) from error
         except SolveError as error:
@@ -128,34 +154,16 @@ def optimize_for(
             # (DivisionCandidates.division_map), before apply_plan commits
             # divisions, relayouts or addresses. So the annealer plans the graph
             # from the start. If it fails too, the compile fails.
-            with _step(lowering, "replan"):
-                solver = replan(lowering, solver, error)
-            with _step(lowering, "build_options"):
-                graph, program = build_options(lowering, hardware, solver, {})
-            with _step(lowering, "decide"):
-                decide(lowering, solver, graph, program)
+            solver = Replan().run(lowering, solver, error)
+            graph, program = BuildOptions().run(lowering, hardware, solver, {})
+            Decide().run(lowering, solver, graph, program)
 
-        with _step(lowering, "apply_plan"):
-            # Tilings, divisions, relayouts, LX views and addresses.
-            apply_plan(graph, lowering)
-            with timing_recorder.stage("stage:Scratchpad:run_passes"):
-                if solver.switches_context:
-                    LxContextSwitchingPass().apply_pass(lowering)
+        ApplyPlan().run(lowering, solver, graph)
     finally:
         drop_optimization_graph(lowering)
 
 
-@contextmanager
-def _step(lowering: "GraphLowering", name: str) -> Iterator[None]:
-    """Time one step of the pass and leave the loop tree whole after it: the
-    loops it lowered become nodes, and a broken tree is reported by step."""
-    with timing_recorder.stage(f"stage:optimize:{name}"):
-        yield
-        build_pending_loop_nodes(lowering)
-    check_loops(lowering, where=f"optimize:{name}")
-
-
-def generate(lowering: "GraphLowering", solver: SolverType | None) -> None:
+class Generate(TimedStep[[SolverType | None], None]):
     """Build the optimization graph, and pin on it every decision the solve
     does not take itself.
 
@@ -163,121 +171,175 @@ def generate(lowering: "GraphLowering", solver: SolverType | None) -> None:
     divisions, the annealer the work divisions, and the greedy placement (or no
     LX planning) neither. The shard plan is pinned for all of them.
     """
-    with _step(lowering, "build_optimization_graph"):
+
+    def _run_impl(self, lowering: "GraphLowering", solver: SolverType | None) -> None:
+        BuildOptimizationGraph().run(lowering)
+        if solver is None or not solver.plans_span_overflow:
+            TileSpanOverflow().run(lowering)
+        PlanShardedHbm().run(lowering)
+        DivideWork().run(lowering, solver)
+        ReportOutputLayouts().run(lowering)
+
+
+class BuildOptimizationGraph(TimedStep[[], None]):
+    """Build the graph the pins go on, a node per op."""
+
+    def _run_impl(self, lowering: "GraphLowering") -> None:
         build_optimization_graph(lowering)
 
-    # A solve that cannot choose a tiling gets the planner's, on the lowering,
-    # as each op's only one. Only ops in an indirect access are planned when the
-    # span hints are off (span_overflow_groups), so that flag is not read here.
-    if solver is None or not solver.plans_span_overflow:
-        with _step(lowering, "tile_span_overflow"):
-            span_overflow_groups(optimization_graph(lowering))
-            apply_pinned_tilings(lowering)
 
-    # The shard plan pins the split of ops on sharded operands before any other
-    # division. It must also run before anything that could insert a consumer of
-    # a sharded buffer: its rejection loops only see the graph as of this point
-    # (compute_ops' all-sharded check is the second net). Tiling later, from the
-    # solve, adds no such consumer: a group that touches sharded storage is
-    # refused (span_overflow_tilings).
-    with _step(lowering, "plan_sharded_hbm"):
+class TileSpanOverflow(TimedStep[[], None]):
+    """Tile the lowering with the span-overflow planner's tilings, for a solve
+    that cannot choose one: each becomes its op's only tiling.
+
+    Only ops in an indirect access are planned when the span hints are off
+    (``span_overflow_groups``), so that flag is not read here.
+    """
+
+    def _run_impl(self, lowering: "GraphLowering") -> None:
+        span_overflow_groups(optimization_graph(lowering))
+        apply_pinned_tilings(lowering)
+
+
+class PlanShardedHbm(TimedStep[[], None]):
+    """Pin the split of ops on sharded operands, before any other division.
+
+    It must also run before anything that could insert a consumer of a sharded
+    buffer: its rejection loops only see the graph as of this point
+    (``compute_ops``' all-sharded check is the second net). Tiling later, from
+    the solve, adds no such consumer: a group that touches sharded storage is
+    refused (``span_overflow_tilings``).
+    """
+
+    def _run_impl(self, lowering: "GraphLowering") -> None:
         plan_sharded_hbm(lowering)
 
-    # Every division computes the op's span floors itself.
-    with _step(lowering, "divide_work"):
+
+class DivideWork(TimedStep[[SolverType | None], None]):
+    """Pin every op's division, or leave them to a solve that divides the work.
+    Every division computes the op's span floors itself."""
+
+    def _run_impl(self, lowering: "GraphLowering", solver: SolverType | None) -> None:
         graph = optimization_graph(lowering)
         if solver is not None and solver.divides_work:
             divide_later(graph, [node for node in graph.nodes if node.divisible])
         else:
             pin_work_divisions(graph)
 
-    # The graph outputs' layouts are final here. A forked precompile child
-    # reports them to its parent before the solve (parallel_precompile).
-    with _step(lowering, "report_output_layouts"):
+
+class ReportOutputLayouts(TimedStep[[], None]):
+    """Report the graph outputs' layouts, which are final here: a forked
+    precompile child sends them to its parent before the solve
+    (``parallel_precompile``)."""
+
+    def _run_impl(self, lowering: "GraphLowering") -> None:
         report_output_layouts(lowering)
 
 
-def tiling_menus(
-    lowering: "GraphLowering",
-) -> Mapping[str, tuple[TileSpec, ...]]:
+class ElideReadCopies(TimedStep[[], None]):
+    """Remove the read copies whose direct read is proven equivalent, where no
+    :class:`ApplyPlan` does it."""
+
+    def _run_impl(self, lowering: "GraphLowering") -> None:
+        elide_proven_read_copies(lowering)
+
+
+class TilingMenus(TimedStep[[], Mapping[str, tuple[TileSpec, ...]]]):
     """Run the span-overflow planner for a solve that picks the tilings
-    (``SolverType.plans_span_overflow``); otherwise :func:`generate` ran it.
+    (``SolverType.plans_span_overflow``); otherwise :class:`Generate` ran it.
     Return the tilings the solve picks from, by the name of the op.
 
     A group the solve cannot take is tiled at once, with the planner's tilings,
-    before the options are built. :func:`replan` tiles the other groups if the
+    before the options are built. :class:`Replan` tiles the other groups if the
     solve fails.
     """
-    with timing_recorder.stage(
-        "stage:CoOptimizingAllocator:span_overflow_tilings"
-    ) as event:
-        tilings = span_overflow_tilings(lowering)
-    event.meta["menu_ops"] = len(tilings.menus)
-    event.meta["left_groups"] = len(tilings.left)
-    event.meta["kept_groups"] = len(tilings.kept)
-    apply_pinned_tilings(lowering)
-    return tilings.menus
+
+    def _run_impl(
+        self, lowering: "GraphLowering"
+    ) -> Mapping[str, tuple[TileSpec, ...]]:
+        with timing_recorder.stage(
+            "stage:CoOptimizingAllocator:span_overflow_tilings"
+        ) as event:
+            tilings = span_overflow_tilings(lowering)
+        event.meta["menu_ops"] = len(tilings.menus)
+        event.meta["left_groups"] = len(tilings.left)
+        event.meta["kept_groups"] = len(tilings.kept)
+        apply_pinned_tilings(lowering)
+        return tilings.menus
 
 
-def build_options(
-    lowering: "GraphLowering",
-    hardware: Hardware,
-    solver: SolverType,
-    menus: Mapping[str, tuple[TileSpec, ...]],
-) -> tuple[SpyreOptimizationGraph, LoopProgram]:
+class BuildOptions(
+    TimedStep[
+        [Hardware, SolverType, Mapping[str, tuple[TileSpec, ...]]],
+        tuple[SpyreOptimizationGraph, LoopProgram],
+    ]
+):
     """Build what the solver decides over (:class:`Builder`): the boxes with
     their divisions, tilings and residency, and the relayout copies. Return
     them on the graph, with the loop program they were built from.
     """
-    # The program the solve prices: built once and passed on. Nothing edits the
-    # graph between here and the solve (measured over 419 allocator runs for
-    # loop queries A1). While the loop checks are on, ``check_current``
-    # detects a change to the op list (an op's identity or order) or to the
-    # loops each op runs in (an op re-wrapped in a new node, or moved into or
-    # out of a body). A rewrite that reconstructs an op
-    # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
-    # made in place to the same op object is not.
-    # An op the program does not hold raises ``KeyError``.
-    program = LoopProgram(lowering)
-    with timing_recorder.stage("stage:Scratchpad:prepare_buffers"):
-        if solver.placement is not None and config.lx_planner_relayout:
-            logger.debug(
-                "LX relayout is not supported by %s; continuing without relayout",
-                solver.name,
-            )
-        graph = Builder(hardware, solver).build(
-            lowering,
-            program=program,
-            # Validate the post-loop drain plans exactly once, here, before the
-            # solve: the residency gate, the lifetime extension and the push
-            # must all consume this same object. Re-deriving it after the solve
-            # could disagree with what residency actually admitted.
-            drain_plans=validated_drain_plans(
+
+    def _run_impl(
+        self,
+        lowering: "GraphLowering",
+        hardware: Hardware,
+        solver: SolverType,
+        menus: Mapping[str, tuple[TileSpec, ...]],
+    ) -> tuple[SpyreOptimizationGraph, LoopProgram]:
+        # The canonical owner order of the LX-relayout sources.
+        anchor_lx_relayout_ownership(lowering)
+        # The program the solve prices: built once and passed on. Nothing edits
+        # the graph between here and the solve (measured over 419 allocator runs
+        # for loop queries A1). While the loop checks are on, ``check_current``
+        # detects a change to the op list (an op's identity or order) or to the
+        # loops each op runs in (an op re-wrapped in a new node, or moved into or
+        # out of a body). A rewrite that reconstructs an op
+        # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
+        # made in place to the same op object is not.
+        # An op the program does not hold raises ``KeyError``.
+        program = LoopProgram(lowering)
+        with timing_recorder.stage("stage:Scratchpad:prepare_buffers"):
+            if solver.placement is not None and config.lx_planner_relayout:
+                logger.debug(
+                    "LX relayout is not supported by %s; continuing without relayout",
+                    solver.name,
+                )
+            graph = Builder(hardware, solver).build(
                 lowering,
-                division_is_fixed=not optimization_graph(lowering).divides_later,
                 program=program,
-            ),
-            menus=menus,
-        )
-    return graph, program
+                # Validate the post-loop drain plans exactly once, here, before
+                # the solve: the residency gate, the lifetime extension and the
+                # push must all consume this same object. Re-deriving it after
+                # the solve could disagree with what residency actually admitted.
+                drain_plans=validated_drain_plans(
+                    lowering,
+                    division_is_fixed=not optimization_graph(lowering).divides_later,
+                    program=program,
+                ),
+                menus=menus,
+            )
+        return graph, program
 
 
-def decide(
-    lowering: "GraphLowering",
-    solver: SolverType,
-    graph: SpyreOptimizationGraph,
-    program: LoopProgram,
-) -> None:
+class Decide(TimedStep[[SolverType, SpyreOptimizationGraph, LoopProgram], None]):
     """Decide every open choice of ``graph``: the greedy routine places every
     box, or the family solves what the pins left open."""
-    if solver.placement is not None:
-        solver.placement(graph, lowering, program)
-    elif graph.under_constrained:
-        assert solver.family is not None
-        with timing_recorder.stage("stage:Scratchpad:build_solver"):
-            engine = solver.family(graph)
-        with timing_recorder.stage("stage:Scratchpad:solve"):
-            solve(engine, lowering)
+
+    def _run_impl(
+        self,
+        lowering: "GraphLowering",
+        solver: SolverType,
+        graph: SpyreOptimizationGraph,
+        program: LoopProgram,
+    ) -> None:
+        if solver.placement is not None:
+            solver.placement(graph, lowering, program)
+        elif graph.under_constrained:
+            assert solver.family is not None
+            with timing_recorder.stage("stage:Scratchpad:build_solver"):
+                engine = solver.family(graph)
+            with timing_recorder.stage("stage:Scratchpad:solve"):
+                solve(engine, lowering)
 
 
 def solve(engine: Any, lowering: "GraphLowering") -> Any:
@@ -289,27 +351,45 @@ def solve(engine: Any, lowering: "GraphLowering") -> Any:
     return result
 
 
-def replan(
-    lowering: "GraphLowering", solver: SolverType, error: SolveError
-) -> SolverType:
+class Replan(TimedStep[[SolverType, SolveError], SolverType]):
     """Get ``lowering`` ready to be planned again, after a solve that ended
     without a plan and without the proof that there is none (``error``). Return
     the solver type that plans it: the annealer, which chooses the work division
     the failed solve was left."""
-    logger.warning(
-        "LX layout solve failed with layout_solver=%s (%s); planning with the "
-        "simulated annealing solver instead",
-        config.layout_solver,
-        error,
-    )
-    # Tile what was left to the failed solve, as the generation would have; the
-    # annealer divides what was left, and apply_plan anything it leaves.
-    apply_pinned_tilings(lowering, solve_failed=True)
-    # Only the family changes. In particular the plan still switches context
-    # where the failed solver's would have: the flag that asks for it also
-    # lets residency skip the extern-kernel liveness guard, so dropping it
-    # would leave LX buffers unprotected across FallbackKernel calls.
-    return replace(solver, family=SAFamily, placement=None)
+
+    def _run_impl(
+        self, lowering: "GraphLowering", solver: SolverType, error: SolveError
+    ) -> SolverType:
+        logger.warning(
+            "LX layout solve failed with layout_solver=%s (%s); planning with the "
+            "simulated annealing solver instead",
+            config.layout_solver,
+            error,
+        )
+        # Tile what was left to the failed solve, as the generation would have;
+        # the annealer divides what was left, and apply_plan anything it leaves.
+        apply_pinned_tilings(lowering, solve_failed=True)
+        # Only the family changes. In particular the plan still switches context
+        # where the failed solver's would have: the flag that asks for it also
+        # lets residency skip the extern-kernel liveness guard, so dropping it
+        # would leave LX buffers unprotected across FallbackKernel calls.
+        return replace(solver, family=SAFamily, placement=None)
+
+
+class ApplyPlan(TimedStep[[SolverType, SpyreOptimizationGraph], None]):
+    """Write the decided ``graph`` to ``lowering``: tilings, divisions,
+    relayouts, LX views and addresses, then the context switches."""
+
+    def _run_impl(
+        self,
+        lowering: "GraphLowering",
+        solver: SolverType,
+        graph: SpyreOptimizationGraph,
+    ) -> None:
+        apply_plan(graph, lowering)
+        with timing_recorder.stage("stage:Scratchpad:run_passes"):
+            if solver.switches_context:
+                LxContextSwitchingPass().apply_pass(lowering)
 
 
 def _infeasible_message(error: InfeasiblePlan, lowering: "GraphLowering") -> str:

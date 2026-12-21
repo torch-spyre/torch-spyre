@@ -14,13 +14,13 @@
 
 """The LX planner's substage timers: the regions each state of a plan records.
 
-A run of the optimizer (``torch_spyre/_inductor/optimizer/optimizer.py``) is a
-chain of states. Each state is timed as ``stage:optimize:<step>``, and some time a
-part of their own work inside that as ``stage:Scratchpad:<part>``. The nightly sweep
+A run of the optimizer (``torch_spyre/_inductor/optimizer/optimizer.py``) runs
+its steps in order. Each is a ``TimedStep``, timed as ``stage:optimize:<step>`` under
+its class name in snake case, and some time a part of their own work inside that as ``stage:Scratchpad:<part>``. The nightly sweep
 keeps one series per region name, so a region that is renamed or dropped is a metric
 that disappears with nothing raised.
 
-So the tests below run the real optimizer, with the work of its states mocked, and
+So the tests below run the real optimizer, with the work of its steps mocked, and
 compare **every** region it records, by name, order and enclosing region. A rename
 should fail here, on the change that made it, rather than show up as a flat line on
 a chart three weeks later -- which is what happened when ``pre_passes`` and
@@ -29,7 +29,7 @@ nothing said so.
 
 It sits here rather than under ``tests/inductor`` deliberately: that directory's
 ``conftest.py`` poisons device HBM in a session-scoped autouse fixture, which
-makes every test in it need a device. Nothing here does -- the states and the
+makes every test in it need a device. Nothing here does -- the steps and the
 solvers are driven with mocks -- so it keeps company with
 ``test_frontend_timing_summarize.py`` instead.
 
