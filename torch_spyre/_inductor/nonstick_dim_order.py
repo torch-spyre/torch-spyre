@@ -20,8 +20,8 @@ decisions and records deferred work; ``reorder_nonstick_dims_mutation``
 
 Pass 1 — ``reorder_nonstick_dims``
   Runs after optimize_restickify_locations and before finalize_layouts. At
-  that point each buffer has a single committed_stl chosen by the beam
-  optimizer; stick choices are final and these rewrites affect only non-stick
+  that point each buffer has a single layout pinned by the beam optimizer;
+  stick choices are final and these rewrites affect only non-stick
   dim ordering.
 
   Internally two phases, in order:
@@ -44,7 +44,7 @@ Pass 1 — ``reorder_nonstick_dims``
       even though the downstream projection matmul reads it as a flat 2-D matrix
       [B*L, H*D]. Retaining those outer axes causes the backend to treat the op
       as a BMM rather than the cheaper flat MM. This transform collapses
-      committed_stl to the canonical flat-M shape [M, K] when the access is
+      the pinned layout to the canonical flat-M shape [M, K] when the access is
       provably a single dense row-major 2-D matrix with a rank-2 weight. If it
       fires, dim reorder is skipped for that buffer.
     matmul perf reorder (tried if flat-M did not fire)
@@ -93,15 +93,14 @@ from torch_spyre._C import (
 from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
 from .loop_node import flat_view, move_after, move_before
-from .insert_restickify import (
-    _create_restickify_node,
-    _fixed_tiled,
-    RestickifyArgInfo,
-)
+from .insert_restickify import _create_restickify_node, _fixed_tiled
 from .ir import FixedTiledLayout
 from . import config
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
+from .optimizer.graph import Pin, PinSource, SpyreOptimizationGraph
+from .optimizer.hardware import span_limit
+from .optimizer.pins import pinned_layout
 from .pass_utils import (
     compute_size1_restickify_target,
     concretize_expr,
@@ -115,7 +114,6 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .propagate_layouts import PropArg
-from .work_division import MAX_SPAN_BYTES
 
 # Helpers shared with enforce_indirect_access_layout.
 # enforce_indirect_access_layout does NOT import nonstick_dim_order, so this
@@ -129,19 +127,30 @@ from .enforce_indirect_access_layout import (
 logger = get_inductor_logger("nonstick_dim_order")
 
 
-def _buf_stl(buf) -> SpyreTensorLayout | None:
+def _committed(sog: SpyreOptimizationGraph, buf) -> SpyreTensorLayout | None:
+    """The layout pinned for buf (by optimize_restickify_locations, or moved by
+    this pass), or None. A graph input's pin is on its ``TensorBox``, which
+    ``graph_inputs`` holds; a scatter destination arrives unwrapped."""
+    if isinstance(buf, InputBuffer):
+        buf = V.graph.graph_inputs.get(buf.get_name(), buf)
+    return pinned_layout(sog, buf)
+
+
+def _commit(sog: SpyreOptimizationGraph, buf, stl: SpyreTensorLayout) -> None:
+    """Move buf's pinned layout to stl."""
+    sog.node(buf).pins.layout = Pin(stl, PinSource.NONSTICK_DIM_ORDER)
+
+
+def _buf_stl(sog: SpyreOptimizationGraph, buf) -> SpyreTensorLayout | None:
     """Return the committed STL for any buffer type.
 
-    For ComputedBuffer: buf.committed_stl (set by optimize_restickify_locations,
-    deleted by insert_restickify — only valid between those two passes).
-    For InputBuffer (graph inputs): buf.committed_stl (set by
-    optimize_restickify_locations, retained through insert_restickify).
-    For other buffers without committed_stl: read from the FixedTiledLayout
-    directly (e.g. restickify nodes inserted by insert_restickify).
+    For a buffer the beam search pinned (an op's output or a graph input): its
+    pinned layout. For other buffers: read from the FixedTiledLayout directly
+    (e.g. restickify nodes inserted by insert_restickify).
     Returns None if no STL is available.
     """
-    if hasattr(buf, "committed_stl"):
-        return buf.committed_stl
+    if (stl := _committed(sog, buf)) is not None:
+        return stl
     layout = _real_layout(buf)
     if isinstance(layout, FixedTiledLayout):
         return layout.device_layout
@@ -380,15 +389,18 @@ def _flat_dense_projection_x_layout(
 
 
 def _try_flat_m_projection(
+    sog: SpyreOptimizationGraph,
     buf: ComputedBuffer,
+    x_stl: SpyreTensorLayout,
     x_dep: MemoryDep,
     op: ComputedBuffer,
 ) -> SpyreTensorLayout | None:
     """Return a flat-M STL for buf if it is a logically-2D dense projection, or None.
 
-    buf is the activation input buffer (with higher-rank host view); op is the
-    matmul ComputedBuffer. Wraps _flat_dense_projection_x_layout with NDO-specific
-    context extraction and Unsupported guards.
+    buf is the activation input buffer (with higher-rank host view) and x_stl its
+    pinned layout; op is the matmul ComputedBuffer. Wraps
+    _flat_dense_projection_x_layout with NDO-specific context extraction and
+    Unsupported guards.
     """
     if len(buf.get_layout().size) <= 2:
         return None
@@ -405,11 +417,11 @@ def _try_flat_m_projection(
     output_dep = out_deps[0]
 
     y_buf = V.graph.get_buffer(y_dep.name)
-    y_stl = _buf_stl(y_buf)
+    y_stl = _buf_stl(sog, y_buf)
     if y_stl is None:
         return None
 
-    x_prop = PropArg(x_dep, buf.get_layout(), [buf.committed_stl])
+    x_prop = PropArg(x_dep, buf.get_layout(), [x_stl])
     y_prop = PropArg(y_dep, y_buf.get_layout(), [y_stl])
     out_host = op.get_layout()
 
@@ -502,6 +514,7 @@ def _matmul_reorder_stl(
 
 
 def _try_matmul_perf_reorder(
+    sog: SpyreOptimizationGraph,
     buf: ComputedBuffer,
     pinned: set[int],
 ) -> SpyreTensorLayout | None:
@@ -510,12 +523,13 @@ def _try_matmul_perf_reorder(
     Uses the buffer's own write dep to compute device coordinates, matching
     the index expressions the buffer was actually written with.
     """
-    if not hasattr(buf, "committed_stl"):
+    committed = _committed(sog, buf)
+    if committed is None:
         return None
     write_dep = next(iter(buf.get_read_writes().writes), None)
     if write_dep is None:
         return None
-    return _matmul_reorder_stl(buf.committed_stl, write_dep, buf.get_name(), pinned)
+    return _matmul_reorder_stl(committed, write_dep, buf.get_name(), pinned)
 
 
 def _indirect_stride_idx(
@@ -619,11 +633,11 @@ def _retile_entry_per_stick(
     # splitting its data dims. raise_if_per_core_overflow skips indirectly
     # accessed tensors, so this is the only check.
     retiled_bytes = get_device_size_in_bytes(retiled_stl)
-    if retiled_bytes > MAX_SPAN_BYTES:
+    if retiled_bytes > span_limit():
         raise Unsupported(
             f"cannot re-tile {dep.name}: one entry per stick would take "
             f"{retiled_bytes / (1024 * 1024):.2f} MB, over the "
-            f"{MAX_SPAN_BYTES / (1024 * 1024):.2f} MB per-core limit. "
+            f"{span_limit() / (1024 * 1024):.2f} MB per-core limit. "
             f"Give the tensor a trailing dimension so its entries already sit "
             f"on separate sticks."
         )
@@ -714,6 +728,7 @@ def _qfp8wt_k_rotation(
 
 
 def _try_scatter_ia_constraint(
+    sog: SpyreOptimizationGraph,
     buf: ComputedBuffer | InputBuffer,
     op: ComputedBuffer,
 ) -> tuple[SpyreTensorLayout, set[int]] | None:
@@ -726,7 +741,7 @@ def _try_scatter_ia_constraint(
     pinned_positions) if a shift is needed, None if already compliant or not
     applicable.
     """
-    stl = _buf_stl(buf)
+    stl = _buf_stl(sog, buf)
     if stl is None:
         return None
     write_deps = [d for d in op.get_read_writes().writes if isinstance(d, MemoryDep)]
@@ -784,6 +799,7 @@ def _try_scatter_ia_constraint(
 
 
 def _apply_qfp8wt_k_constraint(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     log: dict[str, SpyreTensorLayout],
     pinned_dims: dict[str, set[int]],
@@ -813,7 +829,7 @@ def _apply_qfp8wt_k_constraint(
             if not isinstance(dep, MemoryDep):
                 continue
             buf = V.graph.get_buffer(dep.name)
-            stl = _buf_stl(buf)
+            stl = _buf_stl(sog, buf)
             if stl is None or stl.element_arrangement != ElementArrangement.QFP8WT:
                 continue
             try:
@@ -836,13 +852,13 @@ def _apply_qfp8wt_k_constraint(
             pinned_dims.setdefault(dep.name, set()).add(len(stl.device_size) - 2)
             if new_stl is None:
                 continue
-            if not isinstance(buf, ComputedBuffer) or not hasattr(buf, "committed_stl"):
+            if not isinstance(buf, ComputedBuffer) or _committed(sog, buf) is None:
                 raise Unsupported(
                     f"QFP8WT weight {dep.name} is a graph input with K "
                     f"({k_sym}) away from the stick; its layout cannot be "
                     "reordered here. Produce it with K at device position -2."
                 )
-            buf.committed_stl = new_stl
+            _commit(sog, buf, new_stl)
             log[dep.name] = new_stl
             logger.info(
                 "nonstick_dim_order: QFP8WT K constraint on %s — K (%s) -> pos %d",
@@ -853,6 +869,7 @@ def _apply_qfp8wt_k_constraint(
 
 
 def _compute_gather_ia_constraint(
+    sog: SpyreOptimizationGraph,
     buf: Any,
     dep: MemoryDep,
     op: ComputedBuffer,
@@ -865,7 +882,7 @@ def _compute_gather_ia_constraint(
     dimension anywhere other than device position 0, None if the constraint does
     not apply or the layout is already compliant.
     """
-    stl = _buf_stl(buf)
+    stl = _buf_stl(sog, buf)
     if stl is None:
         return None
     try:
@@ -893,6 +910,7 @@ def _compute_gather_ia_constraint(
 
 
 def _compute_gather_index_constraint(
+    sog: SpyreOptimizationGraph,
     buf: Any,
     dep: MemoryDep,
     sizes: Any,
@@ -909,7 +927,7 @@ def _compute_gather_index_constraint(
     Returns (new_stl, pinned positions), or None if no non-unit constant dim
     lies inside a non-unit walked one.
     """
-    stl = _buf_stl(buf)
+    stl = _buf_stl(sog, buf)
     if stl is None:
         return None
     try:
@@ -938,6 +956,7 @@ def _compute_gather_index_constraint(
 
 
 def _apply_gather_ia_constraints(
+    sog: SpyreOptimizationGraph,
     op: ComputedBuffer,
     index_names: set[str],
     access_subs: Any,
@@ -952,9 +971,9 @@ def _apply_gather_ia_constraints(
     rotates the buffer's layout so the indirect dim is at device position 0.
     An index buffer gets the dims its read holds constant outermost (see
     _compute_gather_index_constraint).
-    Graph inputs are recorded as _DeferredReorder entries (cannot update
-    committed_stl in place). ComputedBuffers are rotated immediately.
-    ComputedBuffers without committed_stl were never restickified to a Spyre
+    Graph inputs are recorded as _DeferredReorder entries (cannot move their
+    pinned layout in place). ComputedBuffers are rotated immediately.
+    ComputedBuffers without a pinned layout were never restickified to a Spyre
     layout by optimize_restickify_locations, so no constraint applies; skipped.
     """
     for dep in op.get_read_writes().reads:
@@ -965,16 +984,16 @@ def _apply_gather_ia_constraints(
             continue
         seen.add(key)
         buf = V.graph.get_buffer(dep.name)
-        result = _compute_gather_ia_constraint(buf, dep, op, sizes, access_subs)
+        result = _compute_gather_ia_constraint(sog, buf, dep, op, sizes, access_subs)
         # The value-tensor constraint wins: an index that is itself gathered (a
         # nested gather) and relaid out for that does not get the index one.
         if result is None and dep.name in index_names:
-            result = _compute_gather_index_constraint(buf, dep, sizes)
+            result = _compute_gather_index_constraint(sog, buf, dep, sizes)
         if result is None:
             continue
         new_stl, pinned = result
         if not isinstance(buf, ComputedBuffer):
-            # Graph input: cannot update committed_stl in place —
+            # Graph input: cannot move its pinned layout in place —
             # record for execution by reorder_nonstick_dims_mutation.
             # Pinned positions not recorded: _apply_perf_reorders excludes
             # graph inputs by name, so they are never candidates for phase 2.
@@ -982,20 +1001,22 @@ def _apply_gather_ia_constraints(
                 _DeferredReorder(op, dep.name, new_stl, "copy")
             )
         else:
-            if not hasattr(buf, "committed_stl"):
+            committed = _committed(sog, buf)
+            if committed is None:
                 continue
-            if not _is_permutation_of(buf.committed_stl, new_stl):
+            if not _is_permutation_of(committed, new_stl):
                 # A re-tile moves bytes: copy rather than relabel.
                 V.graph.nonstick_deferred.append(
                     _DeferredReorder(op, dep.name, new_stl, "copy")
                 )
                 continue
-            buf.committed_stl = new_stl
+            _commit(sog, buf, new_stl)
             log[buf.get_name()] = new_stl
             pinned_dims.setdefault(buf.get_name(), set()).update(pinned)
 
 
 def _apply_scatter_ia_constraint(
+    sog: SpyreOptimizationGraph,
     op: ComputedBuffer,
     output_names: set[str],
     pinned_dims: dict[str, set[int]],
@@ -1005,7 +1026,7 @@ def _apply_scatter_ia_constraint(
     Resolves the mutation destination buffer, checks the IA constraint, records
     a _DeferredReorder for execution by reorder_nonstick_dims_mutation, and
     updates pinned_dims so phase 2 does not clobber the constrained position.
-    Does not update committed_stl — the destination layout must remain as-is
+    Does not move the pinned layout — the destination layout must remain as-is
     until finalize_layouts so that _insert_mutation_relayout_copy sees the
     original layout.
     """
@@ -1015,18 +1036,18 @@ def _apply_scatter_ia_constraint(
     dest_buf = target if isinstance(target, (ComputedBuffer, InputBuffer)) else None
     if dest_buf is None:
         return
-    result = _try_scatter_ia_constraint(dest_buf, op)
+    result = _try_scatter_ia_constraint(sog, dest_buf, op)
     if result is None:
         return
     new_stl, pinned = result
-    # Do NOT update dest_buf.committed_stl here: the scatter destination's
+    # Do NOT move dest_buf's pinned layout here: the scatter destination's
     # layout transformation is applied at phase 2 via
     # _insert_mutation_relayout_copy, which needs to see the original
-    # (pre-rotation) target layout from finalize_layouts. Updating
-    # committed_stl now would cause finalize_layouts to create a
+    # (pre-rotation) target layout from finalize_layouts. Moving the
+    # pin now would cause finalize_layouts to create a
     # FixedTiledLayout with the rotated STL, making
     # _insert_mutation_relayout_copy a no-op copy.
-    dest_stl = _buf_stl(dest_buf)
+    dest_stl = _buf_stl(sog, dest_buf)
     pinned_dims.setdefault(dest_buf.get_name(), set()).update(pinned)
     if (
         dest_stl is not None
@@ -1043,7 +1064,7 @@ def _apply_scatter_ia_constraint(
 
 
 def _apply_correctness_constraints(
-    graph: GraphLowering, log: dict[str, SpyreTensorLayout]
+    sog: SpyreOptimizationGraph, graph: GraphLowering, log: dict[str, SpyreTensorLayout]
 ) -> dict[str, set[int]]:
     """Apply the gather-IA, gather index and scatter-IA constraints to the graph.
 
@@ -1067,6 +1088,7 @@ def _apply_correctness_constraints(
             load = indirect_info_from_op(op).load
             if load.names:
                 _apply_gather_ia_constraints(
+                    sog,
                     op,
                     set(load.names),
                     load.markers,
@@ -1078,22 +1100,24 @@ def _apply_correctness_constraints(
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):
-            _apply_scatter_ia_constraint(op, output_names, pinned_dims)
+            _apply_scatter_ia_constraint(sog, op, output_names, pinned_dims)
     return pinned_dims
 
 
 def _try_apply_flat_projection(
+    sog: SpyreOptimizationGraph,
     buf: ComputedBuffer,
     op: ComputedBuffer,
     log: dict[str, SpyreTensorLayout],
 ) -> bool:
     """Apply flat-M projection to buf as an activation input to op.
 
-    Returns True and updates buf.committed_stl and log[buf.get_name()] if the
+    Returns True and moves buf's pinned layout and log[buf.get_name()] if the
     projection applies. Returns False and modifies nothing otherwise.
     Returns False immediately if buf is not a read dependency of op.
     """
-    if not hasattr(buf, "committed_stl"):
+    committed = _committed(sog, buf)
+    if committed is None:
         return False
     name = buf.get_name()
     x_dep = next(
@@ -1106,11 +1130,11 @@ def _try_apply_flat_projection(
     )
     if x_dep is None:
         return False
-    flat_stl = _try_flat_m_projection(buf, x_dep, op)
+    flat_stl = _try_flat_m_projection(sog, buf, committed, x_dep, op)
     if flat_stl is None:
         return False
-    old_device_size = list(buf.committed_stl.device_size)
-    buf.committed_stl = flat_stl
+    old_device_size = list(committed.device_size)
+    _commit(sog, buf, flat_stl)
     log[name] = flat_stl
     logger.info(
         "nonstick_dim_order: flat-M projection on %s — %s -> %s",
@@ -1122,6 +1146,7 @@ def _try_apply_flat_projection(
 
 
 def _apply_matmul_perf_reorder(
+    sog: SpyreOptimizationGraph,
     buf: ComputedBuffer,
     pinned: set[int],
     log: dict[str, SpyreTensorLayout],
@@ -1129,18 +1154,19 @@ def _apply_matmul_perf_reorder(
     """Promote the widest nonstick loop variable in buf to improve read locality.
 
     Respects pinned device positions set by _apply_correctness_constraints so
-    that correctness constraints are never displaced. Updates buf.committed_stl
-    in place when a beneficial swap exists; does nothing if no improvement is
-    found or buf has no committed_stl.
+    that correctness constraints are never displaced. Moves buf's pinned layout
+    when a beneficial swap exists; does nothing if no improvement is found or
+    buf has no pinned layout.
     """
-    reordered_stl = _try_matmul_perf_reorder(buf, pinned)
+    reordered_stl = _try_matmul_perf_reorder(sog, buf, pinned)
     if reordered_stl is not None:
-        buf.committed_stl = reordered_stl
+        _commit(sog, buf, reordered_stl)
         log[buf.get_name()] = reordered_stl
         logger.info("nonstick_dim_order: reordered %s", buf.get_name())
 
 
 def _apply_perf_reorders(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     pinned_dims: dict[str, set[int]],
     log: dict[str, SpyreTensorLayout],
@@ -1148,7 +1174,7 @@ def _apply_perf_reorders(
     """Apply flat-M projection and matmul perf reorder to matmul input buffers.
 
     Respects pinned_dims from _apply_correctness_constraints. Graph inputs are
-    excluded by name; only ComputedBuffers with committed_stl are processed.
+    excluded by name; only ComputedBuffers with a pinned layout are processed.
     When config.ndo_matmul_output_reorder is set, also attempts to reorder the
     matmul's own output buffer (but never flat-M projects it — that is only for
     activation inputs).
@@ -1158,7 +1184,7 @@ def _apply_perf_reorders(
     # QFP8WT K constraint: a batchmatmulfp8 knows which dim of its QFP8WT
     # weight is K (its reduction variable), so the weight's producer layout is
     # reordered to put K directly outside the stick, where readers take it.
-    _apply_qfp8wt_k_constraint(graph, log, pinned_dims)
+    _apply_qfp8wt_k_constraint(sog, graph, log, pinned_dims)
 
     already_reordered: set[str] = set()
     # Backward walk: each matmul is visited before its producer inputs, so
@@ -1194,12 +1220,12 @@ def _apply_perf_reorders(
             pinned = pinned_dims.get(name, set())
             # The matmul's own output is never a flat-M projection target
             # (only activation inputs qualify).
-            if buf is not op and _try_apply_flat_projection(buf, op, log):
+            if buf is not op and _try_apply_flat_projection(sog, buf, op, log):
                 continue
-            _apply_matmul_perf_reorder(buf, pinned, log)
+            _apply_matmul_perf_reorder(sog, buf, pinned, log)
 
 
-def reorder_nonstick_dims(graph: GraphLowering) -> None:
+def reorder_nonstick_dims(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Reorder non-stick dims for correctness then performance.
 
     Must run after optimize_restickify_locations and before finalize_layouts.
@@ -1212,8 +1238,8 @@ def reorder_nonstick_dims(graph: GraphLowering) -> None:
     """
     V.graph.nonstick_deferred = []
     log: dict[str, SpyreTensorLayout] = {}
-    pinned_dims = _apply_correctness_constraints(graph, log)
-    _apply_perf_reorders(graph, pinned_dims, log)
+    pinned_dims = _apply_correctness_constraints(sog, graph, log)
+    _apply_perf_reorders(sog, graph, pinned_dims, log)
     V.graph.nonstick_reorder_log = log
 
 
@@ -1274,15 +1300,7 @@ def _insert_mutation_relayout_copy(
     orig_stl_layout = target_layout
 
     # Step 1: copy-in: target (current layout) -> buf_tmp (required_stl).
-    _, buf_tmp = _create_restickify_node(
-        RestickifyArgInfo(
-            arg_name=target_name,
-            dep_index=None,
-            occurrence=0,
-            target_layout=buf_tmp_layout,
-        ),
-        mutation_op,
-    )
+    buf_tmp = _create_restickify_node(target_name, buf_tmp_layout)
     buf_tmp_name = buf_tmp.get_name()
     buf_tmp._input_layout_overrides = {target_name: orig_stl_layout}
 
@@ -1309,15 +1327,7 @@ def _insert_mutation_relayout_copy(
 
     # Step 3: copy-back: buf_tmp (required_stl) -> target_buf (original layout).
     buf_copyback_layout = _fixed_tiled(target_layout, required_stl)
-    _, buf_copyback = _create_restickify_node(
-        RestickifyArgInfo(
-            arg_name=buf_tmp_name,
-            dep_index=None,
-            occurrence=0,
-            target_layout=buf_copyback_layout,
-        ),
-        buf_tmp,  # use buf_tmp as metadata source, not mutation_op
-    )
+    buf_copyback = _create_restickify_node(buf_tmp_name, buf_copyback_layout)
     buf_copyback.layout = MutationLayoutSHOULDREMOVE(target_buf)
     # Right after the mutation op, in the list that holds it: a flat index past the
     # last op of a loop body would put the copy outside the loop.
@@ -1340,7 +1350,9 @@ def _insert_mutation_relayout_copy(
     )
 
 
-def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
+def reorder_nonstick_dims_mutation(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Execute deferred dim-order reorders recorded by reorder_nonstick_dims.
 
     Runs after insert_restickify when every buffer has a committed FixedTiledLayout.
@@ -1395,4 +1407,4 @@ def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
                 layout = _real_layout(buf)
                 if isinstance(layout, FixedTiledLayout):
                     required_layout = _fixed_tiled(layout, entry.required_stl)
-                    _insert_relayout_copy(graph, entry.op, buf, required_layout)
+                    _insert_relayout_copy(sog, graph, entry.op, buf, required_layout)

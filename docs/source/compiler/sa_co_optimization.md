@@ -1,23 +1,34 @@
 # Joint core-division + LX placement (the SA co-optimizer)
 
-`SaCoOptimizingSolver` decides two things at once: how each buffer's work is divided across
+`SAFamily` decides two things at once: how each buffer's work is divided across
 cores, and where the resulting per-core buffers live in the LX scratchpad. The two are coupled —
 a finer division shrinks a buffer's per-core footprint, which changes what fits in LX, which
 changes whether the division was worth taking — so solving them separately leaves the
 interaction on the table.
 
-For the placement-only annealer (a *different* class, with its own schedule) see
-[Simulated Annealing Layout Planner](simulated_annealing_layout.md). For the surrounding
-allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.md).
+For the packer it drives see [The permutation layout packer](permutation_packer.md).
+For the surrounding allocator and the other solvers, see
+[Scratchpad Planning](scratchpad_planning.md).
 
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
-`CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
-`cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
-the solver, which mutates it in place with a `chosen_division` and an `address`.
+`ScratchpadAllocator(layout_planning=SAFamily)`. It is also the family `plan_allocation` plans
+with again when a CP-SAT solve fails without a plan. Work division has left each op's split to
+the solve (`divide_later`), so the allocator's build (`Builder.build`) gives each box of the
+optimization graph its candidate division menu, the `division_pairs` compatibility relation on
+its data edges, and, where it could derive them, the per-candidate machinery that stands in for
+both (`division_space` and each edge's `residency`). The graph is then `under_constrained`, and
+the allocator calls the family's `plan_layout_and_core_divisions()`, which decides each box's
+`chosen_division` and `address` on the graph in place; `apply_plan` then writes them into the
+lowering.
+
+The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
+`graph.boxes` (parents, children, edge relations, division sources) and the score function compiled
+from the card's cost. `solve(model)` runs the restarts and installs the winner in the model.
+`read_back(model, graph)` writes the winner onto the boxes. The model hands the native packer one
+plain record per box (name, per-core size, uses, lifetime and in-place parents), so neither the
+packer nor a forked restart holds a graph object.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
 `V.graph.scheduler` is still `None`, so fusion has not happened yet. Anything the engine wants to
@@ -30,11 +41,11 @@ parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer`
 
 ## The search
 
-The state is the pair `(pi, W)`: the layout permutation `pi`, held in a composed
+The state is the pair `(pi, W)`: the layout permutation `pi`, held in a
 `NativePermutationLayoutSolver` packer, and the division vector `W`, one `DivisionConfig` per
 buffer. A config is a division as a *value* — the `CoreDivisionAndTiling` itself, a canonical
 hashable key identifying the choice it makes, and the menu position it came from, if any. The
-seed is every buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
+seed is every buffer at its first candidate with `pi` from a first-fit pass (`first_fit`). One geometric cool runs
 `min(sn, 50000)` steps at fixed proposal weights, where `n` counts the buffers that carry a division
 decision and `s` is `config.sa_coopt_steps_per_buffer` (default 100, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
@@ -121,7 +132,7 @@ those (`_GeneratedDivisions`); the rest read the enumerated menu (`_MenuDivision
 producer→consumer edge likewise gets an `_EdgeRelation`, which the residency gate and the recolor
 flood ask: computed per candidate off the buffer's geometry where both ends generate
 (`_ViewRelation`, which inverts the per-core view to construct the other end's division), and the
-`cd_parent_matches` table projected onto choices otherwise (`_TableRelation`). Two things are still
+`division_pairs` table projected onto choices otherwise (`_TableRelation`). Two things are still
 keyed by menu position: the `chosen_division` written back, and the relayout candidates and their
 prices (see [LX relayouts](#lx-relayouts)). A generated division finds its position by its key; one
 the menu does not carry is unpriced for a relayout, and is appended to the menu at write-back,
@@ -138,7 +149,7 @@ carried across tilings is uninterpretable rather than merely illegal. The tiling
 The space is **ragged**. Each tiling is judged in its own per-tile frame, the context
 `work_division_context_for_op(op, max_cores, tiling)` builds, as the CP-SAT menu is. A tile level
 cuts its axis's extent, so a core split of that axis must divide the smaller extent; it cuts the
-per-core span too, so `MAX_SPAN_BYTES` can admit a split map the untiled op cannot take. Each frame
+per-core span too, so `span_limit` can admit a split map the untiled op cannot take. Each frame
 also computes its own span floors (`span_floors`), so a tiling that shrinks a span lowers them. The
 per-axis domains are therefore not nested: under a count that divides its axis, a divisor of the
 per-tile extent divides the whole one, but a per-tile domain can hold a factor below the untiled
@@ -148,26 +159,26 @@ joint verdict is not nested either, so whatever falls back from a tiled config t
 checks the twin, as the recolor anchor does.
 
 So a tiling can pair with smaller splits than the untiled op can take. An op that fits at no split
-untiled is still tiled, if at all, by the opt-in span-overflow pass before the search, and an op
+untiled is still tiled, if at all, by the opt-in span-overflow planner before the search, and an op
 already tiled is offered no tiling. This search still only finds tilings that pay through LX
 residency.
 
 That payoff is not a derate. Every tiling-sensitive derate in the cost model is bounded by 1.0, and
-the objective's `_COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
+the objective's `COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
 tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as well as
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
 `ceil(extent / count)`, so its footprint is the tile the allocator predicts
-(`CoreDivisionBuffer.tile_sizes`) over `output_partition`. The padding its last tile computes is
-priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
-charge moves the padded full buffer (`CoreDivisionBuffer.padded_size`), while an outside consumer
+(`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
+priced through `Sym.paddings`: output traffic always, compute for a pointwise op only. The companion
+charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
 reads only its own extent of it. Such a count is offered only where every read advancing along the
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
 
-The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
-solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
-`config.auto_coarse_tiling` (off by default; see its comment).
+The tiling half is attached only where `ScratchpadAllocator._solver_chooses_tilings` holds: a
+solver that `generates_divisions()` (this engine), and `config.auto_coarse_tiling` (off by
+default; see its comment).
 
 Four move types:
 
@@ -182,7 +193,7 @@ Four move types:
   *or* one coarse tile level, never both. A division step is the drawn buffer's alone. A tiling step
   moves a **boundary**: `_retile_boundary` re-specs the drawn op's run from it to one end, truncated
   at the first op that refuses the spec. Runs are the groups `derive_tiling_groups` forms, measured
-  over `CoreDivisionBuffer.op_position`. Tile levels are concatenated onto the neighbour list, not
+  over `Box.op_position`. Tile levels are concatenated onto the neighbour list, not
   weighted against it (`OpSplitSpace.neighbours`).
 
 * **recolor** (weight 0.1) — draw a splitting anchor division, flood the residency relation
@@ -225,14 +236,14 @@ two revisions only once each.
 
 ### What the tiling costs, as an objective symbol
 
-`CoreDivisionBuffer.sym_tile_counts` declares one symbol per tileable axis, keyed
+`Sym.tile_counts` declares one symbol per tileable axis, keyed
 `(host_dim, is_reduction)`. This engine's menu lists no tiling, so its keys are every output dim the
 buffer's division space may tile, and the annealer binds each through the chosen config's
-`TileSpec.count_for`, 1 for an axis it leaves untiled. `CoOptimizingAllocator._extract_op_features`
+`TileSpec.count_for`, 1 for an axis it leaves untiled. The builder's `node_features`
 resolves each axis to the op's loop variable and hands the symbols to the extractor as a candidate
 tiling (`dump_cost_model._candidate_tiling`). `tiles_output_dim` is then a condition over them, and
 every branch on it a `Piecewise` (`cost_model._select`). With the derates pinned and the loop
-re-read not double-counted (`_COST_PARAMS`), depth reaches the price mainly through the
+re-read not double-counted (`COST_PARAMS`), depth reaches the price mainly through the
 `loop_factor` of each operand the loop re-reads.
 
 ### Residency across a tiling boundary
@@ -243,7 +254,7 @@ Nothing gives that residency back yet; a tile-local staging copy, placed by the 
 
 ### LX relayouts
 
-The allocator hands the engine one `RelayoutCopyBuffer` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
+The allocator hands the engine one `Relayout` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
 A copy is the LX destination of one (source, destination view) shuffle, and its residency is the decision that the shuffle fires.
 A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so on a given edge the divisions alone name the copy that serves it.
 
@@ -257,7 +268,7 @@ That is already a fixpoint, since dropping a source orphans only its own copies.
 A dropped buffer's range still pushed others out while the packer ran, which teaching the packer the coupling would avoid.
 It has not been needed: on the decode (ctx 512 and 2048) and prefill (128 and 512) attention graphs no final plan drops anything, and only the search's intermediate states do (21% of them on prefill 512), which the score prices.
 The write-back logs any drop at debug level (`_log_coupling_drops`), the signal to look for before changing the packer.
-The score, the dump and the write-back all read that resident set, and the write-back records each relayout read in `chosen_relayouts`, as CP-SAT does.
+The score, the dump and the write-back all read that resident set, and the write-back records each relayout read on its edge (`chosen_relayout`), as CP-SAT does.
 The eligibility that resident set rests on is kept incrementally: each move updates only the buffers it can change, and the cleanup reads only the eligible copies.
 So before committing anything, the write-back recounts eligibility from scratch and raises if the tracked state disagrees (`_check_tracked_eligibility`), and raises if a resident source has a mismatched consumer with no resident copy to read it through.
 Both are explicit raises, not asserts: either failure would commit a consumer reading LX in the wrong layout, and `python -O` strips an assert.
@@ -288,14 +299,14 @@ The memory-only fallback has no price for a shuffle, so under it every copy stay
 A relayout copy carries no division decision, so it buys the search no steps.
 Nor does a copy that is off take layout moves, or a place in the seed order.
 It is transparent to the packer, so no address depends on where it sits in `pi`, and a graph has many times more copies than buffers.
-So the seed's FirstFit pass treats every copy as pinned, which sorts the copies after the buffers and orders the buffers as the solve without copies does.
+So the seed's first-fit pass treats every copy as pinned, which sorts the copies after the buffers and orders the buffers as the solve without copies does.
 The rotate and reinsertion moves draw over the buffers and the eligible copies only (`_draw_layout_buffer`), the native packer giving a buffer's position in O(1), and the reinsertion sweep stops after the last such occupant.
 Drawn over every occupant, most layout moves went to copies that were off, and on the decode attention graphs with relayout prices raised tenfold the search ended 1-7% worse than the solve without relayouts, with no copy fired.
 Its price term is summed directly over the resident copies rather than compiled into the score function, since a graph can carry thousands of copies and each is zero while the copy is off.
 
 ## The apply round
 
-`CoOptimizingAllocator._post_solve` runs `apply_chosen_tilings` on the chosen `TileSpec`s
+`apply_plan` (`optimizer/apply_plan.py`) runs `apply_chosen_tilings` on the chosen `TileSpec`s
 before the divisions are committed, so the ownership is built against the already-tiled op, the
 same apply the CP-SAT solve uses. `check_priced_footprints` then checks that each tiled buffer's
 applied per-core footprint is the one it was placed at, and `commit_divisions` restates each
@@ -307,16 +318,16 @@ around.
 
 ## The objective
 
-**`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
-`sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
-every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
-expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per
+**`cost_expr`** is `graph.hardware.cost(graph)` (`spyre_v1_cost` in `optimizer/cost.py`), the
+symbolic prediction for the whole graph: the bundle prices of the features the builder set on each
+kernel node, built from every buffer's own `Sym.is_lx`/`Sym.core_divs` (the same symbols the
+CP-SAT engine's cost expression is built from). `plan_layout_and_core_divisions()` compiles it once, per
 solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency
 from whether its owning buffer's name is in `resident`, a split symbol's value from the config
-`chosen[idx]` itself. The compiled formula is evaluated fresh every step; unlike the
-`BundleCostObjective` it replaced, there is no incremental per-bundle memoization or dirty
-tracking, and so nothing to invalidate on a rejected move.
+`chosen[idx]` itself. The compiled formula is evaluated fresh every step; there is no
+incremental per-bundle memoization or dirty tracking, and so nothing to invalidate on a
+rejected move.
 
 **Memory-only** is the fallback, taken when `cost_expr` is `None` (the normal case for anything
 driving serialized captures, including the tests) or when it can't be compiled here — an
@@ -324,7 +335,7 @@ unrecognized free symbol (e.g. a dynamic-shape symbol the allocator's build left
 construction error `_build_score_fn` catches. It counts the HBM traffic a spill adds over
 residency, converted once to fixed-point microseconds. Being *differential*, a resident buffer
 contributes exactly zero and only spilled buffers are summed. Its weakness is why the cost model
-replaced it: a core division only matters through what it lets fit, so on a graph where
+is the primary objective: a core division only matters through what it lets fit, so on a graph where
 everything fits, every division scores the same and the search has nothing to optimize. The
 engine logs which objective it took.
 
@@ -334,8 +345,8 @@ code paths (`_is_broadcast_op`, `_transport_kind`, and the standalone-reduction/
 decide their branch by reading `ArgTraffic.mem`, which raises on a symbolic `is_lx` — so any op
 whose special bandwidth rate depends on residency (a broadcast, `cat0`/`cat1`, `transpose_outer`,
 or a `sumcol`-style reduction) either drops that rate silently or, if the read raises, sinks the
-whole expression back to the memory-only fallback. There is no per-bundle escape hatch for this
-the way `BundleCostObjective`'s concrete `predict_ops` calls had.
+whole expression back to the memory-only fallback. There is no per-bundle escape hatch: the
+expression is priced for the whole graph or not at all.
 :::
 
 **Companion traffic** is added to whichever of the two runs, at the HBM rate: the HBM reads and
@@ -380,9 +391,9 @@ same compile: every Inductor graph names its buffers `buf0..`, so names collide 
 graphs without lining up. Regenerating it requires a Spyre machine, since the feature extractor
 reads live Inductor IR.
 
-One contract is worth stating because it was wrong for a while. The allocator sets
-`parents = info["op_inputs"]` without intersecting the solver's buffer set, so an op's graph
-inputs, constants and extern outputs appear there. The solver **skips** parents it does not own
+One contract is worth stating explicitly. A box's reads are the
+optimization graph's, which do not stop at the solver's buffer set, so an op's graph inputs and
+extern outputs appear among its parents. The solver **skips** parents it does not own
 rather than asserting on them — a buffer the solver does not own is never LX-resident, so the
 edge has nothing to gate. Clone-eligible graph inputs are unaffected: those *are* solver buffers
 and resolve normally.
@@ -396,7 +407,6 @@ and resolve normally.
 
 * [Scratchpad Planning](scratchpad_planning.md) — the allocator, the other solvers, and the
   co-optimization concept
-* [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
-  annealer and its schedule
+* [The permutation layout packer](permutation_packer.md) — the packer the annealer drives
 * [Work Division Planning](work_division_planning.md) — where the candidate core divisions come
   from

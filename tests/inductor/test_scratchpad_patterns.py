@@ -23,31 +23,24 @@ import os
 
 import torch
 
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.allocator import (
-    LifetimeBoundBuffer,
     _lx_planning_size,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
+    best_fit,
+    first_fit,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    MemoryPlanSolver,
-    LifetimeBoundBuffer as Buffer,
-)
+from sog_boxes import box, edge, graph_of
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 
 
-def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Buffer]:
+def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Box]:
     return {
-        name: Buffer(name=name, size=size, uses=[])
-        for (name, size) in names_sizes.items()
+        name: box(name=name, size=size, uses=[]) for (name, size) in names_sizes.items()
     }
 
 
@@ -56,7 +49,7 @@ class Operation:
     name: str
     inputs: list[str]
     output: str
-    _buffer_registry: dict[str, Buffer]
+    _buffer_registry: dict[str, Box]
 
     @property
     def outputs(self):
@@ -65,7 +58,7 @@ class Operation:
 
 def make_operations(
     names_inputs_outputs: Iterable[tuple[str, str | list[str], str]],
-    buffers: dict[str, Buffer],
+    buffers: dict[str, Box],
 ) -> list[Operation]:
     result = []
     for name, ins, out in names_inputs_outputs:
@@ -98,7 +91,7 @@ AllocationResult = list[dict[str, Allocation]]
 
 
 def make_nonevicting_allocation_result(
-    buffers: dict[str, Buffer], addresses: dict[str, int], ops: list[Operation]
+    buffers: dict[str, Box], addresses: dict[str, int], ops: list[Operation]
 ) -> AllocationResult:
     """Simple way to create an allocation result if buffers don't move around and stay in memory
     from their first to their last op."""
@@ -137,9 +130,13 @@ def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationR
     return [{alloc.buffer: alloc for alloc in lst} for lst in lists]
 
 
+def _in_place_names(buffer: Box) -> list[str]:
+    return [e.parent.name for e in buffer.in_place]
+
+
 @dataclass
 class Pattern:
-    buffers: dict[str, Buffer]
+    buffers: dict[str, Box]
     operations: list[Operation]
     # A "good" allocation pattern that we want to compare to. The test verifies that this pattern
     # is valid and that the current result is at least as good -- that is, the HBM usage of the
@@ -169,7 +166,7 @@ class Pattern:
                     and buffer.uses[-1] == i
                     and buffer.size == output_buffer.size
                 ):
-                    output_buffer.in_place_parents.append(buffer_name)
+                    edge(buffer, output_buffer, in_place=True)
 
     def determine_inputs_outputs(self) -> tuple[list[str], list[str]]:
         # A buffer is an input if it is read before it is written. A buffer is an output if it is
@@ -226,9 +223,7 @@ class PatternTests:
             for name in PatternTests.PATTERNS:
 
                 def _test_solve(self, _n: str = name) -> None:
-                    self.run_pattern(
-                        self.solver_type, getattr(self, f"make_{_n}_pattern")()
-                    )
+                    self.run_pattern(self.place, getattr(self, f"make_{_n}_pattern")())
 
                 if name in xfails and not BYPASS_XFAIL:
                     _test_solve = expectedFailure(_test_solve)
@@ -353,9 +348,7 @@ class PatternTests:
                     f"operation {op.name}",
                 )
 
-    def verify_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
-    ):
+    def verify_actual_run(self, pattern: Pattern, planned_buffers: dict[str, Box]):
         # Verify that the actual run's allocation is valid. We assume that any allocation is "live"
         # during the entire liveness of the corresponding buffer.
         liveness_start = {}
@@ -408,9 +401,9 @@ class PatternTests:
                     if addr == other_addr:
                         self.assertTrue(
                             other_buffer_name
-                            in planned_buffers[buffer_name].in_place_parents
+                            in _in_place_names(planned_buffers[buffer_name])
                             or buffer_name
-                            in planned_buffers[other_buffer_name].in_place_parents,
+                            in _in_place_names(planned_buffers[other_buffer_name]),
                             f"Buffers {buffer_name} and {other_buffer_name} overlap during operation {op.name}",
                         )
                     elif addr <= other_addr:
@@ -430,7 +423,7 @@ class PatternTests:
             live_buffers.difference_update(deallocate_at[i + 1])
 
     def hbm_usage_for_good_allocation(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, Box]
     ) -> int:
         hbm_usage = 0
         allocation = pattern.good_allocation
@@ -443,7 +436,7 @@ class PatternTests:
         return hbm_usage
 
     def hbm_usage_for_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, Box]
     ) -> int:
         hbm_usage = 0
 
@@ -460,14 +453,17 @@ class PatternTests:
 
         return hbm_usage
 
-    def run_pattern(self, solver_type: type[MemoryPlanSolver], pattern: Pattern):
+    def run_pattern(
+        self,
+        place: Callable[[SpyreOptimizationGraph], list[Box]],
+        pattern: Pattern,
+    ):
         buffers_to_plan = [
             copy.deepcopy(buf)
             for buf in pattern.buffers.values()
             if buf.name not in pattern.inputs + pattern.outputs
         ]
-        solver = solver_type(buffers_to_plan, AVAILABLE_LX_SIZE)
-        planned_buffers = solver.plan_layout()
+        planned_buffers = place(graph_of(buffers_to_plan, AVAILABLE_LX_SIZE))
         planned_buffers = {buf.name: buf for buf in planned_buffers}
         # Verify that the currently implemented allocation is indeed valid
         self.verify_actual_run(pattern, planned_buffers)
@@ -1067,26 +1063,14 @@ class TestVerifyPatterns(PatternTests, TestCase, role="verify"):
 
 
 class TestBestFitPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = BestFitLayoutSolver
+    place = staticmethod(best_fit)
     expected_failures: ClassVar[frozenset[str]] = frozenset(
         {"eviction_reallocation", "simple_eviction"}
     )
 
 
 class TestFirstFitPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = FirstFitLayoutSolver
-    expected_failures: ClassVar[frozenset[str]] = frozenset(
-        {"eviction_reallocation", "simple_eviction"}
-    )
-
-
-class TestSimulatedAnnealingPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = SimulatedAnnealingLayoutSolver
-    # Simulated annealing is a permutation-based layout solver: it assigns each buffer a
-    # single fixed address for its whole lifetime and never evicts or reallocates.
-    # The two eviction patterns require moving a buffer to HBM and back (possibly
-    # at a different address), which this abstraction cannot express -- the same
-    # limitation shared by best-fit and first-fit.
+    place = staticmethod(first_fit)
     expected_failures: ClassVar[frozenset[str]] = frozenset(
         {"eviction_reallocation", "simple_eviction"}
     )

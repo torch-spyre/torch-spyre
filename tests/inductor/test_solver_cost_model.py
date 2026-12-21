@@ -44,6 +44,7 @@ from torch_spyre._inductor.cost_model import (
     _fused_hbm_bytes,
     charge_boundary_reads_once,
 )
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 ELEMS, DTYPE = 1024, 2
 BYTES = ELEMS * DTYPE
@@ -495,25 +496,22 @@ def test_a_resident_intermediate_is_still_free():
 # --------------------------------------------------------------- plumbing
 
 
-def test_predict_by_bundle_applies_the_once_rule(monkeypatch):
+def test_price_bundles_applies_the_once_rule():
     """The graph-level rule has to be reached through the real entry point."""
     bundles = [
         [_reader("C", "buf1", resident={"arg0_1"})],
         [_reader("D", "buf2", resident={"arg0_1"})],
     ]
-    monkeypatch.setattr(
-        cost_model, "group_features_by_bundle", lambda ops, feats: bundles
-    )
     charged_once = sum(
         cost_model.predict_ops(b) for b in charge_boundary_reads_once(bundles)
     )
     charged_twice = sum(cost_model.predict_ops(b) for b in bundles)
-    assert cost_model.predict_by_bundle([], {}) == pytest.approx(charged_once)
+    assert sum(cost_model.price_bundles(bundles)) == pytest.approx(charged_once)
     assert charged_once < charged_twice
 
 
 def test_a_boundary_reads_bytes_are_conserved_under_symbolic_residency():
-    """The solver objective must stay linear in ``sym_is_lx``: residency moves a
+    """The solver objective must stay linear in ``Sym.is_lx``: residency moves a
     boundary read's bytes between the reader and the clone without changing their sum,
     so the variable's weight comes from where they are priced, not from how many."""
     sym = sympy.Symbol("is_lx_arg0", integer=True)
@@ -752,12 +750,12 @@ def _stamps(op, graph):
 
 def test_extractor_reads_residency_from_is_lx(monkeypatch):
     from torch._inductor.virtualized import V
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionBuffer
+    from sog_boxes import box
 
     row, other, cores = sympy.symbols("row other cores", integer=True)
-    output = CoreDivisionBuffer("buf1", 128, [0])
-    source = CoreDivisionBuffer("buf0", 128, [0])
-    is_lx = {output.name: output.sym_is_lx, source.name: source.sym_is_lx}
+    output = box("buf1", 128, [0])
+    source = box("buf0", 128, [0])
+    is_lx = {output.name: Sym.is_lx(output.name), source.name: Sym.is_lx(source.name)}
     op = _extractable_op("buf1", ["buf0", "outside"])
     rw = op.get_read_writes()
     rw.writes.append(SimpleNamespace(index=row))
@@ -771,8 +769,8 @@ def test_extractor_reads_residency_from_is_lx(monkeypatch):
         feature = dcm.extract_op_features(op, {row: cores}, is_lx=is_lx)
     residency = {a.name: a.is_lx for a in feature.args}
     assert residency == {
-        "op_buf1": output.sym_is_lx,
-        "buf0": source.sym_is_lx,
+        "op_buf1": Sym.is_lx(output.name),
+        "buf0": Sym.is_lx(source.name),
         "outside": False,
     }
     assert feature.cores == cores
@@ -1031,15 +1029,14 @@ def test_store_symbolic_cost_matches_concrete():
         )
 
 
-def test_store_cost_composes_with_bundle_and_is_reported(monkeypatch):
+def test_store_cost_composes_with_bundle_and_is_reported():
     store = _indirect_store()
     # Store and reduction may coexist in a bundle; only the store is adjusted.
     reduction = _writer("buf9", is_boundary=False, resident=True)
     reduction.is_reduction = True
     bundles = [[store, reduction]]
-    monkeypatch.setattr(cost_model, "group_features_by_bundle", lambda *_: bundles)
-    before = cost_model.predict_by_bundle([], {}, CostParams(store_gbps_per_core=0))
-    after = cost_model.predict_by_bundle([], {}, CostParams())
+    before = sum(cost_model.price_bundles(bundles, CostParams(store_gbps_per_core=0)))
+    after = sum(cost_model.price_bundles(bundles, CostParams()))
     extra = cost_model._store_core_excess_ns([store], CostParams())
     assert after - before == pytest.approx(extra)
     assert f"indirect-store core limit: +{extra / 1000:.2f} us" in cost_model.explain(

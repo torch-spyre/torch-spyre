@@ -14,7 +14,7 @@
 
 """Rehydrate captured co-optimizer dumps into **real** substrate objects.
 
-The fixture JSON is produced by running the real ``CoOptimizingAllocator`` over
+The fixture JSON is produced by running the real ``ScratchpadAllocator`` over
 softmax/mlp/swiglu/sdpa/... and serializing the buffers handed to the solver
 (candidate menus + ``cd_parent_matches`` + placement/cost fields) plus the
 solver's chosen division + address per buffer.
@@ -43,11 +43,10 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
-    CoreDivisionBuffer,
-)
+from torch_spyre._inductor.optimizer.builder import set_division_pairs, set_in_place
+from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from sog_boxes import box, connect_names
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
@@ -57,11 +56,11 @@ LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json
 class CapturedGraph:
     """One captured graph: the solver INPUT (buffers) + the SOLVED reference."""
 
-    buffers: list[CoreDivisionBuffer]
+    buffers: list[Box]
     # name -> {"chosen_division": int|None, "address": int|None, "resident": bool}
     solved: dict[str, dict] = field(default_factory=dict)
 
-    def by_name(self) -> dict[str, CoreDivisionBuffer]:
+    def by_name(self) -> dict[str, Box]:
         return {b.name: b for b in self.buffers}
 
 
@@ -74,27 +73,43 @@ def _cd(d: dict) -> CoreDivisionAndTiling:
     )
 
 
-def _buf(d: dict) -> CoreDivisionBuffer:
+def _buf(d: dict) -> Box:
     # A nonzero boundary_cost marks the graph output, whose write-out happens
     # whether or not it is resident; everything else is an intermediate whose
     # producer write residency turns into a free LX write. That distinction is
     # exactly what ``BufferType`` encodes for the landed spill-cost formula.
     boundary = BufferType.Output if d["boundary_cost"] else BufferType.Intermediate
-    return CoreDivisionBuffer(
+    return box(
         name=d["name"],
         size=d["size"],
         uses=list(d["uses"]),
         first_use_is_read=d["first_use_is_read"],
-        in_place_parents=list(d["in_place_parents"]),
         residency_reason=d["residency_reason"],
         core_divisions=[_cd(cd) for cd in d["core_divisions"]],
-        parents=list(d["parents"]),
-        cd_parent_matches={
-            p: [tuple(pair) for pair in pairs]
-            for p, pairs in d["cd_parent_matches"].items()
-        },
         boundary=boundary,
     )
+
+
+def _bufs(ds: list[dict]) -> list[Box]:
+    """The captured buffers, each joined to its parents with their division
+    pairs and to its in-place parents (a parent the capture lacks is a source
+    node outside it; an in-place parent that is no parent was read after a
+    drain)."""
+    buffers = [_buf(d) for d in ds]
+    nodes: dict[str, Box] = {b.name: b for b in buffers}
+    for b, d in zip(buffers, ds):
+        drained = [p for p in d["in_place_parents"] if p not in d["parents"]]
+        connect_names(b, d["parents"], nodes)
+        connect_names(b, drained, nodes, drained=drained)
+        set_in_place(b, d["in_place_parents"])
+        set_division_pairs(
+            b,
+            {
+                p: [(pair[0], pair[1]) for pair in pairs]
+                for p, pairs in d["cd_parent_matches"].items()
+            },
+        )
+    return buffers
 
 
 def load_captures(
@@ -107,7 +122,7 @@ def load_captures(
     for case, graphs in raw.items():
         out[case] = [
             CapturedGraph(
-                buffers=[_buf(b) for b in g["inputs"]],
+                buffers=_bufs(g["inputs"]),
                 solved={s["name"]: s for s in g["solved"]},
             )
             for g in graphs

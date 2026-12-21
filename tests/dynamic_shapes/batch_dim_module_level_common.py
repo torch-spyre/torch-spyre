@@ -1914,7 +1914,7 @@ CASES: tuple[Case, ...] = (
         embedding_single_lookup_body,
         _make_single_emb_inputs(100352, 4096, "g42_emb"),
         op="copy",
-        note="Models: Granite 4.2, Gemma 4. Gemma 4's real 262144x2816 fp16 table (1.4 GB) is not tested: its per-core span (704 MB) exceeds the 256 MB hardware limit (MAX_SPAN_BYTES) and it fails without for_each_tile too",
+        note="Models: Granite 4.2, Gemma 4. Gemma 4's real 262144x2816 fp16 table (1.4 GB) is not tested: its per-core span (704 MB) exceeds the 256 MB hardware limit (Hardware.span_limit) and it fails without for_each_tile too",
     ),
     Case(
         "granite_4_2_attn_residual",

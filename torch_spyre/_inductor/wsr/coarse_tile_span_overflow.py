@@ -17,8 +17,8 @@
 Builds coarse-tile groups automatically when an op's per-core working set
 would overflow available span, for consumption by
 ``tile_groups()`` in ``loop_tiling_lowering.py``. Runs
-POST-stickification (see ``passes.py``'s
-``_maybe_coarse_tile_span_overflow``) — requires ``FixedTiledLayout``
+POST-stickification, from the optimizer (``optimizer.optimizer.generate``, or
+the CP-SAT solve's ``span_overflow_tilings``) — requires ``FixedTiledLayout``
 (``device_layout``) on all ops.
 """
 
@@ -27,13 +27,9 @@ from __future__ import annotations
 import sympy
 
 from torch._inductor.dependencies import MemoryDep
-from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
-    Operation,
-    Pointwise,
     Reduction,
-    Scan,
 )
 
 from ..errors import Unsupported
@@ -41,7 +37,7 @@ from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
 from ..pass_utils import op_out_coords, host_coordinates, indirect_info_from_op
 from ..ir import FixedTiledLayout
-from ..loop_node import all_ops
+from ..optimizer.graph import Box, SpyreOptimizationGraph, TilingPin
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
@@ -370,27 +366,19 @@ def _dims_to_hints(
 # because a Reduction producer's output dim numbering need not match its
 # consumer's.  The reduction-join branch is identical for both -- it always runs
 # the correspondence check -- which is what makes BMM -> BMM and BMM -> sum work.
-def span_overflow_groups(
-    graph: GraphLowering,
-) -> tuple[list[tuple], list[tuple[Operation, list[DimHint]]]]:
-    """Build tile_groups() groups from automatic span-overflow
-    plans.
+def span_overflow_groups(graph: SpyreOptimizationGraph) -> list[list[Box]]:
+    """Decide the coarse-tile groups of automatic span-overflow plans over
+    ``graph``'s nodes, in program order, and pin each member's tiling on its
+    node (:class:`TilingPin`). Returns the groups, in the order decided.
 
-    This adapter converts SpanOverflowTilePlans into the same group shape that
-    for_each_tile's lowering builds: ``[(ops, [(hint_id, count)])]``.  Ops that
-    a for_each_tile loop already tiles (they carry dim hints) are left alone.
-    ``is_reduction`` is not carried in the group-level ``levels`` list; it
-    lives on each op's own ``DimHint`` and is consulted directly by
-    ``build_loop_tiling_plan``.
+    A group has the shape for_each_tile's lowering builds: its ops and its
+    levels ``[(hint_id, count)]``.  Ops that a for_each_tile loop already
+    tiles (they carry dim hints) are left alone.  ``is_reduction`` is not
+    carried in the group-level ``levels`` list; it lives on each op's own
+    ``DimHint`` and is consulted directly by ``build_loop_tiling_plan``.
 
-    Returns a ``(groups, dim_hint_assignments)`` pair.  ``dim_hint_assignments``
-    is a list of ``(op, dim_hints)`` pairs this function decided on but did
-    NOT apply — applying them (setting ``op.dim_hints``) is the caller's
-    responsibility, and must happen before ``tile_groups()``/
-    ``validate_coarse_tile_groups`` run, since ``dim_hints`` is an input those
-    consume, not something they produce.  Keeping the assignment out of this
-    function's own decision logic keeps ``span_overflow_groups`` a pure
-    planning step: nothing here mutates ``op`` state.
+    The pins are the only thing this writes: ``coarse_tiling.
+    apply_pinned_tilings`` sets each op's ``dim_hints`` and tiles the lowering.
 
     A contiguous run of Pointwise ops shares one group/loop when either:
       - each op's own independently-searched plan
@@ -452,13 +440,13 @@ def span_overflow_groups(
     # bring a large one under the span limit. Every other op waits for the opt-in.
     indirect_only = config.ignore_span_overflow_hints
 
+    nodes = graph.nodes
     logger.debug(
         "[span-overflow groups] begin ops=%d sencores=%s",
-        len(graph.operations),
+        len(nodes),
         config.sencores,
     )
-    groups: list[tuple] = []
-    dim_hint_assignments: list[tuple[Operation, list[DimHint]]] = []
+    groups: list[list[Box]] = []
     next_hint_id = _SPAN_OVERFLOW_HINT_ID
     auto_tiled_producers: set[str] = set()
     # Output-range-tiled producers whose group was closed by a Reduction consumer joining it (see
@@ -474,9 +462,9 @@ def span_overflow_groups(
     # same unsynchronized-loop-nest risk as reading an auto_tiled_producers
     # entry, so both sets guard the same conflict checks below.
     loop_tiled_producers: set[str] = {
-        op.get_name()
-        for op in all_ops(graph.operations)
-        if isinstance(op, ComputedBuffer) and getattr(op, "dim_hints", [])
+        node.name
+        for node in nodes
+        if isinstance(node.op, ComputedBuffer) and getattr(node.op, "dim_hints", [])
     }
     _PwDims = tuple[tuple[int, int, bool], ...]
     current_group: list[tuple[ComputedBuffer, _PwDims]] = []
@@ -501,15 +489,11 @@ def span_overflow_groups(
         next_hint_id += len(signature)
         return hint_ids
 
-    def flush_current_group() -> None:
-        nonlocal current_group, current_signature
-        nonlocal current_root_is_reduction
-        if not current_group:
-            current_root_is_reduction = False
-            return
-
-        signature = current_signature
-        assert signature is not None
+    def pin_group(
+        members: list[tuple[ComputedBuffer, _PwDims]], signature: _PwDims
+    ) -> list:
+        """Pin the tiling of each op of ``members`` on its node as one new
+        group; return its levels."""
         hint_ids = allocate_hint_ids(signature)
         levels = [
             (hint_id, sympy.Integer(split_count))
@@ -517,33 +501,46 @@ def span_overflow_groups(
                 hint_ids, signature
             )
         ]
-
-        group_ops: list[Operation] = []
-        for grouped_op, dims in current_group:
-            dim_hint_assignments.append(
-                (grouped_op, _dims_to_hints(grouped_op, dims, hint_ids))
+        group_nodes = []
+        for position, (op, dims) in enumerate(members):
+            node = graph.node(op)
+            node.pins.tiling = TilingPin(
+                graph.tiling_groups,
+                position,
+                levels,
+                _dims_to_hints(op, dims, hint_ids),
             )
-            group_ops.append(grouped_op)
-            auto_tiled_producers.add(grouped_op.get_name())
+            group_nodes.append(node)
+            auto_tiled_producers.add(op.get_name())
+        graph.tiling_groups += 1
+        groups.append(group_nodes)
+        return levels
 
-        groups.append((group_ops, levels))
+    def flush_current_group() -> None:
+        nonlocal current_group, current_signature
+        nonlocal current_root_is_reduction
+        if not current_group:
+            current_root_is_reduction = False
+            return
+
+        assert current_signature is not None
+        levels = pin_group(current_group, current_signature)
         logger.debug(
             "[span-overflow groups] created group_index=%d ops=%s levels=%s",
             len(groups) - 1,
-            [op.get_name() for op in group_ops],
+            [op.get_name() for op, _dims in current_group],
             levels,
         )
         current_group = []
         current_signature = None
         current_root_is_reduction = False
 
-    for op in all_ops(graph.operations):
-        if not isinstance(op, ComputedBuffer):
+    for node in nodes:
+        # A pointwise, scan or reduction kernel, as work division divides.
+        if not node.divisible:
             flush_current_group()
             continue
-        if not isinstance(op.data, (Pointwise, Scan, Reduction)):
-            flush_current_group()
-            continue
+        op = node.op
         if isinstance(op.data, Reduction) and not list(op.data.ranges):
             flush_current_group()
             continue
@@ -794,16 +791,7 @@ def span_overflow_groups(
         # A K level is a partial accumulation, so K-only and combined output+K
         # plans cannot join or root a producer-consumer run.
         if has_reduction_range:
-            hint_ids = allocate_hint_ids(signature)
-            dim_hint_assignments.append((op, _dims_to_hints(op, signature, hint_ids)))
-            levels = [
-                (hint_id, sympy.Integer(split_count))
-                for hint_id, (_host_dim, split_count, _is_reduction) in zip(
-                    hint_ids, signature
-                )
-            ]
-            groups.append(([op], levels))
-            auto_tiled_producers.add(op.get_name())
+            levels = pin_group([(op, signature)], signature)
             logger.debug(
                 "[span-overflow groups] created group_index=%d op=%s levels=%s",
                 len(groups) - 1,
@@ -838,4 +826,4 @@ def span_overflow_groups(
         )
 
     flush_current_group()
-    return groups, dim_hint_assignments
+    return groups

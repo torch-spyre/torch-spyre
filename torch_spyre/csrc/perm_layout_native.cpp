@@ -159,7 +159,7 @@ class NativePermutationLayoutSolver {
     // hand to an in-place child (checked below). Derived here because it needs
     // ``first_use_is_read``, which nothing else retains -- the rest of the test
     // is recoverable from ``st->start``/``st->end``. The test is the one in
-    // ``plan_solver.check_in_place_parent_is_read``, "a use strictly after the
+    // ``graph.check_in_place_parent_is_read``, "a use strictly after the
     // first", kept term-for-term so a repeated index cannot pass as a read.
     std::vector<char> can_hand_over(n, 0);
     for (int i = 0; i < n; ++i) {

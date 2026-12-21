@@ -54,23 +54,21 @@ from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
 from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
-from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
+from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa
+from torch_spyre._inductor.optimizer.divisions import _spec_within_read_distance
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
-    _spec_within_read_distance,
-    commit_lx_views,
-    select_allocator,
+    ScratchpadAllocator,
+    allocator_for,
+    family_for,
 )
+from torch_spyre._inductor.optimizer.apply_plan import commit_lx_views
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    RelayoutCopyBuffer,
-    SolveError,
-    relayout_copy_name,
-)
+from torch_spyre._inductor.optimizer.builder import relayout_copy_name
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -81,6 +79,7 @@ from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
+from sog_boxes import box, graph_of  # noqa: E402
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
 
 try:
@@ -650,10 +649,10 @@ class AutomatedCoarseTilingTests(
         forked children or in sequence, and return the device result, the
         tiling, and per solve what it wrote back."""
         plans = []
-        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+        real = sa.SAFamily.plan_layout_and_core_divisions
 
-        def plan(solver, cost_expr=None):
-            out = real(solver, cost_expr)
+        def plan(solver):
+            out = real(solver)
             stats = dict(solver.last_solve_stats)
             plans.append(
                 SimpleNamespace(
@@ -672,7 +671,7 @@ class AutomatedCoarseTilingTests(
                     # Buffers whose winning division is generated and tiled.
                     generated_tiled=[
                         b.name
-                        for b, config in zip(out, solver.chosen)
+                        for b, config in zip(out, solver.model.chosen)
                         if config.menu_index is None and not config.tiling.is_untiled
                     ],
                 )
@@ -680,9 +679,7 @@ class AutomatedCoarseTilingTests(
             return out
 
         with (
-            patch.object(
-                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
-            ),
+            patch.object(sa.SAFamily, "plan_layout_and_core_divisions", plan),
             ts_inductor_config.patch(
                 sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
             ),
@@ -809,7 +806,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
     Integration check for the real ``_tiling_candidates`` wiring (config gates ->
     ``enumerate_tile_options`` -> the read-distance filter): under
     ``auto_coarse_tiling`` an unpinned op whose untiled read overflows
-    ``MAX_SPAN_BYTES`` loses the untiled option -- it must be tiled to fit --
+    the span limit loses the untiled option -- it must be tiled to fit --
     while a fitting op keeps it, and an op that cannot be tiled to fit raises
     ``Unsupported``, matching the span-overflow planner's own gate. No device or
     solve is needed: ``_tiling_candidates`` is a pure function of the op and
@@ -826,7 +823,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
     def _candidates(self, op, **overrides):
         cfg = {**self._AUTO_CFG, **overrides}
         with ts_inductor_config.patch(cfg):
-            alloc = select_allocator()
+            alloc = allocator_for(family_for(cfg["layout_solver"], SPYRE_V1))
             return alloc._tiling_candidates(op, cfg["sencores"])
 
     def test_untiled_dropped_for_overspan_unhinted_op(self):
@@ -876,7 +873,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 
         self.assertIn(unit_tile, self._candidates(op))
         with patch.object(
-            CoOptimizingAllocator,
+            ScratchpadAllocator,
             "_readers_by_name",
             {op.get_name(): [reader]},
             create=True,
@@ -890,7 +887,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
         op = _pointwise_op((1, 2, 16, 64))
         self.assertGreater(len(self._candidates(op)), 1)  # non-vacuity
         with patch.object(
-            CoOptimizingAllocator,
+            ScratchpadAllocator,
             "_prescribed_ops",
             frozenset({op.get_operation_name()}),
             create=True,
@@ -963,28 +960,6 @@ def _reads_graph_inputs_only(op) -> bool:
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
 
 
-@contextlib.contextmanager
-def _solve_errors():
-    """The ``SolveError`` each joint LX solve inside the block raises.
-
-    ``scratchpad_planning`` catches it and plans the graph again with first-fit
-    placement, so the compile succeeds and the results match CPU either way:
-    a case about the solve has to look here to fail.
-    """
-    errors: list[SolveError] = []
-    plan_allocation = CoOptimizingAllocator.plan_allocation
-
-    def recording(allocator, *args, **kwargs):
-        try:
-            return plan_allocation(allocator, *args, **kwargs)
-        except SolveError as error:
-            errors.append(error)
-            raise
-
-    with patch.object(CoOptimizingAllocator, "plan_allocation", recording):
-        yield errors
-
-
 def _hold_division_along_tiled_dim(cores: int):
     """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
 
@@ -994,7 +969,7 @@ def _hold_division_along_tiled_dim(cores: int):
     another footprint: two buffers the solve stacked then overlap, and one it
     merged in place do not, whichever of the two equal plans CP-SAT returned.
     """
-    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+    enumerate_divisions = ScratchpadAllocator._enumerate_core_divisions
 
     def held(alloc, op, max_cores, graph=None, tiling_menu=None):
         divisions, whole_space = enumerate_divisions(
@@ -1008,7 +983,7 @@ def _hold_division_along_tiled_dim(cores: int):
         ]
         return (kept, False) if kept else (divisions, whole_space)
 
-    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
+    return patch.object(ScratchpadAllocator, "_enumerate_core_divisions", held)
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
@@ -1047,7 +1022,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                     return consumer_menu
 
                 stack.enter_context(
-                    patch.object(CoOptimizingAllocator, "_tiling_candidates", offered)
+                    patch.object(ScratchpadAllocator, "_tiling_candidates", offered)
                 )
             stack.enter_context(torch.no_grad())
             stack.enter_context(t_inductor_config.patch(force_disable_caches=True))
@@ -1107,7 +1082,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
             return [TileSpec()]
 
         with (
-            patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
+            patch.object(ScratchpadAllocator, "_tiling_candidates", offered),
             patch(_CHOSEN_TILINGS, chosen),
         ):
             return self._compile(fn, args)
@@ -1247,7 +1222,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_tile] if _reads_graph_inputs_only(op) else [TileSpec()]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
         self._assert_close(device, cpu)
         nests = list(_nests(tiling).values())
@@ -1336,7 +1311,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_tile]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2 + 1, (x, y))
         self._assert_close(device, cpu)
         (nest,) = _nests(tiling).values()
@@ -1360,7 +1335,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_rows] if _reads_graph_inputs_only(op) else [_D0_BY_4]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
         self._assert_close(device, cpu)
         self.assertEqual(len(_nests(tiling)), 2, _describe(tiling))
@@ -1409,7 +1384,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [halves] if _reads_graph_inputs_only(op) else [unit_rows]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(
                 lambda x, y: (x + y)[:64].repeat(1, 2, 1) * 2, (x, y)
             )
@@ -1432,7 +1407,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [reduced_halves] if _reads_graph_inputs_only(op) else [unit_rows]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(
                 lambda x: x.sum(dim=1)[:64].repeat(1, 2, 1) * 2, (x,)
             )
@@ -1463,7 +1438,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 return [TileSpec()]
             return [_D0_BY_4]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(ScratchpadAllocator, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(fn, (x, y))
         self._assert_close(device, cpu)
         nests = [self._model_ops(nest) for nest in _nests(tiling).values()]
@@ -1485,17 +1460,12 @@ class TileOwnershipGroupingTests(unittest.TestCase):
     def test_narrowing_consumer_stays_out_of_its_producers_nest(self):
         # The consumer takes half the producer's rows, and the only tiling on
         # offer for either would walk them in one nest. A buffer read in part
-        # gets no pairs, so the solve may not pick that: the nest breaks at the
-        # consumer, as derive_tiling_groups breaks it. The CP-SAT model once
-        # joined the two anyway, found no plan (INFEASIBLE), and the first-fit
-        # re-plan hid it.
+        # gets no pairs, so the solve may not pick that.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        with _solve_errors() as errors:
-            cpu, device, tiling = self._compile(
-                lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
-            )
-        self.assertEqual(errors, [], "the CP-SAT solve found no plan")
+        cpu, device, tiling = self._compile(
+            lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
+        )
         self._assert_close(device, cpu)
         for nest in _nests(tiling).values():
             self.assertLess(len(self._model_ops(nest)), 2, _describe(tiling))
@@ -1780,7 +1750,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
             spec,
             lambda t: t.sum(dim=1, keepdim=True) * 2,
             tiling_patch=patch.object(
-                CoOptimizingAllocator, "_tiling_candidates", offered
+                ScratchpadAllocator, "_tiling_candidates", offered
             ),
         )
         nests = list(_nests(tiling).values())
@@ -1791,7 +1761,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
         # 10 rows padded to 12: 3 tiles of 4 and 4 of 3 both reach 12, so the
         # menu offers them beside the divisors; over the unpadded input it
         # offers the divisors alone.
-        real = CoOptimizingAllocator._tiling_candidates
+        real = ScratchpadAllocator._tiling_candidates
         menus: dict[str, list] = {}
 
         def recording(alloc, op, max_cores):
@@ -1807,7 +1777,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
                     (10, 64),
                     padded,
                     tiling_patch=patch.object(
-                        CoOptimizingAllocator, "_tiling_candidates", recording
+                        ScratchpadAllocator, "_tiling_candidates", recording
                     ),
                 )
                 (menu,) = menus.values()
@@ -1942,13 +1912,13 @@ class CommitLxViewsTests(unittest.TestCase):
 
     @staticmethod
     def _buf(name, address=None):
-        return CoreDivisionBuffer(
+        return box(
             name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
         resident, spilled = self._buf("a", address=0), self._buf("b")
-        commit_lx_views(self.graph, [resident, spilled], [])
+        commit_lx_views(graph_of([resident, spilled], 0), self.graph, [])
         self.assertEqual(resident.lx_view, self.judged["a"])
         self.assertIsNone(spilled.lx_view)
 
@@ -1965,7 +1935,7 @@ class CommitLxViewsTests(unittest.TestCase):
         source, consumer = self._buf("a", address=0), self._buf("b", address=128)
         # The copy is in the allocation but is not a buffer of the graph:
         # materialize_lx_relayouts gives its destination the plan's view.
-        copy = RelayoutCopyBuffer(
+        copy = Relayout(
             relayout_copy_name("a", 0),
             128,
             [1, 2],
@@ -1974,7 +1944,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_parent="a",
             group=0,
         )
-        commit_lx_views(self.graph, [source, copy, consumer], [plan])
+        commit_lx_views(graph_of([source, copy, consumer], 0), self.graph, [plan])
         self.assertIs(source.lx_view, plan.source_view)
         self.assertEqual(consumer.lx_view, self.judged["b"])
         self.assertIsNone(copy.lx_view)
@@ -2020,10 +1990,10 @@ def _hold_tilings(
     Every other buffer still anneals. The recolor flood assigns configs without
     asking a source, so it is filtered too. ``held`` collects the buffers held.
     """
-    build = sa.SaCoOptimizingSolver._build_sources
-    flood = sa.SaCoOptimizingSolver._flood_region
+    build = sa.SAModel._build_sources
+    flood = sa.SAModel._flood_region
 
-    def build_sources(solver: sa.SaCoOptimizingSolver) -> None:
+    def build_sources(solver: sa.SAModel) -> None:
         build(solver)
         for i, (buf, src) in enumerate(zip(solver._bufs, solver._sources)):
             if not isinstance(src, sa._GeneratedDivisions):
@@ -2041,7 +2011,7 @@ def _hold_tilings(
             solver._sources[i] = source
 
     def flood_region(
-        solver: sa.SaCoOptimizingSolver, anchor: int, config: sa.DivisionConfig
+        solver: sa.SAModel, anchor: int, config: sa.DivisionConfig
     ) -> dict[int, sa.DivisionConfig]:
         return {
             k: v
@@ -2050,12 +2020,8 @@ def _hold_tilings(
         }
 
     stack = contextlib.ExitStack()
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_build_sources", build_sources)
-    )
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_flood_region", flood_region)
-    )
+    stack.enter_context(patch.object(sa.SAModel, "_build_sources", build_sources))
+    stack.enter_context(patch.object(sa.SAModel, "_flood_region", flood_region))
     return stack
 
 

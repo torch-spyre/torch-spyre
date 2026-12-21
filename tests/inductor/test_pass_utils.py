@@ -460,15 +460,14 @@ def _layout_state_marked_op():
     op.operation_name = "op0"
     op.layouts = ["layouts-sentinel"]
     op.restick_cost_fn = "cost-sentinel"
-    op.committed_stl = "committed-sentinel"
     return op
 
 
 def test_redirect_computed_buffer_reads_keeps_layout_state():
     """Rebuilding a reader after layout propagation must not drop its results.
 
-    ``layouts``, ``restick_cost_fn`` and ``committed_stl`` are set by
-    propagate_spyre_tensor_layouts / nonstick_dim_order.  A rebuild that loses
+    ``layouts`` and ``restick_cost_fn`` are set by
+    propagate_spyre_tensor_layouts.  A rebuild that loses
     them makes later passes fail (KeyError in optimize_restickify, FixedLayout
     without ``device_layout`` in insert_restickify).
     """
@@ -485,7 +484,6 @@ def test_redirect_computed_buffer_reads_keeps_layout_state():
     assert rebuilt is not op
     assert rebuilt.layouts == ["layouts-sentinel"]
     assert rebuilt.restick_cost_fn == "cost-sentinel"
-    assert rebuilt.committed_stl == "committed-sentinel"
 
 
 def test_copy_op_metadata_layout_state_is_opt_in():
@@ -495,13 +493,12 @@ def test_copy_op_metadata_layout_state_is_opt_in():
     src = _layout_state_marked_op()
     default = types.SimpleNamespace()
     copy_op_metadata(src, default)
-    for attr in ("layouts", "restick_cost_fn", "committed_stl"):
+    for attr in ("layouts", "restick_cost_fn"):
         assert not hasattr(default, attr)
     opted = types.SimpleNamespace()
     copy_op_metadata(src, opted, layout_state=True)
     assert opted.layouts == ["layouts-sentinel"]
     assert opted.restick_cost_fn == "cost-sentinel"
-    assert opted.committed_stl == "committed-sentinel"
 
 
 @pytest.mark.parametrize("indexed_axis", [0, 1, 2])
@@ -643,7 +640,7 @@ def test_dedup_freed_name_is_not_reissued_during_spyre_compile():
     3. split_multi_ops registers a new op (gets op5); operations is now len 4.
     4. dedup_and_promote_constants removes one op from operations (len->3) and
        pops op3 from name_to_op entirely.
-    5. _maybe_scratchpad_planning registers another op: len(operations)==3 so
+    5. plan_allocation registers another op: len(operations)==3 so
        it tries op3 first, finds it not in name_to_op, and reissues it.
     """
     old_ops = [types.SimpleNamespace(operation_name=f"op{i}") for i in range(5)]

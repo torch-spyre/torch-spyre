@@ -93,8 +93,7 @@ and fusion have already run:
 
 ```
 CustomPreSchedulingPasses:
-  work_division
-  scratchpad_planning                  # LX allocation (phase 1)
+  optimize                             # work division and LX allocation (phase 1)
 
 ... Inductor scheduler construction ...
 

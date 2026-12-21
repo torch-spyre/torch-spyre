@@ -56,6 +56,7 @@ from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
+from torch_spyre._inductor.optimizer import residency as residency_module
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.padding import (
     _compute_digits,
@@ -65,7 +66,7 @@ from torch_spyre._inductor.padding import (
     _new_stick_device_dims,
     _restickify_input_required_extent,
 )
-from torch_spyre._inductor.scratchpad import allocator
+from torch_spyre._inductor.scratchpad import boundary_clones
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
@@ -334,12 +335,12 @@ class TestInsertPaddingIR(unittest.TestCase):
         # Clone-at-boundaries runs later in the same pass pipeline and can
         # insert an unrelated aten.clone ComputedBuffer for a graph input read
         # by both the padding copy op and the matmul -- disable it here (in
-        # both the allocator and utils bindings) so the captured ops reflect
-        # only insert_bmm_padding's own output. tearDown's loop restores both
-        # via the same patchers list as everything else here.
+        # the residency, boundary_clones and utils bindings) so the captured ops
+        # reflect only insert_bmm_padding's own output. tearDown's loop restores
+        # them via the same patchers list as everything else here.
         self.patchers.extend(
             patch.object(mod, "clone_at_graph_boundaries", lambda: False)
-            for mod in (allocator, scratchpad_utils)
+            for mod in (residency_module, boundary_clones, scratchpad_utils)
         )
 
         CustomPreSchedulingPassesWithCapture.initialize(self)
@@ -2112,7 +2113,8 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         # aten.clone ComputedBuffer at a graph input or output, so turn them off.
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(residency_module, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
@@ -2157,7 +2159,8 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         _RecordLayouts.drain()
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(residency_module, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):

@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import dataclasses
 import operator
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
 import sympy
@@ -50,7 +50,7 @@ from .. import config
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout
 from ..logging_utils import get_inductor_logger
-from ..loop_facts import counted_loop_path, is_looped
+from ..loop_facts import JOINT_TILING_AND_DIVISION_ATTR, counted_loop_path, is_looped
 from ..loop_node import all_ops, flat_view, request_loop_nodes
 from ..loop_queries import LoopProgram
 from ..pass_utils import (
@@ -62,7 +62,6 @@ from ..pass_utils import (
 )
 from ..propagate_hints import DimHint
 from ..views import convert_modular_indexing
-from ..work_division_constraints import JOINT_TILING_AND_DIVISION_ATTR
 from ..wsr.coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     reduction_loop_vars,
@@ -72,7 +71,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer
+from ..optimizer.graph import Box, SpyreOptimizationGraph
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -540,7 +539,7 @@ def derive_tiling_groups(
     not only the current group: that over-splits only where the producer is
     already in an earlier group, and it keeps where a group starts a function of
     the ops between a consumer and what it reads, which the SA co-optimizer
-    re-derives per move (``SaCoOptimizingSolver._run_bounds``). Returns
+    re-derives per move (``SAModel._run_bounds``). Returns
     ``(ops, level counts)`` per group.
 
     ``choices`` is keyed by operation name (``op.get_operation_name()``).
@@ -710,7 +709,7 @@ def _derive_hint_id_base(graph: GraphLowering) -> int:
 
 def _derive_group_idx_offset(graph: GraphLowering) -> int:
     """``max(loop_group_id[0] present, default=-1) + 1`` -- the same derivation
-    ``_maybe_coarse_tile_span_overflow`` uses to avoid a ``loop_group_id``
+    :func:`_tile_planner_groups` uses to avoid a ``loop_group_id``
     collision with a for_each_tile group stamped pre-stickification."""
     used = [
         path[0]
@@ -805,10 +804,10 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     validate_coarse_tile_groups(groups)
     reject_nested_loops(groups, "allocator coarse tiling")
     # This pass runs inside scratchpad/LX planning -- after stickification
-    # (insert_restickify) and the post-stickify span-overflow WSR pass -- so
-    # every op already carries a committed FixedTiledLayout. Use the
-    # post-stickify entry point, exactly as the sibling post-stickify
-    # consumer (_maybe_coarse_tile_span_overflow) does.
+    # (insert_restickify) and any pinned span-overflow tiling -- so every op
+    # already carries a committed FixedTiledLayout. Use the post-stickify entry
+    # point, exactly as the sibling post-stickify consumer
+    # (apply_pinned_tilings) does.
     before = {op.get_operation_name() for op in all_ops(graph.operations)}
     untiled_symbols = {
         op.get_name(): _symbols_by_dim(op)
@@ -841,41 +840,35 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
+def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    :func:`derive_tiling_groups` consume). Only an op's box carries a tiling:
+    the division of a graph input's clone or a relayout copy is untiled."""
     choices: dict[str, TileSpec] = {}
     for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
+        if buf.chosen_division is None:
             continue
         cd = buf.core_divisions[buf.chosen_division]
         if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
+            choices[graph.get_buffer(buf.name).get_operation_name()] = cd.tiling
     return choices
 
 
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
-    """Apply the coarse tilings ``planned`` carries; whether any was.
+def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> bool:
+    """Apply to ``graph`` the coarse tilings ``sog``'s boxes chose; whether any
+    was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
     divides it, so it joins the ops whose work division is still to do.
     """
-    from ..work_division import deferred_work_division
-
-    choices = chosen_tilings(graph, planned)
+    choices = chosen_tilings(graph, sog.boxes)
     if not choices:
         return False
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
     op_count = len(graph.operations)
-    before = {op.get_name() for op in all_ops(graph.operations)}
+    before = set(sog.nodes)
     try:
         apply_tilings(choices, graph)
     except Unsupported as exc:
@@ -887,17 +880,30 @@ def apply_chosen_tilings(
     assert len(graph.operations) >= op_count, (
         "coarse tiling apply must not drop operations"
     )
-    # Before work division nothing is deferred, and this updates a set nobody
-    # keeps, as in ``apply_planner_tilings``.
-    deferred_work_division(graph).update(
-        op.get_name()
-        for op in all_ops(graph.operations)
-        if op.get_name() not in before
-        and not is_looped(op)
-        and isinstance(op, ComputedBuffer)
-        and isinstance(op.data, (Pointwise, Reduction))
-    )
+    _divide_added_later(sog, before, lambda op: not is_looped(op))
     return True
+
+
+def _divide_added_later(
+    sog: SpyreOptimizationGraph, before: set[Box], admits: Callable
+) -> None:
+    """When work division is left to the solve, leave it the division of the
+    ops a tiling added, those whose node is not in ``before``: of the pointwise
+    and reduction ops ``admits``, as the ops it was left for."""
+    from ..optimizer.pins import divide_later
+
+    if sog.divides_later:
+        divide_later(
+            sog,
+            [
+                node
+                for node in sog.nodes
+                if node not in before
+                and isinstance(node.op, ComputedBuffer)
+                and isinstance(node.op.data, (Pointwise, Reduction))
+                and admits(node.op)
+            ],
+        )
 
 
 def splits_on_tile(
@@ -924,7 +930,7 @@ def splits_on_tile(
 
 
 def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
+    graph: GraphLowering, planned: Sequence[Box]
 ) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
     """The core division each op of ``graph`` takes from the solve's plan, as
     split factors keyed by the symbols the op iterates now, and one line for
@@ -973,32 +979,31 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the span-overflow pass does nothing. scratchpad_planning runs the
-# planner instead, before the allocator reads the graph (span_overflow_tilings,
-# called by allocator._plan_span_overflow). Each op of a planner group gets a
+# Under CP-SAT the graph generation (optimizer.optimizer.generate) pins no
+# span-overflow tiling. plan_allocation runs the planner instead, before the
+# allocator reads the graph (span_overflow_tilings, called by
+# allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
 # each menu, and apply_chosen_tilings applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
-# (apply_planner_tilings), as the pass would have tiled it.
+# (apply_pinned_tilings), as the generation would have tiled it.
 # --------------------------------------------------------------------------
 
 
 @dataclasses.dataclass(frozen=True)
 class SpanOverflowTilings:
-    """The span-overflow planner's groups, split by who tiles them.
+    """The span-overflow planner's groups of nodes, split by who tiles them.
 
     ``menus`` maps the name of each op the joint solve tiles to the tilings the
     solve picks from. ``left`` holds those ops' groups: if the solve fails, the
     fallback tiles them with the planner's tilings. ``kept`` holds the groups the
     solve cannot take, which are tiled before the solve with the planner's
-    tilings. ``dim_hint_assignments`` holds the planner's hints for every op;
-    tiling with the planner's tilings needs them.
+    tilings.
     """
 
     menus: dict[str, tuple[TileSpec, ...]]
-    left: list[tuple]
-    kept: list[tuple]
-    dim_hint_assignments: list[tuple[Operation, list]]
+    left: list[list[Box]]
+    kept: list[list[Box]]
 
 
 class _SolveTilingContext:
@@ -1006,7 +1011,7 @@ class _SolveTilingContext:
     graph, and each op's tiling space, built once per op."""
 
     def __init__(self, graph: GraphLowering) -> None:
-        from .allocator import _DivisionPins
+        from torch_spyre._inductor.optimizer.divisions import _DivisionPins
 
         self.graph = graph
         self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
@@ -1097,7 +1102,10 @@ def _span_overflow_candidates(
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
     from ..wsr.span_overflow_hint_analysis import _reduction_range_tiling_active
-    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+    from torch_spyre._inductor.optimizer.divisions import (
+        _op_read_span_is_evaluable,
+        _spec_within_read_distance,
+    )
 
     max_cores = config.sencores
     if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(
@@ -1171,17 +1179,19 @@ def _tiling_refusal(
 
 
 def _span_overflow_menu(
-    op: ComputedBuffer, hints: Sequence[Any], ctx: _SolveTilingContext
+    node: Box, ctx: _SolveTilingContext
 ) -> tuple[list[TileSpec], list[str]]:
-    """The tilings of ``op`` the solve picks from, and why each other candidate
-    was dropped.
+    """The tilings of ``node``'s op the solve picks from, and why each other
+    candidate was dropped. The planner's tiling is the one pinned on the node.
 
     The checks on the op (:func:`_op_refusal`) come first, since they drop every
     tiling. Then each candidate (:func:`_span_overflow_candidates`) has to pass
     the checks on the tiling (:func:`_tiling_refusal`). An empty menu keeps the
     op's group out of the solve: it gets the planner's tilings.
     """
-    planned, reason = _planner_tiling(op, hints)
+    op, pin = node.op, node.pins.tiling
+    assert pin is not None
+    planned, reason = _planner_tiling(op, pin.dim_hints)
     if reason is not None:
         return [], [f"the planner's tiling: {reason}"]
     reason = _op_refusal(op, ctx)
@@ -1198,73 +1208,75 @@ def _span_overflow_menu(
     return menu, refused
 
 
-def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
-    """Run the span-overflow planner, give each op its menu, and split the
+def span_overflow_tilings(
+    sog: SpyreOptimizationGraph, graph: GraphLowering
+) -> SpanOverflowTilings:
+    """Run the span-overflow planner on ``sog``, the graph of ``graph``, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    ``scratchpad_planning`` calls this before the joint solve, in place of the
-    span-overflow pass (``solve_decides_span_overflow_tiling``). A group whose
-    every op has a menu (:func:`_span_overflow_menu`) is left to the solve. A
-    group is left only whole, because it is one loop nest. The other groups are
-    kept: the caller tiles them before the solve, with the planner's tilings.
+    ``plan_allocation`` calls this before the joint solve, when the graph
+    generation left the tilings to it (``solve_decides_span_overflow_tiling``).
+    A group whose
+    every op has a menu (:func:`_span_overflow_menu`) is left to the solve, and
+    its pins say so. A group is left only whole, because it is one loop nest.
+    The other groups are kept: the caller tiles them before the solve, with the
+    planner's tilings.
     """
     from ..sharded_hbm import touches_sharded_storage
 
-    groups, dim_hint_assignments = span_overflow_groups(graph)
+    groups = span_overflow_groups(sog)
     # The pass refuses a nested group whoever would tile it; so does this.
-    reject_nested_loops(groups, "span-overflow coarse tiling")
+    reject_nested_loops(
+        [_planned_group(nodes) for nodes in groups], "span-overflow coarse tiling"
+    )
     # The shard plan has pinned and checked its ops untiled.
     sharded = [
-        op.get_name()
-        for group_ops, _levels in groups
-        for op in group_ops
-        if touches_sharded_storage(graph, op)
+        node.name
+        for nodes in groups
+        for node in nodes
+        if touches_sharded_storage(graph, node.op)
     ]
     if sharded:
         raise Unsupported(
             "span-overflow coarse tiling of ops on sharded storage is not "
             f"supported: {', '.join(sharded)}"
         )
-    hints_of = {op.get_name(): hints for op, hints in dim_hint_assignments}
     ctx = _SolveTilingContext(graph)
     menus: dict[str, tuple[TileSpec, ...]] = {}
-    left: list[tuple] = []
-    kept: list[tuple] = []
-    for group in groups:
+    left: list[list[Box]] = []
+    kept: list[list[Box]] = []
+    for nodes in groups:
         group_menus: dict[str, tuple[TileSpec, ...]] = {}
-        for op in group[0]:
-            name = op.get_name()
-            menu, refused = _span_overflow_menu(op, hints_of[name], ctx)
+        for node in nodes:
+            menu, refused = _span_overflow_menu(node, ctx)
             if not menu:
                 logger.debug(
                     "span-overflow group of %s tiled with the planner's tilings: %s",
-                    name,
+                    node.name,
                     "; ".join(refused),
                 )
-                kept.append(group)
+                kept.append(nodes)
                 break
-            group_menus[name] = tuple(menu)
+            group_menus[node.name] = tuple(menu)
         else:
             menus.update(group_menus)
-            left.append(group)
-    return SpanOverflowTilings(menus, left, kept, list(dim_hint_assignments))
+            left.append(nodes)
+            for node in nodes:
+                assert node.pins.tiling is not None
+                node.pins.tiling.solve = True
+    return SpanOverflowTilings(menus, left, kept)
 
 
-def _tile_planner_groups(
-    graph: GraphLowering,
-    groups: list[tuple],
-    dim_hint_assignments: Sequence[tuple[Operation, list]],
-) -> None:
-    """Tile ``groups`` with the planner's hints."""
-    # span_overflow_groups is a pure planning step: it decides each op's
-    # dim_hints but does not set them.  Apply them now, before
-    # validate_coarse_tile_groups/tile_groups run, since dim_hints is an input
-    # those consume (the plan's hint lookups), not something they produce.
-    # Only the members of ``groups``: an op the solve tiles carries no hints.
-    members = {id(op) for group_ops, _levels in groups for op in group_ops}
-    for op, dim_hints in dim_hint_assignments:
-        if id(op) in members:
-            op.dim_hints = dim_hints  # type: ignore[attr-defined]
+def _planned_group(nodes: Sequence[Box]) -> tuple[list[Operation], Any]:
+    """The planner group of ``nodes``, as ``tile_groups`` takes it: their ops
+    and their pinned levels."""
+    pin = nodes[0].pins.tiling
+    assert pin is not None
+    return [node.op for node in nodes], pin.levels
+
+
+def _tile_planner_groups(graph: GraphLowering, groups: list[tuple]) -> None:
+    """Tile ``groups``, whose ops carry the planner's hints."""
     # Compute offset to avoid loop_group_id collision with any groups already
     # stamped by splice_while_loops (for_each_tile), or by an earlier call on
     # the same graph (the groups the solve cannot take, before a failed solve's
@@ -1293,30 +1305,33 @@ def _tile_planner_groups(
     )
 
 
-def apply_planner_tilings(
-    graph: GraphLowering,
-    groups: list[tuple],
-    dim_hint_assignments: Sequence[tuple[Operation, list]],
+def apply_pinned_tilings(
+    sog: SpyreOptimizationGraph, graph: GraphLowering, *, solve_failed: bool = False
 ) -> None:
-    """Tile ``groups`` with the planner's tilings.
-
-    The span-overflow pass calls this before work division. Under CP-SAT
-    ``scratchpad_planning`` calls it instead: for the groups the solve cannot
-    take, before the solve, and for the others if the solve fails. Work division
-    has been deferred by then (``defer_work_division``), so the ops the tiling adds join
-    the deferred set, as they would have if the pass had added them. Before
-    work division nothing is deferred, and nothing joins.
-    """
-    if not groups:
+    """Tile ``graph`` with the planner tilings pinned on ``sog``'s nodes and not
+    yet applied, in the planner's groups: all but those left to the joint
+    solve, or, once that solve failed, those too. The ops the tiling adds are
+    left to the solve to divide, as the ops the pass added were, if work
+    division was left to it."""
+    members: dict[int, list[tuple[int, Box]]] = {}
+    for node in sog.nodes:
+        pin = node.pins.tiling
+        if pin is not None and not pin.applied and (solve_failed or not pin.solve):
+            members.setdefault(pin.group, []).append((pin.position, node))
+    if not members:
         return
-    from ..work_division import deferred_work_division
-
-    before = {op.get_name() for op in all_ops(graph.operations)}
-    _tile_planner_groups(graph, groups, dim_hint_assignments)
-    deferred_work_division(graph).update(
-        op.get_name()
-        for op in all_ops(graph.operations)
-        if op.get_name() not in before
-        and isinstance(op, ComputedBuffer)
-        and isinstance(op.data, (Pointwise, Reduction))
-    )
+    groups = []
+    for group in sorted(members):
+        nodes = [node for _, node in sorted(members[group], key=lambda m: m[0])]
+        for node in nodes:
+            pin = node.pins.tiling
+            assert pin is not None
+            # The planner decides each op's dim_hints but does not set them:
+            # they are an input of validate_coarse_tile_groups/tile_groups (the
+            # plan's hint lookups), so they are set before those run.
+            node.op.dim_hints = pin.dim_hints
+            pin.applied = True
+        groups.append(_planned_group(nodes))
+    before = set(sog.nodes)
+    _tile_planner_groups(graph, groups)
+    _divide_added_later(sog, before, lambda op: True)

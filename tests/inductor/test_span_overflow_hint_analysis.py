@@ -40,7 +40,6 @@ import sys
 import regex as re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
-from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
 
 import sympy
 import torch
@@ -78,13 +77,15 @@ from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     build_loop_tiling_plan,
     tile_groups,
 )
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     _SPAN_OVERFLOW_HINT_ID,
     _dims_to_hints,
     span_overflow_groups,
 )
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.scratchpad.allocator import (
+from torch_spyre._inductor.optimizer.divisions import (
     _drop_read_distance_violations,
     _op_read_span_is_evaluable,
     _spec_within_read_distance,
@@ -105,6 +106,7 @@ from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
 import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
 import torch_spyre._inductor.wsr.span_overflow_hint_analysis as soha
 
+MAX_SPAN_BYTES = SPYRE_V1.span_limit
 
 _LAUNCH_JOBPLAN = "torch_spyre.execution.kernel_runner.launch_jobplan"
 _PREPARE_KERNEL = "torch_spyre.execution.kernel_runner.prepare_kernel"
@@ -134,6 +136,10 @@ def rejects_nested_loops(test):
     return wrapper
 
 
+# A torch.device, as on a real layout: the graph build reads its type.
+_SPYRE = torch.device("spyre", 0)
+
+
 def _fixed_tiled_layout(shape, dtype=torch.float16):
     """Build the same kind of physical layout used by real Spyre lowering."""
     size = list(shape)
@@ -142,13 +148,13 @@ def _fixed_tiled_layout(shape, dtype=torch.float16):
     size_ints = [int(s) for s in size]
     if not size_ints:
         device_layout = SpyreTensorLayout([], dtype)
-        return FixedTiledLayout("spyre:0", dtype, size, stride, device_layout)
+        return FixedTiledLayout(_SPYRE, dtype, size, stride, device_layout)
 
     within_stick_dim = len(size_ints) - 1
     dim_order = [i for i in range(len(size_ints)) if i != within_stick_dim]
     dim_order.append(within_stick_dim)
     device_layout = SpyreTensorLayout(size_ints, stride_ints, dtype, dim_order)
-    return FixedTiledLayout("spyre:0", dtype, size, stride, device_layout)
+    return FixedTiledLayout(_SPYRE, dtype, size, stride, device_layout)
 
 
 def _output_symbols_for_shape(shape):
@@ -183,6 +189,7 @@ def _pointwise_op(shape, name="buf0"):
     """Return a real ComputedBuffer with a lightweight Pointwise mock."""
     data = MagicMock(spec=Pointwise)
     data.ranges = list(shape)
+    data.is_zero_elements.return_value = False
     layout = _fixed_tiled_layout(shape)
     op = ComputedBuffer(
         name=name,
@@ -219,6 +226,7 @@ def _reduction_op(shape, reduction_ranges=(64,), name="buf0", reduction_type="su
     data.ranges = list(shape)
     data.reduction_ranges = list(reduction_ranges)
     data.reduction_type = reduction_type
+    data.is_zero_elements.return_value = False
     layout = _fixed_tiled_layout(shape)
     op = ComputedBuffer(
         name=name,
@@ -271,7 +279,8 @@ def _real_sum_op(reduction_ranges, name="buf0"):
 
 
 def _graph(operations):
-    return SimpleNamespace(operations=operations)
+    # No buffers or inputs to resolve: the graph build joins no reads.
+    return SimpleNamespace(operations=operations, name_to_buffer={}, graph_inputs={})
 
 
 def _out_coords_for_bhld(_op):
@@ -321,19 +330,22 @@ def _out_coords_distinct_producer_consumer(op):
 
 
 def _apply_span_overflow(graph):
-    """Run span_overflow_groups and apply its dim_hints assignments.
+    """Run span_overflow_groups over ``graph``'s optimization graph and set
+    each grouped op's dim_hints from its pin; return the groups as
+    ``(ops, levels)``.
 
-    span_overflow_groups is a pure planning step: it returns
-    (groups, dim_hint_assignments) without mutating any op.  Real callers
-    (_maybe_coarse_tile_span_overflow in passes.py) apply the assignments
-    themselves before coarse_tile()/validate_coarse_tile_groups run; tests
-    that inspect op.dim_hints after calling span_overflow_groups need to do
-    the same, so this helper mirrors that call site.
+    The planner only pins its tilings.  The apply (apply_pinned_tilings) sets
+    the hints from the pins before validate_coarse_tile_groups and the tiling
+    run; tests that inspect op.dim_hints after the planner do the same, so this
+    helper mirrors that step.
     """
-    groups, dim_hint_assignments = span_overflow_groups(graph)
-    for op, dim_hints in dim_hint_assignments:
-        op.dim_hints = dim_hints
-    return groups
+    groups = span_overflow_groups(SpyreOptimizationGraph(graph))
+    for nodes in groups:
+        for node in nodes:
+            node.op.dim_hints = node.pins.tiling.dim_hints
+    return [
+        ([node.op for node in nodes], nodes[0].pins.tiling.levels) for nodes in groups
+    ]
 
 
 def _run_span_overflow_groups(op):
@@ -2261,7 +2273,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         self.assertEqual(plan.chunking_infos[0].selected_device_dim_size, _E2E_SHAPE[1])
 
     def test_auto_planner_rejects_split_counts_above_codegen_cap(self):
-        # (4096, 4096) fp16 is 32MB total; capping MAX_SPAN_BYTES well below
+        # (4096, 4096) fp16 is 32MB total; capping the span limit well below
         # that proves a nontrivial split is required.  With the auto split cap
         # patched to 1, every nontrivial divisor is rejected before combo
         # validation, so the planner must fail instead of silently accepting an
@@ -2269,7 +2281,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         op = _pointwise_op((4096, 4096))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 4 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 4 * 1024 * 1024),
             patch.object(soha, "_MAX_AUTO_TILE_SPLIT_COUNT", 1),
         ):
             with self.assertRaisesRegex(Unsupported, "no combined split"):
@@ -2375,8 +2387,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._output_span_candidates_from_op",
@@ -2415,8 +2427,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -2454,8 +2466,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr."
@@ -2524,8 +2536,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr."
@@ -2588,8 +2600,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._output_span_candidates_from_op",
@@ -2625,8 +2637,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                5 * 1024 * 1024,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: 5 * 1024 * 1024,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._output_span_candidates_from_op",
@@ -3239,7 +3251,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         layout = _fixed_tiled_layout((64, 4_194_304, 64))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(lhs, layout)]),
             patch.object(
                 soha, "_output_symbol_to_dim", return_value={b: 0, m: 1, n: 2}
@@ -3665,8 +3677,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -3721,8 +3733,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._output_span_candidates_from_op",
@@ -3777,8 +3789,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._output_span_candidates_from_op",
@@ -3885,8 +3897,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         op = _pointwise_op((1, 17, 16, 64))
 
         with patch(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-            32768,
+            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+            lambda: 32768,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 
@@ -3900,8 +3912,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         op = _reduction_op((1, 17, 16, 64))
 
         with patch(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-            32768,
+            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+            lambda: 32768,
         ):
             with self.assertRaisesRegex(Unsupported, "no combined split"):
                 plan_span_overflow_tile(op, max_cores=4)
@@ -3969,8 +3981,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                MAX_SPAN_BYTES,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: MAX_SPAN_BYTES,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -4298,7 +4310,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         layout = _fixed_tiled_layout((4_194_304, 64))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
@@ -4328,7 +4340,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         layout = _fixed_tiled_layout((8192, 8192, 64))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={n: 0}),
         ):
@@ -4356,7 +4368,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         layout = _fixed_tiled_layout((4_194_304, 64))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(
                 soha, "_input_read_deps", return_value=[(dep0, layout), (dep1, layout)]
             ),
@@ -4374,7 +4386,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         layout = _fixed_tiled_layout((64,))
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
         ):
@@ -4407,7 +4419,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         )
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={p: 0, q: 1}),
             patch.object(
@@ -4462,7 +4474,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         ]
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(
                 soha,
@@ -4534,7 +4546,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         op.get_name.return_value = "buf0"
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_output_write_dep", return_value=out_dep),
             patch.object(soha, "_output_symbol_to_dim", return_value={p: 0, q: 1}),
             patch.object(
@@ -4565,7 +4577,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         """
         op = _pointwise_op((4096, 4096, 4096, 64))
 
-        with patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES):
+        with patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES):
             plan = plan_span_overflow_tile(op, max_cores=1)
 
         self.assertIsNotNone(plan)
@@ -4573,7 +4585,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
     def test_pointwise_too_many_overflow_dims_raises(self):
         op = _pointwise_op((64, 64, 64, 64, 64, 64))
 
-        with patch.object(soha, "MAX_SPAN_BYTES", 1):
+        with patch.object(soha, "span_limit", lambda: 1):
             with self.assertRaisesRegex(Exception, "bounded search limit"):
                 plan_span_overflow_tile(op, max_cores=1)
 
@@ -5066,7 +5078,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
             reduction_type
         )
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", span_limit),
+            patch.object(soha, "span_limit", lambda: span_limit),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
@@ -5121,7 +5133,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
             "sum", reduction_ranges=(65537,)
         )
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
@@ -5155,7 +5167,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
                 )
                 self.assertTrue(soha._supports_reduction_range_tiling(op))
                 with (
-                    patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+                    patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
                     patch.object(
                         soha, "_output_span_candidates_from_op", return_value=[]
                     ),
@@ -5230,7 +5242,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         dep = MemoryDep("arg0", m * 65536 + k, (m, k), (20, 65536))
         layout = _fixed_tiled_layout((20, 65536))
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 1024),
+            patch.object(soha, "span_limit", lambda: 1024),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
             patch.object(soha, "device_coordinates", return_value=[m + k, k]),
@@ -5254,7 +5266,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         # test_bmm_k_span_overflow_respects_reduction_tiling_kill_switch.
         op, (b, m, n, _k), rhs_dep, rhs_layout = self._reduction_dim_overflow_op("sum")
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
@@ -5305,7 +5317,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
             return [output_candidate]
 
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(
                 soha, "_combined_tile_stick_alignment_error", return_value=None
             ),
@@ -5389,7 +5401,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         dep = MemoryDep("arg0", m * 64 + k, (m, k), (4_194_304, 64))
         layout = _fixed_tiled_layout((4_194_304, 64))
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
@@ -5447,7 +5459,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         rhs_dep = MemoryDep("rhs", k * 64 + n, (k, n), (65536, 64))
         rhs_layout = _fixed_tiled_layout((65536, 64), dtype=torch.int32)
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
             ),
@@ -5474,7 +5486,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         with (
             # best case: k0(2) * [m->1, k1->64] * k1_stick(64) * 2 B = 16 KiB;
             # charging m at full 4096 -> ~1 MiB, which this limit would flag.
-            patch.object(soha, "MAX_SPAN_BYTES", 512 * 1024),
+            patch.object(soha, "span_limit", lambda: 512 * 1024),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
             patch.object(
@@ -5515,7 +5527,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
             # Tiny on purpose: the old (buggy) estimate for this shape is
             # ~800 MB and would trip any realistic limit; the fix skips the
             # coordinate entirely rather than comparing an assumed bound.
-            patch.object(soha, "MAX_SPAN_BYTES", 1024),
+            patch.object(soha, "span_limit", lambda: 1024),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
             ),
@@ -5535,7 +5547,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         # too, not just for the search's own post-search kill-switch check.
         op, (b, m, n, _k), rhs_dep, rhs_layout = self._reduction_dim_overflow_op("mean")
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
             ),
@@ -5573,7 +5585,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         rhs_dep = MemoryDep("rhs", k * 64 + n, (k, n), (4096, 64))
         rhs_layout = _fixed_tiled_layout((4096, 64))
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 4096),
+            patch.object(soha, "span_limit", lambda: 4096),
             patch.object(soha, "_output_span_candidates_from_op", return_value=[]),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
@@ -5599,7 +5611,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         )
         layout = _fixed_tiled_layout((8, 65536, 1024))
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", MAX_SPAN_BYTES),
+            patch.object(soha, "span_limit", lambda: MAX_SPAN_BYTES),
             patch.object(soha, "_input_read_deps", return_value=[(dep, layout)]),
             patch.object(soha, "_output_symbol_to_dim", return_value={m: 0}),
         ):
@@ -5650,7 +5662,7 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
         rhs_dep = MemoryDep("rhs", k * 64 + n, (k, n), (65536, 64))
         rhs_layout = _fixed_tiled_layout((65536, 64))
         with (
-            patch.object(soha, "MAX_SPAN_BYTES", 5 * 1024 * 1024),
+            patch.object(soha, "span_limit", lambda: 5 * 1024 * 1024),
             patch.object(
                 soha, "_input_read_deps", return_value=[(rhs_dep, rhs_layout)]
             ),
@@ -6160,7 +6172,10 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
             expect_ops=(BATCH_MATMUL_OP, "sum"),
         )
 
-    @patch("torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES", 8192)
+    @patch(
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+        lambda: 8192,
+    )
     @config.patch(
         {
             "sencores": 4,
@@ -6189,7 +6204,10 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
         self.assertIn("LoopSpec(", src)
         self.assertIn("sympify('5')", src)
 
-    @patch("torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES", 8192)
+    @patch(
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+        lambda: 8192,
+    )
     @config.patch(
         {
             "sencores": 4,
@@ -6439,7 +6457,10 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
     # synchronized group by test_lm_head_matmul_joins_tiled_restickify_producer
     # -- so this test always asserted the same outcome as that one.
 
-    @patch("torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES", 8192)
+    @patch(
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+        lambda: 8192,
+    )
     @config.patch(
         {
             "sencores": 4,
@@ -7049,7 +7070,7 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
         different code: ``splice_while_loops`` (``for_each_tile``) runs
         PRE-stickification, so the operands still carry a plain ``FixedLayout``
         and ``_insert_read_copy_ops`` takes its ``else`` branch, while
-        ``_maybe_coarse_tile_span_overflow`` runs POST-stickification, hits the
+        the span-overflow tiling runs POST-stickification, hits the
         ``FixedTiledLayout`` branch, and cannot map a bmm's iteration space
         onto an operand's dimensions (see the TODO there).
 
@@ -7548,9 +7569,8 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
                     {"ignore_span_overflow_hints": ignore_span_overflow_hints}
                 ),
                 patch(
-                    "torch_spyre._inductor.wsr.span_overflow_hint_analysis."
-                    "MAX_SPAN_BYTES",
-                    512 * 1024,
+                    "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                    lambda: 512 * 1024,
                 ),
             ):
                 cfn = torch.compile(fn, dynamic=False)
@@ -7591,8 +7611,8 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
         }
     )
     @patch(
-        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-        512 * 1024,
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+        lambda: 512 * 1024,
     )
     def test_mean_reduction_range_overflow_raises_at_compile(self):
         """End-to-end: a ``mean`` whose averaged-over axis overflows -- and
@@ -7622,8 +7642,8 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
 
     @config.patch({"sencores": 4, "ignore_span_overflow_hints": False})
     @patch(
-        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-        64 * 1024,
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+        lambda: 64 * 1024,
     )
     @rejects_nested_loops
     def test_permuted_same_size_dims_tile_numeric(self):
@@ -7669,7 +7689,7 @@ class TestReadDistanceDrop(InductorTestCase):
 
     ``_drop_read_distance_violations`` (allocator.py) is what keeps the CP-SAT
     ``auto_coarse_tiling`` discovery from handing the solve a tiling whose
-    per-core read span overflows ``MAX_SPAN_BYTES`` -- the limit the
+    per-core read span overflows the span limit -- the one the
     span-overflow planner enforces but the solver's cost model does not. These
     build the same lightweight ``FixedTiledLayout`` ops the planner tests use and
     assert the filtered option set directly, no solver or device needed.
@@ -7701,7 +7721,7 @@ class TestReadDistanceDrop(InductorTestCase):
     def test_raises_when_no_option_fits(self):
         # dim 1 is a prime with no divisor <= _MAX_AUTO_TILE_SPLIT_COUNT, so it
         # cannot be tiled; even the largest legal split of dim 2 leaves the read
-        # span above MAX_SPAN_BYTES. Neither untiled nor any tiling fits.
+        # span above the limit. Neither untiled nor any tiling fits.
         op = _pointwise_op((1, 1048583, 256, 64))
         options = [TileSpec(), TileSpec((TileAxis(host_dim=2, count=64),))]
 
@@ -7772,7 +7792,7 @@ class TestSpanOverflowMutationE2E(InductorTestCase):
         """``x + y`` with ``x`` a transposed (non-contiguous) view, tiled by automatic
         span-overflow planning; the compiled result matches the CPU.
 
-        MAX_SPAN_BYTES is patched down so a small tensor triggers span-overflow
+        The span limit is patched down so a small tensor triggers span-overflow
         tiling without a multi-hundred-MB allocation (the technique of
         ``TestSpanOverflowNumericValidation``). The operand layouts differ, so the
         copy-out of the tiled op has to reconcile them.
@@ -7788,8 +7808,8 @@ class TestSpanOverflowMutationE2E(InductorTestCase):
             return x + y
 
         with patch2(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-            8192,
+            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+            lambda: 8192,
         ):
             compare_with_cpu(
                 fn, x, y, run_compile=True, run_eager=False, atol=0.01, rtol=0.01
@@ -7824,8 +7844,8 @@ class TestAutoSpanOverflowBmmE2E(InductorTestCase):
             return torch.bmm(a, b)
 
         with patch(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-            16 * 1024,
+            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+            lambda: 16 * 1024,
         ):
             # Outputs have std ~2e-3 (0.01-scaled inputs, K=512); the tolerance
             # must sit well below that, or a dropped K partial (~1.6e-3) and
@@ -7853,8 +7873,8 @@ class TestAutoSpanOverflowBmmE2E(InductorTestCase):
                 }
             ),
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
-                16 * 1024,
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.span_limit",
+                lambda: 16 * 1024,
             ),
             patch(_LAUNCH_JOBPLAN),
             patch(_PREPARE_KERNEL),

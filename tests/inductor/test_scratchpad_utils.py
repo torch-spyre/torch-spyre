@@ -59,6 +59,7 @@ from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.virtualized import V, ops
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.optimizer import residency as residency_module
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
@@ -155,8 +156,6 @@ class SingleWriterTest(TestCase):
 
 class PointwiseInPlaceInputsTest(TestCase):
     def test_lowered_indices_determine_reuse(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         def same(i, j):
             return 64 * i + j
 
@@ -172,7 +171,6 @@ class PointwiseInPlaceInputsTest(TestCase):
             ("mixed reads", [("a", same), ("a", transpose)], []),
             ("mixed reads reversed", [("a", transpose), ("a", same)], []),
         ]
-        allocator = object.__new__(ScratchpadAllocator)
         for label, reads, expected in cases:
             with self.subTest(label=label):
 
@@ -205,7 +203,8 @@ class PointwiseInPlaceInputsTest(TestCase):
                             SimpleNamespace(sizevars=SizeVarAllocator())
                         ):
                             self.assertEqual(
-                                allocator._op_inputs_good_for_lx_inplace(op), expected
+                                residency_module.op_inputs_good_for_lx_inplace(op),
+                                expected,
                             )
 
 
@@ -583,8 +582,6 @@ class TestBackGapProducingBufferExclusion(TestCase):
     """
 
     def _residency_reasons(self, c1, c2):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         def cat_then_use_twice(a, b):
             cat = torch.cat([a, b], dim=-1)
             return cat * 2 + cat
@@ -593,16 +590,16 @@ class TestBackGapProducingBufferExclusion(TestCase):
         b = cached_randn((32, c2), differentiation=1)
 
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = residency_module._output_residency_reason
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
+        def wrapper(graph, name, uses, op, **kwargs):
+            reason = orig(graph, name, uses, op, **kwargs)
             captured[name] = reason
             return reason
 
         with (
             config.patch({"lx_planning": True, "allow_all_ops_in_lx_planning": True}),
-            mock.patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper),
+            mock.patch.object(residency_module, "_output_residency_reason", wrapper),
         ):
             torch._dynamo.reset()
             compare_with_cpu(cat_then_use_twice, a, b)

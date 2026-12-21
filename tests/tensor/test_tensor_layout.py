@@ -1829,6 +1829,7 @@ class TestSpyreTensorLayout(TestCase):
         in_buf.__class__ = _ir.ComputedBuffer
         in_buf.get_layout.return_value = in_layout
         in_buf.layout = in_layout
+        in_buf.get_name.return_value = "buf_in"
 
         out_layout = FixedTiledLayout(
             torch.device("spyre"), out_dtype, list(host_size), stride, out_stl
@@ -1845,7 +1846,8 @@ class TestSpyreTensorLayout(TestCase):
         op.data = _ir.Pointwise.__new__(_ir.Pointwise)
 
         graph = mock.MagicMock()
-        graph.get_buffer.return_value = in_buf
+        graph.name_to_buffer = {"buf_in": in_buf}
+        graph.graph_inputs = {}
         graph.operations = [op]
         return op, in_buf, graph
 

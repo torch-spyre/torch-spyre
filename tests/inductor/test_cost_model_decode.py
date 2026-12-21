@@ -947,10 +947,10 @@ def test_a_mixed_nest_scales_only_the_level_that_re_writes(monkeypatch):
 
 def _allocator_compute_ns(feature):
     from torch_spyre._inductor import cost_model
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    assert _COST_PARAMS.use_bundled_cost_model is False
-    return cost_model._matmul_ns_upstream([feature], _COST_PARAMS)
+    assert COST_PARAMS.use_bundled_cost_model is False
+    return cost_model._matmul_ns_upstream([feature], COST_PARAMS)
 
 
 def _report_compute_ns(feature):
@@ -995,7 +995,7 @@ def _expert_matmuls(monkeypatch, trips):
 def test_loop_passes_do_not_multiply_the_batch_split_penalty_twice(monkeypatch):
     """The same physical BMM batch split costs once per invocation in either form."""
     from torch_spyre._inductor import cost_model as cm
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     E, B, M, N, K = 8, 2, 512, 128, 64
     b, m, n, r0 = sympy.symbols("b m n r0", integer=True)
@@ -1019,11 +1019,11 @@ def test_loop_passes_do_not_multiply_the_batch_split_penalty_twice(monkeypatch):
         **common,
     )
     assert (_passes(body), _passes(stacked)) == (E, 1)
-    expected = E * _COST_PARAMS.mm_batch_split_ns_per_step
+    expected = E * COST_PARAMS.mm_batch_split_ns_per_step
     assert expected > 0
-    without_batch = dataclasses.replace(_COST_PARAMS, mm_batch_split_ns_per_step=0)
+    without_batch = dataclasses.replace(COST_PARAMS, mm_batch_split_ns_per_step=0)
     for feature in (body, stacked):
-        assert cm._matmul_batch_split_ns([feature], _COST_PARAMS) == expected
+        assert cm._matmul_batch_split_ns([feature], COST_PARAMS) == expected
         assert _allocator_compute_ns(feature) - cm._matmul_ns_upstream(
             [feature], without_batch
         ) == pytest.approx(expected)
@@ -1319,9 +1319,9 @@ def test_a_read_carrying_only_the_levels_tiled_dim_is_re_read_every_trip(
     assert (read.advances_with_loop_var, read.loop_factor) == (False, 8)
 
 
-# Through the callers. The allocator builds its objective from
-# ``CoOptimizingAllocator._extract_op_features`` (the legal menu goes in) and prices
-# with its own ``_COST_PARAMS``; the report calls ``extract_op_features(op)`` with no
+# Through the callers. The cost builds its objective from the builder's
+# ``node_features`` (the legal menu goes in) and prices
+# with its own ``COST_PARAMS``; the report calls ``extract_op_features(op)`` with no
 # menu and the default params.
 
 
@@ -1356,36 +1356,34 @@ def _allocator_features(
 ):
     """The allocator's extraction with its legal ``menu``. ``chosen`` is a menu
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.optimizer.builder import node_features
+    from torch_spyre._inductor.optimizer.solver import sa_cooptimizer
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
-    buffers = {
-        "buf1": SimpleNamespace(
-            sym_core_divs=menu[chosen] if isinstance(chosen, int) else chosen,
-            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
-        )
-    }
+    from torch_spyre._inductor.optimizer.symbols import Sym
+
+    # The splits stand in for the buffer's split symbols: concrete at a candidate.
+    splits = menu[chosen] if isinstance(chosen, int) else chosen
+    monkeypatch.setattr(Sym, "core_divs", staticmethod(lambda _box: splits))
+    node = SimpleNamespace(
+        name="buf1",
+        core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
+        span_overflow_menu=None,
+    )
     with V.set_graph_handler(graph or _StubGraph()):
-        return CoOptimizingAllocator._extract_op_features(
-            None,
-            None,
-            "buf1",
-            buffers,
-            is_lx or {},
-            program=LoopProgram([op], input_names=()),
-            op=op,
+        return node_features(
+            node, op, is_lx or {}, program=LoopProgram([op], input_names=())
         )
 
 
 def _delivery_ns(feature, params=None):
     from torch_spyre._inductor.cost_model import _partitioned_operand_read_excess
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    return _partitioned_operand_read_excess([feature], params or _COST_PARAMS)
+    return _partitioned_operand_read_excess([feature], params or COST_PARAMS)
 
 
 def _without(feature, name):
@@ -1508,9 +1506,9 @@ def _moe_gate(hidden=_K, cols=_N, bank_dtype=DataFormats.SEN169_FP16):
 
 def _requests_ns(ops, params=None):
     from torch_spyre._inductor.cost_model import _loop_operand_request_excess
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    return _loop_operand_request_excess(ops, params or _COST_PARAMS)
+    return _loop_operand_request_excess(ops, params or COST_PARAMS)
 
 
 @pytest.mark.parametrize(
@@ -1607,7 +1605,7 @@ def test_a_looped_operand_read_is_charged_the_slower_of_requests_and_delivery(
     delivery-bound read, keep the previous price. The report extracts without the
     legal menu, so it has no delivery estimate and charges the requests alone."""
     from torch_spyre._inductor.cost_model import CostParams, predict_ops
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     op, graph, space = _moe_gate(*shape)
     feature = _allocator_features(
@@ -1632,8 +1630,8 @@ def test_a_looped_operand_read_is_charged_the_slower_of_requests_and_delivery(
             for a in feature.args
         ],
     )
-    assert predict_ops([feature], _COST_PARAMS) - predict_ops(
-        [stripped], _COST_PARAMS
+    assert predict_ops([feature], COST_PARAMS) - predict_ops(
+        [stripped], COST_PARAMS
     ) == pytest.approx(added, rel=1e-9)
     report = _features(
         monkeypatch,
@@ -1667,7 +1665,7 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
     from test_cost_model_replication import _solve_pinned
 
     from torch_spyre._inductor.cost_model import predict_ops
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     op, graph, space = _moe_gate(bank_dtype=bank_dtype)
     names = {d1: "split_n", d2: "split_k", d0: "split_m"}  # _solve_pinned's order
@@ -1677,7 +1675,7 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
     kwargs = dict(menu=menu, it_space=space, graph=graph)
     symbolic = _allocator_features(monkeypatch, op, symbols, **kwargs)
     term = sympy.sympify(_requests_ns([symbolic]))
-    objective = sympy.sympify(predict_ops([symbolic], _COST_PARAMS))
+    objective = sympy.sympify(predict_ops([symbolic], COST_PARAMS))
     pinned = [tuple(c.get(d, 1) for d in names) for c in menu]
     priced = []
     for i, candidate in enumerate(menu):
@@ -1694,7 +1692,7 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
         priced.append(expected)
         assert float(term.xreplace(at)) == pytest.approx(expected, abs=1e-3)
         assert float(objective.xreplace(at)) == pytest.approx(
-            float(predict_ops([concrete], _COST_PARAMS)), rel=1e-9
+            float(predict_ops([concrete], COST_PARAMS)), rel=1e-9
         )
         assert _solve_pinned(term, pinned, i) == pytest.approx(expected, abs=2.0)
     # At the one-stick candidate only the bank's runs are short: declined, it adds

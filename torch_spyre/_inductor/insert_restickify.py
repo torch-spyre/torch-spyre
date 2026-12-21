@@ -28,7 +28,10 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
-from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
+from .optimizer.graph import Box, PinSource, SpyreOptimizationGraph
+from .optimizer.pins import pin_restickify, pinned_layout
+from .optimizer.steps import Restickify
+from .loop_node import OpsView, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
 from .pass_utils import (
@@ -39,7 +42,7 @@ from .pass_utils import (
     place_copy_in_consumer_loops,
     set_inner_fn,
 )
-from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
+from torch._inductor.dependencies import Dep, MemoryDep, index_vars_squeeze
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -70,58 +73,19 @@ logger = get_inductor_logger("insert_restickify")
 # Cross-pass attribute protocol — dynamic attributes stamped on IR nodes by
 # various passes and consumed here (or set here and consumed downstream):
 #
-#   op.committed_stl          set by optimize_restickify; consumed+deleted by finalize_layouts
 #   op.layouts                set by propagate_layouts / stickify; consumed+deleted by finalize_layouts
 #   op.restick_cost_fn        set by propagate_layouts; consumed+deleted by finalize_layouts
 #   (loop facts)              owned by the LoopNodes once built; insert_restickify_on_node_inputs
 #                             places the copy in the consumer's loops (pass_utils)
-#   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
 #   op._tiled_reduction_accum_name  set by coarse_tile; read by finalize_layouts
 #   op._input_layout_overrides      set by insert_post_mutation_restickify; read by codegen
 #   op._emit_set_layout             set by insert_post_mutation_restickify; read by codegen
 #   op._read_copy_elision_record    set by propagate_layouts; moved/updated by insert_restickify_on_node_inputs
 #   tensor_box.layouts        set by stickify (graph inputs); consumed+deleted by finalize_layouts
-
-
-@dataclass
-class RestickifyArgInfo:
-    arg_name: str
-    dep_index: sympy.Expr | None
-    occurrence: int
-    target_layout: FixedTiledLayout
-
-
-def _restickify_dep_index(
-    memory_deps: list[MemoryDep], restick_arg_info: RestickifyArgInfo
-) -> int | None:
-    """Resolve a restickify plan entry to its exact read-metadata slot."""
-    old_name = restick_arg_info.arg_name
-    if restick_arg_info.dep_index is None:
-        matches = [i for i, dep in enumerate(memory_deps) if dep.name == old_name]
-        if len(matches) > 1:
-            raise AssertionError(
-                f"legacy restickify entry for {old_name!r} matches multiple reads"
-            )
-        return matches[0] if matches else None
-
-    expected_index = sympy.sympify(restick_arg_info.dep_index)
-    matches = [
-        i
-        for i, dep in enumerate(memory_deps)
-        if dep.name == old_name and sympy.sympify(dep.index) == expected_index
-    ]
-    if len(matches) > 1:
-        raise AssertionError(
-            f"restickify edge {old_name}[{expected_index}] matches multiple "
-            "read-metadata slots"
-        )
-    if not matches:
-        raise AssertionError(
-            f"restickify edge {old_name}[{expected_index}] has no matching "
-            "read-metadata slot"
-        )
-
-    return matches[0]
+#
+# The layouts the beam search chose and the restickifies finalize_layouts
+# schedules are pins on the lowering's optimization graph (optimizer/pins.py),
+# as is a slice write propagate_layouts moves onto an alternate layout.
 
 
 class InputEdgeSwapHandler(WrapperHandler):
@@ -214,43 +178,15 @@ def _fixed_tiled(layout: FixedLayout, stl: SpyreTensorLayout) -> FixedTiledLayou
     )
 
 
-def _record_restickify(
-    op: Operation,
-    dep_name: str,
-    dep_index: sympy.Expr,
-    occurrence: int,
-    target_layout: FixedTiledLayout,
-    restickify_plan: dict[str, list[RestickifyArgInfo]],
-) -> None:
-    """Record that op's input dep_name must be restickified to target_layout.
-
-    dep_index is the SymPy index expression from MemoryDep.index; occurrence is
-    the 0-based count of prior entries with the same (dep_name, dep_index).
-    InputEdgeSwapHandler matches loads by (name, index) identity and uses
-    occurrence as a tiebreaker for same-index loads.
-
-    restickify_plan is the deferred execution queue: entries are recorded here during
-    finalize_layouts and executed later by insert_restickify.
-    """
-    restickify_plan[op.get_name()].append(
-        RestickifyArgInfo(
-            arg_name=dep_name,
-            dep_index=dep_index,
-            occurrence=occurrence,
-            target_layout=target_layout,
-        )
-    )
-
-
 def _create_restickify_node(
-    restick_arg_info: RestickifyArgInfo, op: ComputedBuffer
-) -> tuple[str, ComputedBuffer]:
+    arg_name: str, target_layout: FixedTiledLayout
+) -> ComputedBuffer:
     """
-    Lower a restickify FX node for the given incompatible input arg.
+    Lower a restickify FX node of the buffer ``arg_name`` into ``target_layout``.
 
     Inserts a spyre.restickify call into the FX graph, lowers it via
-    graph_lowering.run_node(), and assigns the target layout.  Returns
-    (old_buffer_name, new_computed_buffer).
+    graph_lowering.run_node(), and assigns the target layout.  Returns the new
+    computed buffer.
 
     For synthetically-created buffers that have no FX node (e.g.
     coarse_tile_copy_* buffers created by coarse_tile.py), the FX env
@@ -260,8 +196,6 @@ def _create_restickify_node(
     from .lowering import (
         lower_restickify,
     )  # deferred: lowering.py imports insert_restickify at module level
-
-    arg_name = restick_arg_info.arg_name
 
     graph_lowering = V.graph
     fx_graph = graph_lowering.graph
@@ -318,8 +252,8 @@ def _create_restickify_node(
     # set it to the synthetic FX node so code that expects non-empty origins doesn't crash.
     restick_buff.origins = OrderedSet([restick_fx_node])
     graph_lowering.env[restick_fx_node] = restick_tb
-    restick_buff.layout = restick_arg_info.target_layout
-    return arg_name, restick_buff
+    restick_buff.layout = target_layout
+    return restick_buff
 
 
 # There are multiple ways to redirect loads inside an inner_fn:
@@ -482,7 +416,7 @@ def _per_trip_slice(
 
 
 def _create_per_trip_restickify_node(
-    restick_arg_info: RestickifyArgInfo, op: ComputedBuffer, piece: _PerTripSlice
+    source_name: str, target: FixedTiledLayout, piece: _PerTripSlice
 ) -> ComputedBuffer:
     """A restickify of the origin box ``piece.size`` of the source, in the target
     layout shrunk to that box; the caller adds the per-trip advance to its read.
@@ -490,10 +424,8 @@ def _create_per_trip_restickify_node(
     graph_lowering = V.graph
     fx_graph = graph_lowering.graph
     patch_env(graph_lowering)
-    source_name = restick_arg_info.arg_name
     source = graph_lowering.get_buffer(source_name)
     indexer = source.get_layout().make_indexer()
-    target = restick_arg_info.target_layout
     first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
     with fx_graph.inserting_before(first_compute_node):
         fx_node = fx_graph.create_node(
@@ -531,43 +463,33 @@ def _create_per_trip_restickify_node(
 
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
-    resticks_needed: list[RestickifyArgInfo],
+    steps: list[tuple[Dep, Restickify]],
     operations: list[Operation] | OpsView,
 ) -> None:
-    """Insert restickify nodes before op for each incompatible input, and patch
-    op's inner_fn in place to read the new buffer names. op stays the same
-    instance, so its memoized read/writes (``op_read_writes``) are dropped.
+    """Insert each restickify step of ``steps``, each with the read of op it
+    serves, before op, and patch op's inner_fn in place to read the new buffer
+    names. op stays the same instance, so its memoized read/writes
+    (``op_read_writes``) are dropped.
     """
     existing_record = getattr(op, "_read_copy_elision_record", None)
     edge_swaps: list[tuple] = []
     name_map: dict[str, str] = {}
     moved_terms: dict[str, sympy.Expr] = {}
-    for restick_arg_info in resticks_needed:
-        read = None
-        if enclosing_loops(op):
-            deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
-            dep_idx = _restickify_dep_index(deps, restick_arg_info)
-            read = deps[dep_idx] if dep_idx is not None else None
-        piece = _per_trip_slice(
-            op, read, restick_arg_info.arg_name, restick_arg_info.target_layout
-        )
+    for dep, step in steps:
+        assert step.target is not None
+        old_name, target = dep.name, step.target
+        looped = enclosing_loops(op) and isinstance(dep, MemoryDep)
+        read = dep if looped else None
+        piece = _per_trip_slice(op, read, old_name, target)
         if piece is None:
-            old_name, restick_buff = _create_restickify_node(restick_arg_info, op)
+            restick_buff = _create_restickify_node(old_name, target)
         else:
-            old_name = restick_arg_info.arg_name
-            restick_buff = _create_per_trip_restickify_node(restick_arg_info, op, piece)
+            restick_buff = _create_per_trip_restickify_node(old_name, target, piece)
         old_name_buf = V.graph.try_get_buffer(old_name)
         source_record = getattr(old_name_buf, "_read_copy_elision_record", None)
         new_name = restick_buff.get_name()
-        if restick_arg_info.dep_index is not None:
-            edge_swaps.append(
-                (
-                    old_name,
-                    restick_arg_info.dep_index,
-                    restick_arg_info.occurrence,
-                    new_name,
-                )
-            )
+        if step.index is not None:
+            edge_swaps.append((old_name, step.index, step.occurrence, new_name))
         else:
             name_map[old_name] = new_name
 
@@ -659,39 +581,35 @@ def insert_restickify_on_node_inputs(
         )
 
 
-def insert_restickify(graph: GraphLowering) -> None:
-    """Insert restickify operations before all nodes in restickify_plan.
+def insert_pinned_restickifies(node: Box, operations: OpsView) -> None:
+    """Insert the restickifies pinned on ``node``'s reads, and take them off:
+    each is an op of the lowering now."""
+    steps, node.pins.restickifies = node.pins.restickifies, []
+    if steps:
+        insert_restickify_on_node_inputs(node.op, steps, operations)
 
-    Consumes graph.restickify_plan (built by finalize_layouts) and splices the
-    necessary ComputedBuffer nodes into the operations list in-place.
+
+def insert_restickify(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
+    """Insert the restickifies finalize_layouts pinned on the reads of each op.
+
+    Splices the necessary ComputedBuffer nodes into the operations list in-place.
     No scheduler state is touched.
     """
-    if not hasattr(graph, "restickify_plan"):
-        return
-    restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
     operations = flat_view(graph.operations)
-
-    for op in list(
-        operations
-    ):  # copy since insert_restickify_on_node_inputs mutates operations
-        if isinstance(op, ComputedBuffer) and op.get_name() in restickify_plan:
-            insert_restickify_on_node_inputs(
-                op, restickify_plan[op.get_name()], operations
-            )
+    for node in sog.nodes:
+        insert_pinned_restickifies(node, operations)
 
 
-def finalize_layouts(graph: GraphLowering) -> None:
-    """Convert committed STLs (set by the optimizer) to FixedTiledLayouts and build
-    graph.restickify_plan for insert_restickify.
+def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
+    """Commit the pinned STLs (set by the optimizer) as FixedTiledLayouts and pin
+    the restickifies insert_restickify inserts.
 
     Two steps:
-    - Commit: wrap each op's committed_stl in a FixedTiledLayout and assign it to
-      op.layout; clean up optimizer-only attributes (layouts, restick_cost_fn,
-      committed_stl).
+    - Commit: wrap each op's pinned STL in a FixedTiledLayout and assign it to
+      op.layout; clean up optimizer-only attributes (layouts, restick_cost_fn).
     - Schedule restickifies: for each input edge where the committed input STL is
-      incompatible with what the op requires, record a restickify in the plan.
+      incompatible with what the op requires, pin a restickify of the read.
     """
-    operations = flat_view(graph.operations)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -701,20 +619,22 @@ def finalize_layouts(graph: GraphLowering) -> None:
             and hasattr(tensor_box, "layouts")
         ):
             input_buf = tensor_box.data.data
-            assert hasattr(input_buf, "committed_stl"), (
+            stl = pinned_layout(sog, tensor_box)
+            assert stl is not None, (
                 f"graph input {name} has no committed_stl — optimizer did not run"
             )
-            stl = input_buf.committed_stl
             input_buf.layout = _fixed_tiled(input_buf.layout, stl)
             del tensor_box.layouts
 
-    plan: defaultdict[str, list[RestickifyArgInfo]] = defaultdict(list)
-
-    for op in operations:
+    scheduled: list[tuple[str, str, FixedTiledLayout]] = []
+    for node in sog.nodes:
+        op = node.op
         cost_fn = getattr(op, "restick_cost_fn", None)
         op_layouts = getattr(op, "layouts", None)
-        committed = getattr(op, "committed_stl", None)
-        for attr in ("layouts", "restick_cost_fn", "committed_stl"):
+        # Committed below, so the pin goes (main deleted committed_stl here).
+        committed = pinned_layout(sog, op)
+        node.pins.layout = None
+        for attr in ("layouts", "restick_cost_fn"):
             if hasattr(op, attr):
                 delattr(op, attr)
 
@@ -758,6 +678,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
         #
         # Skip fill ops (AnyInNode): they have no real inputs and therefore no
         # layout preference — the combine/copy op determines the correct STL.
+        mut_target_name = ""
         if not isinstance(cost_fn, AnyInNode) and isinstance(
             getattr(op, "layout", None), MutationLayoutSHOULDREMOVE
         ):
@@ -792,10 +713,12 @@ def finalize_layouts(graph: GraphLowering) -> None:
                         committed,
                     )
             elif isinstance(mut_target_buf, SpyreEmptyFallback) and committed is None:
-                # committed_stl was cleaned up; fall back to the target's layout.
+                # No layout is pinned; fall back to the target's layout.
                 accum_layout = mut_target_buf.get_layout()
                 if isinstance(accum_layout, FixedTiledLayout):
                     committed = accum_layout.device_layout
+        reads = [dep for _, dep in sog.reads(node)]
+        node.pins.restickifies = []
         edge_occurrences: dict[tuple, int] = {}
         for edge, target_stl in cost_fn.required_input_stls(committed):
             name = edge.dep.name
@@ -853,15 +776,26 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 f"Injecting restickify on {op.get_name()} input {edge.dep.name}: "
                 f"{list(in_stl.stride_map)} -> {list(target_stl.stride_map)}"
             )
-            _record_restickify(
-                op, edge.dep.name, edge.dep.index, occurrence, restick_target, plan
+            same = [dep for dep in reads if dep.name == name]
+            read = next((dep for dep in same if dep == edge.dep), same[0])
+            if name == mut_target_name:
+                raise AssertionError(
+                    f"restickify inserted on mutation target buffer {name!r} "
+                    f"as input to its own mutation op {op.get_name()!r}"
+                )
+            pin_restickify(
+                node,
+                read,
+                restick_target,
+                PinSource.BEAM_SEARCH,
+                index=edge.dep.index,
+                occurrence=occurrence,
             )
-
-    V.graph.restickify_plan = plan
+            scheduled.append((edge.dep.name, op.get_name(), restick_target))
     if logger.isEnabledFor(logging.DEBUG):
-        if plan:
+        if scheduled:
             lines = ["restickify plan:"]
-            for op_name, resticks in plan.items():
+            for arg_name, op_name, tgt in scheduled:
                 consumer = graph.get_buffer(op_name)
                 if isinstance(consumer, ComputedBuffer) and hasattr(
                     consumer.data, "reduction_type"
@@ -871,24 +805,21 @@ def finalize_layouts(graph: GraphLowering) -> None:
                     op_kind = "pointwise"
                 else:
                     op_kind = type(consumer).__name__
-                for r in resticks:
-                    tgt = r.target_layout
-                    arg_name = r.arg_name
-                    arg_buf = graph.get_buffer(arg_name)
-                    if (
-                        isinstance(arg_buf, TensorBox)
-                        and isinstance(arg_buf.data, StorageBox)
-                        and isinstance(arg_buf.data.data, InputBuffer)
-                    ):
-                        buf_kind = "graph_input"
-                    elif isinstance(arg_buf, ComputedBuffer):
-                        buf_kind = "computed"
-                    else:
-                        buf_kind = type(arg_buf).__name__
-                    lines.append(
-                        f"  restickify {arg_name} ({buf_kind}) -> {op_name} ({op_kind})"
-                        f"  stride_map={list(tgt.device_layout.stride_map)}"
-                    )
+                arg_buf = graph.get_buffer(arg_name)
+                if (
+                    isinstance(arg_buf, TensorBox)
+                    and isinstance(arg_buf.data, StorageBox)
+                    and isinstance(arg_buf.data.data, InputBuffer)
+                ):
+                    buf_kind = "graph_input"
+                elif isinstance(arg_buf, ComputedBuffer):
+                    buf_kind = "computed"
+                else:
+                    buf_kind = type(arg_buf).__name__
+                lines.append(
+                    f"  restickify {arg_name} ({buf_kind}) -> {op_name} ({op_kind})"
+                    f"  stride_map={list(tgt.device_layout.stride_map)}"
+                )
             logger.debug("\n".join(lines))
         else:
             logger.debug("restickify plan: (none)")
@@ -966,14 +897,16 @@ def _bracket_mutation(operations, mutation_op, buf_tmp, buf_copyback) -> None:
     move_after(operations, mutation_op, buf_copyback)
 
 
-def insert_post_mutation_restickify(graph: GraphLowering) -> None:
+def insert_post_mutation_restickify(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """
     Move a slice mutation onto an alternate layout when the original layout
     cannot express the required stick offset.
 
-    In that case, propagate_layouts picks an alternate layout and stores
-    op._restickify_plan = (target_name, orig_stl, alt_stl). What this pass then
-    does depends on the target kind:
+    In that case, propagate_layouts picks an alternate layout and pins the move
+    on the op's node (a RelocatedWrite of the target from orig_stl to alt_stl).
+    What this pass then does depends on the target kind:
 
     An **internal buffer** is compiler-allocated, so it is already allocated in
     alt_stl and has no caller address or prior data to preserve. Nothing is
@@ -1007,13 +940,15 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
     operations = flat_view(graph.operations)
-    tagged_ops = [op for op in operations if hasattr(op, "_restickify_plan")]
-    if not tagged_ops:
-        return
-
-    for mutation_op in tagged_ops:
-        target_name, orig_stl, alt_stl = mutation_op._restickify_plan
-        del mutation_op._restickify_plan
+    tagged = [
+        (node, node.pins.relocated_write)
+        for node in sog.nodes
+        if node.pins.relocated_write
+    ]
+    for node, pin in tagged:
+        mutation_op, write = node.op, pin.value
+        node.pins.relocated_write = None
+        target_name, orig_stl, alt_stl = write.target, write.original, write.alternate
         assert isinstance(mutation_op, ComputedBuffer)
 
         graph_input = graph.graph_inputs.get(target_name)
@@ -1031,15 +966,7 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
         # Step 1: create restickify node: arg0_1 (orig_stl) -> buf_tmp (alt_stl)
         # This op must read arg0_1 as orig_stl, so record that override on buf_tmp.
         orig_stl_layout = _fixed_tiled(base_layout, orig_stl)
-        _, buf_tmp = _create_restickify_node(
-            RestickifyArgInfo(
-                arg_name=target_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=buf_tmp_layout,
-            ),
-            mutation_op,
-        )
+        buf_tmp = _create_restickify_node(target_name, buf_tmp_layout)
         buf_tmp_name = buf_tmp.get_name()
         buf_tmp._input_layout_overrides = {target_name: orig_stl_layout}
 
@@ -1071,15 +998,7 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
         # Since the input and output STLs are the same, this reduces to an identity copy
         # in the later codegen pass. MutationLayoutSHOULDREMOVE(arg0_1) makes this write
         # back to arg0_1's original storage and keeps the copy-back path live.
-        _, buf_copyback = _create_restickify_node(
-            RestickifyArgInfo(
-                arg_name=buf_tmp_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=buf_copyback_layout,
-            ),
-            mutation_op,
-        )
+        buf_copyback = _create_restickify_node(buf_tmp_name, buf_copyback_layout)
         buf_copyback.layout = MutationLayoutSHOULDREMOVE(graph_input)
 
         # Anchor the set_spyre_tensor_layout emit on the mutation op, which
@@ -1098,38 +1017,3 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
             target_name,
             mutation_name,
         )
-
-
-def validate_no_restickify_on_mutation_targets(graph: GraphLowering) -> None:
-    """Assert that no restickify was inserted on a mutation target buffer.
-
-    A mutation op (MutationLayoutSHOULDREMOVE) writes directly into its target buffer.
-    Restickifying that buffer would redirect the write to a temporary, silently breaking
-    the in-place semantics.
-
-    Must run after insert_restickify (so restickify_plan is populated) and before
-    the scheduler (which resolves MutationLayoutSHOULDREMOVE to a concrete buffer
-    address, after which mutation target identity is no longer recoverable).
-    """
-    assert hasattr(graph, "restickify_plan"), (
-        "validate_no_restickify_on_mutation_targets must run after insert_restickify"
-    )
-    restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
-    for op in all_ops(graph.operations):
-        if not isinstance(op, ComputedBuffer):
-            continue
-        layout = op.get_layout()
-        if not isinstance(layout, MutationLayoutSHOULDREMOVE):
-            continue
-        target = layout.target
-        while isinstance(target, ReinterpretView):
-            target = target.data
-        if not hasattr(target, "get_name"):
-            continue
-        target_name = target.get_name()
-        for entry in restickify_plan.get(op.get_name(), []):
-            if entry.arg_name == target_name:
-                raise AssertionError(
-                    f"restickify inserted on mutation target buffer {target_name!r} "
-                    f"as input to its own mutation op {op.get_name()!r}"
-                )

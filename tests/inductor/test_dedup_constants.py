@@ -14,7 +14,7 @@
 
 """Unit tests for dedup_and_promote_constants.
 
-Three test classes, each installing a different
+Two test classes, each installing a different
 CustomPreSchedulingPasses hook:
 
   - TestDedupConstants -- runs the full pre-scheduling pipeline and
@@ -25,9 +25,6 @@ CustomPreSchedulingPasses hook:
     deterministic condition and invokes dedup_and_promote_constants
     directly. Used for edge cases the compilation pipeline may not
     naturally produce.
-  - TestBuildReverseConsumerIndex -- standalone unit tests for
-    _build_reverse_consumer_index that use lightweight mocks and do
-    not require the Spyre device.
 """
 
 from typing import Any, Callable, Optional, TypeVarTuple, override
@@ -48,7 +45,10 @@ from torch_spyre._inductor import passes
 from torch_spyre._inductor.dedup_constants import dedup_and_promote_constants
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.pass_counters import READ_WRITES_EXTRACTIONS
-from torch_spyre._inductor.pass_utils import NameSwapHandler
+from torch_spyre._inductor.pass_utils import (
+    NameSwapHandler,
+    invalidate_op_read_writes,
+)
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 
 
@@ -120,6 +120,7 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
             build_pending_loop_nodes,
             flat_view,
         )
+        from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.passes import _operations_have_spyre_device
 
         if not _operations_have_spyre_device(flat_view(graph.operations)):
@@ -145,9 +146,10 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         # gets the real list back.
         guard = GuardedOperations(graph.operations)
         graph.operations = guard
+        layout_graph = SpyreOptimizationGraph(graph)
         try:
             for pass_fn in pass_list[:dedup_idx]:
-                pass_fn(graph)
+                self.run_pass(graph, layout_graph, pass_fn)
                 assert graph.operations is guard, "a pass rebound graph.operations"
                 build_pending_loop_nodes(graph)
         finally:
@@ -601,6 +603,7 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
 
             object.__setattr__(reader_of_canonical.data, "inner_fn", _new_inner)
             ComputedBuffer.get_default_sizes_body.clear_cache(reader_of_canonical)
+            invalidate_op_read_writes(reader_of_canonical)
 
             self.assertIn(
                 D, {dep.name for dep in reader_of_dup.get_read_writes().reads}
@@ -746,6 +749,7 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
 
             object.__setattr__(target.data, "inner_fn", _new_inner)
             ComputedBuffer.get_default_sizes_body.clear_cache(target)
+            invalidate_op_read_writes(target)
 
             reads_before = {dep.name for dep in target.get_read_writes().reads}
             self.assertIn(
@@ -978,15 +982,14 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
 
     def test_reverse_index_scales_with_N_not_D(self) -> None:
         """The optimization guard: on a duplicate-bearing graph,
-        ``ComputedBuffer.get_read_writes`` is called exactly once per
+        ``ComputedBuffer.get_read_writes`` is called at most once per
         candidate op during dedup -- not D times.
 
-        This is the invariant the PR turns from an O(N*D) scan into an
-        O(N) single sweep. If a regression re-introduced a per-duplicate
-        rebuild of the reverse index, this test would observe a call
-        count of roughly N*D and fail. The call count MUST be equal to
-        the number of non-``SpyreConstantFallback``/non-canonical
-        candidate ops seen during the single sweep, not scaled by D.
+        Dedup looks up the consumers of every duplicate in one sweep over
+        the ops, so it is O(N). If a regression re-introduced a
+        per-duplicate scan, this test would observe a call count of
+        roughly N*D and fail. ``op_read_writes`` remembers each op's reads
+        until the op is rewritten, so the count may be lower than N.
         """
         dtype = torch.float16
         stick_size = get_elem_in_stick(dtype)
@@ -1023,9 +1026,9 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
                 dedup_and_promote_constants(graph)
             calls = counts.get(READ_WRITES_EXTRACTIONS, 0)
 
-            # In the single-sweep implementation, each ComputedBuffer in
-            # graph.operations at pass entry is visited exactly once,
-            # so the call count is at most n_computed.
+            # The graph sync reads each ComputedBuffer in graph.operations
+            # at pass entry at most once, so the call count is at most
+            # n_computed.
             #
             # A regression that rebuilds the reverse index inside the
             # per-duplicate loop would call get_read_writes on each
@@ -1048,21 +1051,10 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
                 f"regression guard: dedup called "
                 f"ComputedBuffer.get_read_writes {calls} times on a graph "
                 f"with {n_computed} ComputedBuffers at pass entry. A "
-                "single-sweep reverse-index build should make at most one "
+                "single graph sync should make at most one "
                 "call per ComputedBuffer. A count materially larger "
-                "suggests the index is being rebuilt per duplicate "
+                "suggests consumers are being scanned per duplicate "
                 "(regression).",
-            )
-            # Also assert a lower bound so a broken impl that made zero
-            # get_read_writes calls (and never built the index) does not
-            # silently pass. Duplicates exist, so the index build must
-            # have run.
-            self.assertGreater(
-                calls,
-                0,
-                "regression guard: duplicates exist but dedup made zero "
-                "get_read_writes calls -- the reverse index was never "
-                "built.",
             )
             raise _TestStopSignal()
 
@@ -1222,120 +1214,6 @@ class TestDedupConstantsPassLevel(_PassLevelBase):
             return torch.bmm(x, w1) + torch.bmm(x, w2)
 
         self._drive(cb, fn, (x, w1, w2))
-
-
-# ===========================================================================
-# TestBuildReverseConsumerIndex -- standalone unit tests over
-# _build_reverse_consumer_index. No Spyre device required.
-# ===========================================================================
-
-
-class TestBuildReverseConsumerIndex(unittest.TestCase):
-    """Guardrail for the E-only reverse-index construction.
-
-    The pristine ``_redirect_consumers`` patches a matching op at most
-    once per duplicate constant, regardless of how many separate
-    dependency objects in ``op.get_read_writes().reads`` happen to
-    share the same buffer name. The E-only index must preserve that:
-    each op appears at most once in ``consumers_by_name[name]``.
-    """
-
-    def _fake_dep(self, name: str) -> Any:
-        """A minimal Dep-like object with just ``.name``."""
-        from types import SimpleNamespace
-
-        return SimpleNamespace(name=name)
-
-    def _fake_op(self, deps: list[Any]) -> Any:
-        """A minimal Operation-like object whose ``get_read_writes`` returns
-        an object with ``.reads == deps``.
-        """
-        from types import SimpleNamespace
-
-        rw = SimpleNamespace(reads=deps)
-        return SimpleNamespace(get_read_writes=lambda: rw)
-
-    def test_op_with_two_deps_same_name_appears_once(self) -> None:
-        """An op whose reads contain two distinct dep objects with the
-        same name D appears exactly once in ``consumers_by_name[D]``."""
-        from torch_spyre._inductor.dedup_constants import (
-            _build_reverse_consumer_index,
-        )
-
-        op = self._fake_op([self._fake_dep("bufD"), self._fake_dep("bufD")])
-        idx = _build_reverse_consumer_index([op], {"bufD"})
-        self.assertEqual(len(idx["bufD"]), 1)
-        self.assertIs(idx["bufD"][0], op)
-
-    def test_op_with_two_deps_different_names(self) -> None:
-        """An op whose reads contain two distinct duplicate names D1
-        and D2 appears once in each of ``consumers_by_name[D1]`` and
-        ``consumers_by_name[D2]``."""
-        from torch_spyre._inductor.dedup_constants import (
-            _build_reverse_consumer_index,
-        )
-
-        op = self._fake_op([self._fake_dep("bufD1"), self._fake_dep("bufD2")])
-        idx = _build_reverse_consumer_index([op], {"bufD1", "bufD2"})
-        self.assertEqual(len(idx["bufD1"]), 1)
-        self.assertEqual(len(idx["bufD2"]), 1)
-        self.assertIs(idx["bufD1"][0], op)
-        self.assertIs(idx["bufD2"][0], op)
-
-    def test_op_with_no_duplicate_reads_absent_from_index(self) -> None:
-        """An op that reads only non-duplicate names does not appear
-        in the index at all."""
-        from torch_spyre._inductor.dedup_constants import (
-            _build_reverse_consumer_index,
-        )
-
-        op = self._fake_op([self._fake_dep("bufX"), self._fake_dep("bufY")])
-        idx = _build_reverse_consumer_index([op], {"bufD"})
-        self.assertNotIn("bufD", idx)
-        self.assertNotIn("bufX", idx)
-        self.assertNotIn("bufY", idx)
-
-    def test_multiple_ops_deterministic_order(self) -> None:
-        """Ops appear in ``graph.operations`` order, preserving
-        determinism for later passes and for debugging."""
-        from torch_spyre._inductor.dedup_constants import (
-            _build_reverse_consumer_index,
-        )
-
-        op1 = self._fake_op([self._fake_dep("bufD")])
-        op2 = self._fake_op([self._fake_dep("bufD"), self._fake_dep("bufD")])
-        op3 = self._fake_op([self._fake_dep("bufOther")])
-        op4 = self._fake_op([self._fake_dep("bufD")])
-        idx = _build_reverse_consumer_index([op1, op2, op3, op4], {"bufD"})
-        self.assertEqual(idx["bufD"], [op1, op2, op4])
-
-    def test_returned_mapping_is_plain_dict_not_defaultdict(self) -> None:
-        """The reverse index returned by ``_build_reverse_consumer_index``
-        must be a plain ``dict`` -- not a ``defaultdict(list)`` -- so
-        that a lookup of an absent key does not silently insert an
-        empty list into the mapping.
-        """
-        from collections import defaultdict
-
-        from torch_spyre._inductor.dedup_constants import (
-            _build_reverse_consumer_index,
-        )
-
-        op = self._fake_op([self._fake_dep("bufD")])
-        idx = _build_reverse_consumer_index([op], {"bufD"})
-        self.assertNotIsInstance(
-            idx,
-            defaultdict,
-            "_build_reverse_consumer_index leaked its defaultdict backing "
-            "store; return a plain dict so absent-key lookups do not mutate "
-            "the mapping.",
-        )
-        # Prove the plain-dict semantics: accessing an absent key via [] must
-        # raise KeyError, and .get() must NOT install a new key.
-        with self.assertRaises(KeyError):
-            _ = idx["absent"]
-        _ = idx.get("absent")
-        self.assertNotIn("absent", idx)
 
 
 # ===========================================================================

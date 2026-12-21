@@ -136,8 +136,9 @@ Four changes, in order of importance.
 
 The split rules are expressed as a single op constraint in the centralized
 work-division constraint framework
-([work_division_constraints.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/work_division_constraints.py)).
-`indirect_access_split_domains(ctx)` maps every symbol returned by
+([optimizer/rules.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/optimizer/rules.py)).
+`indirect_access_split_domains(node, frame)`, the `INDIRECT_ACCESS` rule of
+every compute node class, maps every symbol returned by
 `indirect_forbidden_split_syms(op)` to `allowed_splits={symbol: {1}}`. It also
 limits each index entry dim that divides by entries to the splits whose per-core
 entry count the backend accepts
@@ -452,7 +453,7 @@ In both cases the index sets the parallelism:
 | File | Change |
 |---|---|
 | `_inductor/pass_utils.py` | indirect load/store discovery; partial-stick helpers; shared-table and partial-stick detection (`indirect_forbidden_split_syms`); overwrite-scatter entry detection (`indirect_store_entry_syms`); entry-counted index dims (`indirect_index_entry_syms`, `indirect_index_entry_stick_sizes`); `first_non_indirect_read_index` |
-| `_inductor/work_division_constraints.py` | `indirect_access_split_domains` maps hard indirect restrictions to `allowed_splits={symbol: {1}}` and limits an entry dim to per-core counts the backend accepts |
+| `_inductor/optimizer/rules.py` | `indirect_access_split_domains` maps hard indirect restrictions to `allowed_splits={symbol: {1}}` and limits an entry dim to per-core counts the backend accepts |
 | `_inductor/work_division.py` | consumes generic legal split domains; `prioritize_indirect_scatter_dimensions` promotes overwrite-scatter entry dims; split encoding and recovery use direct-read reference; `adjust_it_space_for_sticks` keeps `entry_vars` in entries |
 | `_inductor/views.py` | `align_tensors` takes `substick_vars` and does not round an entry dim up to a stick |
 | `_inductor/spyre_kernel.py` | non-indirect read index in `create_op_spec`; passes `indirect_index_entry_syms` to `simplify_op_spec` |
