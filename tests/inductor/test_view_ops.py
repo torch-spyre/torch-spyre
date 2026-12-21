@@ -42,7 +42,7 @@ import torch
 import torch.nn.functional as F
 
 from torch._inductor.exc import InductorError
-from utils_inductor import compare_with_cpu, cached_randn, expects_raise, strict_xfail
+from utils_inductor import compare_with_cpu, cached_randn, expects_raise
 
 torch.manual_seed(0xAFFE)
 
@@ -1225,13 +1225,6 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[32,1]→expand(32,2816)→[32,2816]. Size-1 innermost broadcast to aligned 2816. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond the "
-                "sum_last tolerance of #6851; DL16 accumulation error)",
-            )
         x = cached_randn(
             (32, 1), dtype=dtype, differentiation=f"expand_2d_size1_to_2816_{dtype}"
         )
@@ -1244,13 +1237,6 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[32,8,1]→expand(32,8,2816)→[32,8,2816]. MoE routing trailing-1 broadcast. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond the "
-                "sum_last tolerance of #6851; DL16 accumulation error)",
-            )
         x = cached_randn(
             (32, 8, 1), dtype=dtype, differentiation=f"expand_3d_moe_trailing1_{dtype}"
         )
