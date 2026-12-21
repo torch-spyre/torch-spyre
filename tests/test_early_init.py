@@ -28,8 +28,9 @@ import torch_spyre
 
 
 class _FakeImpl:
-    def __init__(self, initialized=False, bad_fork=False, fail=False):
+    def __init__(self, initialized=False, bad_fork=False, fail=False, cards=1):
         self._initialized = initialized
+        self._cards = cards
         self._bad_fork = bad_fork
         self._fail = fail
         self.started = threading.Event()
@@ -37,6 +38,11 @@ class _FakeImpl:
 
     def _is_in_bad_fork(self):
         return self._bad_fork
+
+    def device_count(self):
+        if self._cards is None:
+            raise RuntimeError("no device list")
+        return self._cards
 
     def _lazy_init(self):
         self.thread_name = threading.current_thread().name
@@ -67,8 +73,19 @@ def test_switch_on_starts_the_runtime_on_a_background_thread():
         ("", _FakeImpl()),
         ("1", _FakeImpl(initialized=True)),
         ("1", _FakeImpl(bad_fork=True)),
+        ("1", _FakeImpl(cards=2)),
+        ("1", _FakeImpl(cards=0)),
+        ("1", _FakeImpl(cards=None)),
     ],
-    ids=["off", "empty", "already-started", "forked-child"],
+    ids=[
+        "off",
+        "empty",
+        "already-started",
+        "forked-child",
+        "two-cards",
+        "no-card",
+        "count-fails",
+    ],
 )
 def test_no_start(env_value, impl):
     _run(env_value, impl)

@@ -693,7 +693,9 @@ Environment Variables
        process with that ``multiprocessing`` name: for vLLM at tensor
        parallel size 1, ``TORCH_SPYRE_EARLY_INIT=EngineCore`` opens it early
        in the engine process, and the other processes leave it alone. When
-       vLLM's engine runs in the calling process, use ``1``
+       vLLM's engine runs in the calling process, use ``1``. Only a process
+       that sees exactly one card starts early: the card is picked at import,
+       before ``torch.spyre.set_device()`` can run
    * - ``TORCH_SPYRE_NUM_HOST_COMPUTE_STREAMS``
      - Size of the host-compute stream pool used by program correction
        (default ``4``, maximum ``8``)

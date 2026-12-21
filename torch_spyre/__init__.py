@@ -373,6 +373,12 @@ def _maybe_start_runtime_early() -> None:
     releases the GIL, so the rest of the imports and the model setup run while it
     happens. The C++ start is a call-once, so the first device operation waits
     for it to finish. A forked child does not own the device, as before.
+
+    Only a process that sees exactly one card starts early. The early start
+    picks the card at import (``LOCAL_RANK``, or 0), before the program can call
+    ``torch.spyre.set_device()``. With one visible card 0 is the only valid
+    index, so that choice is always right. A process that sees several cards
+    keeps the normal lazy start, which honours ``set_device()``.
     """
     if not _early_init_requested():
         return
@@ -380,6 +386,18 @@ def _maybe_start_runtime_early() -> None:
 
     impl = getattr(torch.spyre, "_impl", None)
     if impl is None or impl._initialized or impl._is_in_bad_fork():
+        return
+    # Reads the device list only, it opens no device.
+    try:
+        cards = impl.device_count()
+    except Exception:
+        cards = -1
+    if cards != 1:
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "TORCH_SPYRE_EARLY_INIT: %d visible cards, keeping the lazy start", cards
+        )
         return
 
     def _start():
