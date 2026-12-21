@@ -344,10 +344,10 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
-                # Materialize aten.expand → reduction inputs whose *reduced* axis
-                # is a zero-stride broadcast into a contiguous clone, so DDC
-                # hardware kernels see a physical HBM buffer (zero-stride
-                # virtual views fail in dbo-opt).
+                # Reduce a zero-stride (broadcast) *reduced* axis through the
+                # source of the broadcast instead (a clone where that is not
+                # possible): the backend's reduction kernels need a physical
+                # buffer along the reduced axis.
                 materialize_expanded_reduction_inputs,
                 # Last, so it also clears marks that an earlier post-grad pass
                 # copied onto a node it created.
