@@ -17,7 +17,7 @@
 Span-overflow coarse tiling (``ignore_span_overflow_hints=False``) is opt-in. The
 planner tests in ``test_span_overflow_hint_analysis.py`` run on mocked ops, so no
 test compiles a graph the pass actually tiles. The pass only fires when an op's
-per-core span exceeds ``MAX_SPAN_BYTES`` (256 MB), which is why the real
+per-core span exceeds the card's ``span_limit`` (256 MB), which is why the real
 fixtures were large; here the limit is lowered in every module that holds its
 own copy of the constant, so the cases compile in seconds.
 
@@ -60,7 +60,9 @@ from torch._inductor.utils import run_and_get_code
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
-from torch_spyre._inductor import nonstick_dim_order, work_division
+from torch_spyre._inductor import work_division
+from torch_spyre._inductor.optimizer import hardware
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
@@ -86,12 +88,10 @@ MB = 1024 * 1024
 
 @contextlib.contextmanager
 def span_limit(nbytes):
-    """Lower ``MAX_SPAN_BYTES`` in every module that imported its own copy."""
-    with (
-        mock.patch.object(span_overflow_hint_analysis, "MAX_SPAN_BYTES", nbytes),
-        mock.patch.object(work_division, "MAX_SPAN_BYTES", nbytes),
-        mock.patch.object(nonstick_dim_order, "MAX_SPAN_BYTES", nbytes),
-    ):
+    """Compile for a card whose span limit is ``nbytes``. Every span check asks
+    the target card."""
+    card = dataclasses.replace(SPYRE_V1, span_limit=nbytes)
+    with mock.patch.object(hardware, "target_hardware", lambda: card):
         yield
 
 

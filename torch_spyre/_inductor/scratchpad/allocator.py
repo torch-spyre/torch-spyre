@@ -158,6 +158,7 @@ from torch_spyre._inductor.constants import (
 
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
+from torch_spyre._inductor.optimizer.hardware import span_limit
 from torch_spyre._inductor.loop_facts import (
     enclosing_loops,
     is_looped,
@@ -3043,7 +3044,7 @@ def _spec_within_read_distance(
     op: ComputedBuffer, spec: TileSpec, max_cores: int
 ) -> bool:
     """True when tiling ``op`` by ``spec`` keeps every per-core read span within
-    ``MAX_SPAN_BYTES`` (the MVLOC read-distance limit).
+    the span limit (the MVLOC read-distance limit).
 
     Reuses ``_remaining_span_candidates_after_tile`` -- the post-tile span
     validator the span-overflow planner uses -- so a candidate is admitted only
@@ -3106,7 +3107,7 @@ def _drop_read_distance_violations(
 
     The CP-SAT discovery path (``auto_coarse_tiling``) enumerates tilings with no
     span term in its cost model, so a chosen ``TileSpec`` is never otherwise
-    checked against ``MAX_SPAN_BYTES``. This applies the span-overflow planner's
+    checked against the span limit. This applies the span-overflow planner's
     own gate to the discovered option set: a coarse tiling only shrinks a
     per-core span, so an op under no pressure loses nothing, but the untiled
     option (and any tiling that fails to bring an overflowing read back under the
@@ -3125,12 +3126,10 @@ def _drop_read_distance_violations(
         spec for spec in options if _spec_within_read_distance(op, spec, max_cores)
     ]
     if not surviving:
-        from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
-
         raise Unsupported(
             f"Cannot tile {op.get_name()}: no discovered coarse tiling keeps the "
             "per-core read span within the read-distance limit of "
-            f"{MAX_SPAN_BYTES / (1024**2):.3f} MB; the untiled read and every "
+            f"{span_limit() / (1024**2):.3f} MB; the untiled read and every "
             "candidate tiling overflow it."
         )
     return surviving
@@ -4570,7 +4569,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``TileSpec``, so enumeration and every downstream plan stay
         bit-identical to today. When it does, the op is offered the
         output-axis tilings it could take, minus any whose per-core read span
-        would still exceed the read-distance limit (``MAX_SPAN_BYTES``); the
+        would still exceed the read-distance limit (``span_limit``); the
         untiled option is dropped too when the op's own full-size read
         overflows, and an op with no fitting tiling raises ``Unsupported`` (see
         :func:`_drop_read_distance_violations`).
@@ -4631,7 +4630,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Discovery offers the op tilings the solve is free to pick, but
         # the CP-SAT cost model carries no span term, so a discovered TileSpec is
         # never otherwise checked against the hardware read-distance limit
-        # (MAX_SPAN_BYTES) the span-overflow planner enforces. Drop any candidate
+        # (span_limit) the span-overflow planner enforces. Drop any candidate
         # whose per-core read span would still overflow that limit -- including
         # the untiled option when the op's own full-size read overflows -- so the
         # solve can never choose a tiling that reintroduces the very span

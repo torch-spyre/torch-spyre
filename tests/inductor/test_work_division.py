@@ -67,6 +67,8 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
+from torch_spyre._inductor.optimizer import hardware as hardware_module
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
@@ -2060,7 +2062,7 @@ class _Probe(NamedTuple):
     ``committed`` is :func:`work_division_splits_are_legal` -- the op's own
     constraints plus its span floors, asked of a split that is
     already committed. ``proposed`` is :meth:`WorkDivisionContext.is_legal`,
-    which adds the case's core budget and the ``MAX_SPAN_BYTES`` cap. They
+    which adds the case's core budget and the span limit cap. They
     differ exactly where those two extra rules bite.
     """
 
@@ -2287,7 +2289,7 @@ def _candidate_cases():
             output_td=stick_out,
             max_cores=32,
             axes=(x, y),
-            # y unsplit would leave a per-core span over MAX_SPAN_BYTES, so
+            # y unsplit would leave a per-core span over the span limit, so
             # every candidate splits it at least twice.
             candidates=[
                 {x: 1, y: 2},
@@ -6310,7 +6312,7 @@ _SPEC_ON_DIM_1 = TileSpec((TileAxis(host_dim=1, count=2),))
 
 class TestOpSplitSpacePerTileFrame(unittest.TestCase):
     """A tiled division is judged in its per-tile frame. #4768's end-to-end
-    shape: fp16 ``(1, 8195, 256, 64)`` on 4 cores overflows ``MAX_SPAN_BYTES``
+    shape: fp16 ``(1, 8195, 256, 64)`` on 4 cores overflows the span limit
     at every untiled split -- the span is measured on dim 1, and no factor of
     8195 = 5 * 11 * 149 fits 4 cores -- while dim 1 tiled 5 ways fits."""
 
@@ -7245,7 +7247,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
                 work_division_module.get_per_core_span(intact, {d0: split}, it_space),
                 sweep,
             )
-        self.assertGreater(sweep, work_division_module.MAX_SPAN_BYTES)
+        self.assertGreater(sweep, SPYRE_V1.span_limit)
 
     def test_overflowing_sweep_raises(self):
         rows = 2**21 + 2048
@@ -7260,6 +7262,18 @@ class TestRestickifySweepSpan(unittest.TestCase):
         work_division_module.raise_if_per_core_overflow(
             [intact, elided], it_space, {d0: 32}, "buf_r"
         )
+
+    def test_the_limit_is_the_target_cards(self):
+        """The same division is refused on a card with a lower span limit."""
+        intact, elided, it_space, d0 = self._restickify_tds(2**21)
+        card = dataclasses.replace(SPYRE_V1, span_limit=SPYRE_V1.span_limit // 2)
+        with (
+            patch.object(hardware_module, "target_hardware", lambda: card),
+            self.assertRaisesRegex(Unsupported, "hardware limit of 128.00 MB"),
+        ):
+            work_division_module.raise_if_per_core_overflow(
+                [intact, elided], it_space, {d0: 32}, "buf_r"
+            )
 
     def test_unfixable_sweep_commits_no_split(self):
         # Every split leaves the sweep at its full size, so no split helps and
@@ -7286,7 +7300,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
         span = work_division_module.get_per_core_span
         self.assertEqual(span(intact, {d0: 1}, it_space), whole)
         self.assertEqual(span(intact, {d0: 32}, it_space), whole // 32)
-        self.assertLessEqual(whole // 32, work_division_module.MAX_SPAN_BYTES)
+        self.assertLessEqual(whole // 32, SPYRE_V1.span_limit)
 
     def test_size64_dim_holding_data_is_not_a_sweep_dim(self):
         # The gap dim holds no data (stride map 0). An outermost size-64 dim with

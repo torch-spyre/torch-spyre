@@ -138,7 +138,7 @@ carried across tilings is uninterpretable rather than merely illegal. The tiling
 The space is **ragged**. Each tiling is judged in its own per-tile frame, the context
 `work_division_context_for_op(op, max_cores, tiling)` builds, as the CP-SAT menu is. A tile level
 cuts its axis's extent, so a core split of that axis must divide the smaller extent; it cuts the
-per-core span too, so `MAX_SPAN_BYTES` can admit a split map the untiled op cannot take. Each frame
+per-core span too, so `span_limit` can admit a split map the untiled op cannot take. Each frame
 also computes its own span floors (`span_floors`), so a tiling that shrinks a span lowers them. The
 per-axis domains are therefore not nested: under a count that divides its axis, a divisor of the
 per-tile extent divides the whole one, but a per-tile domain can hold a factor below the untiled

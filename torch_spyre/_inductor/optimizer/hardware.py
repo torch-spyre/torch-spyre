@@ -22,6 +22,19 @@ class Hardware:
     """One accelerator card: everything about it the optimizer depends on."""
 
     name: str
+    #: The most bytes one core may span in one tensor access.
+    span_limit: int
 
 
-SPYRE_V1 = Hardware(name="spyre_v1")
+SPYRE_V1 = Hardware(name="spyre_v1", span_limit=256 * 1024 * 1024)
+
+
+def target_hardware() -> Hardware:
+    """The card this process compiles for."""
+    return SPYRE_V1
+
+
+def span_limit() -> int:
+    """The target card's :attr:`Hardware.span_limit`. Every span check asks this,
+    so an option over the limit is refused on every card by the same code."""
+    return target_hardware().span_limit
