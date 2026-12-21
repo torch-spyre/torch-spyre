@@ -49,7 +49,7 @@ from torch_spyre._inductor.pass_utils import (
     estimated_access_transfers,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.solver.plan_solver import LifetimeBoundBuffer
 
 logger = get_inductor_logger("scratchpad.utils")
 

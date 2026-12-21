@@ -635,7 +635,7 @@ def _solve_pinned(expr, menu, candidate, residency=None):
     buffer's candidate divisions, residency a solver variable -- and solve it
     with the division (and residency) pinned. Returns the objective value."""
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -1116,7 +1116,7 @@ def _decode_buffer():
 @pytest.mark.parametrize("weight_lx", [False, True])
 def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -1155,7 +1155,7 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
 
 def test_cp_sat_leaves_a_split_without_an_owner_unpriced():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         lower_cost_with_tables,
     )
 
@@ -1165,7 +1165,7 @@ def test_cp_sat_leaves_a_split_without_an_owner_unpriced():
 
 def test_cp_sat_gates_the_price_on_residency_without_a_product():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         lower_cost_with_tables,
     )
 
@@ -1195,7 +1195,7 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
 @pytest.mark.parametrize("value", [-3, 0, 5])
 def test_cp_sat_bool_times_int_is_the_int_while_the_bool_holds(resident, value):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -1217,7 +1217,7 @@ def test_cp_sat_bool_times_int_is_the_int_while_the_bool_holds(resident, value):
 @pytest.mark.parametrize("value", [None, -3, 5])
 def test_cp_sat_bools_times_int_is_the_int_while_every_bool_holds(resident, value):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )

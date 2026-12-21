@@ -16,7 +16,7 @@ import heapq
 from dataclasses import dataclass, field, replace
 from typing import Optional, Callable
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
     _check_in_place_relationships,

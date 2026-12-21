@@ -54,7 +54,7 @@ from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
 from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
-from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
+from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _spec_within_read_distance,
@@ -65,7 +65,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     SolveError,

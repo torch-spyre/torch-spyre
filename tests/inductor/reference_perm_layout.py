@@ -31,7 +31,7 @@ This is test code: nothing under ``torch_spyre/`` may import it.
 from typing import Optional
 import math
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     LifetimeBoundBuffer,
     check_in_place_parent_is_read,
 )

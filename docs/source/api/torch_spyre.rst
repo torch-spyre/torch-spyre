@@ -740,7 +740,7 @@ Environment Variables
        ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
-       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       cost objective (``optimizer/solver/cpsat_table_lowering.py``) makes
        (``config.cpsat_table_cap``; default ``8192``). By default an
        objective that needs a larger table is refused with
        ``TableLoweringError``, which fails the compile: raise the cap, or

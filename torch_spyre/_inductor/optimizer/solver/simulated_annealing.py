@@ -54,11 +54,11 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     CoolingSchedule,
     SelfCalibratingReheatingSchedule,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
 )

@@ -81,7 +81,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     ceil_div,
     cost_expr_record,
     CoreDivisionBuffer,
@@ -100,14 +100,14 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.utils import (
     storage_has_single_writer,
     round_up_to_alignment,
@@ -3578,7 +3578,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``op``."""
         from torch_spyre._inductor.cost_model import transport_dma_cost_available
         from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 
         if op is None or not any(buf.name == op.get_name() for buf in buffers):
             return False
@@ -3944,7 +3944,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         from torch_spyre._inductor.scratchpad.coarse_tiling import (
             try_resolve_tile_axis_loop_vars,
         )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
@@ -5750,7 +5750,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         from torch_spyre._inductor.cost_model import predict_ops
         from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
 
         is_lx = {dep.name: False for dep in op_read_writes(consumer_op).reads}
         is_lx[consumer_op.get_name()] = False
@@ -6194,7 +6194,7 @@ def _cpsat_solver_class() -> type[MemoryPlanSolver]:
     ``ilp_solver_ortools`` imports without ortools and leaves ``cp_model``
     ``None``; it is imported lazily so every non-cpsat path skips it.
     """
-    from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+    from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
     if ilp_solver_ortools.cp_model is not None:
         return ilp_solver_ortools.CpSatLayoutSolver

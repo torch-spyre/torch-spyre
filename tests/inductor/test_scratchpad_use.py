@@ -1291,7 +1291,7 @@ class TestCpSatAllocatorFallback(
         """Force the missing-ortools condition: CpSatLayoutSolver.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1353,7 +1353,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         ``UNKNOWN`` and ``CpSatLayoutSolver`` raises ``SolveError`` -- the timeout
         condition that must drive ``scratchpad_planning``'s first-fit fallback.
         """
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         cp_model = ilp_solver_ortools.cp_model
         original_solve = cp_model.CpSolver.Solve
@@ -1370,7 +1370,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         """Count ``FirstFitLayoutSolver.plan_layout`` invocations while still
         running the real method.
         """
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -1446,13 +1446,13 @@ class TestSolveErrorFallback(unittest.TestCase):
 
     def test_fallback_keeps_lx_context_switching(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
         from torch_spyre._inductor.scratchpad.lx_context_switching import (
             LxContextSwitchingPass,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.plan_solver import SolveError
 
         graph = object()
         with ts_inductor_config.patch(
@@ -1500,11 +1500,11 @@ class TestSelectAllocator(unittest.TestCase):
             ScratchpadAllocator,
             select_allocator,
         )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             CpSatLayoutSolver,
         )
 
@@ -1568,10 +1568,10 @@ class TestSelectAllocator(unittest.TestCase):
         # simulated_annealing + co-optimization routes to the joint allocator
         # driven by the SA co-optimizer. This is a *different class* from the
         # placement-only annealer below, not the same solver doing less work.
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
             SaCoOptimizingSolver,
         )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
+        from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
             SimulatedAnnealingLayoutSolver,
         )
 
@@ -1626,7 +1626,7 @@ class TestSelectAllocator(unittest.TestCase):
         on the host's actual ortools install) so this assertion runs the same way
         on every machine: ``cpsat`` degrades to a firstfit factory, which is not
         core-division-capable, so co-optimization must raise."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
         from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
         saved = ilp_solver_ortools.cp_model
@@ -1650,8 +1650,8 @@ class TestSelectAllocator(unittest.TestCase):
         capabilities."""
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -1691,17 +1691,17 @@ class TestSolverCapabilities(unittest.TestCase):
         return {name: getattr(cls, name)() for name in self._NAMES}
 
     def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             CpSatLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
             SaCoOptimizingSolver,
         )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
+        from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
             SimulatedAnnealingLayoutSolver,
         )
 
@@ -1730,7 +1730,7 @@ class TestSolverCapabilities(unittest.TestCase):
                 self.assertEqual(self._answers(cls), answers)
 
     def test_definition_time_checks(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             CoreDivisionLayoutSolver,
             MemoryPlanSolver,
         )
@@ -1798,7 +1798,7 @@ class TestCpsatFallbackWarning(unittest.TestCase):
     def test_two_resolutions_without_ortools_warn_once(self):
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
         from torch_spyre._inductor.scratchpad.allocator import FirstFitLayoutSolver
 
         logging_utils._warned_once.discard(
@@ -2220,7 +2220,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         consumer name it as an in-place parent, with the merge gate populated
         (issue #3212). Mirrors the placement-path test above on the joint builder."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import BufferType
+        from torch_spyre._inductor.optimizer.solver.plan_solver import BufferType
 
         x = self.rand_device((64, 1024))
 
@@ -2796,7 +2796,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """
         from torch_spyre._inductor.pass_utils import op_short_name
         from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 

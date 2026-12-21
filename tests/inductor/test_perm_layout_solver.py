@@ -29,7 +29,7 @@ import unittest
 from unittest import TestCase
 from typing import TYPE_CHECKING
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._C import NativePermutationLayoutSolver

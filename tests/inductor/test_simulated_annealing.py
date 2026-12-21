@@ -21,7 +21,7 @@ import random as rnd
 import unittest
 from unittest import TestCase
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._C import NativePermutationLayoutSolver
@@ -31,7 +31,7 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     default_initial_temperature,
     peak_memory_load,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
 

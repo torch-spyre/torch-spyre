@@ -28,7 +28,7 @@ from typing import Optional
 from typing_extensions import override
 from heapq import heappush, heappop
 
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.solver.plan_solver import LifetimeBoundBuffer
 
 
 def peak_memory_load(buffers: list[LifetimeBoundBuffer]) -> int:

@@ -35,11 +35,11 @@ from collections import Counter
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.solver.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.utils import plot_buffers, quality_plot

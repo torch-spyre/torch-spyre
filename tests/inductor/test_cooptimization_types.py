@@ -34,13 +34,13 @@ import unittest
 from collections import Counter
 from unittest import TestCase
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SaCoOptimizingSolver
 
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
@@ -350,7 +350,7 @@ class SpillCostTest(TestCase):
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             _LifetimeBufferWithCpVars,
         )
 

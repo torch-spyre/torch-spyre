@@ -52,7 +52,7 @@ structure the captures under-cover:
 from __future__ import annotations
 
 from cooptimization_capture_loader import CapturedGraph
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
 )

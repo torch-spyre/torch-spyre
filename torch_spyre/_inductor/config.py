@@ -550,7 +550,7 @@ cpsat_time_limit_seconds: float = float(
 )
 
 # The largest table, in entries, the CP-SAT cost objective's table lowering
-# (``scratchpad/cpsat_table_lowering.py``) makes.
+# (``optimizer/solver/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
 
 # What a CP-SAT solve does when the table lowering refuses its cost objective: a

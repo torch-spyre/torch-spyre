@@ -57,7 +57,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     ScratchpadAllocator,
     _extern_kernel_in_live_range,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 

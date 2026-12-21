@@ -1292,7 +1292,7 @@ def work_division_context_for_op(
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
-    When ``tiling`` is a non-empty :class:`~.scratchpad.plan_solver.TileSpec`
+    When ``tiling`` is a non-empty :class:`~.optimizer.tiling.TileSpec`
     the context describes the *per-tile* frame: each tiled dim's iteration
     extent is divided by its tile count, so factor domains and per-core spans
     are the tiled op's, not the whole op's. A division is only meaningful

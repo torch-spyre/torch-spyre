@@ -7,10 +7,9 @@ half-open lifetime `[start, end)`, it decides where to place them in a fixed-cap
 the total size of buffers that fit is maximised. Its code is fairly tricky, which is why this
 document exists.
 
-The solver's code lives in `torch_spyre/_inductor/scratchpad/`,
-which contains the following files.
+The solver's code lives in the following files, under `torch_spyre/_inductor/`.
 
-- **`plan_solver.py`** — the shared `LifetimeBoundBuffer`
+- **`optimizer/solver/plan_solver.py`** — the shared `LifetimeBoundBuffer`
   data type and the `MemoryPlanSolver` ABC.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of
@@ -18,9 +17,9 @@ which contains the following files.
   `swap`/`rotate`/`resize`/`set_eligible`. Its from-scratch counterpart,
   `ReferencePermutationBasedLayoutSolver`, lives in `tests/inductor/reference_perm_layout.py` and is
   a test oracle only.
-- **`cooling_schedules.py`** — the `CoolingSchedule` family: `ExponentialCoolingSchedule` and the
+- **`scratchpad/cooling_schedules.py`** — the `CoolingSchedule` family: `ExponentialCoolingSchedule` and the
   default, auto-calibrated `SelfCalibratingReheatingSchedule`.
-- **`simulated_annealing.py`** — `SimulatedAnnealingLayoutSolver`, a simulated-annealing search over allocation
+- **`optimizer/solver/simulated_annealing.py`** — `SimulatedAnnealingLayoutSolver`, a simulated-annealing search over allocation
   orders (following a paper by Imanishi & Xu) that drives the permutation solver by composition. It
   is wired in as the opt-in `layout_solver = "simulated_annealing"` config option; the default is
   `cpsat`.

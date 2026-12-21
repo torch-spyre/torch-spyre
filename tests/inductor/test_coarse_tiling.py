@@ -112,7 +112,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     tile_spec_to_dim_hints,
     try_resolve_tile_axis_loop_vars,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
 )
@@ -2982,7 +2982,9 @@ class TestCoarseTile(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
+            LifetimeBoundBuffer,
+        )
         from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
@@ -7231,7 +7233,7 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_padded_extents,
             _uneven_tile_sizes,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             CoreDivisionBuffer,
         )
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
@@ -9037,7 +9039,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             _check_in_place_relationships,
         )
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
@@ -9072,7 +9074,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 writes={dep(op.name)},
             )
 
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             CpSatLayoutSolver,
         )
 
@@ -9134,7 +9136,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         built raises, naming the site, instead of pricing the old graph."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             CpSatLayoutSolver,
         )
 
@@ -9156,7 +9158,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def test_generate_buffers_rejects_a_stale_program(self):
         """The placement path's site checks its program before reading uses."""
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -9175,7 +9177,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """The co-opt path's per-plan site checks its program before reading
         uses."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             CpSatLayoutSolver,
         )
 
@@ -9225,7 +9227,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def _run_push(self, *, with_plan, address=0x4000):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -9322,7 +9324,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
         )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -9698,7 +9700,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.ir import FixedTiledLayout
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
+            LifetimeBoundBuffer,
+        )
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9826,7 +9830,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_staging_switch_declines_before_placement(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
+            LifetimeBoundBuffer,
+        )
 
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
@@ -9914,7 +9920,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
             LifetimeBoundBuffer,
             RelayoutCopyBuffer,
         )
@@ -9993,10 +9999,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             GraphEditor,
             unwrapped_buffer_name,
         )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.solver.plan_solver import (
+            LifetimeBoundBuffer,
+        )
 
         c10d = torch.ops._c10d_functional
 
@@ -10799,7 +10807,7 @@ class TestHoistedInputClone(unittest.TestCase):
     def _run_input_push(self, ops, users, extra_buffers=()):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 
@@ -10843,7 +10851,7 @@ class TestHoistedInputClone(unittest.TestCase):
         the editor."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+        from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
 

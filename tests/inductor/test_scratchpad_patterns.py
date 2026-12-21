@@ -27,14 +27,14 @@ from torch_spyre._inductor.scratchpad.allocator import (
     LifetimeBoundBuffer,
     _lx_planning_size,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     MemoryPlanSolver,
     LifetimeBoundBuffer as Buffer,
 )

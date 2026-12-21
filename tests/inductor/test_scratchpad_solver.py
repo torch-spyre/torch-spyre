@@ -44,7 +44,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
@@ -62,8 +62,10 @@ from utils_inductor import cached_randn, compare_with_cpu
 try:
     from ortools.sat.python import cp_model  # noqa: F401
 
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import TableLoweringError
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
+        TableLoweringError,
+    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
         CpSatLayoutSolver,
         _table_entries,
     )
@@ -76,16 +78,16 @@ except ImportError:
     _HAS_ORTOOLS = False
     CpSatLayoutSolver = None  # type: ignore[assignment,misc]
 
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
     _check_in_place_relationships,
     _topological_sort,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
+from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SaCoOptimizingSolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -1074,7 +1076,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 
 _DETERMINISM_SNIPPET_TEMPLATE = """
 import json
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.solver.plan_solver import LifetimeBoundBuffer
 from {solver_module} import {solver_class}
 def b(n, s, st, en, ipp=None):
     uses = [st] if en - 1 == st else [st, en - 1]
@@ -2429,7 +2431,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _gate_divisions
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            _gate_divisions,
+        )
 
         class Solutions(cp_model.CpSolverSolutionCallback):
             def __init__(self, variables):
@@ -2658,7 +2662,7 @@ class SolveStatsTest(TestCase):
                         }
                     ),
                     self.assertLogs(
-                        "torch_spyre._inductor.scratchpad.ilp_solver_ortools",
+                        "torch_spyre._inductor.optimizer.solver.ilp_solver_ortools",
                         level="WARNING",
                     ) as logs,
                 ):
@@ -2689,7 +2693,7 @@ class SolveStatsTest(TestCase):
         solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
         stub = self._stopped_solver(cp_model.FEASIBLE, 2.0)
         with self.assertLogs(
-            "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+            "torch_spyre._inductor.optimizer.solver.ilp_solver_ortools", "WARNING"
         ) as logs:
             solver._solve_and_record(stub, cp_model.CpModel(), stage="parallelism")
         (message,) = logs.output
@@ -2709,7 +2713,8 @@ class SolveStatsTest(TestCase):
         for status, limit_s in cases:
             with self.subTest(status=status, limit_s=limit_s):
                 with self.assertNoLogs(
-                    "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+                    "torch_spyre._inductor.optimizer.solver.ilp_solver_ortools",
+                    "WARNING",
                 ):
                     solver._solve_and_record(
                         self._stopped_solver(status, limit_s), cp_model.CpModel()
@@ -2813,7 +2818,7 @@ class UniquenessCheckTest(TestCase):
     cost is reported with a warning, and the probe never replaces the plan.
     """
 
-    _LOGGER = "torch_spyre._inductor.scratchpad.ilp_solver_ortools"
+    _LOGGER = "torch_spyre._inductor.optimizer.solver.ilp_solver_ortools"
 
     def setUp(self):
         # The probe is off by default (SPYRE_ENABLE_UNIQUENESS_CHECK).
