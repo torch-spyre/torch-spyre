@@ -153,6 +153,7 @@ class Sandbox:
         ("curated_fact_events", "1", "(fact_id)"),
         ("curated_fact_decisions", "1", "(decision_id)"),
         ("curated_fact_kinds", "1", "(kind, ts)"),
+        ("curated_fact_trusted_writers", "1", "(login, added_at)"),
         (
             "dispatch_targets",
             "published_at >= now() - INTERVAL {days} DAY",

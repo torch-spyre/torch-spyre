@@ -189,6 +189,9 @@ def store():
         (SCHEMA_DIR / "91-curated-facts.sql").read_text()
     ):
         s.query(stmt)
+    s.query(
+        "INSERT INTO curated_fact_trusted_writers (login, role, added_by) VALUES ('default', 'dashboard', 'admin@example.com')"
+    )
     st = facts.FactStore(ChdbClient(s))
     st.seed_kinds("admin@example.com")
     yield st
@@ -481,7 +484,9 @@ def test_deactivating_a_kind_needs_yes_and_says_what_it_hides(store, tmp_path, c
     with pytest.raises(facts.FactError, match="hides 1 approved"):
         _run(store, "kinds", "deactivate", "projection")
     _run(store, "kinds", "deactivate", "projection", "--yes")
-    assert "1 approved version(s) now hidden" in capsys.readouterr().out
+    assert (
+        "deactivating projection hides 1 approved version(s)" in capsys.readouterr().out
+    )
     assert _one(store, "SELECT * FROM v_curated_facts") == []
     assert [
         o["reason"] for o in _one(store, "SELECT reason FROM v_curated_fact_orphans")
@@ -510,3 +515,79 @@ def test_a_server_rejection_is_a_message_and_exit_code_1(store, monkeypatch, cap
         and "stack trace" not in err
     )
     assert facts.main(["approve", "x", "--actor", "amy"], store=store) == 1
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "amy\u00a0@example.com",
+        "amy\u200b@example.com",
+        "\u0430my@example.com",
+        "amy smith",
+        "",
+        "a" * 129,
+    ],
+)
+def test_lookalike_and_malformed_actors_are_refused(actor):
+    with pytest.raises(facts.FactError, match="actor"):
+        facts.norm_actor(actor)
+
+
+def test_actors_are_normalised_to_ascii_lower_case():
+    assert facts.norm_actor("  Amy@Example.COM ") == "amy@example.com"
+    assert (
+        facts.norm_actor("\uff41my@example.com") == "amy@example.com"
+    )  # fullwidth a folds under NFKC
+
+
+def test_dims_are_folded_so_fp16_and_fp16_variants_share_a_slot():
+    a = facts.normalize(_fact(dims={"Precision": "FP16"}))
+    b = facts.normalize(_fact(dims={"precision": " fp16 "}))
+    assert a["dims"] == b["dims"] == {"precision": "fp16"}
+    assert facts.dims_key(a["dims"]) == "precision=fp16"
+
+
+def test_the_proposer_is_warned_when_as_of_is_older_than_the_approved_version(
+    store, tmp_path, capsys
+):
+    _run(store, "propose", _file(tmp_path, [_fact(as_of="2026-12-10")], round_id="r1"))
+    _run(store, "approve", "--round", "r1", actor="bob@example.com")
+    capsys.readouterr()
+    _run(
+        store,
+        "propose",
+        _file(tmp_path, [_fact(as_of="2026-12-01", value=11)], "g.json", round_id="r2"),
+    )
+    assert "will never show" in capsys.readouterr().out
+
+
+def test_re_registering_a_kind_keeps_the_settings_you_did_not_name(store):
+    assert store.all_kinds()["note"]["ignores_validity"] is True
+    _run(store, "kinds", "register", "note", "--description", "dated notes")
+    kind = store.all_kinds()["note"]
+    assert kind["ignores_validity"] is True and kind["description"] == "dated notes"
+
+
+def test_changing_ignores_validity_needs_yes_and_reports_the_count(store, tmp_path):
+    _run(
+        store,
+        "propose",
+        _file(tmp_path, [_fact(kind="note", valid_to="2026-12-02")], round_id="r1"),
+    )
+    _run(store, "approve", "--round", "r1", actor="bob@example.com")
+    with pytest.raises(facts.FactError, match="up to 1 approved"):
+        _run(store, "kinds", "register", "note", "--no-ignores-validity")
+    assert store.all_kinds()["note"]["ignores_validity"] is True
+    _run(store, "kinds", "register", "note", "--no-ignores-validity", "--yes")
+    assert store.all_kinds()["note"]["ignores_validity"] is False
+    assert _one(store, "SELECT * FROM v_curated_facts") == []
+
+
+def test_seed_and_register_do_not_reactivate_a_deactivated_kind_without_yes(store):
+    _run(store, "kinds", "deactivate", "gap", "--yes")
+    assert any("skipped gap" in line for line in store.seed_kinds("admin@example.com"))
+    assert store.all_kinds()["gap"]["active"] is False
+    with pytest.raises(facts.FactError, match="reactivating gap"):
+        _run(store, "kinds", "register", "gap")
+    _run(store, "kinds", "seed", "--yes")
+    assert store.all_kinds()["gap"]["active"] is True

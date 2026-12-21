@@ -1,17 +1,22 @@
 -- Typed facts nobody can measure from CI (catalogue, projections, published figures, chip inputs, gaps, notes).
 -- Append-only: a change is a new row, approval is a row in curated_fact_decisions. Never charted as measured.
--- `actor` is a client-supplied name. Only a writer that authenticates the user (the dashboard) may set
--- actor_verified; rows from the CLI are unverified, so approver != proposer is only as strong as the writer's actor.
--- slot = '<kind>|' + escaped subject, series, metric + a hash of dims (see facts.compute_slot).
+--
+-- Trust model. `actor` and `decided_by` are names the writer asserts. The database records WHO WROTE the row in
+-- writer_login (MATERIALIZED currentUser(), so no INSERT can set it) and the views call a row `verified` only when
+-- that login is an active 'dashboard' row of curated_fact_trusted_writers. Real enforcement needs the grants in the
+-- PR: only the dashboard login is a trusted writer, and only an admin role may INSERT into that table.
+-- Ordering uses server_ts (MATERIALIZED), never the client ts. content_digest is computed by the server, and an
+-- approval counts only for the exact content it names.
 CREATE TABLE IF NOT EXISTS curated_fact_events
 (
-    fact_id         UUID,                                    -- one version of a fact; the writer generates it
-    ts              DateTime64(3, 'UTC') DEFAULT now64(3),
+    fact_id         UUID,                                    -- one version of a fact; a re-inserted fact_id keeps only its newest row
+    ts              DateTime64(3, 'UTC') DEFAULT now64(3),   -- client time, informational only
     kind            LowCardinality(String),                  -- must be an active row of curated_fact_kinds, else the views drop it
     subject         String,
     series          LowCardinality(String) DEFAULT '',       -- platform / backend / curve
     metric          LowCardinality(String) DEFAULT '',
-    slot            String,                                  -- identity shared by every version of one fact
+    slot            String,                                  -- recomputed from kind, subject, series, metric, dims_key by chk_slot
+    dims_key        String,                                  -- sorted key=value pairs of dims joined by char(31)
     round_id        String DEFAULT '',                       -- one source-document revision or import batch
     dims            Map(LowCardinality(String), String),     -- shape: input_len, output_len, concurrency, precision, tp
     attrs           Map(LowCardinality(String), String),     -- kind-specific scalars
@@ -36,13 +41,18 @@ CREATE TABLE IF NOT EXISTS curated_fact_events
     retrieved_at    Nullable(DateTime64(3, 'UTC')),
     owner           String,
     supersedes      Nullable(UUID),                          -- informational lineage; the views never follow it
-    actor           String,                                  -- proposer, as named by the writer
+    actor           String,                                  -- proposer, as asserted by the writer
     actor_kind      LowCardinality(String) DEFAULT 'human',
-    actor_verified  Bool DEFAULT false,                      -- set only by a writer that authenticated the actor
     reason          String DEFAULT '',
     props           Map(LowCardinality(String), String),
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
+    writer_login    String MATERIALIZED currentUser(),
+    server_ts       DateTime64(3, 'UTC') MATERIALIZED now64(3),
+    content_digest  String MATERIALIZED lower(hex(SHA256(toJSONString(tuple(
+        kind, slot, subject, series, metric, dims_key, arrayMap(k -> (k, attrs[k]), arraySort(mapKeys(attrs))), items,
+        value, unit, text, status, evidence_class, margin_pct, as_of, valid_from, valid_to, review_by, source_kind,
+        source_title, source_url, source_doc, source_page, source_locator, source_digest, retrieved_at, owner))))),
 
     CONSTRAINT chk_class      CHECK evidence_class IN ('derived', 'reported', 'published', 'estimate', 'gap'),
     CONSTRAINT chk_estimate   CHECK evidence_class != 'estimate' OR margin_pct IS NOT NULL,
@@ -50,50 +60,59 @@ CREATE TABLE IF NOT EXISTS curated_fact_events
     CONSTRAINT chk_source     CHECK source_kind IN ('document', 'announcement', 'public_page', 'meeting', 'derived', 'import'),
     CONSTRAINT chk_kind       CHECK match(kind, '^[a-z][a-z0-9_]{1,31}$'),
     CONSTRAINT chk_owner      CHECK match(owner, '[^[:space:]]'),
-    CONSTRAINT chk_actor      CHECK match(actor, '[^[:space:]]'),
+    CONSTRAINT chk_actor      CHECK match(actor, '^[a-z0-9._@+-]{1,128}$'),
     CONSTRAINT chk_actor_kind CHECK actor_kind IN ('human', 'anonymous', 'agent', 'service'),
-    CONSTRAINT chk_slot       CHECK match(slot, '[^[:space:]]') AND startsWith(slot, concat(kind, '|')),
+    CONSTRAINT chk_dims_key   CHECK dims_key = arrayStringConcat(arrayMap(k -> concat(k, '=', dims[k]), arraySort(mapKeys(dims))), char(31)),
+    CONSTRAINT chk_slot       CHECK slot = concat(kind, '|', replaceAll(replaceAll(subject, '%', '%25'), '|', '%7C'), '|',
+                                                  replaceAll(replaceAll(series, '%', '%25'), '|', '%7C'), '|',
+                                                  replaceAll(replaceAll(metric, '%', '%25'), '|', '%7C'), '|',
+                                                  substring(lower(hex(SHA256(dims_key))), 1, 12)),
     CONSTRAINT chk_fact       CHECK fact_id != toUUID('00000000-0000-0000-0000-000000000000'),
     CONSTRAINT chk_value      CHECK value IS NULL OR (isFinite(value) AND value >= 0),
     CONSTRAINT chk_margin     CHECK margin_pct IS NULL OR (isFinite(margin_pct) AND margin_pct >= 0),
     CONSTRAINT chk_as_of      CHECK as_of >= toDate('2000-01-01') AND as_of <= today() + 1,
-    CONSTRAINT chk_validity   CHECK valid_from IS NULL OR valid_to IS NULL OR valid_to >= valid_from
+    CONSTRAINT chk_validity   CHECK valid_from IS NULL OR valid_to IS NULL OR valid_to >= valid_from,
+    CONSTRAINT chk_ts         CHECK ts BETWEEN now64(3) - INTERVAL 1 DAY AND now64(3) + INTERVAL 1 DAY
 )
 ENGINE = MergeTree()
-ORDER BY (kind, slot, ts, fact_id);
+ORDER BY (kind, slot, server_ts, fact_id);
 
--- approve | reject | retract per fact version; the newest decision per fact wins, so a later approve
--- overrides an earlier reject at this level (the CLI refuses it). The views ignore an approval of an
--- import or service round unless a human made it.
+-- approve | reject | retract per fact version. An approval names the content_digest it approved and counts only
+-- while the version still has that digest. The newest decision wins, except that a reject or retract by a
+-- trusted human writer is final for that version (propose a new version to change it).
 CREATE TABLE IF NOT EXISTS curated_fact_decisions
 (
     decision_id     UUID,
-    ts              DateTime64(3, 'UTC') DEFAULT now64(3),
+    ts              DateTime64(3, 'UTC') DEFAULT now64(3),   -- client time, informational only
     fact_id         UUID,
     decision        LowCardinality(String),
-    decided_by      String,                                  -- as named by the writer; see actor_verified
+    decided_by      String,                                  -- as asserted by the writer
     actor_kind      LowCardinality(String) DEFAULT 'human',
-    actor_verified  Bool DEFAULT false,
-    self_approved   Bool DEFAULT false,                      -- decided_by is the proposer; needs a reason
+    approved_digest String DEFAULT '',                       -- content_digest of the version the decider saw
+    self_approved   Bool DEFAULT false,                      -- informational; the views derive it from the names
     reason          String DEFAULT '',
     props           Map(LowCardinality(String), String),
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
+    writer_login    String MATERIALIZED currentUser(),
+    server_ts       DateTime64(3, 'UTC') MATERIALIZED now64(3),
 
     CONSTRAINT chk_decision   CHECK decision IN ('approve', 'reject', 'retract'),
-    CONSTRAINT chk_by         CHECK match(decided_by, '[^[:space:]]'),
+    CONSTRAINT chk_by         CHECK match(decided_by, '^[a-z0-9._@+-]{1,128}$'),
     CONSTRAINT chk_actor_kind CHECK actor_kind IN ('human', 'anonymous', 'agent', 'service'),
+    CONSTRAINT chk_digest     CHECK decision != 'approve' OR match(approved_digest, '^[0-9a-f]{64}$'),
     CONSTRAINT chk_self       CHECK NOT self_approved OR match(reason, '[^[:space:]]'),
     CONSTRAINT chk_retract    CHECK decision = 'approve' OR match(reason, '[^[:space:]]'),
-    CONSTRAINT chk_decision_id CHECK decision_id != toUUID('00000000-0000-0000-0000-000000000000')
+    CONSTRAINT chk_decision_id CHECK decision_id != toUUID('00000000-0000-0000-0000-000000000000'),
+    CONSTRAINT chk_ts         CHECK ts BETWEEN now64(3) - INTERVAL 1 DAY AND now64(3) + INTERVAL 1 DAY
 )
 ENGINE = MergeTree()
-ORDER BY (fact_id, ts, decision_id);
+ORDER BY (fact_id, server_ts, decision_id);
 
 -- The allowed kinds. A new kind is a row here, not a migration; the newest row per kind wins.
 CREATE TABLE IF NOT EXISTS curated_fact_kinds
 (
-    ts               DateTime64(3, 'UTC') DEFAULT now64(3),
+    ts               DateTime64(3, 'UTC') DEFAULT now64(3),  -- client time, informational only
     kind             LowCardinality(String),
     description      String DEFAULT '',
     value_required   Bool DEFAULT false,
@@ -102,69 +121,113 @@ CREATE TABLE IF NOT EXISTS curated_fact_kinds
     required_dims    Array(String),
     active           Bool DEFAULT true,
     actor            String,
-    actor_verified   Bool DEFAULT false,
     audit_uuid       UUID DEFAULT generateUUIDv7(),
     audit_timestamp  DateTime64(3) DEFAULT now64(3),
+    writer_login     String MATERIALIZED currentUser(),
+    server_ts        DateTime64(3, 'UTC') MATERIALIZED now64(3),
 
     CONSTRAINT chk_kind  CHECK match(kind, '^[a-z][a-z0-9_]{1,31}$'),
-    CONSTRAINT chk_actor CHECK match(actor, '[^[:space:]]')
+    CONSTRAINT chk_actor CHECK match(actor, '^[a-z0-9._@+-]{1,128}$'),
+    CONSTRAINT chk_ts    CHECK ts BETWEEN now64(3) - INTERVAL 1 DAY AND now64(3) + INTERVAL 1 DAY
 )
 ENGINE = MergeTree()
-ORDER BY (kind, ts);
+ORDER BY (kind, server_ts);
 
--- Every registered kind, newest row. approved_versions counts approved versions; hidden_versions is
--- how many of them the views hide because the kind is inactive.
-CREATE VIEW IF NOT EXISTS v_curated_fact_kinds AS
+-- Logins whose rows count as verified. Trust is read now, not at write time: deactivating a login un-verifies its
+-- past rows. INSERT on this table belongs to an admin role only.
+CREATE TABLE IF NOT EXISTS curated_fact_trusted_writers
+(
+    login           String,
+    role            LowCardinality(String),                  -- dashboard (authenticates its users) | service | cli (never trusted)
+    active          Bool DEFAULT true,
+    added_by        String,
+    added_at        DateTime64(3, 'UTC') DEFAULT now64(3),
+    audit_uuid      UUID DEFAULT generateUUIDv7(),
+    audit_timestamp DateTime64(3) DEFAULT now64(3),
+    server_ts       DateTime64(3, 'UTC') MATERIALIZED now64(3),
+
+    CONSTRAINT chk_role  CHECK role IN ('dashboard', 'service', 'cli'),
+    CONSTRAINT chk_login CHECK match(login, '[^[:space:]]'),
+    CONSTRAINT chk_added CHECK match(added_by, '^[a-z0-9._@+-]{1,128}$')
+)
+ENGINE = MergeTree()
+ORDER BY (login, server_ts);
+
+CREATE VIEW IF NOT EXISTS v_curated_fact_trusted_writers AS
+SELECT w.login AS login, argMax(w.role, (w.server_ts, w.audit_uuid)) AS role, argMax(w.active, (w.server_ts, w.audit_uuid)) AS active
+FROM curated_fact_trusted_writers AS w  -- qualified: the aliases would shadow the columns
+GROUP BY w.login;
+
+CREATE VIEW IF NOT EXISTS v_curated_fact_kind_defs AS
 SELECT
-    g.kind AS kind, g.description AS description, g.value_required AS value_required,
-    g.ignores_validity AS ignores_validity, g.required_attrs AS required_attrs,
-    g.required_dims AS required_dims, g.active AS active,
-    ifNull(c.approved_versions, 0) AS approved_versions,
-    if(g.active, 0, ifNull(c.approved_versions, 0)) AS hidden_versions
+    k.kind                                                    AS kind,
+    argMax(k.description, (k.server_ts, k.audit_uuid))        AS description,
+    argMax(k.value_required, (k.server_ts, k.audit_uuid))     AS value_required,
+    argMax(k.ignores_validity, (k.server_ts, k.audit_uuid))   AS ignores_validity,
+    argMax(k.required_attrs, (k.server_ts, k.audit_uuid))     AS required_attrs,
+    argMax(k.required_dims, (k.server_ts, k.audit_uuid))      AS required_dims,
+    argMax(k.active, (k.server_ts, k.audit_uuid))             AS active
+FROM curated_fact_kinds AS k
+GROUP BY k.kind;
+
+-- One row per fact_id: a re-inserted fact_id keeps its newest row, so it cannot inherit an approval of other content.
+CREATE VIEW IF NOT EXISTS v_curated_fact_versions AS
+SELECT e.*, e.writer_login AS writer_login, e.server_ts AS server_ts, e.content_digest AS content_digest
+FROM curated_fact_events AS e
+ORDER BY e.fact_id, e.server_ts DESC, e.content_digest DESC
+LIMIT 1 BY e.fact_id;
+
+-- Per version: the decision in force. A reject or retract by a trusted human is final; otherwise the newest wins.
+CREATE VIEW IF NOT EXISTS v_curated_fact_decision_state AS
+SELECT
+    y.fact_id AS fact_id,
+    max(y.is_stop) AS stopped,
+    if(stopped, argMaxIf(y.decision, y.k, y.is_stop), argMax(y.decision, y.k))               AS decision,
+    if(stopped, argMaxIf(y.decided_by, y.k, y.is_stop), argMax(y.decided_by, y.k))           AS decided_by,
+    if(stopped, argMaxIf(y.actor_kind, y.k, y.is_stop), argMax(y.actor_kind, y.k))           AS decider_kind,
+    if(stopped, argMaxIf(y.reason, y.k, y.is_stop), argMax(y.reason, y.k))                   AS reason,
+    if(stopped, argMaxIf(y.approved_digest, y.k, y.is_stop), argMax(y.approved_digest, y.k)) AS approved_digest,
+    if(stopped, argMaxIf(y.trusted, y.k, y.is_stop), argMax(y.trusted, y.k))                 AS trusted,
+    if(stopped, argMaxIf(y.server_ts, y.k, y.is_stop), argMax(y.server_ts, y.k))             AS decided_at
 FROM
 (
     SELECT
-        k.kind                                AS kind,
-        argMax(k.description, k.ts)           AS description,
-        argMax(k.value_required, k.ts)        AS value_required,
-        argMax(k.ignores_validity, k.ts)      AS ignores_validity,
-        argMax(k.required_attrs, k.ts)        AS required_attrs,
-        argMax(k.required_dims, k.ts)         AS required_dims,
-        argMax(k.active, k.ts)                AS active
-    FROM curated_fact_kinds AS k  -- qualified: the aliases would shadow the columns
-    GROUP BY k.kind
-) AS g
-LEFT JOIN
-(
-    SELECT e.kind AS kind, count() AS approved_versions
-    FROM curated_fact_events AS e
-    INNER JOIN
-    (
-        SELECT x.fact_id AS fact_id, argMax(x.decision, (x.ts, x.decision_id)) AS decision
-        FROM curated_fact_decisions AS x
-        GROUP BY x.fact_id
-    ) AS d ON d.fact_id = e.fact_id
-    WHERE d.decision = 'approve'
-    GROUP BY e.kind
-) AS c ON c.kind = g.kind;
+        x.fact_id AS fact_id, x.decision AS decision, x.decided_by AS decided_by, x.actor_kind AS actor_kind,
+        x.reason AS reason, x.approved_digest AS approved_digest, x.server_ts AS server_ts,
+        tuple(x.server_ts, x.decision_id) AS k,
+        x.writer_login IN (SELECT login FROM v_curated_fact_trusted_writers WHERE active AND role = 'dashboard') AS trusted,
+        x.decision IN ('reject', 'retract') AND trusted AND x.actor_kind = 'human' AS is_stop
+    FROM curated_fact_decisions AS x
+) AS y
+GROUP BY y.fact_id;
 
--- Every version of an active kind with its newest decision ('' = pending). The joined columns are
--- ifNull-wrapped so the view is the same under join_use_nulls 0 and 1.
--- An approval of an import or service round by a non-human is ignored (approval_ignored) and stays pending.
--- self_approved also holds when the decider is the proposer, compared trimmed and case-insensitively.
-CREATE VIEW IF NOT EXISTS v_curated_fact_state AS
+-- Every version of every kind with its decision in force ('' = pending). The joined columns are ifNull-wrapped so
+-- the view is the same under join_use_nulls 0 and 1. An approval is ignored (ignored_because) when:
+--   content_changed            its digest is not the version's current content_digest;
+--   needs_trusted_human        the version is an import or service round and the approval is not a human
+--                              decision written by a trusted dashboard login;
+--   self_needs_trusted_reason  the decider is the proposer and the decision lacks a reason or a trusted writer.
+-- An ignored approval leaves the version pending. `verified` / `approved_by_verified`: the proposing / deciding
+-- row was written by a trusted dashboard login.
+CREATE VIEW IF NOT EXISTS v_curated_fact_state_all AS
 SELECT
-    s.* EXCEPT (raw_decision, raw_by, raw_kind, raw_verified, raw_self, raw_reason, raw_at),
-    raw_decision = 'approve' AND (s.source_kind = 'import' OR s.actor_kind = 'service') AND raw_kind != 'human' AS approval_ignored,
-    if(approval_ignored, '', raw_decision)                       AS decision,
-    raw_by                                                       AS decided_by,
-    raw_kind                                                     AS decider_kind,
-    decision = 'approve' AND raw_verified                        AS approved_by_verified,
-    if(decision = '', NULL, raw_at)                              AS decided_at,
-    decision != '' AND (raw_self OR lower(trim(BOTH ' ' FROM raw_by)) = lower(trim(BOTH ' ' FROM s.actor))) AS self_approved,
-    raw_reason                                                   AS decision_reason,
-    s.kind IN (SELECT kind FROM v_curated_fact_kinds WHERE ignores_validity) AS ignores_validity,
-    NOT ignores_validity AND s.valid_to IS NOT NULL AND s.valid_to < today()   AS expired,
+    s.* EXCEPT (r_decision, r_by, r_kind, r_reason, r_digest, r_trusted, r_at),
+    r_decision != '' AND r_decision = 'approve' AND ignored_because != '' AS approval_ignored,
+    multiIf(
+        r_decision != 'approve', '',
+        r_digest != s.content_digest, 'content_changed',
+        (s.source_kind = 'import' OR s.actor_kind = 'service') AND NOT (r_trusted AND r_kind = 'human'), 'needs_trusted_human',
+        r_by = s.actor AND NOT (match(r_reason, '[^[:space:]]') AND r_trusted), 'self_needs_trusted_reason',
+        '') AS ignored_because,
+    if(approval_ignored, '', r_decision)                         AS decision,
+    r_by                                                         AS decided_by,
+    r_kind                                                       AS decider_kind,
+    decision = 'approve' AND r_trusted                           AS approved_by_verified,
+    if(decision = '', NULL, r_at)                                AS decided_at,
+    decision = 'approve' AND r_by = s.actor                      AS self_approved,
+    r_reason                                                     AS decision_reason,
+    s.kind IN (SELECT kind FROM v_curated_fact_kind_defs WHERE ignores_validity) AS ignores_validity,
+    NOT ignores_validity AND s.valid_to IS NOT NULL AND s.valid_to < today()     AS expired,
     NOT ignores_validity AND s.valid_from IS NOT NULL AND s.valid_from > today() AS not_yet_valid,
     dateDiff('day', s.as_of, today())                            AS age_days,
     s.review_by IS NOT NULL AND s.review_by < today()            AS review_overdue
@@ -172,49 +235,62 @@ FROM
 (
     SELECT
         f.*,
-        ifNull(d.decision, '')        AS raw_decision,
-        ifNull(d.decided_by, '')      AS raw_by,
-        ifNull(d.actor_kind, '')      AS raw_kind,
-        ifNull(d.actor_verified, false) AS raw_verified,
-        ifNull(d.self_approved, false) AS raw_self,
-        ifNull(d.reason, '')          AS raw_reason,
-        d.decided_at                  AS raw_at
-    FROM curated_fact_events AS f
-    LEFT JOIN
-    (
-        SELECT
-            x.fact_id                                      AS fact_id,
-            argMax(x.decision, (x.ts, x.decision_id))      AS decision,
-            argMax(x.decided_by, (x.ts, x.decision_id))    AS decided_by,
-            argMax(x.actor_kind, (x.ts, x.decision_id))    AS actor_kind,
-            argMax(x.actor_verified, (x.ts, x.decision_id)) AS actor_verified,
-            argMax(x.self_approved, (x.ts, x.decision_id)) AS self_approved,
-            argMax(x.reason, (x.ts, x.decision_id))        AS reason,
-            max(x.ts)                                      AS decided_at
-        FROM curated_fact_decisions AS x
-        GROUP BY x.fact_id
-    ) AS d ON d.fact_id = f.fact_id
-    WHERE f.kind IN (SELECT kind FROM v_curated_fact_kinds WHERE active)
+        f.writer_login IN (SELECT login FROM v_curated_fact_trusted_writers WHERE active AND role = 'dashboard') AS verified,
+        ifNull(d.decision, '')         AS r_decision,
+        ifNull(d.decided_by, '')       AS r_by,
+        ifNull(d.decider_kind, '')     AS r_kind,
+        ifNull(d.reason, '')           AS r_reason,
+        ifNull(d.approved_digest, '')  AS r_digest,
+        ifNull(d.trusted, false)       AS r_trusted,
+        d.decided_at                   AS r_at
+    FROM v_curated_fact_versions AS f
+    LEFT JOIN v_curated_fact_decision_state AS d ON d.fact_id = f.fact_id
 ) AS s;
 
--- The fact in force per slot: its newest approved version, ordered by as_of, then decision time, ts and
--- fact_id. A version not yet valid is skipped (the older one stays until it starts); an expired newest
--- version leaves the slot empty rather than reviving an older one. revealed_by_retract: a newer version
--- of the slot was retracted, so this older approved version is showing again.
+-- The newest approved version per slot (as_of, then decision time, server_ts, fact_id), over every kind. A version
+-- not yet valid is skipped (the older one stays until it starts); an expired newest version leaves the slot empty.
+CREATE VIEW IF NOT EXISTS v_curated_fact_in_force AS
+SELECT *
+FROM
+(
+    SELECT *
+    FROM v_curated_fact_state_all
+    WHERE decision = 'approve' AND NOT not_yet_valid
+    ORDER BY kind, slot, as_of DESC, decided_at DESC, server_ts DESC, fact_id DESC
+    LIMIT 1 BY kind, slot
+)
+WHERE NOT expired;
+
+-- Every registered kind, newest row. approved_versions counts the versions in force (not superseded ones);
+-- hidden_versions is how many of them the views hide because the kind is inactive.
+CREATE VIEW IF NOT EXISTS v_curated_fact_kinds AS
+SELECT
+    g.kind AS kind, g.description AS description, g.value_required AS value_required,
+    g.ignores_validity AS ignores_validity, g.required_attrs AS required_attrs,
+    g.required_dims AS required_dims, g.active AS active,
+    ifNull(c.approved_versions, 0) AS approved_versions,
+    if(g.active, 0, ifNull(c.approved_versions, 0)) AS hidden_versions
+FROM v_curated_fact_kind_defs AS g
+LEFT JOIN
+(
+    SELECT t.kind AS kind, count() AS approved_versions
+    FROM v_curated_fact_in_force AS t
+    GROUP BY t.kind
+) AS c ON c.kind = g.kind;
+
+-- Versions of an active kind.
+CREATE VIEW IF NOT EXISTS v_curated_fact_state AS
+SELECT * FROM v_curated_fact_state_all
+WHERE kind IN (SELECT kind FROM v_curated_fact_kind_defs WHERE active);
+
+-- The fact in force per slot, with revealed_by_retract: a newer version of the slot was retracted, so this older
+-- approved version is showing again.
 CREATE VIEW IF NOT EXISTS v_curated_facts AS
 SELECT w.*, ifNull(r.retracted_as_of > w.as_of, false) AS revealed_by_retract
 FROM
 (
-    SELECT *
-    FROM
-    (
-        SELECT *
-        FROM v_curated_fact_state
-        WHERE decision = 'approve' AND NOT not_yet_valid
-        ORDER BY kind, slot, as_of DESC, decided_at DESC, ts DESC, fact_id DESC
-        LIMIT 1 BY kind, slot
-    )
-    WHERE NOT expired
+    SELECT * FROM v_curated_fact_in_force
+    WHERE kind IN (SELECT kind FROM v_curated_fact_kind_defs WHERE active)
 ) AS w
 LEFT JOIN
 (
@@ -230,24 +306,17 @@ SELECT *, if(decision = 'approve', 'approved', 'retracted') AS status
 FROM v_curated_fact_state
 WHERE decision IN ('approve', 'retract');
 
--- Awaiting a decision: the approver's queue. Never read by a page.
+-- Awaiting a decision (or holding an ignored approval): the approver's queue. Never read by a page.
 CREATE VIEW IF NOT EXISTS v_curated_fact_pending AS
 SELECT * FROM v_curated_fact_state WHERE decision = '';
 
 -- Versions the views cannot show because their kind is unregistered or inactive.
 CREATE VIEW IF NOT EXISTS v_curated_fact_orphans AS
 SELECT
-    f.fact_id AS fact_id, f.kind AS kind, f.slot AS slot, f.subject AS subject, f.as_of AS as_of,
-    ifNull(d.decision, '') AS decision,
-    if(f.kind IN (SELECT kind FROM v_curated_fact_kinds), 'inactive', 'unregistered') AS reason
-FROM curated_fact_events AS f
-LEFT JOIN
-(
-    SELECT x.fact_id AS fact_id, argMax(x.decision, (x.ts, x.decision_id)) AS decision
-    FROM curated_fact_decisions AS x
-    GROUP BY x.fact_id
-) AS d ON d.fact_id = f.fact_id
-WHERE f.kind NOT IN (SELECT kind FROM v_curated_fact_kinds WHERE active);
+    fact_id, kind, slot, subject, as_of, decision,
+    if(kind IN (SELECT kind FROM v_curated_fact_kind_defs), 'inactive', 'unregistered') AS reason
+FROM v_curated_fact_state_all
+WHERE kind NOT IN (SELECT kind FROM v_curated_fact_kind_defs WHERE active);
 
 CREATE VIEW IF NOT EXISTS v_curated_projection AS
 SELECT

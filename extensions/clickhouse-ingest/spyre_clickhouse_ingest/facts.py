@@ -18,10 +18,11 @@
 e.g. `facts propose round.yaml --actor amy@example.com --dry-run`.
 Rows are append-only (schema/91-curated-facts.sql); only an approved version reaches `v_curated_facts`.
 
-The actor is a name the caller types (--actor or FACTS_ACTOR, trimmed and lower-cased), not an
-authenticated login, so rows from this CLI are unverified: approve, reject, retract and `kinds`
-changes refuse without --unverified-ok (dev and seed use). The approver-differs rule is only as
-strong as the writer's verified actor; the dashboard writer sets actor_verified.
+The actor is a name the caller types (--actor or FACTS_ACTOR; NFKC, trimmed, lower-cased, ASCII
+[a-z0-9._@+-] only), not an authenticated login, so rows from this CLI are unverified: approve,
+reject, retract and `kinds` changes refuse without --unverified-ok (dev and seed use). The views
+call a row verified only when its server-assigned writer_login is a trusted dashboard writer
+(curated_fact_trusted_writers), so the approver-differs rule is as strong as that table's grants.
 The newest decision per version wins, so a later approve overrides an earlier reject at the
 database (the CLI refuses it). `supersedes` is informational lineage; the views never follow it.
 The login needs INSERT on the three curated_fact tables plus SELECT.
@@ -32,6 +33,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import unicodedata
 import os
 import sys
 import uuid
@@ -39,13 +41,14 @@ import uuid
 import regex as re
 
 EVENT_COLUMNS = (
-    "fact_id kind subject series metric slot round_id dims attrs items value unit text status "
+    "fact_id kind subject series metric slot dims_key round_id dims attrs items value unit text status "
     "evidence_class margin_pct as_of valid_from valid_to review_by source_kind source_title "
     "source_url source_doc source_page source_locator source_digest retrieved_at owner supersedes "
     "actor actor_kind reason props"
 ).split()
-DECISION_COLUMNS = "decision_id fact_id decision decided_by actor_kind self_approved reason props".split()
+DECISION_COLUMNS = "decision_id fact_id decision decided_by actor_kind approved_digest self_approved reason props".split()
 KIND_COLUMNS = "kind description value_required ignores_validity required_attrs required_dims active actor".split()
+ACTOR_NAME = "^[a-z0-9._@+-]{1,128}$"
 KIND_NAME = "^[a-z][a-z0-9_]{1,31}$"
 # Kinds whose valid_from/valid_to never hide a version.
 IGNORES_VALIDITY = ("note",)
@@ -94,15 +97,29 @@ def _esc(part):
     return part.replace("%", "%25").replace("|", "%7C")
 
 
+def dims_key(dims):
+    """Sorted key=value pairs of dims joined by chr(31) (what chk_dims_key recomputes)."""
+    return "\x1f".join(f"{k}={v}" for k, v in sorted((dims or {}).items()))
+
+
 def compute_slot(kind, subject, series="", metric="", dims=None):
     """The identity shared by every version of one fact: kind|subject|series|metric|dims-hash.
 
-    Parts are escaped, so two different facts cannot share a slot. The caller passes subject,
-    series and metric already normalised (lower case, single spaces; see `normalize`).
+    Parts are escaped, so two different facts cannot share a slot, and the table's chk_slot recomputes it
+    from the row's own columns. The caller passes subject, series and metric already normalised.
     """
-    dims_part = json.dumps(sorted((dims or {}).items()), separators=(",", ":"))
-    digest = hashlib.sha256(dims_part.encode()).hexdigest()[:12]
+    digest = hashlib.sha256(dims_key(dims).encode()).hexdigest()[:12]
     return "|".join((kind, _esc(subject), _esc(series), _esc(metric), digest))
+
+
+def norm_actor(text):
+    """NFKC, trimmed, lower case; only ASCII [a-z0-9._@+-] survives, so lookalikes are refused."""
+    name = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+    if not re.match(ACTOR_NAME, name):
+        raise FactError(
+            f"actor {text!r} must be 1-128 characters of a-z 0-9 . _ @ + - after normalisation"
+        )
+    return name
 
 
 def _fold(text):
@@ -208,6 +225,7 @@ def normalize(raw, defaults=None):
     out["source_page"] = str(merged.get("source_page") or "").strip()
     for name in MAP_FIELDS:
         out[name] = _text_map(merged.get(name), name)
+    out["dims"] = {_fold(k): _fold(v) for k, v in out["dims"].items()}
     items = merged.get("items") or []
     if not isinstance(items, list) or any(isinstance(i, (dict, list)) for i in items):
         raise FactError("items: expected a list of strings")
@@ -354,6 +372,7 @@ class FactStore:
         """
         if actor_kind not in ACTOR_KINDS:
             raise FactError(f"actor_kind must be one of {', '.join(ACTOR_KINDS)}")
+        actor = norm_actor(actor)
         kinds = self.kinds()
         facts, errors = [], []
         for n, raw in enumerate(raw_facts, 1):
@@ -374,6 +393,7 @@ class FactStore:
                     fact["metric"],
                     fact["dims"],
                 )
+                fact["dims_key"] = dims_key(fact["dims"])
                 fact["digest"] = content_digest(fact)
                 facts.append(fact)
         if errors:
@@ -401,6 +421,11 @@ class FactStore:
                 )
                 continue
             lines += diff_lines(fact, cur)
+            if cur and fact["as_of"] < cur["as_of"]:
+                lines.append(
+                    f"    ! warning: as_of {fact['as_of']} is older than the approved version's "
+                    f"{cur['as_of']}; once approved it will never show"
+                )
             row = {
                 **fact,
                 "fact_id": _uuid(),
@@ -431,7 +456,7 @@ class FactStore:
         reason="",
     ):
         """One decision row per fact, all or none. Approving needs someone other than the proposer."""
-        actor, reason = actor.strip().lower(), reason.strip()
+        actor, reason = norm_actor(actor), reason.strip()
         try:
             fact_ids = list(dict.fromkeys(str(uuid.UUID(str(i))) for i in fact_ids))
         except ValueError as err:
@@ -448,7 +473,7 @@ class FactStore:
                 problems.append(f"{fid}: no such fact (or its kind is not registered)")
                 continue
             now = st["decision"]
-            own = st["actor"].strip().lower() == actor
+            own = st["actor"] == actor
             if decision == "retract" and now != "approve":
                 problems.append(
                     f"{fid}: only an approved version can be retracted (state: {now or 'pending'})"
@@ -469,6 +494,7 @@ class FactStore:
                         "decision": decision,
                         "decided_by": actor,
                         "actor_kind": actor_kind,
+                        "approved_digest": st["content_digest"],
                         "self_approved": decision == "approve" and own,
                         "reason": reason,
                         "props": {},
@@ -483,77 +509,103 @@ class FactStore:
         )
         return [f"{decision} {r['fact_id']}" for r in rows]
 
-    def seed_kinds(self, actor):
-        have = self.kinds()
-        rows = [
-            dict(
-                kind=k,
-                description=desc,
-                value_required=req,
-                ignores_validity=k in IGNORES_VALIDITY,
-                required_attrs=attrs,
-                required_dims=dims,
-                active=True,
-                actor=actor,
+    def seed_kinds(self, actor, confirmed=False):
+        """Register the default kinds that are missing; a deactivated one returns only with --yes."""
+        have = self.all_kinds()
+        rows, lines = [], []
+        for k, desc, req, attrs, dims in DEFAULT_KINDS:
+            if k in have and (have[k]["active"] or not confirmed):
+                if not have[k]["active"]:
+                    lines.append(f"skipped {k}: deactivated (pass --yes to reactivate)")
+                continue
+            rows.append(
+                dict(
+                    kind=k,
+                    description=desc,
+                    value_required=req,
+                    ignores_validity=k in IGNORES_VALIDITY,
+                    required_attrs=attrs,
+                    required_dims=dims,
+                    active=True,
+                    actor=actor,
+                )
             )
-            for k, desc, req, attrs, dims in DEFAULT_KINDS
-            if k not in have
-        ]
         if rows:
             self.insert(
                 "curated_fact_kinds",
                 KIND_COLUMNS,
                 [[r[c] for c in KIND_COLUMNS] for r in rows],
             )
-        return [f"registered {r['kind']}" for r in rows] or [
-            "all default kinds already registered"
-        ]
+        lines += [f"registered {r['kind']}" for r in rows]
+        return lines or ["all default kinds already registered"]
+
+    def _changing_validity(self, kind):
+        sql = (
+            f"SELECT count() AS n FROM {self._t('v_curated_fact_state_all')} WHERE kind = %(k)s "
+            "AND decision = 'approve' AND (valid_from IS NOT NULL OR valid_to IS NOT NULL)"
+        )
+        return self.rows(sql, {"k": kind})[0]["n"]
 
     def register_kind(
         self,
         kind,
-        description,
-        value_required,
-        attrs,
-        dims,
         actor,
+        description=None,
+        value_required=None,
+        attrs=None,
+        dims=None,
+        ignores_validity=None,
         active=True,
-        ignores_validity=False,
         confirmed=False,
     ):
-        """Register (or re-register) a kind, or deactivate it, which hides its approved facts."""
+        """Register, re-register or deactivate a kind.
+
+        Unspecified settings (None) keep the existing row's values. A change that alters what the
+        views show (reactivating, deactivating, ignores_validity) needs --yes and says how many
+        approved versions it touches.
+        """
         if not re.match(KIND_NAME, kind):
             raise FactError(f"kind {kind!r} must match {KIND_NAME}")
+        actor = norm_actor(actor)
         known = self.all_kinds().get(kind)
-        if not active:
-            if known is None:
-                raise FactError(f"kind {kind!r} is not registered")
-            hidden = known["approved_versions"]
-            if not confirmed:
-                raise FactError(
-                    f"deactivating {kind} hides {hidden} approved version(s) from every view; "
-                    "pass --yes to do it"
-                )
-            description = known["description"]
-            value_required = known["value_required"]
-            ignores_validity = known["ignores_validity"]
-            attrs, dims = known["required_attrs"], known["required_dims"]
+        if not active and known is None:
+            raise FactError(f"kind {kind!r} is not registered")
+
+        def pick(new, old, default):
+            return new if new is not None else (old if known else default)
+
         row = dict(
             kind=kind,
-            description=description,
-            value_required=value_required,
-            ignores_validity=ignores_validity,
-            required_attrs=attrs,
-            required_dims=dims,
+            description=pick(description, known and known["description"], ""),
+            value_required=pick(
+                value_required, known and known["value_required"], False
+            ),
+            ignores_validity=pick(
+                ignores_validity, known and known["ignores_validity"], False
+            ),
+            required_attrs=pick(attrs, known and known["required_attrs"], []),
+            required_dims=pick(dims, known and known["required_dims"], []),
             active=active,
             actor=actor,
         )
+        notes = []
+        if known and known["active"] != active:
+            n = known["approved_versions"]
+            notes.append(
+                f"{'reactivating' if active else 'deactivating'} {kind} "
+                f"{'shows' if active else 'hides'} {n} approved version(s)"
+            )
+        if known and known["ignores_validity"] != row["ignores_validity"]:
+            notes.append(
+                f"changing ignores_validity for {kind} changes the visibility of up to "
+                f"{self._changing_validity(kind)} approved version(s) with valid_from/valid_to"
+            )
+        if notes and not confirmed:
+            raise FactError("; ".join(notes) + "; pass --yes to do it")
         self.insert(
             "curated_fact_kinds", KIND_COLUMNS, [[row[c] for c in KIND_COLUMNS]]
         )
-        if active:
-            return [f"registered {kind}"]
-        return [f"deactivated {kind}: {hidden} approved version(s) now hidden"]
+        return [f"{'registered' if active else 'deactivated'} {kind}"] + notes
 
 
 SHOWN = (
@@ -619,9 +671,9 @@ def _actor(args):
         .strip()
         .lower()
     )
-    if not actor:
+    if not actor.strip():
         raise FactError("name the caller with --actor or the FACTS_ACTOR variable")
-    return actor
+    return norm_actor(actor)
 
 
 def _unverified_ok(args, what):
@@ -688,13 +740,21 @@ def build_parser():
     p = add("kinds")
     p.add_argument("action", choices=("list", "seed", "register", "deactivate"))
     p.add_argument("kind", nargs="?")
-    p.add_argument("--description", default="")
-    p.add_argument("--value-required", action="store_true")
-    p.add_argument("--ignores-validity", action="store_true")
-    p.add_argument("--require-attr", action="append", default=[])
-    p.add_argument("--require-dim", action="append", default=[])
+    p.add_argument("--description", default=None)
+    p.add_argument(
+        "--value-required", action=argparse.BooleanOptionalAction, default=None
+    )
+    p.add_argument(
+        "--ignores-validity", action=argparse.BooleanOptionalAction, default=None
+    )
+    p.add_argument("--require-attr", action="append", default=None)
+    p.add_argument("--require-dim", action="append", default=None)
     p.add_argument("--unverified-ok", action="store_true")
-    p.add_argument("--yes", action="store_true", help="confirm a deactivation")
+    p.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm a change that alters what the views show",
+    )
     return ap
 
 
@@ -776,19 +836,19 @@ def run(args, store):
         _unverified_ok(args, f"kinds {args.action}")
         actor = _actor(args)
         if args.action == "seed":
-            lines = store.seed_kinds(actor)
+            lines = store.seed_kinds(actor, args.yes)
         else:
             if not args.kind:
                 raise FactError(f"kinds {args.action} needs a kind")
             lines = store.register_kind(
                 args.kind,
+                actor,
                 args.description,
                 args.value_required,
                 args.require_attr,
                 args.require_dim,
-                actor,
+                args.ignores_validity,
                 active=args.action == "register",
-                ignores_validity=args.ignores_validity,
                 confirmed=args.yes,
             )
     print("\n".join(lines))
