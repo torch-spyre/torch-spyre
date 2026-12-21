@@ -397,8 +397,11 @@ A **connected** run records every kind directly with the same flags, no `--offli
 | junit | `results --schema v2 --xml-dir <dir> <the usual flags>` |
 | vllm | `results --vllm-results-dir <dir> [--perf k=v] <the usual flags>` |
 | sendnn | `results --kind sendnn --sendnn-report report_sendnn.txt --triggered-at <ISO-8601> <the usual flags>` |
-| benchmarks | `results --benchmarks-dir <dir> --trigger-type perf\|quality --component <suite owner> <the usual flags>` |
-| bench | `results --bench-dir <dir> --trigger-type perf\|quality --channel-trust ci --workflow <series> <the usual flags>` ([bench bundles](docs/bench-bundles.md)) |
+| benchmarks | `results --benchmarks-dir <dir> --trigger-type <benchmark tier> --component <suite owner> <the usual flags>` |
+| bench | `results --bench-dir <dir> --trigger-type <benchmark tier> --channel-trust ci --workflow <series> <the usual flags>` ([bench bundles](docs/bench-bundles.md)) |
+
+A **benchmark tier** is `perf`, `quality`, `bench`, `bench-quality` or an `fvt*`/`svt*` stage whose
+leg measures rather than asserts; the verdict is `performance` at whichever one it names.
 
 vllm, sendnn and benchmarks are v2-only. A direct run writes the bundle `--offline` would, in a
 temporary folder, and records it as the relay does (`--strict` applies). So its rows match an
@@ -542,10 +545,13 @@ own: accuracy evals (lm-eval tasks, MTEB, RAG) and other harnesses. Each `result
   axis two runs of one benchmark compare across, unhashed.
 - `measurements` maps a metric to a number or a list of samples; `iterations` is the n behind a
   pre-averaged number (e.g. an eval's sample count).
-- `test_type` is `perf` or `quality` (accuracy, kept apart from perf gates) and `component` names
+- `test_type` is any benchmark tier — `perf`, `quality` (accuracy, kept apart from perf gates),
+  `bench`, `bench-quality`, or an `fvt*`/`svt*` stage whose leg measures — and `component` names
   the suite's owner. Rows carry `report_kind=benchmarks` and `source_file`, with a
-  `performance` verdict on the artifact. Per-sample outputs belong in `attachments/`: the sealed
-  bundle the verdict links (`bundle_url`) keeps them.
+  `performance` verdict on the artifact **at the tier the bundle names**, so an SVT leg reporting
+  TTFT and throughput reads as SVT performance instead of joining the generic `perf` class.
+  Per-sample outputs belong in `attachments/`: the sealed bundle the verdict links (`bundle_url`)
+  keeps them.
 - Accuracy metrics (`exact_match`, `acc_norm`, `ndcg_at_10`, `spearman`, `rouge*`, ...) are
   higher-is-better in `benchmark_metric_policy`, advisory.
 

@@ -195,6 +195,45 @@ class Schemas(unittest.TestCase):
         self.assertNotIn("env.placement_id", reg.fingerprint_keys())
 
 
+class SuiteTiers(unittest.TestCase):
+    """A measuring SVT/FVT suite: the tier validates and travels to the ingest (#7437)."""
+
+    def test_the_core_pack_registers_the_suite_stages(self):
+        reg = engine.Registry()
+        reg.load(PKG / "core")
+        reg.finish()
+        self.assertEqual(reg.errors, [])
+        self.assertEqual(
+            reg.vocab["test_types"],
+            {"perf", "quality", "fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic"},
+        )
+        # Absent from CATEGORY_OK a type accepts any metric category, so each needs an entry.
+        self.assertEqual(reg.vocab["test_types"] - set(engine.CATEGORY_OK), set())
+
+    def test_an_svt_suite_validates_and_its_cases_carry_the_tier(self):
+        from spyre_bench import plan as plan_mod
+
+        d = copy_catalog("llm-demo", "svt-suite")
+        edit(d / "project.yaml", "{name: startup, owner: example-team}\nspec: {type: perf}",
+             "{name: startup, owner: example-team}\nspec: {type: svt}")  # fmt: skip
+        edit(d / "startup" / "startup-decoder.yaml", "  type: perf\n", "  type: svt\n")
+        c = cat(d)
+        self.assertEqual(c.errors, [])
+        startup = [x for x in c.cases if x["benchmark"] == "startup-decoder"]
+        self.assertTrue(startup)
+        self.assertEqual({x["type"] for x in startup}, {"svt"})
+        # decorate() is what puts the tier on the record run.py renders into --trigger-type.
+        rec = plan_mod.decorate(c, {"name": startup[0]["name"], "action": "run", "reason": "",
+                                    "environment": None}, [])  # fmt: skip
+        self.assertEqual(rec["test_type"], "svt")
+
+    def test_a_perf_suite_still_states_no_tier(self):
+        """perf is the ingest's default, so a perf case carries no test_type: the records of
+        every existing catalog must not change shape."""
+        c = cat("llm-demo")
+        self.assertTrue(all(x["type"] == "perf" for x in c.cases if x["benchmark"] == "startup-decoder"))
+
+
 class Examples(unittest.TestCase):
     def test_every_catalog_validates(self):
         for name in CATALOGS:

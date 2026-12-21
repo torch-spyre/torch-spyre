@@ -86,7 +86,12 @@ DEFAULT_GROUPINGS = [
     {"name": "tier", "ordered": True, "cardinality": "one", "values": ["sanity", "core", "extended"]},
     {"name": "suite", "ordered": False, "cardinality": "many"},
 ]
-CATEGORY_OK = {"perf": {"performance", "efficiency", "diagnostic"}, "quality": {"quality", "diagnostic"}}
+_PERF_CATEGORIES = {"performance", "efficiency", "diagnostic"}
+# A type absent here accepts any category (the .get default below), so each
+# registered type needs an entry: a measuring suite stage is a perf tier.
+CATEGORY_OK = {"perf": _PERF_CATEGORIES, "quality": {"quality", "diagnostic"}} | {
+    stage: _PERF_CATEGORIES for stage in ("fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic")
+}
 PIN_LABEL = "env.label.cpu_pinning"  # derived from host.cpu_pinning; joins series keys and reuse
 # Fingerprint attributes hashed only from the given fingerprint_version on; older versions record but ignore them.
 FP_SINCE = {
