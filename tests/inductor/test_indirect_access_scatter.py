@@ -693,9 +693,9 @@ class _ScatterScenarios:
         an elided input, which needs a gap dim on the destination itself.
         insert_restickify_padding cannot pad a buffer written in place (#6730),
         so the compile stops there, before codegen. It stops at the same place
-        without the input-layout override refresh, so this test does not cover
-        #4404's codegen assert; TestRestickifyPaddingRefreshesOverride in
-        test_padding.py does.
+        whether or not the copy-in records an input-layout override, so this
+        test does not cover #4404's codegen assert;
+        TestMutationRelayoutCopyReadsPaddedTarget in test_padding.py does.
         """
         T, E = 192, 128
         dst = torch.full((T, E), float("-inf"), dtype=torch.float16).to("spyre")

@@ -52,12 +52,16 @@ from torch.testing._internal.common_utils import (
 
 from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
-from torch_spyre._inductor import padding, passes
+from torch_spyre._inductor import nonstick_dim_order, padding, passes
 from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+from torch_spyre._inductor.pass_utils import (
+    input_layout_for_operation,
+    is_mutation_relayout_copy,
+)
 from torch_spyre._inductor.padding import (
     _compute_digits,
     _is_dense_flattened_coordinate,
@@ -92,59 +96,85 @@ def _tiled(size: list[int]) -> FixedTiledLayout:
     )
 
 
-class TestRestickifyPaddingRefreshesOverride(unittest.TestCase):
-    """_pad_restickify_input keeps the copy-in's input-layout override in step.
+class _FakeMutationLayout(MutationLayoutSHOULDREMOVE):
+    """A mutation layout that only records its target.
 
-    A mutation relayout copy-in records the layout it reads its input with in
-    ``_input_layout_overrides``, and work division and codegen read that instead
-    of the buffer's layout. When restickify padding adds the size-64 gap dim to
-    that input, an override still naming the unpadded layout hides the gap from
-    codegen, which then reads past the allocation (#4404). The end-to-end repro
-    stops at #6163 before codegen, so this drives the pass directly.
+    Skips Inductor's layout setup, which needs a real IR node for the target.
     """
 
-    def _pad(self, in_layout: FixedTiledLayout, override: FixedTiledLayout):
-        in_buf = MagicMock(spec=ComputedBuffer)
-        in_buf.layout = in_layout
-        in_buf.get_layout.side_effect = lambda: in_buf.layout
-        in_buf.get_name.return_value = "buf0"
-        op = MagicMock(spec=ComputedBuffer)
-        op.get_name.return_value = "buf1"
-        op._input_layout_overrides = {"buf0": override}
+    def __init__(self, target) -> None:
+        self.target = target
+
+
+class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
+    """A scatter's copy-in reads its target with the target's current layout.
+
+    ``_insert_mutation_relayout_copy`` (nonstick_dim_order) re-tiles an internal
+    scatter destination through a copy-in. It used to record the target's layout
+    in the copy-in's ``_input_layout_overrides``. That record named the layout the
+    target already had, and went stale once restickify padding gave the target a
+    size-64 gap dim: work division and codegen read the record and missed the gap
+    (#4404). The copy-in now records no override and is marked instead.
+
+    The end-to-end repro stops at #6730 before codegen, so this runs the relayout
+    with its graph edits stubbed and pads the target with the padding pass's own
+    helper.
+    """
+
+    def _relayout(self):
+        layout = _tiled([4, 64])
+        target = MagicMock(spec=ComputedBuffer)
+        target.layout = layout
+        target.get_layout.side_effect = lambda: target.layout
+        copy_in = MagicMock(spec=ComputedBuffer)
+        copy_in.get_name.return_value = "buf_tmp"
+        copy_in.get_layout.return_value = layout
+        written_view = MagicMock()
+        written_view.get_layout.return_value = layout
+        mutation = MagicMock(spec=ComputedBuffer)
+        mutation.get_name.return_value = "buf_scatter"
+        mutation.layout = _FakeMutationLayout(written_view)
+        module = nonstick_dim_order
         with (
+            patch.object(module, "MutationLayoutSHOULDREMOVE", _FakeMutationLayout),
             patch.object(
-                padding,
-                "_restickify_input",
-                return_value=(MagicMock(), in_buf, in_layout),
+                module, "_resolve_mutation_target", return_value=("buf0", target)
             ),
-            # No output stick symbol: the size-1 path, which adds the gap dim.
-            patch.object(padding, "_stick_symbol", return_value=None),
-            patch.object(padding, "_write_dep", return_value=MagicMock()),
+            patch.object(
+                module,
+                "_create_restickify_node",
+                side_effect=[(None, copy_in), (None, MagicMock(spec=ComputedBuffer))],
+            ),
+            patch.object(module, "flat_view"),
+            patch.object(module, "move_before"),
+            patch.object(module, "move_after"),
+            patch.object(module, "join_consumer_loops"),
         ):
-            padding._pad_restickify_input(op, MagicMock(spec=GraphLowering))
-        return in_buf, op._input_layout_overrides["buf0"]
+            module._insert_mutation_relayout_copy(
+                MagicMock(spec=GraphLowering), mutation, layout.device_layout
+            )
+        return target, copy_in
 
-    def test_override_of_the_unpadded_layout_follows_the_padding(self):
-        in_layout = _tiled([4, 64])
-        in_buf, override = self._pad(in_layout, in_layout)
+    def test_copy_in_is_marked_and_records_no_override(self):
+        _, copy_in = self._relayout()
 
-        gap_size = len(in_layout.device_layout.device_size) + 1
-        self.assertEqual(len(in_buf.layout.device_layout.device_size), gap_size)
-        self.assertIs(override, in_buf.layout)
+        self.assertTrue(is_mutation_relayout_copy(copy_in))
+        self.assertFalse(hasattr(copy_in, "_input_layout_overrides"))
 
-    def test_override_of_an_equal_device_layout_follows_the_padding(self):
-        # The relayout paths record a separate layout object for the input.
-        in_layout = _tiled([4, 64])
-        in_buf, override = self._pad(in_layout, _tiled([4, 64]))
+    def test_copy_in_reads_the_padded_target(self):
+        target, copy_in = self._relayout()
+        unpadded = target.layout
+        padding._pad_elided_dim(target)
 
-        self.assertIs(override, in_buf.layout)
-
-    def test_override_of_another_layout_is_kept(self):
-        other = _tiled([64, 4])
-        in_buf, override = self._pad(_tiled([4, 64]), other)
-
-        self.assertIs(override, other)
-        self.assertIsNot(in_buf.layout, other)
+        self.assertEqual(
+            len(target.layout.device_layout.device_size),
+            len(unpadded.device_layout.device_size) + 1,
+        )
+        # Work division and codegen both read a copy-in's input through this.
+        self.assertIs(
+            input_layout_for_operation(copy_in, "buf0", target.get_layout()),
+            target.layout,
+        )
 
 
 class TestRestickifyInputLoop(unittest.TestCase):
