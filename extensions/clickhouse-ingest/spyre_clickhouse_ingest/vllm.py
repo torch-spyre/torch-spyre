@@ -69,6 +69,53 @@ def case_props(props) -> dict:
     return {k: str(props[k]) for k in CASE_PROPS if (props or {}).get(k)}
 
 
+# Serving shape, recorded as run props only: never hash inputs, so no benchmark is re-keyed.
+# The runner writes SHAPE_CONFIG_KEYS under `serve_shape`; the rest is read off vLLM's own record.
+SHAPE_CONFIG_KEYS = (
+    "tp",
+    "device_count",
+    "max_model_len",
+    "precision",
+    "kv_cache_dtype",
+    "prefix_caching",
+    "speculative_decoding",
+    "dataset",
+)
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def serve_shape(record: dict[str, Any]) -> dict[str, str]:
+    """The serving shape of one native serve record, {} for any other record: the runner's
+    `serve_shape` plus num_prompts, concurrency (the client cap, absent when unbounded) and
+    the mean input/output tokens per completed request."""
+    if "request_throughput" not in record and "output_throughput" not in record:
+        return {}
+    given = record.get("serve_shape")
+    shape = {
+        k: str(v)
+        for k, v in (given if isinstance(given, dict) else {}).items()
+        if k in SHAPE_CONFIG_KEYS and v not in (None, "")
+    }
+    for key, field in (
+        ("num_prompts", "num_prompts"),
+        ("concurrency", "max_concurrency"),
+    ):
+        if (n := _count(record.get(field))) is not None:
+            shape[key] = str(n)
+    done = _count(record.get("completed"))
+    for key, field in (
+        ("input_tokens", "total_input_tokens"),
+        ("output_tokens", "total_output_tokens"),
+    ):
+        total = record.get(field)
+        if done and isinstance(total, (int, float)) and not isinstance(total, bool):
+            shape[key] = f"{total / done:.1f}"
+    return shape
+
+
 # Scalar metrics per vLLM bench schema; list fields (latencies, itls, ttfts, ...) are the raw
 # samples behind these aggregates and are skipped.
 _LATENCY_METRICS = ("avg_latency",)
@@ -356,6 +403,7 @@ def extract_rows(
     pytorch_metrics: dict[str, set[str]] = {}
     # Kept apart from the rows: a native record whose metrics all dedup away still has an n.
     samples_by_test: dict[str, int] = {}
+    shape_by_test: dict[tuple[str, str], dict[str, str]] = {}
 
     for file, extractor in [
         *[(f, extract_pytorch_metrics) for f in sorted(pytorch_files)],
@@ -409,6 +457,8 @@ def extract_rows(
             # each repeat is its own measurement, so one must not dedup away against another.
             covered = pytorch_metrics.setdefault((effective_test_name, repeat), set())
             n = 0 if (is_pytorch or is_host_resource) else sample_count(record)
+            if not (is_pytorch or is_host_resource) and (shape := serve_shape(record)):
+                shape_by_test[(effective_test_name, repeat)] = shape
             if n:
                 samples_by_test.setdefault((effective_test_name, repeat), n)
             for metric_name, value in extractor(record):
@@ -443,6 +493,13 @@ def extract_rows(
             extra["iterations"] = samples_by_test[key]
             r["extra"] = json.dumps(extra)
             counted.add(key)
+
+    for r in rows:
+        extra = json.loads(r["extra"])
+        shape = shape_by_test.get((extra.get("test_name"), extra.get("repeat", "")))
+        if shape:
+            extra["shape"] = shape
+            r["extra"] = json.dumps(extra)
 
     log.info("Total rows extracted: %d", len(rows))
     return rows
@@ -493,6 +550,7 @@ def bench_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             props["model"] = model
         run_props = {k: str(r.get(k, "")) for k in _RUN_PROP_COLUMNS}
         run_props.update({k: str(extra.get(k, "")) for k in _RUN_PROP_EXTRA_KEYS})
+        run_props.update(extra.get("shape") or {})
         # One key per metric: the writer merges run_props by update.
         unit = metric_unit(r["metric"])
         if unit:
