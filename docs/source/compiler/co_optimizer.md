@@ -327,7 +327,10 @@ the tiled graph's ops, and the placement stands.
   output-axis tilings, each with its own division menu; a producer/consumer pair is only
   compatible if they agree on which slice of the shared buffer each tile and core owns.
   Consecutive ops sharing a loop nest form a loop group, and every producer/consumer edge
-  inside one must be compatible. The solve ranks plans with the lexicographic ladder described
+  inside one must be compatible. As in `derive_tiling_groups`, a group also ends before an
+  op that does not read some earlier op on the same nest tile by tile
+  (`coarse_tiling.TileReads`), so such an op starts a group of its own. The solve ranks
+  plans with the lexicographic ladder described
   above, not `cost_expr`. It places the graph its tilings produce: a *cut* (a tiled op whose
   value must leave its nest) gets a copy op that drains each tile into a full-sized HBM
   buffer, and the first ladder stage charges that copy's traffic. The tile itself stays an LX
