@@ -2307,6 +2307,103 @@ def test_gapped_host_source_scatters_exactly():
     assert torch.equal(x.cpu(), src)
 
 
+def _non_blocking_source(case, n):
+    """(source, its backing tensor, expected values, shard dim) for a case."""
+    if case == "shard0-fp32":
+        # 1-D fp32, so shard 0 is a raw DMA (same format and layout as the
+        # host, at offset 0).
+        expected = _exact_source((8192 * n,), torch.float32)
+        src = expected.clone()
+        return src, src, expected, 0
+    if case == "shard1-fp16":
+        expected = _exact_source((128, 256 * n), torch.float16)
+        src = expected.clone()
+        return src, src, expected, 1
+    seed = torch.arange(4, dtype=torch.float16).unsqueeze(1)
+    src = seed.expand(4, 64 * n)
+    return src, seed, src.clone(), 1
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", ["shard0-fp32", "shard1-fp16", "expanded"])
+def test_non_blocking_scatter(case):
+    """A non-blocking H2D scatter lands the source as it was at the call.
+
+    Compute queued first delays the scatter's DMAs, so a shard read from
+    the source after return sees the overwrite below. shard0-fp32: shard 0
+    is a raw DMA, the one shard staged in pinned memory; without staging
+    it lands the overwritten values every run. shard1-fp16: every shard is
+    repacked on the calling thread. expanded: the source is materialized
+    into a temporary freed on return (to_sharded rejects it, so it goes
+    through copy_). The stream is still busy at return unless the scatter
+    waited for it. The gather runs with no synchronize, so it also checks
+    stream order.
+    """
+    n = num_shards()
+    src, backing, expected, dim = _non_blocking_source(case, n)
+    busy = torch.zeros(4096, 4096, dtype=torch.float16).to("spyre")
+    for _ in range(20):
+        busy = busy + 1
+
+    if case == "expanded":
+        x = _sharded(torch.zeros(src.shape, dtype=src.dtype), dim, n)
+        x.copy_(src, non_blocking=True)
+    else:
+        x = torch.spyre.to_sharded(src, Shard(dim), num_shards=n, non_blocking=True)
+    pending = not torch.spyre.current_stream().query()
+    backing.fill_(-1)
+
+    assert pending, "the scatter waited for the queued compute"
+    assert torch.equal(x.cpu(), expected)
+
+
+@requires_emulation
+def test_gather_into_host_view_leaves_the_rest():
+    """A Shard(0) gather into a dense view of a larger host tensor writes the
+    view and leaves the host elements around it alone."""
+    n = num_shards()
+    src = _exact_source((4 * n, 64), torch.float16)
+    x = torch.spyre.to_sharded(src, Shard(0), num_shards=n)
+    host_base = torch.full((4 * n + 8, 64), -1, dtype=torch.float16)
+    expected = host_base.clone()
+    expected[4 : 4 + 4 * n] = src
+
+    host_base[4 : 4 + 4 * n].copy_(x)
+
+    assert torch.equal(host_base, expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", ["shard0-contiguous", "shard1-transposed"])
+def test_non_blocking_gather(case):
+    """A non-blocking gather into dense host slices returns before its DMAs
+    complete and lands the shards by the next synchronize.
+
+    Compute queued first delays the gather's DMAs, so the stream is still
+    busy at return unless the gather waited for it. shard1-transposed: the
+    host is permuted, and each Shard(1) slice of it is dense.
+    """
+    n = num_shards()
+    dim = 0 if case == "shard0-contiguous" else 1
+    shape = (128 * n, 256) if dim == 0 else (256, 128 * n)
+    expected = _exact_source(shape, torch.float16)
+    x = torch.spyre.to_sharded(expected, Shard(dim), num_shards=n)
+    busy = torch.zeros(4096, 4096, dtype=torch.float16).to("spyre")
+    for _ in range(20):
+        busy = busy + 1
+
+    if dim == 0:
+        out = x.to("cpu", non_blocking=True)
+    else:
+        out = torch.empty(128 * n, 256, dtype=torch.float16).t()
+        out.copy_(x, non_blocking=True)
+    pending = not torch.spyre.current_stream().query()
+    torch.spyre.synchronize()
+
+    assert pending, "the gather waited for the queued compute"
+    assert torch.equal(out, expected)
+
+
 @requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])

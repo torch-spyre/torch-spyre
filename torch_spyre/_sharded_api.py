@@ -242,7 +242,9 @@ def is_replicated(tensor: object) -> bool:
     return bool(_C._spyre_is_replicated(tensor))
 
 
-def _to_replicated(tensor: object, num_shards: object) -> torch.Tensor:
+def _to_replicated(
+    tensor: object, num_shards: object, non_blocking: bool
+) -> torch.Tensor:
     """Copy a CPU tensor to one unified Spyre copy tagged ``Replicate()``.
 
     One copy, read by every core with ordinary unified addressing, so there is
@@ -258,13 +260,17 @@ def _to_replicated(tensor: object, num_shards: object) -> torch.Tensor:
     _ensure_spyre_runtime_initialized()
     from torch_spyre import _C
 
-    result = source.detach().to("spyre")
+    result = source.detach().to("spyre", non_blocking=non_blocking)
     _C._spyre_mark_replicated(result)
     return result
 
 
 def to_sharded(
-    tensor: object, placement: object, *, num_shards: object = None
+    tensor: object,
+    placement: object,
+    *,
+    num_shards: object = None,
+    non_blocking: bool = False,
 ) -> torch.Tensor:
     """Copy a CPU tensor into a sharded Spyre tensor.
 
@@ -301,15 +307,24 @@ def to_sharded(
 
     ``.to("cpu")`` / ``.cpu()`` gathers every shard back. Operations that do
     not support sharded storage raise instead of reading part of the tensor.
-    Fails closed: no tensor is returned if allocation or any shard copy
-    fails, and nothing falls back to unified storage.
+    Fails closed when blocking: no tensor is returned if allocation or any
+    shard copy fails, and nothing falls back to unified storage.
+
+    ``non_blocking=True`` returns once every shard's DMA is enqueued, like
+    ``tensor.to("spyre", non_blocking=True)``. A pageable ``tensor`` may be
+    reused at once; a pinned one only after ``torch.spyre.synchronize()``.
+    A DMA error surfaces at the synchronize, after the tensor was returned.
+    ``.cpu()`` is always blocking. ``.to("cpu", non_blocking=True)`` of the
+    whole tensor into dense host slices (such as ``Shard(0)`` into a
+    contiguous host) also returns once every shard's DMA is enqueued; the
+    host data is unspecified until the synchronize.
     """
 
     from torch.distributed.tensor import Replicate, Shard
 
     placement = _normalize_placement(placement)
     if type(placement) is Replicate:
-        return _to_replicated(tensor, num_shards)
+        return _to_replicated(tensor, num_shards, non_blocking)
     if type(placement) is not Shard:
         raise TypeError(
             "placement must be exactly torch.distributed.tensor.Shard or Replicate"
@@ -331,7 +346,7 @@ def to_sharded(
     )
     # Validate the native receipt before any data is copied.
     sharding_info(result)
-    # Blocking per-shard layout-aware copy (spyre_copy_from handles sharded
+    # Per-shard layout-aware copy (spyre_copy_from handles sharded
     # destinations); on failure ``result`` is dropped and freed.
-    _C.copy_tensor(source.detach(), result, non_blocking=False)
+    _C.copy_tensor(source.detach(), result, non_blocking=non_blocking)
     return result
