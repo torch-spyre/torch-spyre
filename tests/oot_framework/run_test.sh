@@ -2169,14 +2169,14 @@ _run_xdist_fallback() {
 #      here. Clearing them before the probe (as this used to do) would let
 #      --parallel spread tests across cards the caller never authorized for
 #      this run.
-#   3. Falls back to 1 (serial) if neither source yields > 0. The 1 is a
-#      parallelism lane count (run serially), not a claim a card exists. On
-#      failure, the probe's stderr is surfaced so import/runtime errors are
-#      diagnosable -- except AIU_UNDEFINED_PCIe_ADDRESS, the expected
-#      no-PCIe-device note on cardless runners (spyre_pf_x0), which is
-#      logged as a single info line and NOT echoed: the raw RAS line in a
-#      console gets recorded by the hw-diagnostics ingest as a device fault
-#      (issue spyre-frameworks 3244).
+#   3. Returns 0 (no device) before probing when PCIDEVICE_IBM_COM_AIU_PF is
+#      unset and /dev/vfio holds no device node besides "vfio": nothing for
+#      the probe to count, and running it would emit a RAS line the
+#      hw-diagnostics ingest records as a device fault (spyre-frameworks 3244).
+#   4. Falls back to 1 (serial) when devices exist but the probe fails. The 1
+#      is a parallelism lane count (run serially), not a claim a card exists.
+#      The probe's stderr is echoed so a real enumeration failure stays
+#      diagnosable.
 #
 # ---------------------------------------------------------------------------
 _detect_spyre_card_count() {
@@ -2184,6 +2184,16 @@ _detect_spyre_card_count() {
     if [[ -n "${PCIDEVICE_IBM_COM_AIU_PF:-}" ]]; then
         local _ids="${PCIDEVICE_IBM_COM_AIU_PF//[^,]/}"   # keep only commas
         echo $(( ${#_ids} + 1 ))
+        return
+    fi
+
+    # No DRA allocation and nothing under /dev/vfio but the vfio node itself:
+    # cardless runner. Return 0 without probing; a probe here emits a RAS line
+    # the hw-diagnostics ingest records as a device fault.
+    local _vfio_dev
+    _vfio_dev=$(ls /dev/vfio 2>/dev/null | grep -vx vfio || true)
+    if [[ -z "${_vfio_dev}" ]]; then
+        echo 0
         return
     fi
 
@@ -2207,22 +2217,11 @@ except Exception as e:
     fi
 
     if [[ -s "$_probe_err" ]]; then
-        if grep -q 'AIU_UNDEFINED_PCIe_ADDRESS' "$_probe_err"; then
-            # Expected on cardless runners (spyre_pf_x0): the RAS library
-            # reports a configuration-category note when no PCIe device
-            # exists. Not an error; do not echo it into the console, where
-            # the hw-diagnostics ingest would record it as a device fault.
-            echo "[torch_oot_device_tests_run] No Spyre device detected -- serial execution." >&2
-        else
-            echo "[torch_oot_device_tests_run] WARNING: Spyre card-count probe failed -- falling back to serial execution. Error was:" >&2
-            sed 's/^/[torch_oot_device_tests_run]     /' "$_probe_err" >&2
-        fi
+        echo "[torch_oot_device_tests_run] WARNING: Spyre card-count probe failed -- falling back to serial execution. Error was:" >&2
+        sed 's/^/[torch_oot_device_tests_run]     /' "$_probe_err" >&2
     fi
     rm -f "$_probe_err"
 
-    # Fallback: single serial lane (the count is a parallelism lane count,
-    # not a device claim; 1 means run everything serially on the default
-    # device).
     echo 1
 }
 
@@ -3008,10 +3007,15 @@ done
 
 if [[ $_PARALLEL -eq 1 ]]; then
     _N_CARDS=$(_detect_spyre_card_count)
-    echo "[torch_oot_device_tests_run_info] Detected ${_N_CARDS} Spyre card(s)."
-    if [[ $_N_CARDS -le 1 ]]; then
-        echo "[torch_oot_device_tests_run] Only 1 card detected --> falling back to serial execution."
+    if [[ $_N_CARDS -eq 0 ]]; then
+        echo "[torch_oot_device_tests_run] No Spyre device detected -- serial execution."
         _PARALLEL=0
+    else
+        echo "[torch_oot_device_tests_run_info] Detected ${_N_CARDS} Spyre card(s)."
+        if [[ $_N_CARDS -le 1 ]]; then
+            echo "[torch_oot_device_tests_run] Only 1 card detected --> falling back to serial execution."
+            _PARALLEL=0
+        fi
     fi
 fi
 
