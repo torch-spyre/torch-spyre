@@ -52,14 +52,12 @@ from torch_spyre._inductor.work_division import (
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.graph import (
     Box,
+    SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import (
     span_limit,
 )
-from torch_spyre._inductor.optimizer.pins import (
-    built_graph,
-    decide_division,
-)
+from torch_spyre._inductor.optimizer.pins import decide_division
 from torch_spyre._inductor.optimizer.solver.errors import SolveError
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -354,18 +352,17 @@ def fixed_core_division(op: Operation) -> CoreDivisionAndTiling:
 
 
 def _upstream_core_division(
-    graph: GraphLowering | None, op: Operation
+    graph: SpyreOptimizationGraph | None, op: Operation
 ) -> CoreDivisionAndTiling:
     """:func:`fixed_core_division`, for a pin.
 
     When work division was left to the joint solve (``divide_later``),
     ``op`` has no split from it yet, so divide it first: a pinned op keeps the
-    split work division would have committed. Without ``graph`` or its
-    optimization graph, nothing is divided.
+    split work division would have committed. Without ``graph``, nothing is
+    divided.
     """
-    sog = built_graph(graph)
-    if sog is not None:
-        decide_division(sog.node(op))
+    if graph is not None:
+        decide_division(graph.node(op))
     return fixed_core_division(op)
 
 
@@ -643,9 +640,10 @@ class DivisionCandidates:
 
     def division_map(
         self,
-        graph: GraphLowering,
+        lowering: GraphLowering,
         *,
         program: LoopProgram,
+        graph: SpyreOptimizationGraph | None = None,
         allow_deferred_read_candidates: bool = False,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> "DivisionMap":
@@ -669,14 +667,17 @@ class DivisionCandidates:
         An op in ``span_overflow_menus`` gets divisions of its menu's tilings
         only; any other candidate for it raises ``SolveError``.
 
-        ``program`` is ``graph``'s; the for_each_tile regions are read from it.
+        ``program`` is ``lowering``'s; the for_each_tile regions are read from it.
+        ``graph`` is its optimization graph: an op pinned here whose division
+        was left to the solve is divided on it first
+        (:func:`_upstream_core_division`).
 
         Whatever the path, every candidate returned is within the ``sencores`` budget
         -- asserted here because nothing downstream re-checks it (issue #4387).
         """
         max_cores = config.sencores
         menus = span_overflow_menus or {}
-        operations = flat_view(graph.operations)
+        operations = flat_view(lowering.operations)
         # Tilings are offered per op (``_tiling_candidates``), but whether an op
         # sits inside a for_each_tile region, and who reads its output, are
         # graph-level facts.
@@ -687,7 +688,7 @@ class DivisionCandidates:
                 prescribed_regions,
             )
 
-            program.check_current(graph, where="division_map")
+            program.check_current(lowering, where="division_map")
             self._prescribed_ops = frozenset(
                 name for region in prescribed_regions(program) for name in region.names
             )
@@ -696,9 +697,9 @@ class DivisionCandidates:
                     self._readers_by_name.setdefault(name, []).append(reader)
 
         pins = _DivisionPins(
-            graph, allow_deferred_read_candidates=allow_deferred_read_candidates
+            lowering, allow_deferred_read_candidates=allow_deferred_read_candidates
         )
-        fp8_consumer_seeds = _fp8_matmul_consumer_seeds(graph)
+        fp8_consumer_seeds = _fp8_matmul_consumer_seeds(lowering)
         prep_cache: dict = {}
         result = {}
         enumerated = set()
@@ -767,7 +768,7 @@ class DivisionCandidates:
         seeds: list[Operation],
         max_cores: int,
         prep_cache: dict,
-        graph: GraphLowering | None = None,
+        graph: SpyreOptimizationGraph | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
     ) -> Optional[CoreDivisionAndTiling]:
         """A division for an fp8 matmul consumer that slices the matmul output
@@ -824,7 +825,7 @@ class DivisionCandidates:
         self,
         op: Operation,
         max_cores: int,
-        graph: GraphLowering | None = None,
+        graph: SpyreOptimizationGraph | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
     ) -> tuple[list[CoreDivisionAndTiling], bool]:
         """Enumerate and deduplicate symbol-keyed candidates for one operation,

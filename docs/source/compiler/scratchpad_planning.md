@@ -188,8 +188,9 @@ node per op in program order, each joined to the buffers it reads by data
 edges. Decisions are recorded on it as pins (`Pins`, `optimizer/graph.py`; the
 helpers are in `optimizer/pins.py`), layout decisions and restickify steps
 tagged with the pass that decided them (`PinSource`). The optimizer builds its
-own graph from the ops as the layout passes left them, and drops it when it
-returns. The layout passes before it share an earlier graph for their own pins.
+own graph from the ops as the layout passes left them (`generate`), and each
+later step takes it as an argument. The layout passes before it share an earlier
+graph for their own pins.
 
 On that earlier graph, layout propagation pins a slice write it moves onto its
 target's alternate layout, the restickify beam search and
@@ -198,7 +199,7 @@ target's alternate layout, the restickify beam search and
 needs one. On the optimizer's, the span-overflow planner pins tilings,
 `plan_sharded_hbm` pins the shard plan's splits and work division pins core
 divisions (`pin_division`), and LX planning reads them. A step that edits the
-program syncs the graph to its ops (`synced_graph`), and existing nodes keep
+program syncs the graph to its ops (`sync_graph`), and existing nodes keep
 their pins.
 
 Every candidate split the planner considers must keep each op's per-core
@@ -242,7 +243,7 @@ When CP-SAT chooses the work divisions and `config.ignore_span_overflow_hints`
 is off, `generate` pins no span-overflow tiling. The `tiling_menus` step runs the
 planner instead, before `build_options` builds the boxes. One switch,
 `SolverType.plans_span_overflow`, says which of the two runs it.
-One function in `scratchpad/coarse_tiling.py`, `span_overflow_tilings(graph)`,
+One function in `scratchpad/coarse_tiling.py`, `span_overflow_tilings`,
 does the work. It runs the planner, which decides which ops tile and groups them into
 loop nests. Each op of a group then gets a menu of the tilings the solve can
 take (`_span_overflow_menu`), in three steps:
@@ -429,7 +430,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
-| `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
+| `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `sync_graph`, `synced_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve and the facts of their reads; `price_nodes` |
 | `divisions.py` | `DivisionCandidates`: the core divisions and tilings each op may take |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
@@ -493,8 +494,9 @@ def optimize(lowering):
 - `switches_context` follows `config.enable_lx_context_switching`, except that
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
-`optimize_for` drops the graph the layout passes shared, calls the steps below
-in order, and drops its own graph at the end. Each step is a `TimedStep` subclass
+`optimize_for` drops the graph the layout passes shared and calls the steps below
+in order. `generate` returns the optimization graph, and each later step takes it
+as an argument after the lowering. Each step is a `TimedStep` subclass
 that does its work in `_run_impl`. `TimedStep.run` times it as
 `stage:optimize:<step>` (see [Environment
 variables](../user_guide/profiling/environment_variables.md)), builds the loop
@@ -503,10 +505,11 @@ in snake case, which is also how this page names the steps: `build_options` is
 `BuildOptions`.
 
 `generate`
-: Builds the optimization graph and pins on it every decision the solve does not
-  take: the span-overflow planner's tilings, unless the solve picks them
-  (`plans_span_overflow`), the shard plan, and each op's division, unless the
-  solve chooses the divisions (`divides_work`).
+: Builds the optimization graph, pins on it every decision the solve does not
+  take, and returns it. The pinned decisions are the span-overflow planner's
+  tilings, unless the solve picks them (`plans_span_overflow`), the shard plan,
+  and each op's division, unless the solve chooses the divisions
+  (`divides_work`).
 
 `tiling_menus`
 : Only when the solve picks the span-overflow tilings. Runs the planner, tiles

@@ -61,10 +61,7 @@ from torch_spyre._inductor.optimizer.matches import (
     parent_residency_edges,
 )
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
-from torch_spyre._inductor.optimizer.pins import (
-    build_optimization_graph,
-    optimization_graph,
-)
+from torch_spyre._inductor.optimizer.pins import sync_graph
 from torch_spyre._inductor.optimizer.pricing import (
     direct_read_candidates_priced,
     pricing_operations,
@@ -504,8 +501,8 @@ def price_nodes(
 
 
 class Builder:
-    """Builds the :class:`SpyreOptimizationGraph` the planner solves over a
-    lowering.
+    """Builds what the planner solves over, on the
+    :class:`SpyreOptimizationGraph` of a lowering.
 
     Every box carries its candidate divisions and is sized by its *total*
     device footprint plus its producer edges; the solver picks a division and
@@ -527,16 +524,18 @@ class Builder:
 
     def build(
         self,
+        graph: SpyreOptimizationGraph,
         lowering: "GraphLowering",
         *,
         program: "LoopProgram",
         drain_plans: "Mapping[str, DrainPlan] | None" = None,
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
-    ) -> SpyreOptimizationGraph:
-        """The graph of ``lowering``, whose loops ``program`` describes, over
-        the division menus the solver type takes (``menus`` adds span-overflow
-        tilings). ``drain_plans`` are the validated post-loop drains, by the
-        name of their storage.
+    ) -> None:
+        """Give ``graph``, the graph of ``lowering``, its boxes, over the
+        division menus the solver type takes (``menus`` adds span-overflow
+        tilings), and price them. ``program`` describes ``lowering``'s loops;
+        ``drain_plans`` are the validated post-loop drains, by the name of their
+        storage.
 
         Where work division was not left to the solve (``divides_later``),
         each op's menu is the division it committed.
@@ -545,9 +544,10 @@ class Builder:
         them only if the built graph prices each of them; one it does not is
         pinned to its upstream division and the graph is built again.
         """
-        if optimization_graph(lowering).divides_later:
+        if graph.divides_later:
             division_map = self.candidates.division_map(
                 lowering,
+                graph=graph,
                 program=program,
                 allow_deferred_read_candidates=True,
                 span_overflow_menus=menus,
@@ -566,11 +566,12 @@ class Builder:
             for op in all_ops(lowering.operations)
             if hasattr(op, "_read_copy_elision_record")
             and is_restickify_op(op, lowering)
-            and divisions[op.name] != [_upstream_core_division(lowering, op)]
+            and divisions[op.name] != [_upstream_core_division(graph, op)]
         }
         graph_op_by_name = {op.get_name(): op for op in all_ops(lowering.operations)}
         while True:
-            graph = self.build_pass(
+            self.build_pass(
+                graph,
                 lowering,
                 program=program,
                 division_map=division_map,
@@ -602,7 +603,7 @@ class Builder:
                 break
             for name in rejected:
                 op = pending.pop(name)
-                fixed = _upstream_core_division(lowering, op)
+                fixed = _upstream_core_division(graph, op)
                 assert fixed.cores_used <= config.sencores, (
                     f"{name}: fixed direct-read division over the "
                     f"{config.sencores}-core budget"
@@ -616,33 +617,37 @@ class Builder:
             # Rejection is monotonic, so this terminates after at most one pin
             # per deferred read, without changing the graph or the late proof.
         price_nodes(graph, lowering, program=program, solver=self.solver)
-        return graph
 
     def build_pass(
         self,
+        graph: SpyreOptimizationGraph,
         lowering: "GraphLowering",
         *,
         program: "LoopProgram",
         division_map: DivisionMap,
         drain_plans: "Mapping[str, DrainPlan] | None" = None,
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
-    ) -> SpyreOptimizationGraph:
+    ) -> None:
         """One build of :meth:`build` over fixed menus: ``division_map`` each
         op's division menu, and ``menus`` the span-overflow tilings of the ops
         that have them.
         """
         program.check_current(lowering, where="Builder.build_pass")
-        build = BuildPass(
-            self, lowering, program, division_map, drain_plans or {}, menus or {}
-        )
-        return build.run()
+        BuildPass(
+            self,
+            graph,
+            lowering,
+            program,
+            division_map,
+            drain_plans or {},
+            menus or {},
+        ).run()
 
 
 class BuildPass:
-    """One build of the planner's graph over a lowering: the facts its steps
-    share. The boxes of an op output or a graph input are the nodes of the
-    lowering's optimization graph, built anew for the solve, and their reads
-    are the graph's.
+    """One build of the boxes on ``graph``, the graph of ``lowering``: the
+    facts its steps share. The boxes of an op output or a graph input are the
+    graph's nodes, built anew for the solve, and their reads are the graph's.
 
     ``builder`` supplies the card and the solver type; ``division_map`` each
     op's division menu.
@@ -651,6 +656,7 @@ class BuildPass:
     def __init__(
         self,
         builder: Builder,
+        graph: SpyreOptimizationGraph,
         lowering: "GraphLowering",
         program: "LoopProgram",
         division_map: DivisionMap,
@@ -668,7 +674,7 @@ class BuildPass:
         self.divisions = division_map.divisions
         self.enumerated = division_map.enumerated
         self.factory = OpFactory(self.hardware)
-        self.graph = optimization_graph(lowering)
+        self.graph = graph
         self.boxes: list[Box] = []
         self.prep_cache: dict = {}
         # Per-plan interning of relayout destination views, per parent (see
@@ -687,12 +693,12 @@ class BuildPass:
         # Only a clone that may reside is listed.
         self.last_consumer_clones: dict[str, list[str]] = {}
 
-    def run(self) -> SpyreOptimizationGraph:
-        """The graph: every box, with the facts of its reads, then the
+    def run(self) -> None:
+        """Put on the graph every box, with the facts of its reads, then the
         relayout copies the solve may fire."""
         graph = self.graph
         graph.clear_solve()
-        build_optimization_graph(self.lowering)
+        sync_graph(graph, self.lowering)
         self.add_boxes()
         boxes = {box.name: box for box in self.boxes}
         for name in self.mem_usage:
@@ -701,7 +707,6 @@ class BuildPass:
         add_relayout_copies(self.boxes, self.capacity)
         graph.boxes, graph.capacity = self.boxes, self.capacity
         graph.hardware, graph.bundles, graph.cost_error = self.hardware, None, None
-        return graph
 
     def _node(self, cls: type[Box], name: str, *args: Any, **fields: Any) -> Box:
         """The optimization graph's node of buffer ``name``, of ``cls``, built

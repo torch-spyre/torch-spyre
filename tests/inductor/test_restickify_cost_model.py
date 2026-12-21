@@ -509,7 +509,6 @@ def staged_transport_graph():
     from torch._inductor.virtualized import ops
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.loop_node import LoopMember
-    from torch_spyre._inductor.optimizer.pins import divide_later, optimization_graph
     from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
     from torch_spyre._inductor.propagate_hints import DimHint
@@ -609,9 +608,20 @@ def staged_transport_graph():
                 "input", 1024 * i[2] + 128 * i[0] + i[1] + 1048576 * u0
             ),
         )
-        # Work division is left to the solve, as under co-optimization.
-        divide_later(optimization_graph(graph), [])
         yield graph, stage, consumer
+
+
+def _dividing_later(graph):
+    """A new optimization graph of ``graph`` that leaves work division to the
+    solve, as under co-optimization."""
+    from torch_spyre._inductor.optimizer.pins import (
+        build_optimization_graph,
+        divide_later,
+    )
+
+    sog = build_optimization_graph(graph)
+    divide_later(sog, [])
+    return sog
 
 
 def test_a_looped_direct_read_measures_one_invocation_at_trip_zero(
@@ -743,7 +753,8 @@ def test_real_builder_keeps_proven_priced_direct_read_candidates(
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
     program = LoopProgram(graph.operations, input_names=())
-    built = Builder(hardware, solver).build(graph, program=program)
+    built = _dividing_later(graph)
+    Builder(hardware, solver).build(built, graph, program=program)
     buffers = built.boxes
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
@@ -798,7 +809,8 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
     hardware, solver = card(2**20), SolverType(family=OrToolsFamily, divides_work=True)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
-        built = Builder(hardware, solver).build(graph, program=program)
+        built = _dividing_later(graph)
+        Builder(hardware, solver).build(built, graph, program=program)
         solve(OrToolsFamily(built), graph)
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
@@ -900,8 +912,8 @@ def test_real_builder_pins_unproved_or_unpriced_direct_reads(
 
             build = Builder.build_pass
 
-            def with_allocation_choice(*args, **kwargs):
-                built = build(*args, **kwargs)
+            def with_allocation_choice(self, built, *args, **kwargs):
+                build(self, built, *args, **kwargs)
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
@@ -917,17 +929,14 @@ def test_real_builder_pins_unproved_or_unpriced_direct_reads(
                         relayout_parent=stage.name,
                     )
                 built.boxes.append(extra)
-                return built
 
             monkeypatch.setattr(Builder, "build_pass", with_allocation_choice)
+        built = _dividing_later(graph)
+        program = LoopProgram(graph.operations, input_names=())
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
-                builder.build(
-                    graph, program=LoopProgram(graph.operations, input_names=())
-                )
+                builder.build(built, graph, program=program)
             return
-        buffers = builder.build(
-            graph, program=LoopProgram(graph.operations, input_names=())
-        ).boxes
-        actual = next(buf for buf in buffers if buf.name == consumer.name)
+        builder.build(built, graph, program=program)
+        actual = next(buf for buf in built.boxes if buf.name == consumer.name)
         assert actual.core_divisions == [divisions.fixed_core_division(consumer)]

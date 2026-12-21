@@ -71,7 +71,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from ..optimizer.graph import Box
+from ..optimizer.graph import Box, SpyreOptimizationGraph
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -855,19 +855,22 @@ def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, Ti
     return choices
 
 
-def apply_chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> bool:
-    """Apply the coarse tilings ``planned`` carries; whether any was.
+def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> bool:
+    """Apply to ``graph`` the coarse tilings ``sog``'s boxes chose; whether any
+    was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
     divides it, so it joins the ops whose work division is still to do.
     """
-    choices = chosen_tilings(graph, planned)
+    from ..optimizer.pins import sync_graph
+
+    choices = chosen_tilings(graph, sog.boxes)
     if not choices:
         return False
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
     op_count = len(graph.operations)
-    _build_graph(graph)
+    sync_graph(sog, graph)
     try:
         apply_tilings(choices, graph)
     except Unsupported as exc:
@@ -879,29 +882,20 @@ def apply_chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> bool:
     assert len(graph.operations) >= op_count, (
         "coarse tiling apply must not drop operations"
     )
-    _divide_added_later(graph, lambda op: not is_looped(op))
+    _divide_added_later(sog, graph, lambda op: not is_looped(op))
     return True
 
 
-def _build_graph(graph: GraphLowering) -> list[Box]:
-    """Build the nodes of the ops added to ``graph`` since its optimization
-    graph was last built, if it has one; return them."""
-    from ..optimizer.pins import build_optimization_graph, built_graph
-
-    if built_graph(graph) is None:
-        return []
-    return build_optimization_graph(graph)
-
-
-def _divide_added_later(graph: GraphLowering, admits: Callable) -> None:
+def _divide_added_later(
+    sog: SpyreOptimizationGraph, graph: GraphLowering, admits: Callable
+) -> None:
     """Build the nodes of the ops a tiling added. When work division is left
     to the solve, leave it the division of those that are pointwise and
     reduction ops ``admits``, as the ops it was left for."""
-    from ..optimizer.pins import built_graph, divide_later
+    from ..optimizer.pins import divide_later, sync_graph
 
-    added = _build_graph(graph)
-    sog = built_graph(graph)
-    if sog is not None and sog.divides_later:
+    added = sync_graph(sog, graph)
+    if sog.divides_later:
         divide_later(
             sog,
             [
@@ -1215,8 +1209,10 @@ def _span_overflow_menu(
     return menu, refused
 
 
-def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
-    """Run the span-overflow planner, give each op its menu, and split the
+def span_overflow_tilings(
+    sog: SpyreOptimizationGraph, graph: GraphLowering
+) -> SpanOverflowTilings:
+    """Run the span-overflow planner on ``sog``, the graph of ``graph``, give each op its menu, and split the
     planner's groups by who tiles them.
 
     The optimizer calls this before the joint solve (``optimizer.TilingMenus``), when the
@@ -1226,10 +1222,9 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     The other groups are kept: the caller tiles them before the solve, with the
     planner's tilings.
     """
-    from ..optimizer.pins import optimization_graph
     from ..sharded_hbm import touches_sharded_storage
 
-    groups = span_overflow_groups(optimization_graph(graph))
+    groups = span_overflow_groups(sog)
     # The pass refuses a nested group whoever would tile it; so does this.
     reject_nested_loops(
         [_planned_group(nodes) for nodes in groups], "span-overflow coarse tiling"
@@ -1310,17 +1305,16 @@ def _tile_planner_groups(graph: GraphLowering, groups: list[tuple]) -> None:
     )
 
 
-def apply_pinned_tilings(graph: GraphLowering, *, solve_failed: bool = False) -> None:
-    """Tile the lowering with the planner tilings pinned on its nodes and not
+def apply_pinned_tilings(
+    sog: SpyreOptimizationGraph, graph: GraphLowering, *, solve_failed: bool = False
+) -> None:
+    """Tile ``graph`` with the planner tilings pinned on ``sog``'s nodes and not
     yet applied, in the planner's groups: all but those left to the joint
     solve, or, once that solve failed, those too. The ops the tiling adds are
     left to the solve to divide, as the ops the pass added were, if work
     division was left to it."""
-    from ..optimizer.pins import built_graph
+    from ..optimizer.pins import sync_graph
 
-    sog = built_graph(graph)
-    if sog is None:
-        return  # no graph, so nothing is pinned
     members: dict[int, list[tuple[int, Box]]] = {}
     for node in sog.nodes:
         pin = node.pins.tiling
@@ -1340,6 +1334,6 @@ def apply_pinned_tilings(graph: GraphLowering, *, solve_failed: bool = False) ->
             node.op.dim_hints = pin.dim_hints
             pin.applied = True
         groups.append(_planned_group(nodes))
-    _build_graph(graph)
+    sync_graph(sog, graph)
     _tile_planner_groups(graph, groups)
-    _divide_added_later(graph, lambda op: True)
+    _divide_added_later(sog, graph, lambda op: True)

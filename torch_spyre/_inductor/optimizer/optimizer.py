@@ -49,7 +49,6 @@ from torch_spyre._inductor.optimizer.pins import (
     build_optimization_graph,
     divide_later,
     drop_optimization_graph,
-    optimization_graph,
 )
 from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
@@ -126,69 +125,70 @@ def optimize_for(
 
     Every buffer must have its final device layout (``FixedTiledLayout``), and
     the ops must be in topological order, as GraphLowering guarantees.
-    The optimization graph lives only as long as this call: it starts from
-    the ops as they are now, not from what the layout passes noted on
-    theirs, and nothing after it reads the graph.
+    :class:`Generate` makes the optimization graph from the ops as they are
+    now, and every later step takes it as an argument: nothing outside this
+    call holds it.
     """
+    # The layout passes' own graph: they are done with it.
     drop_optimization_graph(lowering)
+    graph = Generate().run(lowering, solver)
+
+    if solver is None:
+        # There is no plan to apply, and so no apply_plan to remove the read
+        # copies: remove them here.
+        ElideReadCopies().run(lowering)
+        return
+
     try:
-        Generate().run(lowering, solver)
+        menus: Mapping[str, tuple[TileSpec, ...]] = {}
+        if solver.plans_span_overflow:
+            menus = TilingMenus().run(lowering, graph)
+        program = BuildOptions().run(lowering, graph, hardware, solver, menus)
+        Decide().run(lowering, graph, solver, program)
+    except InfeasiblePlan as error:
+        raise InfeasiblePlan(_infeasible_message(error, lowering)) from error
+    except SolveError as error:
+        # Strong exception guarantee: a SolveError comes from the solve, or from
+        # the span-overflow menu check before it (DivisionCandidates.division_map),
+        # before apply_plan commits divisions, relayouts or addresses. So the
+        # annealer plans the graph from the start. If it fails too, the compile
+        # fails.
+        solver = Replan().run(lowering, graph, solver, error)
+        program = BuildOptions().run(lowering, graph, hardware, solver, {})
+        Decide().run(lowering, graph, solver, program)
 
-        if solver is None:
-            # There is no plan to apply, and so no apply_plan to remove the read
-            # copies: remove them here.
-            ElideReadCopies().run(lowering)
-            return
-
-        try:
-            menus: Mapping[str, tuple[TileSpec, ...]] = {}
-            if solver.plans_span_overflow:
-                menus = TilingMenus().run(lowering)
-            graph, program = BuildOptions().run(lowering, hardware, solver, menus)
-            Decide().run(lowering, solver, graph, program)
-        except InfeasiblePlan as error:
-            raise InfeasiblePlan(_infeasible_message(error, lowering)) from error
-        except SolveError as error:
-            # Strong exception guarantee: a SolveError comes from the solve, or
-            # from the span-overflow menu check before it
-            # (DivisionCandidates.division_map), before apply_plan commits
-            # divisions, relayouts or addresses. So the annealer plans the graph
-            # from the start. If it fails too, the compile fails.
-            solver = Replan().run(lowering, solver, error)
-            graph, program = BuildOptions().run(lowering, hardware, solver, {})
-            Decide().run(lowering, solver, graph, program)
-
-        ApplyPlan().run(lowering, solver, graph)
-    finally:
-        drop_optimization_graph(lowering)
+    ApplyPlan().run(lowering, graph, solver)
 
 
-class Generate(TimedStep[[SolverType | None], None]):
+class Generate(TimedStep[[SolverType | None], SpyreOptimizationGraph]):
     """Build the optimization graph, and pin on it every decision the solve
-    does not take itself.
+    does not take itself. Return it.
 
     Under CP-SAT the solve takes both the span-overflow tilings and the work
     divisions, the annealer the work divisions, and the greedy placement (or no
     LX planning) neither. The shard plan is pinned for all of them.
     """
 
-    def _run_impl(self, lowering: "GraphLowering", solver: SolverType | None) -> None:
-        BuildOptimizationGraph().run(lowering)
+    def _run_impl(
+        self, lowering: "GraphLowering", solver: SolverType | None
+    ) -> SpyreOptimizationGraph:
+        graph = BuildOptimizationGraph().run(lowering)
         if solver is None or not solver.plans_span_overflow:
-            TileSpanOverflow().run(lowering)
-        PlanShardedHbm().run(lowering)
-        DivideWork().run(lowering, solver)
+            TileSpanOverflow().run(lowering, graph)
+        PlanShardedHbm().run(lowering, graph)
+        DivideWork().run(lowering, graph, solver)
         ReportOutputLayouts().run(lowering)
+        return graph
 
 
-class BuildOptimizationGraph(TimedStep[[], None]):
-    """Build the graph the pins go on, a node per op."""
+class BuildOptimizationGraph(TimedStep[[], SpyreOptimizationGraph]):
+    """Build the graph the pins go on, a node per op. Return it."""
 
-    def _run_impl(self, lowering: "GraphLowering") -> None:
-        build_optimization_graph(lowering)
+    def _run_impl(self, lowering: "GraphLowering") -> SpyreOptimizationGraph:
+        return build_optimization_graph(lowering)
 
 
-class TileSpanOverflow(TimedStep[[], None]):
+class TileSpanOverflow(TimedStep[[SpyreOptimizationGraph], None]):
     """Tile the lowering with the span-overflow planner's tilings, for a solve
     that cannot choose one: each becomes its op's only tiling.
 
@@ -196,12 +196,14 @@ class TileSpanOverflow(TimedStep[[], None]):
     (``span_overflow_groups``), so that flag is not read here.
     """
 
-    def _run_impl(self, lowering: "GraphLowering") -> None:
-        span_overflow_groups(optimization_graph(lowering))
-        apply_pinned_tilings(lowering)
+    def _run_impl(
+        self, lowering: "GraphLowering", graph: SpyreOptimizationGraph
+    ) -> None:
+        span_overflow_groups(graph)
+        apply_pinned_tilings(graph, lowering)
 
 
-class PlanShardedHbm(TimedStep[[], None]):
+class PlanShardedHbm(TimedStep[[SpyreOptimizationGraph], None]):
     """Pin the split of ops on sharded operands, before any other division.
 
     It must also run before anything that could insert a consumer of a sharded
@@ -211,16 +213,22 @@ class PlanShardedHbm(TimedStep[[], None]):
     refused (``span_overflow_tilings``).
     """
 
-    def _run_impl(self, lowering: "GraphLowering") -> None:
-        plan_sharded_hbm(lowering)
+    def _run_impl(
+        self, lowering: "GraphLowering", graph: SpyreOptimizationGraph
+    ) -> None:
+        plan_sharded_hbm(graph, lowering)
 
 
-class DivideWork(TimedStep[[SolverType | None], None]):
+class DivideWork(TimedStep[[SpyreOptimizationGraph, SolverType | None], None]):
     """Pin every op's division, or leave them to a solve that divides the work.
     Every division computes the op's span floors itself."""
 
-    def _run_impl(self, lowering: "GraphLowering", solver: SolverType | None) -> None:
-        graph = optimization_graph(lowering)
+    def _run_impl(
+        self,
+        lowering: "GraphLowering",
+        graph: SpyreOptimizationGraph,
+        solver: SolverType | None,
+    ) -> None:
         if solver is not None and solver.divides_work:
             divide_later(graph, [node for node in graph.nodes if node.divisible])
         else:
@@ -244,7 +252,9 @@ class ElideReadCopies(TimedStep[[], None]):
         elide_proven_read_copies(lowering)
 
 
-class TilingMenus(TimedStep[[], Mapping[str, tuple[TileSpec, ...]]]):
+class TilingMenus(
+    TimedStep[[SpyreOptimizationGraph], Mapping[str, tuple[TileSpec, ...]]]
+):
     """Run the span-overflow planner for a solve that picks the tilings
     (``SolverType.plans_span_overflow``); otherwise :class:`Generate` ran it.
     Return the tilings the solve picks from, by the name of the op.
@@ -255,37 +265,43 @@ class TilingMenus(TimedStep[[], Mapping[str, tuple[TileSpec, ...]]]):
     """
 
     def _run_impl(
-        self, lowering: "GraphLowering"
+        self, lowering: "GraphLowering", graph: SpyreOptimizationGraph
     ) -> Mapping[str, tuple[TileSpec, ...]]:
         with timing_recorder.stage(
             "stage:CoOptimizingAllocator:span_overflow_tilings"
         ) as event:
-            tilings = span_overflow_tilings(lowering)
+            tilings = span_overflow_tilings(graph, lowering)
         event.meta["menu_ops"] = len(tilings.menus)
         event.meta["left_groups"] = len(tilings.left)
         event.meta["kept_groups"] = len(tilings.kept)
-        apply_pinned_tilings(lowering)
+        apply_pinned_tilings(graph, lowering)
         return tilings.menus
 
 
 class BuildOptions(
     TimedStep[
-        [Hardware, SolverType, Mapping[str, tuple[TileSpec, ...]]],
-        tuple[SpyreOptimizationGraph, LoopProgram],
+        [
+            SpyreOptimizationGraph,
+            Hardware,
+            SolverType,
+            Mapping[str, tuple[TileSpec, ...]],
+        ],
+        LoopProgram,
     ]
 ):
-    """Build what the solver decides over (:class:`Builder`): the boxes with
-    their divisions, tilings and residency, and the relayout copies. Return
-    them on the graph, with the loop program they were built from.
+    """Build on the graph what the solver decides over (:class:`Builder`): the
+    boxes with their divisions, tilings and residency, and the relayout copies.
+    Return the loop program they were built from.
     """
 
     def _run_impl(
         self,
         lowering: "GraphLowering",
+        graph: SpyreOptimizationGraph,
         hardware: Hardware,
         solver: SolverType,
         menus: Mapping[str, tuple[TileSpec, ...]],
-    ) -> tuple[SpyreOptimizationGraph, LoopProgram]:
+    ) -> LoopProgram:
         # The canonical owner order of the LX-relayout sources.
         anchor_lx_relayout_ownership(lowering)
         # The program the solve prices: built once and passed on. Nothing edits
@@ -304,7 +320,8 @@ class BuildOptions(
                     "LX relayout is not supported by %s; continuing without relayout",
                     solver.name,
                 )
-            graph = Builder(hardware, solver).build(
+            Builder(hardware, solver).build(
+                graph,
                 lowering,
                 program=program,
                 # Validate the post-loop drain plans exactly once, here, before
@@ -313,23 +330,23 @@ class BuildOptions(
                 # the solve could disagree with what residency actually admitted.
                 drain_plans=validated_drain_plans(
                     lowering,
-                    division_is_fixed=not optimization_graph(lowering).divides_later,
+                    division_is_fixed=not graph.divides_later,
                     program=program,
                 ),
                 menus=menus,
             )
-        return graph, program
+        return program
 
 
-class Decide(TimedStep[[SolverType, SpyreOptimizationGraph, LoopProgram], None]):
+class Decide(TimedStep[[SpyreOptimizationGraph, SolverType, LoopProgram], None]):
     """Decide every open choice of ``graph``: the greedy routine places every
     box, or the family solves what the pins left open."""
 
     def _run_impl(
         self,
         lowering: "GraphLowering",
-        solver: SolverType,
         graph: SpyreOptimizationGraph,
+        solver: SolverType,
         program: LoopProgram,
     ) -> None:
         if solver.placement is not None:
@@ -351,14 +368,18 @@ def solve(engine: Any, lowering: "GraphLowering") -> Any:
     return result
 
 
-class Replan(TimedStep[[SolverType, SolveError], SolverType]):
+class Replan(TimedStep[[SpyreOptimizationGraph, SolverType, SolveError], SolverType]):
     """Get ``lowering`` ready to be planned again, after a solve that ended
     without a plan and without the proof that there is none (``error``). Return
     the solver type that plans it: the annealer, which chooses the work division
     the failed solve was left."""
 
     def _run_impl(
-        self, lowering: "GraphLowering", solver: SolverType, error: SolveError
+        self,
+        lowering: "GraphLowering",
+        graph: SpyreOptimizationGraph,
+        solver: SolverType,
+        error: SolveError,
     ) -> SolverType:
         logger.warning(
             "LX layout solve failed with layout_solver=%s (%s); planning with the "
@@ -368,7 +389,7 @@ class Replan(TimedStep[[SolverType, SolveError], SolverType]):
         )
         # Tile what was left to the failed solve, as the generation would have;
         # the annealer divides what was left, and apply_plan anything it leaves.
-        apply_pinned_tilings(lowering, solve_failed=True)
+        apply_pinned_tilings(graph, lowering, solve_failed=True)
         # Only the family changes. In particular the plan still switches context
         # where the failed solver's would have: the flag that asks for it also
         # lets residency skip the extern-kernel liveness guard, so dropping it
@@ -376,15 +397,15 @@ class Replan(TimedStep[[SolverType, SolveError], SolverType]):
         return replace(solver, family=SAFamily, placement=None)
 
 
-class ApplyPlan(TimedStep[[SolverType, SpyreOptimizationGraph], None]):
+class ApplyPlan(TimedStep[[SpyreOptimizationGraph, SolverType], None]):
     """Write the decided ``graph`` to ``lowering``: tilings, divisions,
     relayouts, LX views and addresses, then the context switches."""
 
     def _run_impl(
         self,
         lowering: "GraphLowering",
-        solver: SolverType,
         graph: SpyreOptimizationGraph,
+        solver: SolverType,
     ) -> None:
         apply_plan(graph, lowering)
         with timing_recorder.stage("stage:Scratchpad:run_passes"):

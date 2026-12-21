@@ -131,7 +131,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_stride,
 )
 from optimizer_utils import card
-from sog_boxes import box
+from sog_boxes import box, graph_of
 from utils_inductor import (
     assert_layout_equal,
     expects_raise,
@@ -9112,15 +9112,18 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(builder_module, "parent_matches", return_value={}),
             patch.object(builder_module, "parent_relayouts", return_value={}),
         ):
+            sog = graph_of([], 0)
             build = builder_module.BuildPass(
                 builder_module.Builder(card(4096), SolverType(family=OrToolsFamily)),
+                sog,
                 graph,
                 LoopProgram(graph.operations, input_names=()),
                 DivisionMap(divisions, set()),
                 drain_plans,
                 {},
             )
-            built = build.run().boxes
+            build.run()
+            built = sog.boxes
         # Before the drain extension the carry dies as the reader is born.
         self.assertEqual(
             build.handoff_ranges["carry"][1] - 1, build.handoff_ranges["reader"][0]
@@ -9150,6 +9153,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
             Builder(card(4096), SolverType(family=OrToolsFamily)).build_pass(
+                graph_of([], 0),
                 graph,
                 program=program,
                 division_map=SimpleNamespace(divisions={}),

@@ -70,7 +70,11 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.divisions import DivisionCandidates, DivisionMap
-from torch_spyre._inductor.optimizer.graph import Box, TilingPin
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    SpyreOptimizationGraph,
+    TilingPin,
+)
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 from torch_spyre._inductor.scratchpad import coarse_tiling
@@ -554,11 +558,10 @@ def _stand_in(name):
     )
 
 
-def _pin_groups(graph, groups, *, solve=False):
+def _pin_groups(sog, groups, *, solve=False):
     """Pin the planner tiling of each op of ``groups`` (``(ops, levels)``) on
-    its node of ``graph``'s optimization graph, as ``span_overflow_groups``
-    does, with the op's name as its hints; return the groups of nodes."""
-    sog = pins.optimization_graph(graph)
+    its node of ``sog``, as ``span_overflow_groups`` does, with the op's name as
+    its hints; return the groups of nodes."""
     pinned = []
     for ops, levels in groups:
         for position, op in enumerate(ops):
@@ -576,7 +579,8 @@ def test_a_group_is_left_to_the_solve_only_whole():
     spec = TileSpec((TileAxis(host_dim=0, count=2),))
     ops = [_stand_in(name) for name in ("buf0", "buf1", "buf2")]
     graph = SimpleNamespace(operations=ops)
-    groups = _pin_groups(graph, [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])])
+    sog = pins.build_optimization_graph(graph)
+    groups = _pin_groups(sog, [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])])
 
     def menu(node, ctx):
         assert node.pins.tiling.dim_hints == [node.name]
@@ -589,7 +593,7 @@ def test_a_group_is_left_to_the_solve_only_whole():
         _SolveTilingContext=lambda graph: None,
         _span_overflow_menu=menu,
     ):
-        tilings = coarse_tiling.span_overflow_tilings(graph)
+        tilings = coarse_tiling.span_overflow_tilings(sog, graph)
 
     assert tilings.kept == groups[:1]
     assert tilings.left == groups[1:]
@@ -778,11 +782,11 @@ def test_tiling_with_the_planner_applies_its_pinned_tilings():
     added.get_name.return_value = "coarse_tile_copy_buf2"
     a, b, c = _stand_in("buf1"), _stand_in("buf2"), _stand_in("buf3")
     graph = SimpleNamespace(operations=[a, b, c])
-    sog = pins.optimization_graph(graph)
+    sog = pins.build_optimization_graph(graph)
     pins.divide_later(sog, [sog.node(op) for op in (a, b, c)])
     levels, solve_levels = [(10001, 2)], [(10002, 2)]
-    _pin_groups(graph, [([a, b], levels)])
-    _pin_groups(graph, [([c], solve_levels)], solve=True)
+    _pin_groups(sog, [([a, b], levels)])
+    _pin_groups(sog, [([c], solve_levels)], solve=True)
     tiled = []
 
     def tile(graph, groups):
@@ -791,12 +795,12 @@ def test_tiling_with_the_planner_applies_its_pinned_tilings():
             graph.operations.append(added)
 
     with mock.patch.object(coarse_tiling, "_tile_planner_groups", tile):
-        coarse_tiling.apply_pinned_tilings(graph)
+        coarse_tiling.apply_pinned_tilings(sog, graph)
         # Every pinned tiling not left to the solve is applied.
-        coarse_tiling.apply_pinned_tilings(graph)
+        coarse_tiling.apply_pinned_tilings(sog, graph)
         assert tiled == [[([a, b], levels)]]
         assert not hasattr(c, "dim_hints")
-        coarse_tiling.apply_pinned_tilings(graph, solve_failed=True)
+        coarse_tiling.apply_pinned_tilings(sog, graph, solve_failed=True)
 
     assert tiled == [[([a, b], levels)], [([c], solve_levels)]]
     assert (a.dim_hints, b.dim_hints, c.dim_hints) == (["buf1"], ["buf2"], ["buf3"])
@@ -874,7 +878,7 @@ def test_a_k_tilings_fill_is_left_to_work_division():
         return op
 
     graph = SimpleNamespace(operations=[_stand_in("buf0")])
-    sog = pins.optimization_graph(graph)
+    sog = pins.build_optimization_graph(graph)
     pins.divide_later(sog, [])
     new_ops = [added("coarse_tile_fill_buf0"), added("coarse_tile_combine_buf0")]
 
@@ -890,7 +894,7 @@ def test_a_k_tilings_fill_is_left_to_work_division():
             coarse_tiling, "is_looped", lambda op: "combine" in op.get_name()
         ),
     ):
-        assert coarse_tiling.apply_chosen_tilings(graph, [])
+        assert coarse_tiling.apply_chosen_tilings(sog, graph)
 
     left = {op.get_name() for op in graph.operations if sog.node(op).pins.divide_later}
     assert left == {"coarse_tile_fill_buf0"}
@@ -945,6 +949,7 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
     them. The planning after it starts with the menus of tilings where the solve
     picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
+    calls.build_optimization_graph.return_value = SimpleNamespace(nodes=[])
     stop = RuntimeError("the first step of the planning")
     calls.tiling_menus.side_effect = calls.build_options.side_effect = stop
     with (
@@ -952,7 +957,6 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
         mock.patch.multiple(
             optimizer_module,
             configured_solver=lambda: solver,
-            optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
             anchor_lx_relayout_ownership=mock.DEFAULT,
             **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
         ),
@@ -973,40 +977,41 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
     ]
 
 
-@pytest.mark.parametrize("error", [None, RuntimeError("raised by the test")])
-def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
-    """IR in, IR out: ``optimize`` does not plan on the graph the layout passes
-    left on the lowering, and leaves none behind, also when a step raises."""
+def test_every_step_plans_on_the_graph_generate_returns():
+    """``Generate`` returns the graph and ``optimize`` hands it to each step. It
+    is not kept on the lowering."""
     lowering = SimpleNamespace(operations=[_stand_in("buf0")])
-    before = pins.optimization_graph(lowering)
-    planned_on = []
+    handed = []
 
-    def plan(self, lowering, *args):
-        planned_on.append(pins.built_graph(lowering))
-        if error is not None:
-            raise error
-        return SimpleNamespace(under_constrained=False), None
+    def step(result=None):
+        def run_impl(self, lowering, graph, *args):
+            handed.append(graph)
+            return result
 
-    raises = pytest.raises(RuntimeError, match="raised by the test")
+        return run_impl
+
     solver = SolverType(family=ilp_solver_ortools.OrToolsFamily, divides_work=True)
     with (
         config.patch({"ignore_span_overflow_hints": False}),
         mock.patch.multiple(
             optimizer_module,
             configured_solver=lambda: solver,
-            plan_sharded_hbm=lambda graph: None,
-            report_output_layouts=lambda graph: None,
-            anchor_lx_relayout_ownership=lambda graph: None,
-            apply_plan=lambda graph, lowering: None,
+            plan_sharded_hbm=lambda graph, lowering: handed.append(graph),
+            report_output_layouts=lambda lowering: None,
         ),
-        mock.patch.object(optimizer_module.TilingMenus, "_run_impl", return_value={}),
-        mock.patch.object(optimizer_module.BuildOptions, "_run_impl", plan),
-        raises if error is not None else contextlib.nullcontext(),
+        mock.patch.object(optimizer_module.TilingMenus, "_run_impl", step({})),
+        mock.patch.object(optimizer_module.BuildOptions, "_run_impl", step()),
+        mock.patch.object(optimizer_module.Decide, "_run_impl", step()),
+        mock.patch.object(optimizer_module.ApplyPlan, "_run_impl", step()),
     ):
         optimizer_module.optimize(lowering)
-    (graph,) = planned_on
-    assert graph is not None and graph is not before
-    assert pins.built_graph(lowering) is None
+    graph = handed[0]
+    assert isinstance(graph, SpyreOptimizationGraph)
+    assert [node.name for node in graph.nodes] == ["buf0"]
+    assert len(handed) == 5 and all(each is graph for each in handed)
+    assert not any(
+        isinstance(value, SpyreOptimizationGraph) for value in vars(lowering).values()
+    )
 
 
 def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
@@ -1016,7 +1021,8 @@ def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
 
     ops = [_stand_in("buf0"), _stand_in("buf1")]
     graph = SimpleNamespace(operations=ops, _spyre_sharded_placements={"x": object()})
-    groups = _pin_groups(graph, [(ops, [(10000, 2)])])
+    sog = pins.build_optimization_graph(graph)
+    groups = _pin_groups(sog, [(ops, [(10000, 2)])])
     reads = {"buf0": _reads("x"), "buf1": _reads("buf0")}
     with (
         mock.patch.object(coarse_tiling, "span_overflow_groups", lambda sog: groups),
@@ -1025,7 +1031,7 @@ def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
         ),
         pytest.raises(Unsupported, match="on sharded storage is not supported: buf0$"),
     ):
-        coarse_tiling.span_overflow_tilings(graph)
+        coarse_tiling.span_overflow_tilings(sog, graph)
 
 
 def test_the_solve_tiles_a_restickify_unless_its_direct_read_is_open():
@@ -1060,6 +1066,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     those groups too, then plans the graph with the simulated annealing solver.
     Without ``TilingMenus`` the solve gets no menus."""
     graph = SimpleNamespace(operations=[])
+    sog = SimpleNamespace(under_constrained=False)
     solver = _cpsat_solver()
     tilings = coarse_tiling.SpanOverflowTilings(
         {"buf0": (_D0,)}, left=["left"], kept=["kept"]
@@ -1069,22 +1076,22 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         calls = MagicMock()
         calls.solve.side_effect = error
 
-        def build_options(self, lowering, hardware, solver, menus):
+        def build_options(self, lowering, graph, hardware, solver, menus):
+            assert graph is sog
             annealing = solver.family is SAFamily
             record = calls.fallback if annealing else calls.solve
             record(lowering, solver.family, menus=menus)
-            return SimpleNamespace(under_constrained=False), None
 
         with (
             config.patch(_CPSAT),
             mock.patch.multiple(
                 optimizer_module,
-                span_overflow_tilings=lambda g: tilings,
+                span_overflow_tilings=lambda sog, g: tilings,
                 apply_pinned_tilings=calls.tile,
                 anchor_lx_relayout_ownership=mock.DEFAULT,
                 apply_plan=mock.DEFAULT,
             ),
-            mock.patch.object(optimizer_module.Generate, "_run_impl"),
+            mock.patch.object(optimizer_module.Generate, "_run_impl", return_value=sog),
             mock.patch.object(
                 optimizer_module.BuildOptions, "_run_impl", build_options
             ),
@@ -1097,8 +1104,8 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         family = ilp_solver_ortools.OrToolsFamily
         return mock.call.solve(graph, family, menus=menus)
 
-    tile_kept = mock.call.tile(graph)
-    tile_left = mock.call.tile(graph, solve_failed=True)
+    tile_kept = mock.call.tile(sog, graph)
+    tile_left = mock.call.tile(sog, graph, solve_failed=True)
     assert steps() == [tile_kept, solve(tilings.menus)]
     assert steps(error=SolveError("failed by the test")) == [
         tile_kept,
@@ -1127,8 +1134,11 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
     ):
         graph = SimpleNamespace(operations=[])
         # Work division is left to the solve, which builds the candidates.
-        pins.divide_later(pins.optimization_graph(graph), [])
-        optimizer_module.BuildOptions().run(graph, SPYRE_V1, _cpsat_solver(), menus)
+        sog = pins.build_optimization_graph(graph)
+        pins.divide_later(sog, [])
+        optimizer_module.BuildOptions().run(
+            graph, sog, SPYRE_V1, _cpsat_solver(), menus
+        )
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 

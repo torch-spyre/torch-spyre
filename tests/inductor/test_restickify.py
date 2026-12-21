@@ -36,7 +36,7 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import flat_view
-from torch_spyre._inductor.optimizer.pins import optimization_graph
+from torch_spyre._inductor.optimizer.pins import synced_graph
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -66,7 +66,7 @@ def _pinned_restickifies():
     on the graph being compiled."""
     return [
         (read.dep.name, step.target)
-        for node in optimization_graph(V.graph).nodes
+        for node in synced_graph(V.graph).nodes
         for read in node.reads()
         for step in read.steps
     ]

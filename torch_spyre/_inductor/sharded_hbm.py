@@ -84,7 +84,7 @@ from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
-from .optimizer.graph import Box, ShardPin
+from .optimizer.graph import Box, ShardPin, SpyreOptimizationGraph
 from .views import compute_coordinates
 from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
@@ -1562,8 +1562,9 @@ def _require_sharded_pointwise_read(
     )
 
 
-def plan_sharded_hbm(graph: GraphLowering) -> None:
-    """Pin the work split of ops on sharded operands to their shard plan.
+def plan_sharded_hbm(sog: SpyreOptimizationGraph, graph: GraphLowering) -> None:
+    """Pin on ``sog``, the graph of ``graph``, the work split of ops on sharded
+    operands to their shard plan.
 
     Admits two kinds of op whose sharded reads all have one placement (no
     redistribution between placements):
@@ -1590,10 +1591,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     placements = graph_placements(graph)
     if not placements:
         return
-    from .optimizer.pins import optimization_graph
-
     replicas = graph_replicas(graph)
-    sog = optimization_graph(graph)
     for node in sog.nodes:
         op = node.op
         if not isinstance(op, ComputedBuffer):

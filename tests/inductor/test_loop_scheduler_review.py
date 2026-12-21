@@ -58,7 +58,6 @@ from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.optimizer import optimizer as optimizer_module
-from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.optimizer.solver.errors import SolveError
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
@@ -349,13 +348,8 @@ def _split_k_reference(X, Y):
 
 def _left_to_the_solve(graph) -> set[str]:
     """The ops whose division is left to the solve and still undecided (the
-    ``divide_later`` pins of the graph's optimization graph)."""
-    sog = pins.optimization_graph(graph)
-    return {
-        op.get_name()
-        for op in all_ops(graph.operations)
-        if sog.node(op).pins.divide_later
-    }
+    ``divide_later`` pins of the optimization graph)."""
+    return {node.name for node in graph.nodes if node.pins.divide_later}
 
 
 @contextlib.contextmanager
@@ -424,7 +418,7 @@ def test_deferred_division_when_the_solve_fails(case):
     def fail(engine, lowering):
         if not isinstance(engine, SAFamily):
             raise SolveError("forced by the test")
-        left.append(_left_to_the_solve(lowering))
+        left.append(_left_to_the_solve(engine.graph))
         return real_solve(engine, lowering)
 
     @contextlib.contextmanager

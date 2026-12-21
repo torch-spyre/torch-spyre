@@ -131,7 +131,7 @@ from torch_spyre._inductor.optimizer.rules import (
     overlapping_coordinate_extents,
 )
 from torch_spyre._inductor.optimizer.flags import Restriction
-from torch_spyre._inductor.optimizer.pins import divide_later, optimization_graph
+from torch_spyre._inductor.optimizer.pins import build_optimization_graph, divide_later
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
@@ -4146,7 +4146,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
-        sog = optimization_graph(graph)
+        sog = build_optimization_graph(graph)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4158,7 +4158,7 @@ class TestSpanFloors(unittest.TestCase):
                 default_division(sog.node(op), max_cores=32)
             divide_later(sog, [sog.node(op)])
             with self.assertRaises(Unsupported) as solve:
-                _division_candidates()._enumerate_core_divisions(op, 32, graph)
+                _division_candidates()._enumerate_core_divisions(op, 32, sog)
         self.assertEqual(str(solve.exception), str(no_solve.exception))
         # Raised by the fallback, not by the menu alone: dividing the op left
         # to the solve took its pin off.
@@ -4627,7 +4627,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
-            built = Builder(card(4096), solver).build_pass(
+            built = graph_of([], 0)
+            Builder(card(4096), solver).build_pass(
+                built,
                 graph,
                 program=program,
                 division_map=DivisionMap(divisions, set()),
@@ -5834,7 +5836,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
                     "torch_spyre._inductor.pass_utils.commit_iteration_space_ownership"
                 ) as commit,
             ):
-                coarse_tiling.apply_chosen_tilings(graph, allocation)
+                coarse_tiling.apply_chosen_tilings(graph_of(allocation, 0), graph)
                 yield SimpleNamespace(
                     graph=graph, allocation=allocation, op=op, commit=commit
                 )

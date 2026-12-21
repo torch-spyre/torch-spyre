@@ -104,10 +104,9 @@ from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
 )
 from torch_spyre._inductor.optimizer.pins import (
-    build_optimization_graph,
     decide_left_divisions,
-    optimization_graph,
     pin_division,
+    sync_graph,
 )
 
 # The allocator's logger: the logs keep the name they are filtered by.
@@ -130,14 +129,14 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
     with timing_recorder.stage("stage:Scratchpad:finalize_relayout"):
         accepted_lx_relayouts = fired_relayout_plans(graph)
     with timing_recorder.stage("stage:Scratchpad:post_solve"):
-        apply_chosen_tilings(lowering, graph.boxes)
+        apply_chosen_tilings(graph, lowering)
         check_priced_footprints(graph, lowering)
         if _chose_divisions(graph):
             commit_divisions(graph, lowering)
         # Work division left to this solve (``divide_later``): an op the
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
-        decide_left_divisions(lowering)
+        decide_left_divisions(graph, lowering)
         check_completed_reduction_plans(lowering, accepted_lx_relayouts)
         commit_lx_views(graph, lowering, accepted_lx_relayouts)
         if _chose_divisions(graph):
@@ -317,8 +316,8 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     if violations:
         raise Unsupported("; ".join(violations))
     commits: list[tuple[Box, dict[sympy.Symbol, int]]] = []
-    build_optimization_graph(lowering)
-    for node in optimization_graph(lowering).nodes:
+    sync_graph(graph, lowering)
+    for node in graph.nodes:
         op = node.op
         op_splits = splits.get(op.name)
         if op_splits is None:

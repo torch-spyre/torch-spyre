@@ -78,10 +78,7 @@ from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     tile_groups,
 )
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.pins import (
-    build_optimization_graph,
-    optimization_graph,
-)
+from torch_spyre._inductor.optimizer.pins import build_optimization_graph
 from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     _SPAN_OVERFLOW_HINT_ID,
     _dims_to_hints,
@@ -342,8 +339,7 @@ def _apply_span_overflow(graph):
     run; tests that inspect op.dim_hints after the planner do the same, so this
     helper mirrors that step.
     """
-    build_optimization_graph(graph)
-    groups = span_overflow_groups(optimization_graph(graph))
+    groups = span_overflow_groups(build_optimization_graph(graph))
     for nodes in groups:
         for node in nodes:
             node.op.dim_hints = node.pins.tiling.dim_hints

@@ -102,7 +102,6 @@ _WORK = (
     "build_optimization_graph",
     "divide_later",
     "elide_proven_read_copies",
-    "optimization_graph",
     "pin_work_divisions",
     "plan_sharded_hbm",
     "report_output_layouts",
@@ -134,7 +133,7 @@ class TestStepRegions(TestCase):
         plans after a failed solve. Return the mocked work, by name."""
         work = {name: mock.MagicMock() for name in _WORK}
         # The built graph leaves something for a family to solve.
-        work["Builder"].return_value.build.return_value.under_constrained = True
+        work["build_optimization_graph"].return_value.under_constrained = True
         tilings = SpanOverflowTilings(
             {"buf0": (), "buf1": ()}, left=[["buf0", "buf1"]], kept=[["buf2"]]
         )

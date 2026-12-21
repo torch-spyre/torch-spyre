@@ -1452,12 +1452,14 @@ class TestSolveErrorFallback(unittest.TestCase):
         )
 
         graph = SimpleNamespace(operations=[])
+        sog = SimpleNamespace(nodes=[], under_constrained=True)
         built = []
 
-        def build_options(self, lowering, hardware, solver, menus):
+        def build_options(self, lowering, graph, hardware, solver, menus):
+            assert graph is sog
             built.append((lowering, solver, menus))
             # The second plan has nothing open, so its solve is not run.
-            return SimpleNamespace(under_constrained=len(built) == 1), None
+            graph.under_constrained = len(built) == 1
 
         with (
             ts_inductor_config.patch(
@@ -1467,7 +1469,7 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ignore_work_division_hints=False,
                 _cpsat_warn_on_cost_expr=False,
             ),
-            patch.object(optimizer_module.Generate, "_run_impl"),
+            patch.object(optimizer_module.Generate, "_run_impl", return_value=sog),
             patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
             patch.object(optimizer_module.BuildOptions, "_run_impl", build_options),
             patch.object(OrToolsFamily, "__init__", return_value=None),
@@ -1494,7 +1496,7 @@ class TestSolveErrorFallback(unittest.TestCase):
         self.assertEqual(first, (graph, failing, {}))
         self.assertIs(planned, graph)
         # What was left to the failed solve is tiled before the second plan.
-        tiled.assert_called_with(graph, solve_failed=True)
+        tiled.assert_called_with(sog, graph, solve_failed=True)
         return failing, graph, replanned, switching, logs
 
     def test_fallback_keeps_lx_context_switching(self):

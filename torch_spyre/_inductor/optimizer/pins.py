@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The optimization graph of a lowering, kept on it while passes share it:
-decisions taken before the solve are pinned on its nodes (``Box.pins``) and on
-its reads (a :class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`),
-and applied to the lowering. A pin replaces the one before it.
+"""The optimization graph of a lowering: decisions taken before the solve are
+pinned on its nodes (``Box.pins``) and on its reads (a
+:class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`), and applied to
+the lowering. A pin replaces the one before it.
 
-There are two such spans. The layout passes share one graph for their layout
-pins. The optimizer (:func:`~.optimizer.optimize`) drops it, builds its own from
-the ops as the layout passes left them, and drops that one when it returns.
+The optimizer (:func:`~.optimizer.optimize`) builds one
+(:func:`build_optimization_graph`) and hands it from step to step. The layout
+passes share another for their layout pins, kept on the lowering
+(:func:`synced_graph`), which the optimizer drops first.
 """
 
 from __future__ import annotations
@@ -49,14 +50,20 @@ if TYPE_CHECKING:
 _GRAPH_ATTR = "_spyre_optimization_graph"
 
 
-def build_optimization_graph(lowering: "GraphLowering") -> list[Box]:
-    """The step before the first decision, and after each change to the program's
-    ops: ``lowering``'s optimization graph, a node per op in program order,
-    each with its facts and joined to what it reads. Returns the nodes this
-    build added."""
+def build_optimization_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
+    """A new optimization graph of ``lowering``, for its ops as they are now
+    (:func:`sync_graph`)."""
+    graph = SpyreOptimizationGraph([], 0, target_hardware())
+    sync_graph(graph, lowering)
+    return graph
+
+
+def sync_graph(graph: SpyreOptimizationGraph, lowering: "GraphLowering") -> list[Box]:
+    """Bring ``graph`` up to date with ``lowering``'s ops, before the first
+    decision and after each change to them: a node per op in program order, each
+    with its facts and joined to what it reads. Returns the nodes this added."""
     from torch_spyre._inductor.work_division import divisible
 
-    graph = _graph(lowering)
     known = {id(op) for op in graph._ops}
     graph._ops = list(all_ops(lowering.operations))
     added = [graph.node(op) for op in graph._ops if id(op) not in known]
@@ -142,9 +149,11 @@ def _graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
 
 
 def synced_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
-    """``lowering``'s optimization graph, built for its ops as they are now."""
-    build_optimization_graph(lowering)
-    return _graph(lowering)
+    """The graph the layout passes share on ``lowering``, up to date with its
+    ops."""
+    graph = _graph(lowering)
+    sync_graph(graph, lowering)
+    return graph
 
 
 def node_of(lowering: "GraphLowering", op: object) -> Box:
@@ -153,24 +162,14 @@ def node_of(lowering: "GraphLowering", op: object) -> Box:
 
 
 def built_graph(lowering: object) -> Optional[SpyreOptimizationGraph]:
-    """``lowering``'s optimization graph, or ``None`` when none was made."""
+    """The graph the layout passes share on ``lowering``, or ``None`` when none
+    was made."""
     graph = getattr(lowering, _GRAPH_ATTR, None)
     return graph if isinstance(graph, SpyreOptimizationGraph) else None
 
 
-def optimization_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
-    """``lowering``'s optimization graph, built here for a caller that runs a
-    pass on its own."""
-    graph = built_graph(lowering)
-    if graph is None or not graph._ops:
-        build_optimization_graph(lowering)
-        graph = built_graph(lowering)
-        assert graph is not None
-    return graph
-
-
 def drop_optimization_graph(lowering: "GraphLowering") -> None:
-    """Forget ``lowering``'s optimization graph, if it has one."""
+    """Forget the graph the layout passes shared on ``lowering``, if any."""
     if built_graph(lowering) is not None:
         delattr(lowering, _GRAPH_ATTR)
 
@@ -212,11 +211,12 @@ def decide_division(node: Box) -> None:
         pin_division(node, division(node))
 
 
-def decide_left_divisions(lowering: "GraphLowering") -> None:
+def decide_left_divisions(
+    graph: SpyreOptimizationGraph, lowering: "GraphLowering"
+) -> None:
     """Divide, in program order, every op whose division the solve left
     undecided."""
-    graph = built_graph(lowering)
-    if graph is not None and graph.divides_later:
-        build_optimization_graph(lowering)
+    if graph.divides_later:
+        sync_graph(graph, lowering)
         for node in graph.nodes:
             decide_division(node)
