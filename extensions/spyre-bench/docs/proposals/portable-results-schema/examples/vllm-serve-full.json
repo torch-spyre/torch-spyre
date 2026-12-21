@@ -67,42 +67,88 @@
       },
       "measurements": {
         "request_throughput": [
-          0.6075,
-          0.5981,
-          0.6142
+          0.6075
         ],
         "output_throughput": [
-          39.485,
-          38.902,
-          39.871
+          39.485
         ],
         "mean_ttft_ms": [
-          379.49,
-          391.02,
-          372.18
+          379.49
         ],
         "p99_ttft_ms": [
-          1608.01,
-          1701.44,
-          1572.9
+          1608.01
         ],
         "mean_itl_ms": [
-          120.67,
-          122.41,
-          119.88
+          120.67
         ],
         "count": [
-          200,
-          200,
           200
         ],
         "sum_e2el_ms": [
-          1620395.4,
-          1648112.0,
+          1620395.4
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 5,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          0.5981
+        ],
+        "output_throughput": [
+          38.902
+        ],
+        "mean_ttft_ms": [
+          391.02
+        ],
+        "p99_ttft_ms": [
+          1701.44
+        ],
+        "mean_itl_ms": [
+          122.41
+        ],
+        "count": [
+          200
+        ],
+        "sum_e2el_ms": [
+          1648112.0
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 5,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          0.6142
+        ],
+        "output_throughput": [
+          39.871
+        ],
+        "mean_ttft_ms": [
+          372.18
+        ],
+        "p99_ttft_ms": [
+          1572.9
+        ],
+        "mean_itl_ms": [
+          119.88
+        ],
+        "count": [
+          200
+        ],
+        "sum_e2el_ms": [
           1601884.2
         ]
       },
-      "iterations": 600
+      "iterations": 200
     },
     {
       "load": {
@@ -111,42 +157,89 @@
       },
       "measurements": {
         "request_throughput": [
-          1.8124,
-          1.7998,
-          1.8301
+          1.8124
         ],
         "output_throughput": [
-          112.77,
-          111.94,
-          113.82
+          112.77
         ],
         "mean_ttft_ms": [
-          812.03,
-          828.6,
-          801.47
+          812.03
         ],
         "p99_ttft_ms": [
-          3380.7,
-          3471.22,
-          3310.08
+          3380.7
         ],
         "mean_itl_ms": [
-          138.2,
-          139.77,
-          137.44
+          138.2
         ],
         "count": [
-          200,
-          200,
           200
         ],
         "sum_e2el_ms": [
-          1824520.0,
-          1841003.6,
+          1824520.0
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 16,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.7998
+        ],
+        "output_throughput": [
+          111.94
+        ],
+        "mean_ttft_ms": [
+          828.6
+        ],
+        "p99_ttft_ms": [
+          3471.22
+        ],
+        "mean_itl_ms": [
+          139.77
+        ],
+        "count": [
+          200
+        ],
+        "sum_e2el_ms": [
+          1841003.6
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 16,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.8301
+        ],
+        "output_throughput": [
+          113.82
+        ],
+        "mean_ttft_ms": [
+          801.47
+        ],
+        "p99_ttft_ms": [
+          3310.08
+        ],
+        "mean_itl_ms": [
+          137.44
+        ],
+        "count": [
+          200
+        ],
+        "sum_e2el_ms": [
           1812277.4
         ]
       },
-      "iterations": 600
+      "iterations": 200
     }
-  ]
+  ],
+  "purpose": "upload"
 }

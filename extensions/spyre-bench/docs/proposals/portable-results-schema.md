@@ -353,48 +353,48 @@ the format is reproduced exactly —
 `serve_gpt-oss-20b-bf16_ds-trace-db2-32k_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200` — so no
 name changes for anyone.
 
+#### Merge, naming and identity details the resolver must pin down
+
+- **`defaults` merge is deep, per dotted leaf.** The examples split `load` between `defaults` and
+  the case, so a shallow merge would drop `dataset` and `input_len` and re-key every row. The merge
+  happens after flattening: leaf keys override leaf keys.
+- **A derived name is a label, not a key.** Two different benchmarks can share one, because only ten
+  dimensions carry a `name_token` — `examples/resolved/vllm-serve-full.json` (20 props) and
+  `examples/resolved/vllm-serve-sweep.json` (13 props) produce the identical name
+  `serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200` for
+  different ids. Identity is the props; the name only has to be stable and informative. Directory
+  output must therefore disambiguate — append a short digest of the id when two identities collide —
+  rather than silently overwrite one file with the other.
+- **`component` is a hash input and the envelope never names it.** It comes from the bundle
+  (`--component`), not the results file, which is why an id quoted here is only reproducible against
+  the component it was derived under. If a producer should be able to state it, that is a new
+  top-level field and needs deciding.
+- **An unregistered grouped path cannot be canonicalised.** `system.foo` has no flat name, so it
+  warns and is stored under its dotted path, and fails under `--strict`. That is the one case where
+  a dotted key reaches `props`.
+
 #### `run_mode` is the benchmark kind, and it decides what is required
 
-Promoted from "a prop that happens to exist" to the discriminator, with an enum —
-`serve`, `offline_throughput`, `latency`, `kernel`, `training`, `accuracy` — and a required set
-per kind.
+Promoted from "a prop that happens to exist" to the discriminator, and **the enum is the one
+`core/metric-context.yaml` already declares** — that file is the authority and this registry extends
+it rather than replacing it:
 
-**`serve` is the stored serving value** — what `core/metric-context.yaml` declares and all ten
-shipped suites use — and **`serving` is accepted on input and rewritten to it**. Both spellings keep
-working for whoever types them; exactly one is ever written.
-
-This is the first *value* alias, as opposed to the name aliases (`tp` → `tensor_parallel`) the
-registry already carries, so the mechanism is stated explicitly:
-
-```json
-{ "name": "run_mode", "enum": ["serve", …], "value_aliases": { "serving": "serve" } }
+```text
+serve  throughput  latency  prefill_only  decode_only  generate  op_benchmark
 ```
 
-**Nothing migrates.** A `benchmark_id` is hashed at write time and stored on the row, so rewriting
-applies only to writes from then on: rows already recorded as `serving` keep their id, their series
-and their history, untouched. The two concerns are independent, and it is worth separating them
-plainly because they are easy to conflate:
+`throughput` is used by a shipped suite, and `generate`, `decode_only`, `prefill_only` and
+`op_benchmark` are live stored values; all of them stay exactly as they are. An earlier draft of
+this proposal invented `offline_throughput`, `kernel`, `training` and `accuracy`, which would have
+rejected or renamed existing kinds — those are now input aliases onto the declared values
+(`offline_throughput` → `throughput`, `kernel` → `op_benchmark`) rather than new kinds.
 
-| Goal | What it takes | Touches stored rows? |
-|---|---|---|
-| Existing `serving` rows keep working | nothing | no |
-| Stop the split growing | the value alias, applied at write time | **no** |
-| Both spellings usable by producers | the value alias | no |
-| The two series shown as one | a read-side view grouping both values | no — read-only |
-| The two series *become* one | backfill onto one id | **yes** — the only option that does |
+`serving` is likewise accepted as input and written as `serve`. Every rewrite is write-time: rows
+already recorded under any of these values keep their id and history untouched.
 
-So keeping both spellings and stopping the divergence are not in tension: accept both, store one,
-migrate nothing. If the older `serving` history needs to appear on the same chart, that is a
-read-side view — which the governing constraint already prefers over touching tables.
-
-`examples/vllm-serve-legacy-run-mode.json` is the same run as `examples/vllm-serve-single.json`
-authored with the legacy spelling, and resolves to **byte-identical** rows and the same
-`benchmark_id`. One loose end remains for implementation, not for this proposal: `convert-vllm`'s
-own default currently emits `serving` (`RUN_MODE_OF_SCHEMA`), and the dashboard's "Detected from the
-file" option takes that path, so the default should resolve through the alias too. For `serving`: `system.model.name`, `system.accelerator.{model,count}`,
-`load.{model_type,concurrency|request_rate,dataset}`, `load.token_count_source` and
-`load.warmup_included`. A kind the registry does not know is rejected rather than guessed, because
-every current example is serving and silence there is how a training run would land mis-keyed.
+Required dimensions are then declared per kind. For `serve`: `system.model.name`,
+`system.accelerator.{model,count}`, `load.{model_type,concurrency|request_rate,dataset}`,
+`load.token_count_source` and `load.warmup_included` — subject to omit-if-default above.
 
 #### Semantics, not just dimensions
 
@@ -410,6 +410,27 @@ Two runs can agree on every dimension above and still not be comparable, so thre
   moves TTFT percentiles far more than most of the dimensions that *are* identity.
 
 All three are identity: a run differing in any of them is not the same measurement.
+
+**But requiring them must not re-key what already exists**, and plainly "required" and "ids do not
+change" cannot both hold if stating a field adds a prop. The rule that reconciles them is
+**omit-if-default**: the registry declares a default per dimension, and a value equal to that default
+is **not written as a prop at all**.
+
+| Dimension | Default | Effect of stating it |
+|---|---|---|
+| `load.model_type` | `closed_loop` | none — the value every existing serving run already had |
+| `load.token_count_source` | `server` | none |
+| `load.warmup_included` | `0` | none |
+| `system.parallelism.{pipeline,expert,data}` | `1` | none |
+
+So a file is *required* to state them — the producer is made to think about it — and a run that
+matches the default keys exactly as before. Only a run that genuinely **differs** (`open_loop`,
+`client_retokenized`, warmup included) gains the prop, and that run is precisely the one that is not
+comparable with the series. The same rule removes the other re-keying trap: a dimension written as
+`1` in one file and omitted in another no longer splits a series.
+
+`system.accelerator.{model,count}` has no safe default, so it is required only for **new**
+benchmarks; adding it to an existing one re-keys that benchmark in the ordinary way.
 
 The design decisions worth arguing about:
 
@@ -591,6 +612,36 @@ Applied:
 | `arch`, `machine`, `machine_notes` | `run_props` | two hosts of one configuration are one series |
 | `run.repeat_count`, `image` | `run_props` | describe the run, not the measurement |
 
+### Which existing series actually continue, and which do not
+
+The honest scope of "existing trend lines continue", because it is narrower than it sounds.
+
+**Rows written through the generic path continue.** That is `convert-vllm` output and anything else
+already shaped `{"benchmarks": [...]}`. An envelope carrying the same props resolves to the same
+`benchmark_id`: `examples/vllm-serve-single.json` lands on
+`a8cd9900-4e75-53a7-8efa-9a928f43b46f`, a row already in the store.
+
+**Rows written through the native vLLM bundle path do not.** `kind: vllm` is keyed *positionally*
+over `BENCH_ID_KEYS` / `SWEEP_ID_KEYS`, which include `record_type` and exclude `model`. The generic
+path hashes `sorted(props)` instead, so the same run keyed both ways gives two different ids:
+
+```text
+native  (SWEEP_ID_KEYS)  1f0dae3b-7912-5a82-9acd-cfe66daa2be0
+generic (sorted props)   3bdf4202-0ec8-56dd-990a-1eb917607614
+```
+
+So **a team moving from the native bundle to `BenchmarkResults` restarts every series.** Most
+`serve`/`serving` history was written that way, which makes this the migration's real cost, not a
+footnote. Three ways to deal with it, none of them free:
+
+1. **Keep the native path for existing series** and use the envelope only for new benchmarks. No
+   break, no backfill, but two input formats live side by side indefinitely.
+2. **Map and backfill**: compute each native id's generic counterpart and rewrite the affected rows
+   to the surviving id. One-off cost, writes to stored data, needs an owner.
+3. **Accept the break** at a stated date, with the old series readable and stopped.
+
+This proposal does not choose for you; it states the cost so the choice is deliberate.
+
 ### Adding a prop to an existing benchmark re-keys it
 
 The most important operational consequence of the whole design, and the one to read twice.
@@ -672,6 +723,16 @@ How it is used, and what it deliberately does not do:
 - **Unit lives in the registry, not only in the name.** `mean_ttft_ms` keeps its suffix because it
   is already stored that way; the registry is what makes `ttft_s` from another producer land on the
   same series, converted.
+
+**A name is aliased only across producers, never over a name already in the store.**
+`convert_vllm` emits `requests_per_second` and `tokens_per_second`, and `completed`, `failed` and
+`itl_ms` appear in stored runs; aliasing those onto `request_throughput`, `total_token_throughput`,
+`count`, `errored_requests` and `mean_itl_ms` would rename live data, which is exactly what the
+"stored metric names stay as they are" promise forbids. They are therefore not aliases. An alias
+that changes unit must declare `from_unit` and `factor`; an alias whose **statistic or vantage point**
+differs is not an alias at all, which is why OTel's `gen_ai.server.time_to_first_token` — a
+server-side histogram in seconds — is cited as prior art and not mapped onto a client-measured mean
+in milliseconds.
 
 The definition field is the part that earns its keep. MLPerf Endpoints removes drift by *defining*
 the percentile, the reference tokenizer and what `concurrency` counts; a one-line written definition
@@ -766,6 +827,19 @@ expressible today as metric names and needs no schema change.
 Immutability after ingest is a **policy for the receiving path**, not a schema field, and is already
 how the store behaves.
 
+### The trust chain is stamped, not authored
+
+`convert_vllm.build_run_props` stamps every converted row `run.validity=external` and, by default,
+`run.purpose=upload`, which keeps it out of every baseline window and caps any regression it is
+given. The resolver does the same, so a `BenchmarkResults` upload is trusted no more than a
+converted one.
+
+`run.trust` is never writable — the ingest reserves it and the receiving channel assigns it. Neither
+are `upload_id`, `round` or anything under `claim.` (`offline.RESERVED_RUN_KEYS` /
+`RESERVED_PREFIXES`); the schema refuses all of them, not just `run.*`, because a producer must not
+be able to assert its own provenance. The one part an uploader may set is `purpose`, a top-level
+field the resolver maps to `run.purpose`, and only `nightly|weekly|merge` build baselines.
+
 ## Interoperating with llm-d Benchmark Report
 
 The item with the most leverage: BR already has producers, so an importer means
@@ -848,6 +922,46 @@ Worth being explicit, because "the harness reports it" is often false:
 Everything a team must author is something its launch script already knows. Nothing in the format
 has to be looked up, and no field exists that only a human could fill in — a field like that would
 reintroduce the manual entry this proposal removes, which is why the harness version is not one.
+
+## Known gaps in this draft
+
+Recorded rather than hidden; none is resolved here.
+
+- **"Percentiles never averaged" is not achieved end to end.** The envelope stops the *resolver*
+  averaging them, but the read side still aggregates samples, so a headline p99 under
+  `fold: samples` can still be a mean of p99s. Fixing that is a read-side change — a view that
+  surfaces the stored percentile rather than an average of it — and is out of scope here. The claim
+  in this document is therefore narrower than it first appears, and `fold: separate` still merges
+  into one fact row at the writer.
+- **Registry overlap with `core/metric-context.yaml`.** That file already carries identity classes,
+  units, `ttft_def`, `itl_def`, `token_basis`, `arrival` and `window`, and it disagrees with this
+  draft on the tensor-parallel spelling (`tp`), on `request_rate` and `kv_cache_dtype`, and on
+  whether device count is a label or identity. The store also already records `unit.<metric>` as a
+  run prop. The intent is to **extend that file**, and the concrete merge has not been written.
+- **Unit conversion is under-specified.** Aliases carry no `from_unit`/`factor` yet, and `ttft_s`
+  appears in no alias list.
+- **Two definitions are wrong.** `mean_itl_ms` is described as averaged over requests; vLLM pools
+  all token gaps. `max_num_batched_tokens` is listed as an alias of `prefill_chunk_size`; they are
+  not the same knob.
+- **The SGLang adapter does not match current `bench_serving` output** — field names, the
+  percentile set, no top-level `model_path`/`num_prompts`, JSONL rather than one object — and its
+  `detect` block also matches vLLM output. It is illustrative of the adapter *mechanism* only.
+- **The llm-d BR section misstates BR v0.2.** `kind` is `benchmark-report`; producer fields are
+  `producer.name`/`version`; `run.uid` is required; results live under
+  `results.request_performance`; `run.eid` groups the stages of one run rather than repeats; and the
+  role filter belongs on `kind == inference_engine`. `llm-d-br-imported.json` also hand-feeds
+  `arch`, `backend`, `token_count_source` and `warmup_included`, and promotes native args into
+  identity. The adapter is a sketch of the approach, not a working mapping.
+- **`spyre-bench gen-schemas` cannot generate this schema.** It forces
+  `{apiVersion, kind, metadata, spec}`, and the engine's fallback validator subset has no `not`,
+  `oneOf` or `propertyNames`, which the `run.*` and boolean rules depend on. Either the envelope
+  takes the standard four-key shape, or it keeps a hand-maintained schema outside `gen-schemas`.
+- **The schema still accepts some things the prose rejects**: `4.0` where an integral dimension is
+  declared, and the same dimension given in both `props` and a grouped block.
+- **Call sites not yet enumerated for implementation**: `RUN_MODES` and the run-mode tables in
+  `convert_vllm.py`, `vllm.py` and `offline.py`; `build_run_props` and `refuse_duplicates`; the
+  dashboard's `CONVERT_VLLM_*_FLAGS` and `_json_kind`; `gen_schemas.AUTHORED`;
+  `core/metric-context.yaml`; and the benchmark views.
 
 ## Review questions
 

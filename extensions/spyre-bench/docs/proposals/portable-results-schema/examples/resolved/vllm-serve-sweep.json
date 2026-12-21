@@ -51,7 +51,9 @@
       "run_props": {
         "arch": "s390x",
         "machine": "spyre-node7",
-        "machine_notes": "warm cache, exclusive node"
+        "machine_notes": "warm cache, exclusive node",
+        "run.purpose": "upload",
+        "run.validity": "external"
       },
       "tags": []
     },
@@ -106,7 +108,9 @@
       "run_props": {
         "arch": "s390x",
         "machine": "spyre-node7",
-        "machine_notes": "warm cache, exclusive node"
+        "machine_notes": "warm cache, exclusive node",
+        "run.purpose": "upload",
+        "run.validity": "external"
       },
       "tags": []
     },
@@ -161,7 +165,9 @@
       "run_props": {
         "arch": "s390x",
         "machine": "spyre-node7",
-        "machine_notes": "warm cache, exclusive node"
+        "machine_notes": "warm cache, exclusive node",
+        "run.purpose": "upload",
+        "run.validity": "external"
       },
       "tags": []
     }

@@ -88,7 +88,7 @@ It rejects what the proposal says it rejects: boolean props and measurements, `n
 producer keys, `run.trust`, empty `measurements`, an empty `cases` list, unknown top-level keys, and
 a wrong `apiVersion`.
 
-### Grouped authoring does not re-key anything
+### Grouped authoring does not re-key generic-path rows
 
 The point that matters most for adoption. `vllm-serve-single.json` and
 `vllm-serve-repeats-existing.json` are authored in the grouped form (`system` / `load`) and still
@@ -103,8 +103,12 @@ resolve onto the row already in the store:
 | props resolve to the **flat** canonical names, not dotted paths | yes — `model`, `tensor_parallel`, `concurrency`, … |
 | **both resolve to `a8cd9900-4e75-53a7-8efa-9a928f43b46f`**, the id already in the store | yes |
 
-The last row is the whole adoption argument: a team moving to this format keeps uploading to the
-**same** benchmark, so existing trend lines continue rather than restarting.
+The last row is the adoption argument, **but only for rows written through the generic path**
+(`convert-vllm` output). Native `kind: vllm` bundle rows are keyed positionally over
+`SWEEP_ID_KEYS`, which gives a different id for the same run
+(`1f0dae3b-…` native versus `3bdf4202-…` generic), so a team migrating off the native bundle
+restarts every series. The proposal states that cost and the three ways to handle it; it is the
+migration's real price, not a footnote.
 
 **Storing the dotted path instead would break this.** Keying on
 `system.parallelism.tensor` rather than `tensor_parallel` gives
@@ -114,12 +118,17 @@ grouped path is an alias.
 
 ### The fullest example
 
-`vllm-serve-full.json` resolves to 2 rows with **26 identity keys** — `accelerator`,
-`accelerator_count`, `engine`, `role`, `load_model_type`, `token_count_source`, `warmup_included`
-and the rest, all flat — while `arch`, `machine`, `image`, `ci_run_url`, `seed`,
-`registry_version`, `producer.*` and the three `native.vllm.*` flags stay in `run_props` where
-nothing hashes them. `fold: "samples"` keeps all three repeat values per metric
-(`p99_ttft_ms: [1608.01, 1701.44, 1572.9]`) rather than averaging percentiles, with `iterations` 600.
+`vllm-serve-full.json` resolves to 2 rows with **20 identity keys** — `accelerator`,
+`accelerator_count`, `engine`, `role`, `quantization`, `kv_cache_dtype` and the rest, all flat —
+while `arch`, `machine`, `image`, `ci_run_url`, `seed`, `registry_version`, `producer.*`, the three
+`native.vllm.*` flags and the stamped `run.validity` / `run.purpose` stay in `run_props` where
+nothing hashes them. Its six cases fold to two rows of `iterations` 600 with `run.repeat_count` `"3"`
+derived — an earlier draft authored three-sample arrays in one case instead, which folded nothing and
+let the repeat count be self-reported.
+
+Dimensions equal to a registry default (`load_model_type`, `token_count_source`, `warmup_included`,
+the pipeline/expert/data parallelism) are stated in the file and **omitted from props**, which is
+what lets a newly-required dimension be added without re-keying.
 
 Note what the new dimensions cost: 26 keys against the 10 of `vllm-serve-single.json`, so this is a
 **different benchmark** from the minimal one. That is correct — it records strictly more about what

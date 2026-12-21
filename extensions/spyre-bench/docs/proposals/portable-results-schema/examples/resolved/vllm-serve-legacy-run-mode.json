@@ -90,7 +90,9 @@
       "run_props": {
         "arch": "s390x",
         "producer.tool": "vllm",
-        "registry_version": "2026.12"
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external"
       },
       "tags": []
     }

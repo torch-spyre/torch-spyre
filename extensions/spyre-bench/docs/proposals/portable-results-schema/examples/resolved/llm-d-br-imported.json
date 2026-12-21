@@ -44,20 +44,15 @@
         "engine": "vllm",
         "input_len": 512,
         "kv_cache_dtype": "fp8",
-        "load_model_type": "closed_loop",
         "max_model_len": 8192,
         "max_num_seqs": 16,
         "model": "meta-llama/Llama-3.1-8B-Instruct",
         "model_revision": "0e9e39f",
         "num_prompts": 200,
         "output_len": 128,
-        "pipeline_parallel": 1,
-        "replicas": 1,
         "role": "aggregate",
         "run_mode": "serve",
-        "tensor_parallel": 2,
-        "token_count_source": "server",
-        "warmup_included": 0
+        "tensor_parallel": 2
       },
       "run_props": {
         "arch": "s390x",
@@ -71,7 +66,9 @@
         "producer.tool": "guidellm",
         "producer.tool_version": "0.3.1",
         "registry_version": "2026.12",
-        "run.repeat_count": "3"
+        "run.purpose": "upload",
+        "run.repeat_count": "3",
+        "run.validity": "external"
       },
       "tags": []
     }

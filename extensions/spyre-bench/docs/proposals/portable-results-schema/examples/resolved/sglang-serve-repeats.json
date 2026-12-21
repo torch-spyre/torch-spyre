@@ -42,7 +42,9 @@
         "producer.tool": "sglang",
         "producer.tool_version": "0.4.6",
         "registry_version": "2026.12",
-        "run.repeat_count": "3"
+        "run.purpose": "upload",
+        "run.repeat_count": "3",
+        "run.validity": "external"
       },
       "tags": []
     }

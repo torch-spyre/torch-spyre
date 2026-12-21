@@ -75,6 +75,16 @@
       "items": {
         "$ref": "#/$defs/case"
       }
+    },
+    "purpose": {
+      "description": "The only part of the trust chain a producer may set, mapped to run.purpose by the resolver. A converted run is stamped run.validity=external and, by default, run.purpose=upload, which keeps it out of every baseline window; only nightly|weekly|merge build baselines. `run.trust` is never writable here -- the receiving channel assigns it.",
+      "enum": [
+        "upload",
+        "nightly",
+        "weekly",
+        "merge"
+      ],
+      "default": "upload"
     }
   },
   "$defs": {
@@ -89,7 +99,7 @@
       }
     },
     "propTree": {
-      "description": "A nested authoring block (system, load, native). The resolver flattens it to the SAME open prop map the flat `props` form produces, dot-joining the path: {\"accelerator\": {\"count\": 4}} under `system` becomes the prop `system.accelerator.count`. The grouping is for a human reading the file; the stored row shape and the identity hash are unchanged by it.",
+      "description": "A nested authoring block (system, load). The resolver flattens it AND canonicalises each path to the flat prop name the store already hashes: {\"parallelism\": {\"tensor\": 4}} under `system` is stored as the prop `tensor_parallel`, NOT as `system.parallelism.tensor`. A path the DimensionRegistry does not know cannot be canonicalised: it warns and is stored under its dotted path, and fails under --strict.",
       "type": "object",
       "propertyNames": {
         "$ref": "#/$defs/propName"
@@ -107,11 +117,11 @@
       "maxProperties": 64
     },
     "propName": {
-      "description": "A well-known name from the registry, or any other name (accepted with a warning). A team-private dimension takes an `x-<team>.` prefix so it cannot collide with a future standard name. `run.*` is the engine's namespace and `run.trust` is assigned by the receiving channel, never by an uploader.",
+      "description": "A well-known name from the registry, or any other name (warned, and refused under --strict). A team-private dimension takes an `x-<team>.` prefix. Refused outright: `run.*` (the engine's namespace), and the ingest's own reserved keys `upload_id`, `round` and the `claim.` prefix (spyre_clickhouse_ingest.offline RESERVED_RUN_KEYS / RESERVED_PREFIXES) -- a producer must not be able to assert its own provenance or trust.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^(?!run\\.)[A-Za-z0-9_][A-Za-z0-9_.:@/-]*$"
+      "pattern": "^(?!run\\.)(?!claim\\.)(?!upload_id$)(?!round$)[A-Za-z0-9_][A-Za-z0-9_.:@/-]*$"
     },
     "props": {
       "description": "Identity. Two cases differing in any prop are two benchmarks, because the ingest hashes every prop in sorted order. A fact belongs here when two runs differing in it are NOT comparable.",
@@ -154,21 +164,47 @@
           "maxItems": 32
         },
         "props": {
-          "$ref": "#/$defs/props"
+          "allOf": [
+            {
+              "$ref": "#/$defs/props"
+            },
+            {
+              "properties": {
+                "run_mode": {
+                  "enum": [
+                    "serve",
+                    "throughput",
+                    "latency",
+                    "prefill_only",
+                    "decode_only",
+                    "generate",
+                    "op_benchmark",
+                    "serving",
+                    "offline_throughput",
+                    "kernel"
+                  ]
+                }
+              },
+              "description": "A run_mode given in the flat props form takes the same values as the sibling field; a kind the registry does not know is refused, not guessed."
+            }
+          ]
         },
         "run_props": {
           "$ref": "#/$defs/runProps"
         },
         "run_mode": {
-          "description": "The benchmark kind, which decides the required dimensions. `serve` is the serving kind and the value that gets STORED. `serving` is accepted here and normalised to `serve` by the resolver (DimensionRegistry value_aliases), so a producer may write either; rows already stored as `serving` are not affected.",
+          "description": "The benchmark kind. The stored values are core/metric-context.yaml's enum (serve, throughput, latency, prefill_only, decode_only, generate, op_benchmark); `serving`, `offline_throughput` and `kernel` are accepted as input and rewritten to `serve`, `throughput` and `op_benchmark` by the resolver. Rewriting is write-time only; stored rows are untouched.",
           "enum": [
             "serve",
+            "throughput",
+            "latency",
+            "prefill_only",
+            "decode_only",
+            "generate",
+            "op_benchmark",
             "serving",
             "offline_throughput",
-            "latency",
-            "kernel",
-            "training",
-            "accuracy"
+            "kernel"
           ]
         },
         "system": {
@@ -211,7 +247,30 @@
           "maxItems": 32
         },
         "props": {
-          "$ref": "#/$defs/props"
+          "allOf": [
+            {
+              "$ref": "#/$defs/props"
+            },
+            {
+              "properties": {
+                "run_mode": {
+                  "enum": [
+                    "serve",
+                    "throughput",
+                    "latency",
+                    "prefill_only",
+                    "decode_only",
+                    "generate",
+                    "op_benchmark",
+                    "serving",
+                    "offline_throughput",
+                    "kernel"
+                  ]
+                }
+              },
+              "description": "A run_mode given in the flat props form takes the same values as the sibling field; a kind the registry does not know is refused, not guessed."
+            }
+          ]
         },
         "run_props": {
           "$ref": "#/$defs/runProps"
@@ -272,7 +331,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^(?!run\\.)[A-Za-z0-9_-][A-Za-z0-9_.:@/-]*$"
+      "pattern": "^(?!run\\.)(?!claim\\.)[A-Za-z0-9_-][A-Za-z0-9_.:@/-]*$"
     },
     "nativeTree": {
       "description": "`native` only: the tool's own flags, nested by tool. Flattened to `native.<tool>.<flag>` run props.",

@@ -3,7 +3,7 @@
   "kind": "DimensionRegistry",
   "metadata": {
     "version": "2026.12",
-    "description": "DRAFT seed, v2.1. Canonical dimension names, so two teams do not spell one dimension three ways. IMPORTANT: a canonical name is the FLAT prop name the store already hashes (`tensor_parallel`), and the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it. Storing the dotted path instead would give every existing serving benchmark a new benchmark_id and orphan its history -- measured: a8cd9900-4e75-53a7-8efa-9a928f43b46f becomes 32a001e0-9701-5e79-a889-293eed0b95f7. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to` with a warning. An unknown name warns by default and FAILS under --strict. `name_token`/`name_order` drive the derived benchmark name. `value_aliases` rewrite a VALUE, not a name: for an enum dimension whose values diverged, the resolver maps the alias to the canonical value as it writes. Like name aliases this applies only to new writes -- stored rows are never rewritten, because their benchmark_id was hashed at write time and is immutable."
+    "description": "DRAFT seed. Canonical dimension names, so two teams do not spell one dimension three ways. A canonical name is the FLAT prop name the store already hashes (`tensor_parallel`); the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it, and is never stored. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to`. An unknown name warns by default and fails under --strict. `name_token`/`name_order` drive the derived benchmark name. `default` + `omit_if_default` mean a value equal to the default is NOT written as a prop: that is how a newly-required dimension can be stated in a file without re-keying a benchmark that was already implicitly running with that value. Every rewrite here is write-time; stored rows are never touched, because their benchmark_id was hashed when they were written."
   },
   "dimensions": [
     {
@@ -13,15 +13,18 @@
       "stability": "stable",
       "enum": [
         "serve",
-        "offline_throughput",
+        "throughput",
         "latency",
-        "kernel",
-        "training",
-        "accuracy"
+        "prefill_only",
+        "decode_only",
+        "generate",
+        "op_benchmark"
       ],
-      "description": "The benchmark kind. Decides which dimensions are required; a kind the registry does not know is rejected, not guessed. `serve` is the stored value for serving -- what core/metric-context.yaml declares and all 10 shipped suites use. `serving` is ACCEPTED as input and rewritten to `serve` at write time (see value_aliases), so an envelope or a --run-mode flag may say either and only one value is ever stored. Rewriting is write-time ONLY: rows already written as `serving` keep their benchmark_id and their history, and nothing migrates them.",
+      "description": "The benchmark kind. The enum is core/metric-context.yaml's, which is the authority: this registry extends that file, it does not replace it. `throughput`, `generate`, `prefill_only`, `decode_only` and `op_benchmark` are live stored values and stay exactly as they are. `serving` is accepted as INPUT and written as `serve` (value_aliases below), which is the only rewrite and applies to new writes only.",
       "value_aliases": {
-        "serving": "serve"
+        "serving": "serve",
+        "offline_throughput": "throughput",
+        "kernel": "op_benchmark"
       }
     },
     {
@@ -119,7 +122,9 @@
         "pp",
         "pp_size",
         "system.parallelism.pipeline"
-      ]
+      ],
+      "default": 1,
+      "omit_if_default": true
     },
     {
       "name": "expert_parallel",
@@ -132,7 +137,9 @@
         "parallelism.ep",
         "system.parallelism.expert"
       ],
-      "description": "Expert parallelism for MoE models; v1 could not express it."
+      "description": "Expert parallelism for MoE models; v1 could not express it.",
+      "default": 1,
+      "omit_if_default": true
     },
     {
       "name": "data_parallel",
@@ -144,7 +151,9 @@
         "dp_size",
         "parallelism.dp",
         "system.parallelism.data"
-      ]
+      ],
+      "default": 1,
+      "omit_if_default": true
     },
     {
       "name": "engine",
@@ -191,7 +200,9 @@
       "stability": "development",
       "aliases": [
         "system.replicas"
-      ]
+      ],
+      "default": 1,
+      "omit_if_default": true
     },
     {
       "name": "max_model_len",
@@ -290,7 +301,9 @@
         "load.model_type",
         "load_type"
       ],
-      "description": "REQUIRED for serving. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. inference-perf's comparability note states these are not comparable at any rate, and `concurrency` means something different in each."
+      "description": "REQUIRED for serving. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. inference-perf's comparability note states these are not comparable at any rate, and `concurrency` means something different in each.",
+      "default": "closed_loop",
+      "omit_if_default": true
     },
     {
       "name": "token_count_source",
@@ -304,7 +317,9 @@
       "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason.",
       "aliases": [
         "load.token_count_source"
-      ]
+      ],
+      "default": "server",
+      "omit_if_default": true
     },
     {
       "name": "warmup_included",
@@ -314,7 +329,9 @@
       "description": "REQUIRED for serving. 1 when the measured window includes warmup. A cold first request moves TTFT percentiles more than most dimensions that are identity.",
       "aliases": [
         "load.warmup_included"
-      ]
+      ],
+      "default": 0,
+      "omit_if_default": true
     },
     {
       "name": "concurrency",
@@ -476,7 +493,7 @@
       "type": "string",
       "role": "identity",
       "stability": "deprecated",
-      "renamed_to": "system.engine",
+      "renamed_to": "engine",
       "description": "Ambiguous: meant the engine, the attention backend, or the device. The stored `backend` COLUMN keeps its current meaning (the stack measured) and is unaffected; this entry deprecates `backend` as an authored prop name."
     }
   ]
