@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import dataclasses
 from dataclasses import dataclass, field
 import itertools
 import math
@@ -21,7 +23,7 @@ from abc import ABC
 import torch
 import sympy
 
-from torch_spyre._C import DataFormats, ElementArrangement
+from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.codegen.common import (
@@ -45,6 +47,8 @@ from .constants import (
     INT16_WORDS_KEY,
     SPYRE_INT16_OPS,
     SPYRE_I16_TO_FP32_OPS,
+    SPYRE_BITWISE_OPS,
+    check_bit_view,
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
@@ -100,6 +104,7 @@ from .pass_utils import (
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
+    indirect_index_entry_syms,
     indirect_index_range,
     input_layout_for_operation,
     is_k_fast_reduction,
@@ -112,7 +117,7 @@ from .pass_utils import (
 from .views import (
     align_tensors,
     stick_dims_from_size,
-    tile_step_device_dim,
+    tile_advance_refusal,
     tiling_expr_to_device_expr,
 )
 from .logging_utils import get_inductor_logger
@@ -245,9 +250,64 @@ def _has_int32_operands(*operands: RValue) -> bool:
     return True
 
 
+# Device formats of the dtypes in SPYRE_RAW_BITS_DTYPES, which a same-width view
+# relabels an operand with. _LANE_BITS gives the formats a bitwise op takes.
+_RAW_BITS_FORMATS = {
+    torch.float32: DataFormats.IEEE_FP32,
+    torch.int32: DataFormats.IEEE_INT32,
+    torch.float16: DataFormats.SEN169_FP16,
+    torch.int16: DataFormats.SENINT16,
+}
+# TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
+# backend compiler's SENINT16 restickify and identity; until then they raise.
+_LANE_BITS = {
+    DataFormats.IEEE_FP32: 32,
+    DataFormats.IEEE_INT32: 32,
+}
+
+
 def _i16_to_fp32_format(is_input: bool) -> DataFormats:
     """The format an i16-to-fp32 op binds: int32 elements in, fp32 out."""
     return DataFormats.IEEE_INT32 if is_input else DataFormats.IEEE_FP32
+
+
+def _require_bitwise_operands(op: str, *operands: RValue) -> None:
+    """Refuse a bitwise op unless its operands are 32-bit tensors.
+
+    A bitwise op only sees bits, so int32 and fp32 operands (through an int32
+    view) mix freely. bool takes the logical ops in the decompositions.
+    """
+    # A Python scalar operand (x & 0x7FFFFFFF) arrives as a TensorAccess too:
+    # split_multi_ops materializes the constant as a 0-dim buffer before codegen.
+    kinds = [
+        x.layout.device_layout.device_dtype if isinstance(x, TensorAccess) else None
+        for x in operands
+    ]
+    widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
+    if None in widths or len(widths) != 1:
+        # TODO: 8-bit integers and mixed formats have no device bitwise op;
+        # 16-bit lanes wait on SENINT16 support (see _LANE_BITS).
+        raise Unsupported(f"{op} on operands of formats {[str(k) for k in kinds]}")
+
+
+def _shift_lane_bits(op: str, x: RValue) -> int:
+    """The lane width a shift works on, refusing operands a bitwise op refuses."""
+    _require_bitwise_operands(op, x)
+    return _LANE_BITS[x.layout.device_layout.device_dtype]
+
+
+def _shift_amount(amount: Union[int, RValue], lane_bits: int) -> int:
+    """The constant amount of a shift, as the int the back end encodes."""
+    value = amount.value if isinstance(amount, Constant) else amount
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value < lane_bits
+    ):
+        raise Unsupported(
+            f"shift by {amount!r}: needs a constant int in [0, {lane_bits - 1}]"
+        )
+    return value
 
 
 class SpyreOpFuncs:
@@ -266,6 +326,36 @@ class SpyreOpFuncs:
         if _has_int32_operands(a, b):
             return PointwiseOp("addi32toi32", [a, b])
         return PointwiseOp("add", [a, b])
+
+    @staticmethod
+    def bitwise_and(a, b):
+        _require_bitwise_operands("bitwise_and", a, b)
+        return PointwiseOp("bitwiseand", [a, b])
+
+    @staticmethod
+    def bitwise_left_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_left_shift by a tensor amount")
+
+    @staticmethod
+    def bitwise_not(x):
+        _require_bitwise_operands("bitwise_not", x)
+        return PointwiseOp("bitwisenot", [x])
+
+    @staticmethod
+    def bitwise_or(a, b):
+        _require_bitwise_operands("bitwise_or", a, b)
+        return PointwiseOp("bitwiseor", [a, b])
+
+    @staticmethod
+    def bitwise_right_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_right_shift by a tensor amount")
+
+    @staticmethod
+    def bitwise_xor(a, b):
+        _require_bitwise_operands("bitwise_xor", a, b)
+        return PointwiseOp("bitwisexor", [a, b])
 
     @staticmethod
     def clamp(x, min, max):
@@ -446,6 +536,18 @@ class SpyreOpFuncs:
         return PointwiseOp("softplus", [x], op_info)
 
     @staticmethod
+    def shift_left(x, amount):
+        lane_bits = _shift_lane_bits("shift_left", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiseleftshift", [x], op_info)
+
+    @staticmethod
+    def shift_right(x, amount):
+        lane_bits = _shift_lane_bits("shift_right", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiserightshift", [x], op_info)
+
+    @staticmethod
     def sqrt(x):
         return PointwiseOp("sqrt", [x])
 
@@ -460,6 +562,29 @@ class SpyreOpFuncs:
     @staticmethod
     def tanh(x):
         return PointwiseOp("tanh", [x])
+
+    @staticmethod
+    def to_dtype_bitcast(x, dtype, src_dtype):
+        # Inductor emits this only between dtypes of one width (wider or narrower
+        # views run eagerly), so the device bits are already the result; only the
+        # format the operand is described with changes.
+        check_bit_view(src_dtype, dtype)
+        if not isinstance(x, TensorAccess):
+            # TODO: a bitcast of a value computed in this kernel, or of a
+            # constant. split_multi_ops gives such values a buffer first, so a
+            # bitcast reads a loaded tensor; passing x through would keep its
+            # old format.
+            raise Unsupported(f"bitcast to {dtype} of a {type(x).__name__}")
+        old = x.layout.device_layout
+        layout = copy.copy(x.layout)
+        layout.device_layout = SpyreTensorLayout(
+            old.device_size,
+            old.stride_map,
+            _RAW_BITS_FORMATS[dtype],
+            old.valid_elements,
+            old.element_arrangement,
+        )
+        return dataclasses.replace(x, layout=layout)
 
     @staticmethod
     def to_dtype(x, dtype, src_dtype=None, use_compute_types=False):
@@ -646,48 +771,15 @@ def _check_tile_advance_is_expressible(
     names an advance whose trips would otherwise read the wrong elements. A
     refusal is logged at debug level and counted as
     ``pass_counters.TILE_ADVANCE_REFUSALS``, so that a model that starts failing
-    here can be traced to this check.
-
-    ``tiling_expr_to_device_expr`` puts a level's whole per-trip step on one device
-    dim (``tile_step_device_dim``), as one coefficient per level. Two cases cannot
-    be expressed that way, and the trips would read the wrong elements:
-
-    - the step lands on the stick, the last device dim: a later trip would start
-      inside a stick, which is not addressable (a tile of the stick dim smaller
-      than a stick);
-    - ``step * trips`` exceeds the dim's extent: a later trip would have to carry
-      into an outer device dim, as for a dim that a reshape merged from several
-      dims whose blocks the device lays out apart (the batch of
-      ``x.reshape(-1, K)`` for a ``[N, H, W, K]`` ``x``).
+    here can be traced to this check. What is refused is
+    :func:`views.tile_advance_refusal`, which read-copy elision also asks before
+    it lets a consumer read a graph input directly.
     """
-    if not (isinstance(trips, int) and trips > 1 and step.is_Integer and step > 0):
-        return
-    device_size, stride_map = layout.device_size, layout.stride_map
-    dim = tile_step_device_dim(device_size, stride_map, step)
-    if dim < 0 or not (
-        sympy.sympify(stride_map[dim]).is_Integer
-        and sympy.sympify(device_size[dim]).is_Integer
-    ):
-        return
-    extent = f"device dim {dim} ({int(device_size[dim])} x {int(stride_map[dim])})"
-    if dim == len(device_size) - 1:
-        # TODO(#7275): lay the tiled dim out of the stick, or tile whole sticks.
-        _refuse_tile_advance(
-            f"tile loop over {name}: a step of {int(step)} elements lands inside "
-            f"the stick, {extent}; a tile of the stick dim needs whole sticks",
-            layout,
-            op_name,
-        )
-    if int(step) * trips > int(stride_map[dim]) * int(device_size[dim]):
-        # TODO(#7275): carry the advance into the outer device dim with a second
-        # loop level (an outer level over the block, an inner one over its tiles).
-        _refuse_tile_advance(
-            f"tile loop over {name}: {trips} trips of {int(step)} elements overrun "
-            f"{extent}; a tiled dim merged from several device dims needs a tile "
-            "that covers whole blocks of its outer dim",
-            layout,
-            op_name,
-        )
+    message = tile_advance_refusal(
+        layout.device_size, layout.stride_map, step, trips, name
+    )
+    if message is not None:
+        _refuse_tile_advance(message, layout, op_name)
 
 
 def _refuse_tile_advance(message: str, layout: Any, op_name: str) -> NoReturn:
@@ -1673,6 +1765,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                     op in SPYRE_I16_TO_FP32_OPS
                     and arg.device_dtype == _i16_to_fp32_format(arg.is_input)
                 )
+                or (op in SPYRE_BITWISE_OPS and arg.device_dtype in _LANE_BITS)
                 or arg.device_dtype == DataFormats.SEN169_FP16
                 or (
                     op in SPYRE_FP8_OPS
@@ -1900,6 +1993,16 @@ class SpyreKernel(Kernel[CSEVariable]):
             if self.indirect_vars
             else None,
             repeat_info=self._alignment_repeat_info,
+            # The same answer work division used (``indirect_index_entry_syms``),
+            # so alignment cannot count an index dim in entries where the plan
+            # split it in sticks, as in a counted loop.
+            # Named by the scheduler node's variables, which key the spec's
+            # iteration space (work division names them by the op's own).
+            entry_vars=(
+                indirect_index_entry_syms(ir_node, self.current_node.read_writes)
+                if self.indirect_vars
+                else frozenset()
+            ),
         )
         return op_spec
 
@@ -3117,6 +3220,7 @@ def simplify_op_spec(
     indirect_access_subs=None,
     *,
     repeat_info=None,
+    entry_vars: "frozenset[sympy.Symbol]" = frozenset(),
 ):
     # Both parameters must be provided together for gather kernels — indirect_sizes
     # decomposes symbols in align_tensors; indirect_access_subs replaces them with IndirectAccess.
@@ -3132,6 +3236,10 @@ def simplify_op_spec(
         # with the first operand's stick count, so the split and LX placement survive.
         _adjust_for_staggered_ea(op_spec)
 
+    # ``entry_vars`` (``indirect_index_entry_syms``) divide by entries, not sticks
+    # (a core may own fewer than one stick of one), so alignment must not round
+    # them up. They come from work division's own predicate, never rebuilt here.
+
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
@@ -3144,6 +3252,7 @@ def simplify_op_spec(
         ],
         indirect_sizes,
         repeat_info=repeat_info,
+        entry_vars=entry_vars,
     )
     op_spec.iteration_space = new_op_space_splits
 

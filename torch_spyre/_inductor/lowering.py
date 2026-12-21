@@ -58,6 +58,7 @@ from .constants import (
     QUANTSCALEPERTOKENFP8_CLIP_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MIN,
     QUANTSCALEPERTOKENFP8_OP,
+    check_bit_view,
 )
 from .errors import Unsupported
 from .ir import (
@@ -174,7 +175,7 @@ def register_fallback_over_decomp(fallback_ops):
     Checking both tables closes the gap where an overload is present in the
     global post-autograd table (e.g. via ``_refs`` registrations) but absent
     from Inductor's decomposition table — which is what caused the CI guard to
-    fire for ``cumsum`` and ``bitwise_xor`` after Spyre unregistered those lowerings.
+    fire for ``cumsum`` after Spyre unregistered its lowering.
     """
     added = []
     for op in fallback_ops:
@@ -743,12 +744,11 @@ def lower_depthwise_conv2d(x, w, stride, padding, dilation, groups):
             f"Input and output channels and groups should all be equal for depthwiseconv2d: {C_in}, {C_out}, {groups}"
         )
 
-    if tuple(padding) != (0, 0):
-        raise Unsupported(
-            f"Depthwise conv2d currently only supports zero padding; got padding={padding}. "
-            "Support for non-zero padding requires changes to the Spyre runtime to handle "
-            "non-zero tensor allocation addresses."
-        )
+    # Non-zero padding is NOT materialized: the input stays unpadded in HBM and
+    # the backend fills the LX pad lanes on chip (codegen emits "padded_nozeropad"
+    # plus the paddingSizes_ window entries, exactly as for a padded pool). The
+    # DSC handles the symbolic start address of a core slice that starts after
+    # the front pad (addConstOffsetToStartAddr in deeptools).
 
     if tuple(dilation) != (1, 1):
         raise Unsupported(
@@ -1746,6 +1746,35 @@ def lower_silu(x):
     return pw
 
 
+def _lower_shift_by_constant(op, x, amount: int):
+    """A shift as its own kernel, the amount passed as a scalar like clamp's bounds.
+
+    The amount becomes the instruction immediate, so it must reach the op
+    handler as a Python int and not as a constant buffer.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=lambda index: fn(x.make_loader()(index), amount),
+        ranges=x.get_size(),
+        origin_node=x.get_origin_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_left)
+def lower_shift_left(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_left, x, amount)
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_right)
+def lower_shift_right(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_right, x, amount)
+
+
 @register_spyre_lowering(torch.ops.spyre.softplus)
 def lower_softplus(x, beta=1.0, threshold=20.0):
     fn = lowering.ops_wrapper(torch.ops.spyre.softplus.__name__)
@@ -1785,6 +1814,13 @@ def lower_i16_top3_to_fp32(a, b, c):
     return _spyre_pointwise(
         torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
     )
+
+
+@register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
+def lower_view_dtype(x, dtype):
+    """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view)."""
+    check_bit_view(x.get_dtype(), dtype)
+    return lowering.to_dtype_bitcast(x, dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)
@@ -2879,9 +2915,17 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
         as_float = to_dtype(x, torch.float32, use_compute_types)
         return to_dtype(as_float, dst_dtype, use_compute_types)
 
-    # A cast to bool tests against zero rather than converting a value.
-    if src_dtype in integer and dst_dtype == torch.bool:
-        return lower_ne_scalar(x, 0)
+    # A cast to bool tests against zero rather than converting a value. The device
+    # would keep a float as it is, but logical_and multiplies its operands and
+    # logical_or takes their maximum, which are right only for 0 and 1.
+    if dst_dtype == torch.bool:
+        if src_dtype in float16_format:
+            # NaN is True, but the device's fp16 compare finds NaN != 0 false. It
+            # finds NaN == 0 false too, so negate that. An fp32 inf that was
+            # converted to fp16 is a NaN here as well.
+            return lower_eq_scalar(lower_eq_scalar(x, 0), 0)
+        if src_dtype == torch.float32 or src_dtype in integer:
+            return lower_ne_scalar(x, 0)
 
     # Check if conversion is supported by backend
     if not DtypeOpTable.is_supported(src_dtype, dst_dtype):
@@ -3713,6 +3757,32 @@ lower_gt_tensor, lower_gt_scalar = _register_cmp_lowerings("gt", "gt")
 lower_ge_tensor, lower_ge_scalar = _register_cmp_lowerings("ge", "ge")
 
 
+def _register_logical_lowering(aten_packet):
+    """Register a two-operand logical op that converts its operands with to_dtype.
+
+    The stock lowering converts them to bool with Inductor's own cast, which
+    bypasses the test against zero in ``to_dtype``.
+    """
+    stock = lowering.lowerings[aten_packet.default]
+
+    @register_spyre_lowering(
+        aten_packet.default,
+        name=aten_packet.__name__,
+        type_promotion_kind=None,
+        override_return_dtype=torch.bool,
+    )
+    def _logical(x, y):
+        if _is_host_cmp(x, y):
+            return stock(x, y)
+        return stock(_convert_to_dtype(x, torch.bool), _convert_to_dtype(y, torch.bool))
+
+    return _logical
+
+
+lower_logical_and = _register_logical_lowering(torch.ops.aten.logical_and)
+lower_logical_or = _register_logical_lowering(torch.ops.aten.logical_or)
+
+
 @register_spyre_lowering(torch.ops.spyre.qfp8ch)
 def lower_qfp8ch(x):
     """
@@ -3865,6 +3935,17 @@ def lower_prod_dim(x, dim, keepdim=False):
     return with_int_as_float32(_prod_dim_impl, x, out_dtype=torch.int64)
 
 
+def _realized_fp16_to_bool(x):
+    """Cast to bool an fp16 buffer realized inside a lowering.
+
+    The cast is two compares. split_multi_ops cannot split them once they are fused
+    over a buffer that has no FX node, so the first one gets its own buffer.
+    """
+    is_zero = lower_eq_scalar(x, 0)
+    is_zero.realize()
+    return lower_eq_scalar(is_zero, 0)
+
+
 @register_spyre_lowering(torch.ops.aten.any.dim, type_promotion_kind=None)
 @register_spyre_lowering(torch.ops.aten.any.dims, type_promotion_kind=None)
 def lower_any_dim(x, dim, keepdim=False):
@@ -3883,7 +3964,7 @@ def lower_any_dim(x, dim, keepdim=False):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 @register_spyre_lowering(torch.ops.aten.any.default, type_promotion_kind=None)
@@ -3899,7 +3980,7 @@ def lower_any_def(x):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 # ============================================================================

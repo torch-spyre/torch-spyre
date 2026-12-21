@@ -720,6 +720,35 @@ def _cached_fp32_for_int32_cast(shape):
     return src_int.to(torch.float32)
 
 
+_INT32_BIT_PATTERNS = (
+    0,
+    -1,
+    -(2**31),
+    2**31 - 1,
+    0x0000FFFF,
+    -65536,  # 0xFFFF0000
+    0x55555555,
+    -0x55555556,  # 0xAAAAAAAA
+)
+
+
+@functools.lru_cache(maxsize=None)
+def _cached_int32_bits(shape, differentiation=None):
+    """int32 words over the full 32-bit range, edge bit patterns first.
+
+    Bitwise ops must not depend on how a word reads as a number, so the values
+    cover every bit; the leading elements pair each edge pattern with each
+    other one once the second operand is drawn with another ``differentiation``.
+    """
+    gen = utils_inductor._make_generator(shape, differentiation, torch.int32)
+    t = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32, generator=gen)
+    edges = torch.tensor(_INT32_BIT_PATTERNS, dtype=torch.int32)
+    flat = t.view(-1)
+    n = min(len(edges), flat.numel())
+    flat[:n] = (edges if differentiation is None else edges.flip(0))[:n]
+    return t
+
+
 @functools.lru_cache(maxsize=None)
 def _cached_grouped_mm_offs(num_experts: int, total: int, seed: int = 500123):
     """Return deterministic cumsum offsets for grouped_mm tests.
@@ -3204,6 +3233,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         (torch.bfloat16, "bf16"),
                     )
                 },
+                # float32 rows that fill a stick when the dim is split into
+                # chunks stacked as rows; k is rounded up to whole sticks there.
+                "n131072_k128_one_row": (131072, 128, torch.float32, 1),
+                "n131072_k20_one_row": (131072, 20, torch.float32, 1),
+                "n131072_k128_rows2": (131072, 128, torch.float32, 2),
+                "n128256_k50_rows8": (128256, 50, torch.float32, 8),
+                "n131072_k64_rows16": (131072, 64, torch.float32, 16),
                 # One row, as for a batch-1 sampler.
                 **{
                     f"n262144_k{k}_{suffix}_one_row": (262144, k, dtype, 1)
@@ -3213,6 +3249,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         (torch.bfloat16, "bf16"),
                     )
                 },
+            },
+        },
+        ("test_topk_split", "test_topk_split_ties_lowest_index_first"): {
+            "param_sets": {
+                "one_row_k50": (1, 50),
+                "rows8_k128": (8, 128),
             },
         },
         ("test_topk_one_row_upcast", "test_topk_of_upcast_one_row"): {
@@ -3647,6 +3689,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 f"{_dtype_name(src)}_to_{_dtype_name(dst)}": (src, dst)
                 for src in (torch.float32, torch.float16, torch.bfloat16)
                 for dst in (torch.int32, torch.int64)
+            },
+        },
+        ("test_spyre_topk", "test_spyre_topk_dtype"): {
+            "param_sets": {
+                f"{rows}x{v}_{_dtype_name(dtype)}_{_dtype_name(index_dtype)}": (
+                    rows,
+                    v,
+                    dtype,
+                    index_dtype,
+                )
+                for rows, v, dtype, index_dtype in (
+                    (4, 32, torch.float32, torch.int64),
+                    (4, 32, torch.float32, torch.int32),
+                    (4, 32, torch.float32, torch.float32),
+                    (4, 32, torch.float16, torch.int64),
+                    (4, 32, torch.float16, torch.float16),
+                    (4, 32, torch.bfloat16, torch.int64),
+                    (4, 32, torch.bfloat16, torch.bfloat16),
+                )
             },
         },
         ("test_arg_reduce", "test_arg_reduce_base"): {
@@ -7461,7 +7522,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         (
             "test_bitwise_not",
-            "test_fallback_unary_op_cpu",
+            "test_bitwise_unary_op",
         ): {
             "ops_dict": {
                 "bitwise_not": torch.bitwise_not,
@@ -7471,15 +7532,74 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "bool_2d": (cached_randn((128, 256), dtype=torch.float16) > 0,),
                 "bool_3d": (cached_randn((8, 32, 128), dtype=torch.float16) > 0,),
                 "bool_4d": (cached_randn((2, 8, 32, 64), dtype=torch.float16) > 0,),
-                "int_1d": (torch.randint(-128, 127, (256,), dtype=torch.int8),),
-                "int_2d": (torch.randint(-128, 127, (128, 256), dtype=torch.int8),),
-                "int_3d": (torch.randint(-128, 127, (8, 32, 128), dtype=torch.int8),),
-                "int_4d": (torch.randint(-128, 127, (2, 8, 32, 64), dtype=torch.int8),),
+                "int32_1d": (_cached_int32_bits((256,)),),
+                "int32_2d": (_cached_int32_bits((67, 256)),),
+                "int32_3d": (_cached_int32_bits((8, 32, 128)),),
+                "int32_4d": (_cached_int32_bits((2, 8, 32, 64)),),
+                "int32_pad_2d": (_cached_int32_bits((4, 17)),),
+                # int64 is held in 32-bit words on device, so its values stay in range.
+                "int64_2d": (_cached_int32_bits((67, 256)).to(torch.int64),),
+                "int8_2d": (torch.randint(-128, 127, (128, 256), dtype=torch.int8),),
+            },
+            # TODO: int8 has no device bitwise op; when one exists this must pass.
+            "expect_raise": {
+                "int8_2d": "bitwise_not on operands of formats",
+            },
+        },
+        (
+            "test_bitwise_shift",
+            "test_bitwise_unary_op",
+        ): {
+            # int32 words over the full 32-bit range, negative ones included.
+            # -1, 32 and 40 are outside the device immediate's 0..31: torch gives
+            # 0 for `<<` and the sign fill for `>>`.
+            "ops_dict": {
+                "lshift_0": lambda x: x << 0,
+                "lshift_1": lambda x: x << 1,
+                "lshift_15": lambda x: x << 15,
+                "lshift_31": lambda x: x << 31,
+                "lshift_32": lambda x: x << 32,
+                "lshift_neg1": lambda x: x << -1,
+                "rshift_1": lambda x: x >> 1,
+                "rshift_16": lambda x: x >> 16,
+                "rshift_31": lambda x: x >> 31,
+                "rshift_40": lambda x: x >> 40,
+                "rshift_neg1": lambda x: x >> -1,
+            },
+            "param_sets": {
+                "int32_2d": (cached_randint((67, 256), low=-(2**31), high=2**31 - 1),),
+                "int32_pad_2d": (
+                    cached_randint((4, 17), low=-(2**31), high=2**31 - 1),
+                ),
+            },
+        },
+        (
+            "test_bitwise_shift_unsupported",
+            "test_bitwise_unary_op",
+        ): {
+            "ops_dict": {
+                "lshift_3": lambda x: x << 3,
+                "rshift_by_tensor": lambda x: x >> x,
+            },
+            "param_sets": {
+                "int8": (torch.randint(-128, 127, (4, 64), dtype=torch.int8),),
+                "int64": (torch.randint(0, 1000, (4, 64), dtype=torch.int64),),
+                "int32": (cached_randint((4, 64), low=0, high=31),),
+            },
+            # TODO: the device shift serves 32-bit lanes (16-bit ones wait on
+            # SENINT16 support) and takes a constant amount; when either grows,
+            # the matching case must pass.
+            "expect_raise": {
+                "lshift_3_int8": "bitwise_left_shift on torch.int8",
+                "lshift_3_int64": "bitwise_left_shift on torch.int64",
+                "rshift_by_tensor_int8": "bitwise_right_shift by a tensor amount",
+                "rshift_by_tensor_int64": "bitwise_right_shift by a tensor amount",
+                "rshift_by_tensor_int32": "bitwise_right_shift by a tensor amount",
             },
         },
         (
             "test_bitwise_and",
-            "test_fallback_binary_op_cpu",
+            "test_bitwise_binary_op",
         ): {
             "ops_dict": {
                 "bitwise_and": torch.bitwise_and,
@@ -7501,21 +7621,74 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((2, 8, 32, 64), dtype=torch.float16) > 0,
                     cached_randn((2, 8, 32, 64), dtype=torch.float16) > 0,
                 ),
-                "int_1d": (
-                    torch.randint(-128, 127, (256,), dtype=torch.int8),
-                    torch.randint(-128, 127, (256,), dtype=torch.int8),
-                ),
-                "int_2d": (
+                "int8_2d": (
                     torch.randint(-128, 127, (128, 256), dtype=torch.int8),
                     torch.randint(-128, 127, (128, 256), dtype=torch.int8),
                 ),
-                "int_3d": (
-                    torch.randint(-128, 127, (8, 32, 128), dtype=torch.int8),
-                    torch.randint(-128, 127, (8, 32, 128), dtype=torch.int8),
+            },
+            # TODO: int8 has no device bitwise op; when one exists this must pass.
+            "expect_raise": {
+                "int8_2d": "bitwise_and on operands of formats",
+            },
+        },
+        (
+            "test_bitwise_bool",
+            "test_bitwise_binary_op",
+        ): {
+            # bool takes logical_or, and ne for xor.
+            "ops_dict": {
+                "or": torch.bitwise_or,
+                "xor": torch.bitwise_xor,
+            },
+            "param_sets": {
+                "2d": (
+                    cached_randn((128, 256), dtype=torch.float16) > 0,
+                    cached_randn((128, 256), differentiation=1, dtype=torch.float16)
+                    > 0,
                 ),
-                "int_4d": (
-                    torch.randint(-128, 127, (2, 8, 32, 64), dtype=torch.int8),
-                    torch.randint(-128, 127, (2, 8, 32, 64), dtype=torch.int8),
+                "bcast_4d": (
+                    cached_randn((2, 8, 32, 64), dtype=torch.float16) > 0,
+                    cached_randn((2, 1, 32, 64), dtype=torch.float16) > 0,
+                ),
+            },
+        },
+        (
+            "test_bitwise_int32",
+            "test_bitwise_binary_op",
+        ): {
+            "ops_dict": {
+                "and": torch.bitwise_and,
+                "or": torch.bitwise_or,
+                "xor": torch.bitwise_xor,
+            },
+            "param_sets": {
+                "1d": (_cached_int32_bits((256,)), _cached_int32_bits((256,), 1)),
+                "2d": (
+                    _cached_int32_bits((67, 256)),
+                    _cached_int32_bits((67, 256), 1),
+                ),
+                "3d": (
+                    _cached_int32_bits((8, 32, 128)),
+                    _cached_int32_bits((8, 32, 128), 1),
+                ),
+                "4d": (
+                    _cached_int32_bits((2, 8, 32, 64)),
+                    _cached_int32_bits((2, 8, 32, 64), 1),
+                ),
+                "pad_2d": (
+                    _cached_int32_bits((4, 17)),
+                    _cached_int32_bits((4, 17), 1),
+                ),
+                # int64 is held in 32-bit words on device, so its values stay in range.
+                "int64_2d": (
+                    _cached_int32_bits((67, 256)).to(torch.int64),
+                    _cached_int32_bits((67, 256), 1).to(torch.int64),
+                ),
+                # a cipher-style 16-bit mask
+                "mask_scalar": (_cached_int32_bits((67, 256)), 0xFFFF),
+                "bcast_row": (
+                    _cached_int32_bits((67, 256)),
+                    _cached_int32_bits((67, 1), 1),
                 ),
             },
         },
@@ -7542,7 +7715,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
-            # An fp16-backed and an fp32-backed bool share no stick size.
+            # An fp16-backed and an fp32-backed bool are converted to one format.
             "test_logical_mixed_bool_mask",
             "test_logical_int_mask_compiled",
         ): {
@@ -7550,15 +7723,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "and": lambda x, a: torch.logical_and(x >= 0, a < 1000),
             },
             "param_sets": {
-                "fp16_int32_64": (
-                    cached_randn((64,), dtype=torch.float16),
-                    torch.randint(-50, 1050, (64,), dtype=torch.int32),
-                ),
-            },
-            # TODO: a missing feature. When mixed bool formats are converted to one
-            # format this stops raising, and the case has to become a positive one.
-            "expect_raise": {
-                "and_fp16_int32_64": "torch.bool result from operands with device",
+                f"fp16_int32_{n}": (
+                    cached_randn((n,), dtype=torch.float16),
+                    # About half are below the 1000 the op compares with.
+                    torch.randint(950, 1050, (n,), dtype=torch.int32),
+                )
+                for n in (64, 130)
             },
         },
         (
@@ -11777,27 +11947,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "expect_raise": {"too_large": "over the 1024-byte band limit"},
         },
         ("test_dwise_conv2d", "test_dwise_conv2d_cpu"): {
-            # Non-zero padding is an intentional capability gap on the direct
-            # depthwise path, not a bug: lower_convolution raises Unsupported
-            # because padding needs runtime support for non-zero tensor
-            # allocation addresses.  Padding itself is still supported via the
-            # bmm-decomposed path (see the test_conv2d param sets, e.g.
-            # 1x3x64_ksize3_pad1).  8x64_ksize3_pad1 was a passing test_conv2d
-            # case before depthwise gained its own lowering, so it is kept here
-            # to record the capability change rather than letting it vanish from
-            # the suite.  It asserts the rejection and its reason, so if padding
-            # support lands this fails and has to be turned back into a positive
-            # case.  (As an xfail it would also have passed for the SIGABRT you get
-            # by removing just the guard.)
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # Non-zero padding lowers on the direct depthwise path: the pad is
+            # not materialized (the input stays unpadded in HBM; the backend
+            # fills the LX pad lanes on chip via "padded_nozeropad").  8x64_
+            # ksize3_pad1 was a passing test_conv2d case before depthwise gained
+            # its own lowering, then an expect_raise while padding was
+            # unsupported there, and is a positive case again.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32, 32)),
                     cached_randn((64, 1, 3, 3)),
                     None,
                     (0, 0),
+                    (1, 1),
+                    64,
+                    [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
+                    [[32, 1, 0, 65536, 1024], [1, 3, 0, 9, 9]],
+                ),
+                # Same shape/layouts as 1x64_ksize3, padding=(1, 1): the input
+                # stays unpadded in HBM, so its device layout is unchanged.
+                "1x64_ksize3_pad1": (
+                    cached_randn((1, 64, 32, 32)),
+                    cached_randn((64, 1, 3, 3)),
+                    None,
+                    (1, 1),
                     (1, 1),
                     64,
                     [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
@@ -11823,9 +11996,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 128, 1, 8, 64], [3, 3, 1, 1, 64]],
                     [[128, 1, 0, 1048576, 16384], [1, 3, 0, 9, 9]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=(1, 1): xfail, see
-                # the expect_fail note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=(1, 1).  The layouts
+                # are inherited from the zero-padding case: the input stays
+                # unpadded in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128, 128)),
                     cached_randn((64, 1, 3, 3)),
@@ -12036,12 +12209,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         ("test_dwise_conv1d", "test_dwise_conv1d_cpu"): {
-            # Non-zero padding is rejected on the direct depthwise path, as for
+            # Non-zero padding lowers on the direct depthwise path, as for
             # test_dwise_conv2d (a depthwise conv1d lowers through the same
-            # spyre.conv2d).
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # spyre.conv2d): the input stays unpadded in HBM and the backend
+            # fills the LX pad lanes on chip.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32)),
@@ -12063,9 +12234,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=1: rejected, see
-                # the expect_raise note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=1.  The layouts are
+                # inherited from the zero-padding case: the input stays unpadded
+                # in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128)),
                     cached_randn((64, 1, 3)),
@@ -12075,6 +12246,36 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     64,
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
+                ),
+                # The Conformer convolution module's geometry (kernel 9, padding
+                # 4, groups = channels) at a one-stick channel count; the exact
+                # issue-#6924 shape [1, 1024, 128] is exercised by the issue's
+                # repro script with compiler-propagated layouts.
+                "1x64x128_ksize9_pad4": (
+                    cached_randn((1, 64, 128)),
+                    cached_randn((64, 1, 9)),
+                    None,
+                    4,
+                    1,
+                    64,
+                    [[128, 1, 1, 64], [9, 1, 1, 64]],
+                    [[1, 0, 8192, 128], [1, 0, 9, 9]],
+                ),
+                # Multi-stick channels under padding (C=128 = 2 channel
+                # sticks): the channel dim must stay unsplit while padded
+                # (padded_conv_spatial_blocked_vars) -- a channel-split padded
+                # conv reads its input slice from the wrong HBM address on
+                # every core past the first.  The weight arrives with the
+                # kernel in the stick ([128, 1, 1, 64]) and is restickified.
+                "1x128x128_ksize3_pad1": (
+                    cached_randn((1, 128, 128)),
+                    cached_randn((128, 1, 3)),
+                    None,
+                    1,
+                    1,
+                    128,
+                    [[128, 2, 1, 64], [128, 1, 1, 64]],
+                    [[1, 8192, 0, 128], [3, 3, 0, 1]],
                 ),
                 "1x3x64_ksize3": (
                     cached_randn((1, 3, 64)),
@@ -14164,6 +14365,49 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         result = torch.compile(torch.logical_or, dynamic=False)(x_spyre, y_spyre).cpu()
         torch.testing.assert_close(result, torch.logical_or(x, y))
 
+    def test_bool_mixed_formats(self):
+        # A host bool is stored as fp16 and an fp32 comparison's result as fp32
+        # (#6514). 130 columns would expose a wrong element order within a stick.
+        mask = torch.arange(260).view(2, 130) % 5 != 1
+        x = (torch.arange(260).view(2, 130) % 3).to(torch.float32)
+        for op in (torch.logical_and, torch.logical_or):
+
+            def fn(mask, x, op=op):
+                return op(mask, x > 0)
+
+            result = torch.compile(fn, dynamic=False)(
+                mask.to("spyre"), x.to("spyre")
+            ).cpu()
+            torch.testing.assert_close(result, fn(mask, x))
+
+    @expects_raise
+    def test_bool_mixed_formats_into_fp16_slice(self):
+        # The result goes into part of an fp16 bool, which cannot be widened. This
+        # must be a clear error, not a backend compiler crash.
+        # TODO: a missing feature. When a mixed result can be written into an fp16
+        # slice this stops raising, and the test has to become a positive one.
+        a = torch.arange(260).view(2, 130) % 5 != 1
+        b = (torch.arange(260).view(2, 130) % 3).to(torch.float32)
+
+        def direct(a, b):
+            m = a.clone()
+            m[:, 0:64] = m[:, 0:64] & (b[:, 0:64] > 0)
+            return m
+
+        def through_another_op(a, b):
+            m = a.clone()
+            both = torch.logical_and(m[:, 0:64], b[:, 0:64] > 0)
+            m[:, 0:64] = torch.logical_or(both, b[:, 0:64] > 1)
+            return m
+
+        for fn in (direct, through_another_op):
+            with self.subTest(fn=fn.__name__):
+                with pytest.raises(
+                    InductorError,
+                    match="Unsupported: .*torch.bool result from operands with device",
+                ):
+                    torch.compile(fn, dynamic=False)(a.to("spyre"), b.to("spyre"))
+
     def test_bool_add(self):
         # torch.add(bool, bool) is routed to logical_or by upstream Inductor
         # (override_fn_when_input_bool="logical_or" on aten.add), so this
@@ -14224,6 +14468,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_fallback_unary_op_cpu(self, op, x):
         self.compare_with_cpu(op, x)
+
+    def test_bitwise_unary_op(self, op, x):
+        self.compare_with_cpu(op, x, atol=0, rtol=0)
+
+    def test_bitwise_binary_op(self, op, a, b):
+        self.compare_with_cpu(op, a, b, atol=0, rtol=0)
 
     def test_logical_int_mask_compiled(self, op, a, b):
         # Exercise compiled layouts without requiring eager logical kernels.
@@ -14564,10 +14814,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     x.to("spyre"), y.to("spyre")
                 ).cpu()
                 torch.testing.assert_close(result, fn(x, y))
-
-    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
-    def test_fallback_binary_op_cpu(self, op, x, y):
-        self.compare_with_cpu(op, x, y, run_eager=False)
 
     # Increased mm test tolerance for splitk
     def test_mm_relaxed(self, op, a, b):
@@ -15223,8 +15469,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # Values and indices both. The inputs are unique along dim, so there is
         # a single correct index (tie-breaking can differ between backends).
         def fn(x):
-            values, indices = torch.topk(x, k, dim=dim, largest=largest)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, k, dim=dim, largest=largest)
 
         self.compare_values_and_indices(fn, x)
 
@@ -15441,7 +15686,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
         self.compare_with_cpu(
-            lambda t: t.view(8, 256).topk(8, dim=-1)[1].to(torch.int64),
+            lambda t: t.view(8, 256).topk(8, dim=-1)[1],
             x32,
             run_eager=False,
         )
@@ -15457,7 +15702,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 lambda t: t.view(8, 768).topk(8, dim=-1)[0], x, run_eager=False
             )
             self.compare_with_cpu(
-                lambda t: t.view(8, 768).topk(8, dim=-1)[1].to(torch.int64),
+                lambda t: t.view(8, 768).topk(8, dim=-1)[1],
                 x,
                 run_eager=False,
             )
@@ -15672,13 +15917,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x, want = x.to(dtype), want.to(dtype)
 
         def fn(x):
-            values, indices = torch.topk(x, k, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, k, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         assert indices.dtype == torch.int64
         assert torch.equal(values.cpu(), want)
         assert torch.equal(indices.cpu(), positions)
+
+    def test_topk_split_ties_lowest_index_first(self, rows: int, k: int):
+        # A float32 dim of 131,072 over a few rows is ranked in chunks stacked as
+        # rows, then over the candidates. 64 distinct small integers make ties
+        # everywhere; among equal values the lowest index must still come first,
+        # as a stable descending sort gives.
+        n = 131072
+        g = torch.Generator().manual_seed(rows * k)
+        x = torch.randint(0, 64, (rows, n), generator=g).float()
+
+        def fn(x):
+            values, indices = torch.topk(x, k, dim=-1)
+            return values, indices.to(torch.int64)
+
+        values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        want = torch.sort(x, dim=-1, descending=True, stable=True)
+        assert torch.equal(values.cpu(), want.values[:, :k])
+        assert torch.equal(indices.cpu(), want.indices[:, :k])
 
     def test_topk_of_upcast_one_row(self, shape):
         # With one row the topk's reduced stick can move only onto the size-1 dim,
@@ -15688,8 +15950,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x = ((torch.arange(n) * 7 % 1000) - 500).half().reshape(shape)
 
         def fn(x):
-            values, indices = torch.topk(x.float(), 4, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x.float(), 4, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         values, indices = values.cpu(), indices.cpu()
@@ -15711,8 +15972,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x = x.half()
 
         def fn(x):
-            values, indices = torch.topk(x, 2, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, 2, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         values, indices = values.cpu(), indices.cpu()
@@ -16131,6 +16391,65 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     lambda t: torch.ops.spyre.argmax(t, -1, False, index_dtype),
                     dynamic=False,
                 )(x.to("spyre"))
+
+    def test_spyre_topk_dtype(
+        self, rows: int, v: int, dtype: torch.dtype, index_dtype: torch.dtype
+    ):
+        x = torch.randn(rows, v, generator=torch.Generator().manual_seed(rows * v))
+        xd = x.to(dtype).to("spyre").cpu()
+
+        def fn(t):
+            return torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype)
+
+        torch._dynamo.reset()
+        got_v, got_i = torch.compile(fn, dynamic=False)(xd.to("spyre"))
+        want_v, want_i = torch.topk(xd, 4, -1)
+        assert got_i.dtype == index_dtype
+        assert torch.equal(got_v.cpu(), want_v)
+        assert torch.equal(got_i.cpu(), want_i.to(index_dtype))
+
+    @expects_raise
+    def test_spyre_topk_inexact_dtype_rejected(self):
+        cases = (
+            (2048, torch.float16, torch.float16, r"exact only up to 1024"),
+            (512, torch.bfloat16, torch.bfloat16, r"exact only up to 256"),
+            (512, torch.float32, torch.bool, r"returning torch.bool"),
+        )
+        for v, dtype, index_dtype, message in cases:
+            x = torch.zeros(64, v, dtype=dtype)
+            torch._dynamo.reset()
+            with pytest.raises(BackendCompilerFailed, match=message):
+                torch.compile(
+                    lambda t: torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype),
+                    dynamic=False,
+                )(x.to("spyre"))
+
+    def test_topk_wide_dim_against_cpu(self):
+        cases = (
+            (4, 2048, torch.float16, 4),
+            (1, 2048, torch.float16, 4),
+            (4, 512, torch.bfloat16, 4),
+            (4, 1024, torch.bfloat16, 8),
+            (1, 512, torch.bfloat16, 4),
+        )
+        for rows, n, dtype, k in cases:
+            g = torch.Generator().manual_seed(rows * n + k)
+            x = torch.zeros(rows, n, dtype=dtype)
+            positions = torch.stack(
+                [torch.randperm(n, generator=g)[:k] for _ in range(rows)]
+            )
+            values = torch.arange(k, 0, -1, dtype=dtype).expand(rows, k).contiguous()
+            x.scatter_(1, positions, values)
+
+            def fn(t):
+                return torch.topk(t, k, dim=-1)
+
+            torch._dynamo.reset()
+            got_v, got_i = torch.compile(fn, dynamic=False)(x.to("spyre"))
+            want_v, want_i = torch.topk(x, k, dim=-1)
+            assert got_i.dtype == torch.int64
+            assert torch.equal(got_v.cpu(), want_v)
+            assert torch.equal(got_i.cpu(), want_i)
 
     def test_argmin_keepdim0(self):
         x = unique_randn_along_dim((5, 7), dim=1)
@@ -19066,6 +19385,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 self._assert_conversion_on_device(
                     "notequal", lambda x: x.to(torch.bool), x.to(src)
                 )
+
+    def test_float_to_bool_cpu(self):
+        # A bool made from a float holds 0 or 1, not the float. logical_and multiplies
+        # its operands, so 1e-5 kept as it is would underflow to False, and logical_or
+        # takes their maximum, so a negative value would lose to 0.
+        values = [1e-5, 0.0, -2.0, float("nan"), float("inf"), -0.0, 1.0] * 10
+        fns = {
+            "to_float": lambda x, y: x.bool().float(),
+            "bool_and": lambda x, y: x.bool() & y.bool(),
+            "logical_and": torch.logical_and,
+            "logical_or": lambda x, y: torch.logical_or(x, torch.zeros_like(x)),
+            "any": lambda x, y: torch.logical_and(x.any(dim=0), y.any(dim=0)),
+            "any_full": lambda x, y: torch.logical_and(x[:, :2].any(), y[:, :2].any()),
+            "all": lambda x, y: torch.logical_and(x.all(dim=0), y.all(dim=0)),
+        }
+        for dtype in (torch.float16, torch.float32):
+            x = torch.tensor([values, values], dtype=dtype)
+            for name, fn in fns.items():
+                with self.subTest(dtype=dtype, fn=name):
+                    self.compare_with_cpu(
+                        fn, x, x.clone(), atol=0.0, rtol=0.0, run_eager=False
+                    )
 
     def test_bool_staggered_ea_src_to_fp16_cpu(self):
         # Both operands upcast in-graph, so the bool carries a DL16_TO_FP32 EA

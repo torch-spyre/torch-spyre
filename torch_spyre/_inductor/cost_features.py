@@ -50,11 +50,11 @@ from .pass_counters import (
 from .pass_utils import (
     apply_splits_from_index_coeff,
     device_coordinates,
+    estimated_transfers,
     indirect_info_from_op,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
     op_read_writes,
-    trip_count_estimate,
 )
 
 logger = get_logger("cost_model")
@@ -307,11 +307,12 @@ def _committed_access(op, dep) -> tuple[int, bool]:
     """``(loop_factor, advances_with_loop_var)`` of one access of an op in a
     committed loop nest.
 
-    The factor is :func:`loop_facts.access_transfers`, the one statement of the
-    rule: an access is transferred again at every level at which it does not
-    advance (:func:`loop_facts.repeating_levels`), each level's trip count
-    estimated by ``trip_count_estimate``. The flag says whether some level's loop
-    variable moves the access, which is what loop delivery needs.
+    The factor is :func:`pass_utils.estimated_transfers` of the levels at which
+    the access does not advance (:func:`loop_facts.repeating_levels`): the rule of
+    :func:`loop_facts.access_transfers`, each level's trip count estimated on its
+    own, the same count the LX planner's served reads use. The flag says whether
+    some level's loop variable moves the access, which is what loop delivery
+    needs.
 
     In a committed loop the loop variable is what moves an address: only
     ``for_each_tile_lowering`` and ``loop_tiling_lowering`` stamp a loop, the
@@ -344,7 +345,7 @@ def _committed_access(op, dep) -> tuple[int, bool]:
         advances = ()
     else:
         levels = repeating_levels(op, advances)
-    factor = math.prod(trip_count_estimate(level.trip_count) for level in levels)
+    factor = estimated_transfers(levels)
     return factor, any(step != 0 for step in advances)
 
 

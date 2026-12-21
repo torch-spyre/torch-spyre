@@ -124,11 +124,26 @@ class _StandIn:
             self._specs = self._pool.report(self._pid)
             self._pid = None
         return [
-            _placeholder(meta, self._specs[i] if self._specs else None, args)
+            self._placeholder(meta, self._specs[i] if self._specs else None, args)
             if isinstance(meta, torch.Tensor)
             else meta
             for i, meta in enumerate(self._outputs)
         ]
+
+    @staticmethod
+    def _placeholder(meta: torch.Tensor, spec: Optional[tuple], args: list) -> Any:
+        """``_placeholder``, or zeros when it fails: a wrong layout costs one more
+        compile in the second pass, never a failed warm-up."""
+        try:
+            return _placeholder(meta, spec, args)
+        except Exception:  # noqa: BLE001 - any failure: a plain stand-in
+            logger.warning(
+                "parallel precompile: no placeholder for an output (spec %r), "
+                "using zeros",
+                spec,
+                exc_info=True,
+            )
+            return torch.zeros(tuple(meta.shape), dtype=meta.dtype, device=meta.device)
 
 
 def _output_metadata(gm: Any) -> list:
@@ -176,11 +191,19 @@ def _placeholder(meta: torch.Tensor, spec: Optional[tuple], args: list) -> torch
             spec
         )
         base = _fresh(base_size, base_stride, dtype, torch.device(device), layout_repr)
-        if layout_repr is not None:
+        if list(base.stride()) != [int(s) for s in base_stride]:
+            # _fresh fell back to a dense stand-in; the view's geometry no longer fits it.
+            return torch.zeros(tuple(size), dtype=dtype, device=torch.device(device))
+        layout = (
+            base.device_tensor_layout()
+            if hasattr(base, "device_tensor_layout")
+            else None
+        )
+        if layout is not None:
             from torch_spyre._C import as_strided_with_layout
 
             return as_strided_with_layout(
-                base, tuple(size), tuple(stride), offset, base.device_tensor_layout()
+                base, tuple(size), tuple(stride), offset, layout
             )
         return torch.as_strided(base, size, stride, offset)
     if spec is not None and spec[0] == "new":
@@ -248,15 +271,37 @@ def _output_specs(graph: Any) -> list:
             specs.append(("alias", index, size, stride, offset))
             continue
         device_layout = getattr(layout, "device_layout", None)
-        if base is not None and device_layout is None:
-            # A view of a fresh buffer: the device layout lives on the buffer.
+        if base is not None:
+            # A view of a fresh buffer: at run time the view keeps the buffer's device
+            # layout (reinterpret_tensor), whatever layout the view itself was given.
+            base_known = False
             try:
                 base_layout = base.get_layout()
                 base_device_layout = getattr(base_layout, "device_layout", None)
                 base_size = [int(s) for s in base_layout.size]
                 base_stride = [int(s) for s in base_layout.stride]
+                base_known = True
             except Exception:  # noqa: BLE001 - symbolic or layout-less base: a plain buffer
                 base_device_layout = None
+            if base_device_layout is None and base_known:
+                # The buffer has no layout yet: at run time it gets the default layout
+                # of its own shape, which the view keeps (a [P, P] buffer viewed as
+                # [1, 1, P, P] stays 3-D), so the placeholder allocates the buffer at
+                # its shape and views it.
+                specs.append(
+                    (
+                        "view",
+                        base_size,
+                        base_stride,
+                        size,
+                        stride,
+                        offset,
+                        layout.dtype,
+                        str(layout.device),
+                        None,
+                    )
+                )
+                continue
             if base_device_layout is not None:
                 specs.append(
                     (
