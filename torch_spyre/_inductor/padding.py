@@ -1961,7 +1961,7 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
         # no kernel, so there is no restickify to pad (#4929).
         if op.is_no_op():
             continue
-        _raise_if_sliced_restickify(op, graph)
+
         _split_sliced_restickify(op, graph)
         if is_restickify_op(op, graph):
             _pad_restickify_output(op, graph)
