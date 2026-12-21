@@ -13,15 +13,14 @@ For the surrounding optimizer and the other solvers, see
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`SolverType(family=SAFamily, divides_work=True)`. It is also the family the `Replan` state plans
-with when a CP-SAT solve fails without a plan. Work division has left each op's split to
-the solve (`divide_later`), so the build (`Builder.build`) gives each box of the
-optimization graph its candidate division menu, the `division_pairs` compatibility relation on
-its data edges, and, where it could derive them, the per-candidate machinery that stands in for
-both (`division_space` and each edge's `residency`). The graph is then `under_constrained`, and
-the `Decide` state calls the family's `plan_layout_and_core_divisions()`, which decides each box's
-`chosen_division` and `address` on the graph in place; `ApplyPlan` then writes them into the
-lowering.
+`SolverType(family=SAFamily, divides_work=True)`. It is also the family the optimizer plans with
+again (`replan`) when a CP-SAT solve fails without a plan. Work division has left each op's split to
+the solve (`divide_later`), so the build (`Builder.build`) gives each box of the optimization graph
+its candidate division menu, the `division_pairs` compatibility relation on its data edges, and,
+where it could derive them, the per-candidate machinery that stands in for both (`division_space`
+and each edge's `residency`). The graph is then `under_constrained`, and the `decide` step calls the
+family's `plan_layout_and_core_divisions()`, which decides each box's `chosen_division` and
+`address` on the graph in place; `apply_plan` then writes them into the lowering.
 
 The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
 `graph.boxes` (parents, children, edge relations, division sources) and the score function compiled

@@ -419,17 +419,17 @@ def test_deferred_division_when_the_solve_fails(case):
     divide the loop body, as the CP-SAT solve does."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_solve = optimizer_module.Decide.solve
+    real_solve = optimizer_module.solve
 
-    def fail(self, engine):
-        if self.solver.family is not SAFamily:
+    def fail(engine, lowering):
+        if not isinstance(engine, SAFamily):
             raise SolveError("forced by the test")
-        left.append(_left_to_the_solve(self.lowering))
-        return real_solve(self, engine)
+        left.append(_left_to_the_solve(lowering))
+        return real_solve(engine, lowering)
 
     @contextlib.contextmanager
     def patch():
-        with mock.patch.object(optimizer_module.Decide, "solve", fail):
+        with mock.patch.object(optimizer_module, "solve", fail):
             yield
 
     args = make_args()

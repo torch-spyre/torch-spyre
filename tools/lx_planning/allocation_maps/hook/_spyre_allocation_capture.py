@@ -47,13 +47,13 @@ from torch._functorch._aot_autograd.logging_utils import (
     get_aot_graph_name,
 )
 
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
-from torch_spyre._inductor.optimizer.optimizer import Decide
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_SOLVE = Decide.solve
+_ORIGINAL_SOLVE = optimizer_module.solve
 _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
@@ -72,9 +72,9 @@ def _capture_extract(self, solver, bufs):
     return result
 
 
-def _capture_solve(self, engine):
-    allocation = _ORIGINAL_SOLVE(self, engine)
-    if not self.graph.divides_later:
+def _capture_solve(engine, lowering):
+    allocation = _ORIGINAL_SOLVE(engine, lowering)
+    if not engine.graph.divides_later:
         # Only the co-optimizing solve, which chooses divisions, is captured.
         return allocation
     slot_spans = (
@@ -86,7 +86,7 @@ def _capture_solve(self, engine):
     # to the graph.
     try:
         _capture_pre_commit(
-            self, allocation, slot_spans, fired_relayout_plans(engine.graph)
+            engine, lowering, allocation, slot_spans, fired_relayout_plans(engine.graph)
         )
     except Exception:  # noqa: BLE001 - log capture errors; never break compilation
         # Inspection is best effort, but an omitted record must be visible.
@@ -105,7 +105,7 @@ def _capture_solve(self, engine):
 
 
 OrToolsFamily._extract = _capture_extract
-Decide.solve = _capture_solve
+optimizer_module.solve = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:
@@ -318,9 +318,8 @@ def _graph_edges(graph):
     return producers, consumers, readable
 
 
-def _capture_pre_commit(state, allocation, spans, accepted_lx_relayouts):
-    graph = state.lowering
-    capacity = state.graph.capacity
+def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts):
+    capacity = engine.graph.capacity
     try:
         aot_path, model_name, nth_graph = get_aot_compilation_context()
         aot_graph_name = get_aot_graph_name()
@@ -523,7 +522,7 @@ def _capture_pre_commit(state, allocation, spans, accepted_lx_relayouts):
         "inductor_graph_id": getattr(graph, "graph_id", None),
         "inductor_post_grad_graph_id": getattr(graph, "post_grad_graph_id", None),
         "allocator": "optimize",
-        "solver": state.solver.name,
+        "solver": type(engine).__name__,
         "capacity_bytes": capacity,
         "global_watermark_bytes": global_watermark,
         "max_operation_watermark_bytes": max(

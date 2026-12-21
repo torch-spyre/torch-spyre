@@ -91,8 +91,8 @@ def _before_tile_groups(before):
 
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
-        # The one switch for who runs the planner: the ``Generate`` state and the
-        # planning states after it ask it.
+        # The one switch for who runs the planner: ``generate`` and the planning
+        # after it ask it.
         mock.patch.object(SolverType, "plans_span_overflow", False),
     ):
         yield

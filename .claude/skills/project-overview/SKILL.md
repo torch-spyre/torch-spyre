@@ -100,12 +100,12 @@ torch.compile(model)
   → Inductor LoopLevelIR lowering (lowering.py)
   → Scheduler passes (passes.py):
       1. Layout propagation (propagate_layouts.py) — stamp FixedTiledLayout on every buffer
-      2. The optimizer (optimizer/optimizer.py), the last pass. Its states:
-         a. Generate — build the optimization graph (one node per op) and pin
+      2. The optimizer (optimizer/optimizer.py), the last pass. Its steps:
+         a. generate — build the optimization graph (one node per op) and pin
             what the solve does not decide: span-overflow tilings, shard plans,
             work division (work_division.py)
-         b. TilingMenus, BuildOptions, Decide, ApplyPlan — LX planning: build the
-            options, solve for LX addresses (and core divisions, by default),
+         b. tiling_menus, build_options, decide, apply_plan — LX planning: build
+            the options, solve for LX addresses (and core divisions, by default),
             write the plan
   → SpyreKernel codegen (spyre_kernel.py) — LoopLevelIR → OpSpec
   → SuperDSC generation (codegen/superdsc.py) — OpSpec → JSON descriptor

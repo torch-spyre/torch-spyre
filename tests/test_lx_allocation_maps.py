@@ -93,16 +93,16 @@ def test_capture_hook_patch_points_match_original_signatures(tmp_path):
 import inspect
 from pathlib import Path
 import torch
-from torch_spyre._inductor.optimizer.optimizer import Decide
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
 
-assert Decide.solve is hook._capture_solve
+assert optimizer_module.solve is hook._capture_solve
 assert OrToolsFamily._extract is hook._capture_extract
 assert tuple(inspect.signature(hook._ORIGINAL_SOLVE).parameters) == tuple(
-    inspect.signature(Decide.solve).parameters
+    inspect.signature(optimizer_module.solve).parameters
 )
 assert tuple(inspect.signature(hook._ORIGINAL_EXTRACT).parameters) == tuple(
     inspect.signature(OrToolsFamily._extract).parameters
@@ -172,20 +172,19 @@ def test_solver_slot_timeline_checks_selected_span():
     assert "operation 1 allocation tick mismatch" in parse._validate_record(record)
 
 
-# One tiled graph output, and the state that decides its plan: the solve is the
-# real CP-SAT one. Run in a process the hook is loaded into (_run_with_hook).
+# One tiled graph output, and the family that solves its plan: the real CP-SAT
+# one. Run in a process the hook is loaded into (_run_with_hook).
 _ONE_OUTPUT_PLAN = """
 from types import SimpleNamespace
 
 import torch
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor.optimizer.graph import (
     BufferType, SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
-from torch_spyre._inductor.optimizer.optimizer import Decide
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
-from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
@@ -194,7 +193,7 @@ import sitecustomize
 import _spyre_allocation_capture as hook
 
 
-def decide(divides_later):
+def one_output(divides_later):
     buffer = ComputeNode(
         name="cut_tile", size=8192, uses=[0, 2],
         core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
@@ -209,14 +208,10 @@ def decide(divides_later):
         operations=[op], graph_input_names=[], env={},
         try_get_buffer=lambda _: None,
     )
-    return Decide(
-        lowering, SPYRE_V1,
-        SolverType(family=OrToolsFamily, divides_work=divides_later),
-        graph=SpyreOptimizationGraph(
-            [buffer], 8192, SPYRE_V1, divides_later=divides_later
-        ),
-        program=None,
+    graph = SpyreOptimizationGraph(
+        [buffer], 8192, SPYRE_V1, divides_later=divides_later
     )
+    return OrToolsFamily(graph), lowering
 """
 
 
@@ -247,11 +242,12 @@ def test_capture_uses_solver_selected_cut_lifetime(tmp_path):
     # A tiled output is copied out after its write. Its chosen box can end
     # before the last untiled graph use: this exercises the real CP-SAT extract.
     script = """
-state = decide(divides_later=True)
-solver = OrToolsFamily(state.graph)
-allocation = solver.plan_layout_and_core_divisions()
-hook._capture_pre_commit(state, allocation, solver._capture_slot_spans, [])
-print(state.graph.boxes[0].end_time)
+engine, lowering = one_output(divides_later=True)
+allocation = engine.plan_layout_and_core_divisions()
+hook._capture_pre_commit(
+    engine, lowering, allocation, engine._capture_slot_spans, []
+)
+print(engine.graph.boxes[0].end_time)
 """
     stdout = _run_with_hook(script, tmp_path)
     capture = next(tmp_path.glob("allocations.*.jsonl"))
@@ -264,13 +260,12 @@ print(state.graph.boxes[0].end_time)
 
 
 def test_a_solve_that_divides_work_writes_an_allocation_record(tmp_path):
-    """``Decide.solve``, as the hook wraps it, records the solve that chooses the
-    work divisions, and only that one. A capture that fails is only logged, in
-    ``processes.<pid>.jsonl``, so the log is checked too."""
+    """``optimizer.solve``, as the hook wraps it, records the solve that chooses
+    the work divisions, and only that one. A capture that fails is only logged,
+    in ``processes.<pid>.jsonl``, so the log is checked too."""
     script = """
 for divides_later in (False, True):
-    state = decide(divides_later)
-    allocation = state.solve(OrToolsFamily(state.graph))
+    allocation = optimizer_module.solve(*one_output(divides_later))
     assert [box.name for box in allocation] == ["cut_tile"]
     print(len(list(hook._CAPTURE_DIR.glob("allocations.*.jsonl"))))
 """

@@ -1354,7 +1354,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
         ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
-        condition that must take the optimizer to its ``Replan`` state.
+        condition on which the optimizer plans again (``replan``).
         """
         from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
@@ -1436,13 +1436,13 @@ def _configured_solver():
 class TestSolveErrorFallback(unittest.TestCase):
     """A solve that ends without a plan: a proof of infeasibility fails the
     compile, any other ending is solved again with the simulated annealing
-    family (the optimizer's ``Replan`` state), which still switches LX context
+    family (``optimizer.replan``), which still switches LX context
     where the failed solver would have. Pure dispatch, no device needed."""
 
     def _plan_failing(self, error, *, co_optimizing):
         """Plan a stand-in graph with the configured CP-SAT solver type, whose
-        solve raises ``error``; return that solver type, the graph, the state
-        that built the options of the second plan, the mock that stands in for
+        solve raises ``error``; return that solver type, the graph, the solver
+        type of the second plan, the mock that stands in for
         ``LxContextSwitchingPass``, and the logs.
         """
         from torch_spyre._inductor.optimizer import optimizer as optimizer_module
@@ -1452,24 +1452,12 @@ class TestSolveErrorFallback(unittest.TestCase):
         )
 
         graph = SimpleNamespace(operations=[])
-        boxes = SimpleNamespace(under_constrained=True)
         built = []
 
-        def build_options(state):
-            built.append(state)
-            if state.replanned:
-                # The second plan's solve is not run: go on to its last state.
-                return optimizer_module.ApplyPlan(
-                    state.lowering, state.hardware, state.solver, graph=boxes
-                )
-            return optimizer_module.Decide(
-                state.lowering,
-                state.hardware,
-                state.solver,
-                state.menus,
-                graph=boxes,
-                program=None,
-            )
+        def build_options(lowering, hardware, solver, menus):
+            built.append((lowering, solver, menus))
+            # The second plan has nothing open, so its solve is not run.
+            return SimpleNamespace(under_constrained=len(built) == 1), None
 
         with (
             ts_inductor_config.patch(
@@ -1479,10 +1467,12 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ignore_work_division_hints=False,
                 _cpsat_warn_on_cost_expr=False,
             ),
-            patch.object(optimizer_module.BuildOptions, "run", build_options),
+            patch.object(optimizer_module, "generate"),
+            patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
+            patch.object(optimizer_module, "build_options", build_options),
             patch.object(OrToolsFamily, "__init__", return_value=None),
             patch.object(
-                optimizer_module.Decide, "solve", autospec=True, side_effect=error
+                optimizer_module, "solve", autospec=True, side_effect=error
             ) as failed,
             patch.object(
                 optimizer_module,
@@ -1497,14 +1487,12 @@ class TestSolveErrorFallback(unittest.TestCase):
             # assertLogs needs one record; the fallback's warning is it, and
             # an InfeasiblePlan raises before logging anything else.
             optimizer_module.logger.info("planning")
-            optimizer_module.run_states(
-                optimizer_module.after_generate(graph, SPYRE_V1, failing)
-            )
+            optimizer_module.optimize_for(graph, SPYRE_V1, failing)
         failed.assert_called_once()
-        self.assertIsInstance(failed.call_args.args[1], OrToolsFamily)
-        first, replanned = built
-        self.assertIs(first.solver, failing)
-        self.assertEqual(first.menus, {})
+        self.assertIsInstance(failed.call_args.args[0], OrToolsFamily)
+        first, (planned, replanned, _) = built
+        self.assertEqual(first, (graph, failing, {}))
+        self.assertIs(planned, graph)
         # What was left to the failed solve is tiled before the second plan.
         tiled.assert_called_with(graph, solve_failed=True)
         return failing, graph, replanned, switching, logs
@@ -1517,13 +1505,11 @@ class TestSolveErrorFallback(unittest.TestCase):
             SolveError("forced"), co_optimizing=True
         )
         self.assertTrue(failing.switches_context)
-        self.assertTrue(replanned.replanned)
-        self.assertIs(replanned.solver.family, SAFamily)
-        self.assertIsNone(replanned.solver.placement)
-        self.assertTrue(replanned.solver.divides_work)
-        self.assertTrue(replanned.solver.switches_context)
+        self.assertIs(replanned.family, SAFamily)
+        self.assertIsNone(replanned.placement)
+        self.assertTrue(replanned.divides_work)
+        self.assertTrue(replanned.switches_context)
         switching.return_value.apply_pass.assert_called_once_with(graph)
-        self.assertIs(replanned.lowering, graph)
         self.assertEqual(
             [record.levelname for record in logs.records], ["INFO", "WARNING"]
         )
@@ -1538,13 +1524,12 @@ class TestSolveErrorFallback(unittest.TestCase):
         from torch_spyre._inductor.optimizer.solver.errors import SolveError
         from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 
-        _, graph, replanned, _, _ = self._plan_failing(
+        _, _, replanned, _, _ = self._plan_failing(
             SolveError("forced"), co_optimizing=False
         )
-        self.assertIs(replanned.solver.family, SAFamily)
-        self.assertIsNone(replanned.solver.placement)
-        self.assertFalse(replanned.solver.divides_work)
-        self.assertIs(replanned.lowering, graph)
+        self.assertIs(replanned.family, SAFamily)
+        self.assertIsNone(replanned.placement)
+        self.assertFalse(replanned.divides_work)
 
     def _assert_infeasible(self, ops, expected):
         from torch_spyre._inductor.optimizer import optimizer as optimizer_module
@@ -1619,7 +1604,7 @@ class TestNoPlanStatus(unittest.TestCase):
 
 class TestSelectAllocator(unittest.TestCase):
     """family_for and configured_solver map config -> SolverType, so the
-    optimizer's states never inspect layout_solver themselves. Pure dispatch,
+    optimizer's steps never inspect layout_solver themselves. Pure dispatch,
     no device needed."""
 
     def test_dispatch_by_config(self):
@@ -2809,8 +2794,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     "reads": [d.name for d in op.get_read_writes().reads],
                 }
 
-        # The joint solve is what this test is about, but the optimizer's
-        # ``Replan`` state solves again with the annealer on SolveError, so without
+        # The joint solve is what this test is about, but the optimizer
+        # solves again with the annealer on SolveError (``replan``), so without
         # this the whole test could pass on the fallback path.
         with self.pre_scheduling_iterating_pass(visit):
             with patch.object(

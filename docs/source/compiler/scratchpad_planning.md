@@ -156,28 +156,27 @@ optimize                              # the optimizer: the steps below
 
 `optimize` (`optimizer/optimizer.py`) takes the IR and leaves the IR. The pass
 list is the same for every configuration. `optimize` plans the lowering for a
-card (`Hardware`) with a solver type (`SolverType`). A run is a sequence of
-states: each does one step and returns the state that
-follows. The solver type decides which states run, and which decisions the first
-one pins:
+card (`Hardware`) with a solver type (`SolverType`). One function,
+`optimize_for`, calls the steps in order. The solver type decides which steps
+run, and which decisions the first one pins:
 
 ```
-Generate
+generate
   build_optimization_graph            # a node per op
   span_overflow_groups                # pin span-overflow tilings and apply them,
     + apply_pinned_tilings            #   unless the solve picks them
   plan_sharded_hbm                    # pin the shard plan's splits
   pin_work_divisions or divide_later  # work division: pin each split, or leave it (*)
   report_output_layouts
-TilingMenus                           # ← LX PLANNING, gated by config.lx_planning
-BuildOptions                          #   (TilingMenus only when the solve picks the
-Decide                                #   span-overflow tilings)
-ApplyPlan
+tiling_menus                          # ← LX PLANNING, gated by config.lx_planning
+build_options                         #   (tiling_menus only when the solve picks the
+decide                                #   span-overflow tilings)
+apply_plan
 ```
 
-With `lx_planning` off there is no solver type: `Generate` pins every decision,
-and one state, `ElideReadCopies`, follows it. [Entry point](#entry-point)
-describes each state.
+With `lx_planning` off there is no solver type: `generate` pins every decision,
+and one step, `elide_proven_read_copies`, follows it. [Entry point](#entry-point)
+describes each step.
 
 (*) Work division pins each op's division on its node of the
 optimization graph (`pin_work_divisions`, through `optimizer/pins.py`), or
@@ -222,7 +221,7 @@ Two ordering constraints fix this slot:
   The co-optimizing solve (CP-SAT with ortools, or simulated annealing)
   chooses the split of every op it can enumerate, and would overwrite a
   split committed up front. When the solver type divides the work
-  (`SolverType.divides_work`), `Generate` only marks the ops work division
+  (`SolverType.divides_work`), `generate` only marks the ops work division
   would have divided (`divide_later`). The optimizer commits work division's
   split for one of those ops only where it is still needed:
 
@@ -240,8 +239,8 @@ Two ordering constraints fix this slot:
 ### Span-overflow tiling in the solve
 
 When CP-SAT chooses the work divisions and `config.ignore_span_overflow_hints`
-is off, `Generate` pins no span-overflow tiling. The `TilingMenus` state runs the
-planner instead, before `BuildOptions` builds the boxes. One switch,
+is off, `generate` pins no span-overflow tiling. The `tiling_menus` step runs the
+planner instead, before `build_options` builds the boxes. One switch,
 `SolverType.plans_span_overflow`, says which of the two runs it.
 One function in `scratchpad/coarse_tiling.py`, `span_overflow_tilings(graph)`,
 does the work. It runs the planner, which decides which ops tile and groups them into
@@ -267,8 +266,8 @@ The per-tile split check is what keeps every choice legal: work division checks
 each split in the tile's frame against the full buffers, including the output
 the copy op writes back.
 
-A group whose every op has a non-empty menu is left to the solve. `TilingMenus`
-hands the menus, a dict from op name to tilings, to `BuildOptions`, which passes
+A group whose every op has a non-empty menu is left to the solve. `tiling_menus`
+hands the menus, a dict from op name to tilings, to `build_options`, which passes
 them to `Builder.build(menus=...)`.
 `_enumerate_core_divisions` (`optimizer/divisions.py`) offers an op its menu in place of auto tiling's
 options. Each op's candidates are the divisions of each menu tiling's per-tile
@@ -298,9 +297,9 @@ the split of the op it drains, as a copy op does (`planned_splits`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away:
-`TilingMenus` calls `apply_pinned_tilings` before `BuildOptions` runs. Work
+`tiling_menus` calls `apply_pinned_tilings` before `build_options` runs. Work
 division has only marked the ops to divide later (`divide_later`), and the ops a
-tiling adds are marked too. If the solve ends without a plan, `Replan` tiles the
+tiling adds are marked too. If the solve ends without a plan, `replan` tiles the
 groups left to it with the planner's tilings before the simulated annealing
 solver plans the graph (see [A solve with no plan](#a-solve-with-no-plan)).
 
@@ -396,18 +395,18 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 ### Architecture
 
 Scratchpad planning has three parts with separate concerns: the optimization
-graph, on which each step pins its decisions; the optimizer, whose states build
+graph, on which each step pins its decisions; the optimizer, whose steps build
 the graph's boxes, get them decided and apply the result; and the solver, which
 decides what is open.
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: The optimizer's states. Generate builds the graph, TilingMenus runs only when the solve picks the span-overflow tilings, BuildOptions builds the boxes, Decide places or solves them and ApplyPlan writes the plan. With LX planning off, ElideReadCopies follows Generate. A failed solve goes through Replan back to BuildOptions; an infeasible one fails the compile.
+:alt: The optimizer's steps. generate builds the graph, tiling_menus runs only when the solve picks the span-overflow tilings, build_options builds the boxes, decide places or solves them and apply_plan writes the plan. With LX planning off, elide_proven_read_copies follows generate. A failed solve goes through replan back to build_options; an infeasible one fails the compile.
 :width: 640px
 :align: center
 
-The states of one run of the optimizer. Each does one step on the lowering
-and returns the next. A solve that fails is planned again with simulated
-annealing; one proven infeasible fails the compile.
+The steps of one run of the optimizer, which `optimize_for` calls in order. A
+solve that fails is planned again with simulated annealing; one proven
+infeasible fails the compile.
 :::
 
 The optimizer takes two parameters:
@@ -417,7 +416,7 @@ The optimizer takes two parameters:
   may fill (`lx_capacity`) and the objective a joint solve minimizes (`cost`).
   `target_hardware()` returns the one card defined, `SPYRE_V1`.
 - `SolverType` (`optimizer/solver/solver_type.py`) says who decides, and which
-  decisions `Generate` leaves open for it. It names either a solver `family` or
+  decisions `generate` leaves open for it. It names either a solver `family` or
   a greedy `placement` routine, whether the solve chooses the work divisions
   (`divides_work`), and whether LX is saved and restored around opaque device
   calls (`switches_context`). `configured_solver()` reads it from the config.
@@ -426,7 +425,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 
 | File | Responsibility |
 |---|---|
-| `optimizer.py` | `optimize` (the pass), `optimize_for` and the states |
+| `optimizer.py` | `optimize` (the pass), `optimize_for` and its steps |
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
@@ -458,7 +457,7 @@ The solvers live in `torch_spyre/_inductor/optimizer/solver/`:
 The annealer's packer, `NativePermutationLayoutSolver`, is C++, in
 `torch_spyre/csrc/perm_layout_native.cpp`.
 
-What the states edit the lowering with lives in
+What the steps edit the lowering with lives in
 `torch_spyre/_inductor/scratchpad/`:
 
 | File | Responsibility |
@@ -494,39 +493,38 @@ def optimize(lowering):
 - `switches_context` follows `config.enable_lx_context_switching`, except that
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
-`optimize_for` drops the graph the layout passes shared, runs the states from
-`Generate`, and drops its own graph at the end. After each state it builds the
-loop nodes the step asked for and checks the loop tree. Each step is timed as
-`stage:optimize:<step>` (see
-[Environment variables](../user_guide/profiling/environment_variables.md)).
+`optimize_for` drops the graph the layout passes shared, calls the steps below
+in order, and drops its own graph at the end. After each step it builds the loop
+nodes the step asked for and checks the loop tree. Each step is timed as
+`stage:optimize:<step>` (see [Environment
+variables](../user_guide/profiling/environment_variables.md)).
 
-`Generate` (`generate`)
+`generate`
 : Builds the optimization graph and pins on it every decision the solve does not
   take: the span-overflow planner's tilings, unless the solve picks them
   (`plans_span_overflow`), the shard plan, and each op's division, unless the
-  solve chooses the divisions (`divides_work`). The next state is `TilingMenus`
-  when the solve picks the span-overflow tilings, and `BuildOptions` otherwise.
-  Without a solver type it is `ElideReadCopies`.
+  solve chooses the divisions (`divides_work`).
 
-`TilingMenus` (`tiling_menus`)
-: Runs the span-overflow planner, tiles the groups the solve cannot take, and
-  hands `BuildOptions` the menus of the other groups (see
-  [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)).
+`tiling_menus`
+: Only when the solve picks the span-overflow tilings. Runs the planner, tiles
+  the groups the solve cannot take, and returns the menus of the other groups
+  for `build_options` (see [Span-overflow tiling in the
+  solve](#span-overflow-tiling-in-the-solve)).
 
-`BuildOptions` (`build_options`)
-: Builds what the solver decides over. It fixes the canonical owner order of the
-  relayout sources (`anchor_lx_relayout_ownership`), validates the loop-carry
-  drain plans (`validated_drain_plans`), and calls `Builder.build`. The builder
-  makes a `Box` for each op output and each cloned graph input, out of its node
-  of the optimization graph, whose reads it keeps. Each box carries its liveness,
-  its candidate core divisions and tilings, the relayouts its reads may take, and
-  its `residency_reason`. Nothing is filtered out: `residency_reasons` decides
-  eligibility (see [Declarative exclusion](#declarative-exclusion) below).
-  `price_nodes` then prices each node for the family's cost. It prices nothing
-  for a greedy routine, nor for CP-SAT under `auto_coarse_tiling`, which ranks
-  tilings by an objective of its own.
+`build_options`
+: Builds what the solver decides over. `optimize_for` first fixes the canonical
+  owner order of the relayout sources (`anchor_lx_relayout_ownership`). The step
+  validates the loop-carry drain plans (`validated_drain_plans`), and calls
+  `Builder.build`. The builder makes a `Box` for each op output and each cloned
+  graph input, out of its node of the optimization graph, whose reads it keeps.
+  Each box carries its liveness, its candidate core divisions and tilings, the
+  relayouts its reads may take, and its `residency_reason`. Nothing is filtered
+  out: `residency_reasons` decides eligibility (see [Declarative
+  exclusion](#declarative-exclusion) below). `price_nodes` then prices each node
+  for the family's cost. It prices nothing for a greedy routine, nor for CP-SAT
+  under `auto_coarse_tiling`, which ranks tilings by an objective of its own.
 
-`Decide` (`decide`)
+`decide`
 : Decides every open choice. A greedy routine decides every box: under each op's
   committed division it gives each box that may reside an LX address, and each
   other box a `spill_reason`. A family solves the graph if it is
@@ -536,7 +534,7 @@ loop nodes the step asked for and checks the loop tree. Each step is timed as
   `config.dump_cost_expr_file` set, each solve with a cost expression appends one
   record of its objective to that file (`dump_solve`).
 
-`ApplyPlan` (`apply_plan`)
+`apply_plan`
 : Writes the decided graph into the lowering once (`apply_plan`, in
   `optimizer/apply_plan.py`), in this order: the chosen tilings, the core
   divisions the solve chose, the division work division gives every op the solve
@@ -550,15 +548,15 @@ loop nodes the step asked for and checks the loop tree. Each step is timed as
   switches context, `LxContextSwitchingPass` then runs (see
   [LX context switching](#lx-context-switching)).
 
-`ElideReadCopies` (`elide_read_copies`)
-: Runs only without LX planning. There is no plan to apply, so it removes the
+`elide_proven_read_copies` (timed as `elide_read_copies`)
+: Runs as a step only without LX planning. There is no plan to apply, so it removes the
   proven read copies itself.
 
-`Replan` (`replan`)
-: Follows a solve that failed without proving that no plan exists. It returns to
-  `BuildOptions` with `SAFamily`. See
-  [A solve with no plan](#a-solve-with-no-plan), which also covers a solve that
-  does prove it.
+`replan`
+: Follows a solve that failed without proving that no plan exists. It returns
+  the solver type with `SAFamily`, and `build_options` and `decide` run again
+  with it. See [A solve with no plan](#a-solve-with-no-plan), which also covers
+  a solve that does prove it.
 
 ### Matmul output staging before a collective
 
@@ -912,13 +910,14 @@ differently.
   it is a compiler bug.
 - **Anything else** (the time limit passed before any plan was found, the model
   was invalid, or an op's candidates left its span-overflow menu). Nothing has
-  been written to the lowering yet, so `Replan` logs a warning, tiles the groups
-  the solve was to tile with the planner's tilings (`apply_pinned_tilings`), and
-  returns to `BuildOptions` with `SAFamily`. Only the family changes: the
-  annealer chooses the divisions left to the failed solve when that solve was
-  joint, and places over the committed divisions otherwise, and context switching
-  stays as the solver type had it. A second failure fails the compile. A solve
-  that ends at the time limit with a plan keeps it.
+  been written to the lowering yet, so `replan` logs a warning and tiles the
+  groups the solve was to tile with the planner's tilings
+  (`apply_pinned_tilings`), and the optimizer runs `build_options` and `decide`
+  again with `SAFamily`. Only the family changes: the annealer chooses the
+  divisions left to the failed solve when that solve was joint, and places over
+  the committed divisions otherwise, and context switching stays as the solver
+  type had it. A second failure fails the compile. A solve that ends at the time
+  limit with a plan keeps it.
 
 ### SAFamily
 
@@ -1000,7 +999,7 @@ switching only pays it for the dump/restore pair.
 
 Both mechanisms are gated by one flag, `config.enable_lx_context_switching`
 (`ENABLE_LX_CONTEXT_SWITCHING`, default on): **on**, `_extern_kernel_in_live_range` is skipped
-and `configured_solver` sets `SolverType.switches_context`, so `ApplyPlan` runs
+and `configured_solver` sets `SolverType.switches_context`, so `apply_plan` runs
 `LxContextSwitchingPass` once the plan is applied; **off**, the guard refuses residency and the
 pass does not run. The exception is `SAFamily` with `co_optimizing_lx_planning`: the flag skips
 the guard there too, but the pass does not run.
@@ -1058,7 +1057,7 @@ Best-fit and first-fit pass several of these patterns. The remaining
 ## Future work
 
 The extensions below build on the current co-optimization flow through the
-solver families and the optimizer's states.
+solver families and the optimizer's steps.
 
 ### Richer co-optimization
 

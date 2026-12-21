@@ -874,7 +874,9 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
         mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(optimizer_module, "Builder") as builder,
-        mock_patch.object(optimizer_module, "Decide") as decide,
+        mock_patch.object(optimizer_module, "generate"),
+        mock_patch.object(optimizer_module, "decide") as decide,
+        mock_patch.object(optimizer_module, "apply_plan") as apply_plan,
         mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
         # ``graph`` has no ops for these to read.
         mock_patch.object(optimizer_module, "LoopProgram"),
@@ -883,13 +885,8 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         mock_patch.object(optimizer_module, "build_pending_loop_nodes"),
         mock_patch.object(optimizer_module, "check_loops"),
     ):
-        # Deciding ends the run: there is no plan here to apply.
-        decide.return_value.step = "decide"
-        decide.return_value.run.return_value = None
         solver = configured_solver()
-        optimizer_module.run_states(
-            optimizer_module.after_generate(graph, target_hardware(), solver)
-        )
+        optimizer_module.optimize_for(graph, target_hardware(), solver)
     if enabled:
         elide.assert_not_called()
         anchor.assert_called_once_with(graph)
@@ -897,12 +894,14 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         build = builder.return_value.build
         build.assert_called_once()
         assert build.call_args.args == (graph,)
-        decide.return_value.run.assert_called_once_with()
+        decide.assert_called_once()
+        apply_plan.assert_called_once_with(build.return_value, graph)
     else:
         elide.assert_called_once_with(graph)
         anchor.assert_not_called()
         builder.assert_not_called()
         decide.assert_not_called()
+        apply_plan.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -72,10 +72,6 @@ from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.divisions import DivisionCandidates, DivisionMap
 from torch_spyre._inductor.optimizer.graph import Box, TilingPin
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.optimizer import (
-    BuildOptions,
-    TilingMenus,
-)
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
@@ -194,8 +190,8 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         )
         return result
 
-    # The one switch for who runs the planner: the ``Generate`` state and the
-    # planning states after it ask it.
+    # The one switch for who runs the planner: ``generate`` and the planning
+    # after it ask it.
     in_pass = mock.patch.object(SolverType, "plans_span_overflow", False)
     torch._dynamo.reset()
     with (
@@ -530,13 +526,21 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
         pytest.raises(ValueError, match="no core-division-capable solver"),
     ):
         configured_solver()
-    # A graph with sharded placements gets its menus from the same state: the
+    # A graph with sharded placements gets its menus from the same step: the
     # shard plan runs on the untiled graph, and the solve refuses a group on
     # sharded storage (``test_span_overflow_tiling_refuses_ops_on_sharded_storage``).
-    sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
+    sharded = SimpleNamespace(operations=[], _spyre_sharded_placements={"x": object()})
     with config.patch({**on, "layout_solver": "cpsat"}):
-        state = optimizer_module.after_generate(sharded, SPYRE_V1, configured_solver())
-    assert isinstance(state, TilingMenus)
+        solver = configured_solver()
+        with (
+            mock.patch.multiple(
+                optimizer_module,
+                generate=mock.DEFAULT,
+                tiling_menus=mock.Mock(side_effect=RuntimeError("asked for menus")),
+            ),
+            pytest.raises(RuntimeError, match="asked for menus"),
+        ):
+            optimizer_module.optimize_for(sharded, SPYRE_V1, solver)
 
 
 def _stand_in(name):
@@ -936,21 +940,24 @@ _OPTIMIZER_STEPS = (
 def test_the_optimizer_pins_what_the_solve_does_not_decide(
     solver, generated, planned_first
 ):
-    """``Generate`` pins the tilings and the divisions unless the solve decides
+    """``generate`` pins the tilings and the divisions unless the solve decides
     them. The planning after it starts with the menus of tilings where the solve
     picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
-    calls.tiling_menus.return_value = calls.build_options.return_value = None
+    stop = RuntimeError("the first step of the planning")
+    calls.tiling_menus.side_effect = calls.build_options.side_effect = stop
     with (
         config.patch({"ignore_span_overflow_hints": False}),
         mock.patch.multiple(
             optimizer_module,
             configured_solver=lambda: solver,
             optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
+            anchor_lx_relayout_ownership=mock.DEFAULT,
+            tiling_menus=calls.tiling_menus,
+            build_options=calls.build_options,
             **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
         ),
-        mock.patch.object(TilingMenus, "run", calls.tiling_menus),
-        mock.patch.object(BuildOptions, "run", calls.build_options),
+        pytest.raises(RuntimeError, match=str(stop)),
     ):
         optimizer_module.optimize(SimpleNamespace(operations=[]))
     assert [call[0] for call in calls.mock_calls] == [
@@ -969,10 +976,11 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
     before = pins.optimization_graph(lowering)
     planned_on = []
 
-    def plan(state):
-        planned_on.append(pins.built_graph(state.lowering))
+    def plan(lowering, *args):
+        planned_on.append(pins.built_graph(lowering))
         if error is not None:
             raise error
+        return SimpleNamespace(under_constrained=False), None
 
     raises = pytest.raises(RuntimeError, match="raised by the test")
     solver = SolverType(family=ilp_solver_ortools.OrToolsFamily, divides_work=True)
@@ -983,8 +991,11 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
             configured_solver=lambda: solver,
             plan_sharded_hbm=lambda graph: None,
             report_output_layouts=lambda graph: None,
+            tiling_menus=lambda graph: {},
+            anchor_lx_relayout_ownership=lambda graph: None,
+            build_options=plan,
+            apply_plan=lambda graph, lowering: None,
         ),
-        mock.patch.object(TilingMenus, "run", plan),
         raises if error is not None else contextlib.nullcontext(),
     ):
         optimizer_module.optimize(lowering)
@@ -1038,11 +1049,11 @@ def _cpsat_solver():
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT the plan starts with ``TilingMenus``, which runs the
+    """Under CP-SAT the plan starts with ``tiling_menus``, which runs the
     span-overflow planner. It tiles the kept groups with the planner's tilings
-    and passes the menus of the others on. If the solve fails, ``Replan`` tiles
+    and passes the menus of the others on. If the solve fails, ``replan`` tiles
     those groups too, then plans the graph with the simulated annealing solver.
-    Without ``TilingMenus`` the solve gets no menus."""
+    Without ``tiling_menus`` the solve gets no menus."""
     graph = SimpleNamespace(operations=[])
     solver = _cpsat_solver()
     tilings = coarse_tiling.SpanOverflowTilings(
@@ -1053,9 +1064,11 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         calls = MagicMock()
         calls.solve.side_effect = error
 
-        def plan(state):
-            record = calls.fallback if state.replanned else calls.solve
-            record(state.lowering, state.solver.family, menus=state.menus)
+        def build_options(lowering, hardware, solver, menus):
+            annealing = solver.family is SAFamily
+            record = calls.fallback if annealing else calls.solve
+            record(lowering, solver.family, menus=menus)
+            return SimpleNamespace(under_constrained=False), None
 
         with (
             config.patch(_CPSAT),
@@ -1063,13 +1076,14 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 optimizer_module,
                 span_overflow_tilings=lambda g: tilings,
                 apply_pinned_tilings=calls.tile,
+                generate=mock.DEFAULT,
+                anchor_lx_relayout_ownership=mock.DEFAULT,
+                build_options=build_options,
+                apply_plan=mock.DEFAULT,
             ),
             mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
-            mock.patch.object(BuildOptions, "run", plan),
         ):
-            optimizer_module.run_states(
-                optimizer_module.after_generate(graph, SPYRE_V1, solver)
-            )
+            optimizer_module.optimize_for(graph, SPYRE_V1, solver)
         return calls.mock_calls
 
     def solve(menus):
@@ -1099,7 +1113,6 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
         mock.patch.multiple(
             optimizer_module,
             validated_drain_plans=MagicMock(),
-            anchor_lx_relayout_ownership=MagicMock(),
         ),
         mock.patch.object(Builder, "build_pass", calls.build),
         mock.patch.object(DivisionCandidates, "division_map", calls.divide),
@@ -1108,7 +1121,7 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
         graph = SimpleNamespace(operations=[])
         # Work division is left to the solve, which builds the candidates.
         pins.divide_later(pins.optimization_graph(graph), [])
-        BuildOptions(graph, SPYRE_V1, _cpsat_solver(), menus=menus).run()
+        optimizer_module.build_options(graph, SPYRE_V1, _cpsat_solver(), menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 

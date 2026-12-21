@@ -724,7 +724,7 @@ def test_real_builder_keeps_proven_priced_direct_read_candidates(
     )
     from torch_spyre._inductor.optimizer.builder import Builder
     from torch_spyre._inductor.optimizer.divisions import DivisionCandidates
-    from torch_spyre._inductor.optimizer.optimizer import Decide
+    from torch_spyre._inductor.optimizer.optimizer import solve
     from torch_spyre._inductor.optimizer.pricing import pricing_operations
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
     from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
@@ -747,8 +747,7 @@ def test_real_builder_keeps_proven_priced_direct_read_candidates(
     buffers = built.boxes
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
-    decide = Decide(graph, hardware, solver, graph=built, program=program)
-    result = decide.solve(OrToolsFamily(built))
+    result = solve(OrToolsFamily(built), graph)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
     direct = pricing_operations(graph, buffers)[0]
@@ -778,7 +777,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.optimizer.builder import Builder
-    from torch_spyre._inductor.optimizer.optimizer import Decide
+    from torch_spyre._inductor.optimizer.optimizer import solve
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
     from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
@@ -800,8 +799,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     hardware, solver = card(2**20), SolverType(family=OrToolsFamily, divides_work=True)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         built = Builder(hardware, solver).build(graph, program=program)
-        decide = Decide(graph, hardware, solver, graph=built, program=program)
-        decide.solve(OrToolsFamily(built))
+        solve(OrToolsFamily(built), graph)
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
     for _is_consumer, stands_in_for, features in stand_ins:

@@ -110,7 +110,7 @@ natively core-division-capable and reach a purpose-built joint solver directly.
 `configured_solver` rejects every other combination with a `ValueError` naming the
 supported solvers; set `co_optimizing_lx_planning=False` to use placement-only solving
 instead. When a solve fails with any `SolveError` other than `InfeasiblePlan`,
-the `Replan` state plans the graph again with `SAFamily` (see
+the optimizer plans the graph again with `SAFamily` (`replan`; see
 [A solve with no plan](scratchpad_planning.md#a-solve-with-no-plan)).
 
 ### The production solvers
@@ -357,7 +357,7 @@ the tiled graph's ops, and the placement stands.
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
-- **Span-overflow tilings (CP-SAT)**: the `TilingMenus` state runs the span-overflow planner
+- **Span-overflow tilings (CP-SAT)**: the `tiling_menus` step runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
   tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
   with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
@@ -613,7 +613,7 @@ Known gaps in the co-optimizer and its cost model:
 - [Analytical Cost Model](cost_model.md) — the model in full: how a kernel is priced, every
   `SPYRE_DUMP_COST` output shape, the measure-and-score workflow, and the current accuracy
   table
-- [Scratchpad Planning](scratchpad_planning.md) — the optimizer's states, the solvers, LX
+- [Scratchpad Planning](scratchpad_planning.md) — the optimizer's steps, the solvers, LX
   eligibility rules, and the memory-hierarchy background
 - [Work Division Planning](work_division_planning.md) — the standalone work-division planner
   and the candidate space the co-optimizer searches

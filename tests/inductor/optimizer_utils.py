@@ -12,50 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run part of the optimizer on a test's graph, with an LX budget and a solver
-type the test names instead of the configured ones."""
+"""A card for the optimizer to plan for, with an LX budget the test names."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any
 
-from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, Hardware
-from torch_spyre._inductor.optimizer.optimizer import (
-    BuildOptions,
-    Decide,
-    run_states,
-)
-from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
 
 def card(size: int) -> Hardware:
     """The Spyre card with ``size`` bytes of LX per core to plan over."""
     return replace(SPYRE_V1, lx_capacity=lambda: size)
-
-
-def built_options(
-    graph: Any, solver: SolverType, size: int, menus: Mapping[str, Any] | None = None
-) -> Decide:
-    """The state that decides ``graph``'s plan: its boxes built, nothing solved."""
-    state = BuildOptions(graph, card(size), solver, menus=menus or {}).run()
-    assert isinstance(state, Decide)
-    return state
-
-
-def build_options(
-    graph: Any, solver: SolverType, size: int, menus: Mapping[str, Any] | None = None
-) -> SpyreOptimizationGraph:
-    """What ``solver`` would decide over: ``graph``'s boxes, nothing solved."""
-    return built_options(graph, solver, size, menus).graph
-
-
-def plan(
-    graph: Any, solver: SolverType, size: int, menus: Mapping[str, Any] | None = None
-) -> None:
-    """Plan ``graph`` with ``solver`` and write the plan to it, over the
-    decisions already pinned on it. Runs no span-overflow planner: ``menus`` are
-    the tilings to pick from."""
-    run_states(BuildOptions(graph, card(size), solver, menus=menus or {}))

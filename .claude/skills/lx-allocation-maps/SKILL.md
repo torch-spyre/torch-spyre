@@ -23,7 +23,7 @@ Read `tools/lx_planning/allocation_maps/README.md` before interpreting records. 
   sum of buffer sizes. Nonresident does not prove HBM placement.
 - Read `allocation_time_unit` and `timeline[].allocation_tick`; lifetimes and
   uses can use solver slots rather than graph-operation indices.
-- The hook patches `Decide.solve` (`optimizer/optimizer.py`) and private CP-SAT
+- The hook patches `solve` in `optimizer/optimizer.py` and private CP-SAT
   methods. Check its patch points
   and the signature regression test when those modules change.
 - Capture files may contain source paths, graph names, tensor shapes and layout

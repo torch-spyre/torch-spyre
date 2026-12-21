@@ -67,14 +67,14 @@ def nested(events):
 
 
 def step(name, *inner):
-    """The regions of the state whose step is ``name``, as ``nested`` lists them:
+    """The regions of the step ``name``, as ``nested`` lists them:
     its own, then the ``inner`` ones it records."""
     outer = f"stage:optimize:{name}"
     return [(outer,), *((outer, region) for region in inner)]
 
 
 def generate(*, tiles):
-    """The regions of ``Generate``; ``tiles`` where it pins the planner's tilings
+    """The regions of ``generate``; ``tiles`` where it pins the planner's tilings
     itself, because the solve does not pick them."""
     return step(
         "generate",
@@ -91,7 +91,7 @@ BUILD_OPTIONS = step("build_options", "stage:Scratchpad:prepare_buffers")
 DECIDE = step("decide", "stage:Scratchpad:build_solver", "stage:Scratchpad:solve")
 APPLY_PLAN = step("apply_plan", "stage:Scratchpad:run_passes")
 
-# The work of the states, which these tests replace.
+# The work of the steps, which these tests replace.
 _WORK = (
     "Builder",
     "LoopProgram",
@@ -121,7 +121,7 @@ def family(*, generates_divisions=False, error=None):
     return stand_in
 
 
-class TestStateRegions(TestCase):
+class TestStepRegions(TestCase):
     """The regions of a whole run, for each kind of solver."""
 
     def setUp(self):

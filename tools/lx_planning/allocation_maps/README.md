@@ -83,6 +83,6 @@ block escaping.
 
 ## Capture hook maintenance
 
-The hook depends on `Decide.solve` in the optimizer, which runs only when the graph has choices left open, and on private methods of `OrToolsFamily`. The test suite checks the wrapped method signatures and the real CP-SAT slot-span path. Recheck these patch points when `optimizer/optimizer.py` or `ilp_solver_ortools.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
+The hook depends on `solve` in `optimizer/optimizer.py`, which runs only when the graph has choices left open, and on private methods of `OrToolsFamily`. The test suite checks the wrapped method signatures and the real CP-SAT slot-span path. Recheck these patch points when `optimizer/optimizer.py` or `ilp_solver_ortools.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
 
 Review raw captures before sharing. They can include source paths, graph names, tensor shapes and layout metadata.

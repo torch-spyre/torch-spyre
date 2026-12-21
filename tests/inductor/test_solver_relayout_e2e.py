@@ -41,7 +41,7 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.optimizer import builder as builder_mod
 from torch_spyre._inductor.optimizer import relayouts as relayouts_mod
-from torch_spyre._inductor.optimizer.optimizer import Decide
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -2101,10 +2101,10 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_solve = Decide.solve
+    real_solve = optimizer_module.solve
 
-    def solve(state, *args, **kwargs):
-        allocation = real_solve(state, *args, **kwargs)
+    def solve(engine, lowering):
+        allocation = real_solve(engine, lowering)
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
@@ -2113,7 +2113,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         return allocation
 
     monkeypatch.setattr(builder_mod, "parent_relayouts", tables)
-    monkeypatch.setattr(Decide, "solve", solve)
+    monkeypatch.setattr(optimizer_module, "solve", solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":

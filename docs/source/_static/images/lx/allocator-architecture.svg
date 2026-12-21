@@ -16,46 +16,46 @@
     </style>
   </defs>
 
-  <text x="340" y="26" text-anchor="middle" class="title">One run of the optimizer, state by state</text>
-  <text x="340" y="46" text-anchor="middle" class="caption">Each state does one step on the lowering and returns the next.</text>
+  <text x="340" y="26" text-anchor="middle" class="title">One run of the optimizer, step by step</text>
+  <text x="340" y="46" text-anchor="middle" class="caption">optimize_for calls the steps in this order.</text>
 
-  <!-- Generate -->
+  <!-- generate -->
   <rect class="op" x="40" y="64" width="330" height="60" rx="8"/>
-  <text class="lbl" x="205" y="83" text-anchor="middle">Generate</text>
+  <text class="lbl" x="205" y="83" text-anchor="middle">generate</text>
   <text class="sub" x="205" y="99" text-anchor="middle">builds the optimization graph and pins</text>
   <text class="sub" x="205" y="114" text-anchor="middle">every decision the solve does not take</text>
 
-  <!-- TilingMenus -->
+  <!-- tiling_menus -->
   <rect class="op" x="40" y="152" width="330" height="44" rx="8"/>
-  <text class="lbl" x="205" y="171" text-anchor="middle">TilingMenus</text>
+  <text class="lbl" x="205" y="171" text-anchor="middle">tiling_menus</text>
   <text class="sub" x="205" y="187" text-anchor="middle">only when the solve picks span-overflow tilings</text>
 
-  <!-- BuildOptions -->
+  <!-- build_options -->
   <rect class="op" x="40" y="224" width="330" height="60" rx="8"/>
-  <text class="lbl" x="205" y="243" text-anchor="middle">BuildOptions</text>
+  <text class="lbl" x="205" y="243" text-anchor="middle">build_options</text>
   <text class="sub" x="205" y="259" text-anchor="middle">a box per buffer: divisions, tilings, residency,</text>
   <text class="sub" x="205" y="274" text-anchor="middle">relayout copies; then the prices</text>
 
-  <!-- Decide -->
+  <!-- decide -->
   <rect class="op" x="40" y="320" width="330" height="60" rx="8"/>
-  <text class="lbl" x="205" y="339" text-anchor="middle">Decide</text>
+  <text class="lbl" x="205" y="339" text-anchor="middle">decide</text>
   <text class="sub" x="205" y="355" text-anchor="middle">a greedy routine places every box,</text>
   <text class="sub" x="205" y="370" text-anchor="middle">or a solver family solves what is open</text>
 
-  <!-- ApplyPlan -->
+  <!-- apply_plan -->
   <rect class="lx" x="40" y="430" width="330" height="60" rx="8"/>
-  <text class="lbl" x="205" y="449" text-anchor="middle">ApplyPlan</text>
+  <text class="lbl" x="205" y="449" text-anchor="middle">apply_plan</text>
   <text class="sub" x="205" y="465" text-anchor="middle">writes the plan into the lowering, once; then saves</text>
   <text class="sub" x="205" y="480" text-anchor="middle">and restores LX around opaque calls, if asked to</text>
 
-  <!-- ElideReadCopies -->
+  <!-- elide_proven_read_copies -->
   <rect class="op" x="420" y="70" width="244" height="48" rx="8"/>
-  <text class="lbl" x="542" y="89" text-anchor="middle">ElideReadCopies</text>
+  <text class="lbl" x="542" y="89" text-anchor="middle">elide_proven_read_copies</text>
   <text class="sub" x="542" y="105" text-anchor="middle">LX planning off: the only other step</text>
 
-  <!-- Replan -->
+  <!-- replan -->
   <rect class="hbm" x="420" y="226" width="244" height="56" rx="8"/>
-  <text class="lbl" x="542" y="245" text-anchor="middle">Replan</text>
+  <text class="lbl" x="542" y="245" text-anchor="middle">replan</text>
   <text class="sub" x="542" y="261" text-anchor="middle">tiles with the planner's tilings and</text>
   <text class="sub" x="542" y="276" text-anchor="middle">switches to simulated annealing</text>
 
