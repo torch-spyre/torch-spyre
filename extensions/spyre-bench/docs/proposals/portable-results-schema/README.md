@@ -9,7 +9,7 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | **Authored by a producing team** | |
 | `examples/vllm-serve-single.json` | **start here** — one run, no repeats, all 23 metrics of a row already in the store |
 | `examples/vllm-serve-repeats-existing.json` | the same benchmark measured 3x, `fold: mean`, folded to one row |
-| `examples/v2-vllm-serve-grouped.json` | the fullest example: every v2 block, the required semantics fields, provenance, `fold: samples` |
+| `examples/vllm-serve-full.json` | the fullest example: every authoring block, the required semantics fields, provenance, `fold: samples` |
 | `examples/sglang-serve-repeats.json` | SGLang, 3 repeats kept as samples, with its own `native` flags |
 | `examples/vllm-serve-sweep.json` | a 3-point sweep in the **flat** `props` form, still accepted |
 | `examples/vllm-serve-legacy-run-mode.json` | the same run authored with the legacy `run_mode: serving`, to show the value alias resolving to identical rows |
@@ -91,7 +91,7 @@ a wrong `apiVersion`.
 ### Grouped authoring does not re-key anything
 
 The point that matters most for adoption. `vllm-serve-single.json` and
-`vllm-serve-repeats-existing.json` are authored in the v2 grouped form (`system` / `load`) and still
+`vllm-serve-repeats-existing.json` are authored in the grouped form (`system` / `load`) and still
 resolve onto the row already in the store:
 
 | Check | Result |
@@ -106,14 +106,15 @@ resolve onto the row already in the store:
 The last row is the whole adoption argument: a team moving to this format keeps uploading to the
 **same** benchmark, so existing trend lines continue rather than restarting.
 
-**This was broken in the first v2 draft and the examples caught it.** Flattening to dotted names
-(`system.parallelism.tensor`) gave `32a001e0-9701-5e79-a889-293eed0b95f7` instead — a different
-benchmark, and by extension a re-keying of every serving row ever recorded. Hence the rule that a
-canonical name is the flat one and the grouped path is an alias.
+**Storing the dotted path instead would break this.** Keying on
+`system.parallelism.tensor` rather than `tensor_parallel` gives
+`32a001e0-9701-5e79-a889-293eed0b95f7` — a different benchmark, and by extension a re-keying of
+every serving row ever recorded. Hence the rule that a canonical name is the flat one and the
+grouped path is an alias.
 
 ### The fullest example
 
-`v2-vllm-serve-grouped.json` resolves to 2 rows with **26 identity keys** — `accelerator`,
+`vllm-serve-full.json` resolves to 2 rows with **26 identity keys** — `accelerator`,
 `accelerator_count`, `engine`, `role`, `load_model_type`, `token_count_source`, `warmup_included`
 and the rest, all flat — while `arch`, `machine`, `image`, `ci_run_url`, `seed`,
 `registry_version`, `producer.*` and the three `native.vllm.*` flags stay in `run_props` where
