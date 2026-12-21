@@ -890,8 +890,7 @@ def _relayout_workload():
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache
     from torch_spyre._inductor import config, spyre_hint
-    from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-    from torch_spyre._inductor.scratchpad.allocator import family_for
+    from torch_spyre._inductor.optimizer.solver.solver_type import family_for
 
     global _PREPARE
     if RL_MODE not in ("on", "off"):
@@ -899,12 +898,12 @@ def _relayout_workload():
     if not config.lx_planning or not config.co_optimizing_lx_planning:
         raise SystemExit(
             "relayout needs LX_PLANNING=1 and CO_OPTIMIZING_LX_PLANNING=1: only a "
-            "co-optimizing allocator offers its solver relayouts"
+            "co-optimizing plan offers its solver relayouts"
         )
     # Ask the family the compile will use, so a placement routine (no family),
     # which decides no relayouts, stops here with its name rather than as a FAILED
     # run per config.
-    family = family_for(config.layout_solver, SPYRE_V1)
+    family = family_for(config.layout_solver)
     if family is None:
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "
@@ -938,7 +937,7 @@ def _relayout_workload():
 
 def _relayout_copies(feats: list) -> list:
     """The LX relayout copies in the compiled bundle's cost-model features: one per
-    relayout the allocator materialized."""
+    relayout the plan materialized."""
     return [o for o in feats if getattr(o, "is_lx_relayout", False)]
 
 

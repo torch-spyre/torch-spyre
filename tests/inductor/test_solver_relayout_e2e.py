@@ -39,7 +39,9 @@ import torch
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
-from torch_spyre._inductor.scratchpad import allocator as alloc_mod
+from torch_spyre._inductor.optimizer import builder as builder_mod
+from torch_spyre._inductor.optimizer import relayouts as relayouts_mod
+from torch_spyre._inductor.optimizer.optimizer import Decide
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -63,12 +65,12 @@ def coopt(request):
     return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
 
 
-def _no_matches(self, edges, *args, **kwargs):
+def _no_matches(edges, *args, **kwargs):
     """No division pair matches on any edge, for every engine: an empty pair
     table, which is what CP-SAT reads, and no per-candidate residency edges,
     which is what the annealer reads instead where both ends generate their
     divisions (``SAModel._edge_relation``) -- without them it
-    falls back to the empty table. ``edges`` is the very dict the allocator
+    falls back to the empty table. ``edges`` is the very dict the builder
     then puts on the buffer's reads as their ``residency``."""
     matches = {parent: [] for parent in edges}
     edges.clear()
@@ -193,9 +195,7 @@ class _Observed:
         monkeypatch.setattr(sdsc_mod, "is_lx_relayout_identity", spy_identity_codegen)
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
         if force:
-            monkeypatch.setattr(
-                alloc_mod.ScratchpadAllocator, "_cd_parent_matches", _no_matches
-            )
+            monkeypatch.setattr(builder_mod, "parent_matches", _no_matches)
         torch._inductor.codecache.FxGraphCache.clear()
         torch._dynamo.reset()
 
@@ -859,10 +859,9 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
+    orig_tables = builder_mod.parent_relayouts
 
     def spy_tables(
-        self,
         graph,
         consumer_op,
         consumer_divs,
@@ -873,7 +872,6 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
         **kwargs,
     ):
         out = orig_tables(
-            self,
             graph,
             consumer_op,
             consumer_divs,
@@ -892,9 +890,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 assert_same_scope(op_by_name[parent], consumer_op)
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", spy_tables
-    )
+    monkeypatch.setattr(builder_mod, "parent_relayouts", spy_tables)
 
     real_materialize = apply_plan_mod.materialize_lx_relayouts
 
@@ -990,19 +986,19 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     def run_and_collect_candidates(parents_run_once=False):
         tables = []
-        orig_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
+        orig_tables = builder_mod.parent_relayouts
 
-        def spy_tables(self, *args, **kwargs):
+        def spy_tables(*args, **kwargs):
             if parents_run_once:
                 # args: graph, consumer_op, consumer_divs, parent_names, ...
                 kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
-            out = orig_tables(self, *args, **kwargs)
+            out = orig_tables(*args, **kwargs)
             if out:
                 tables.append(out)
             return out
 
         with monkeypatch.context() as m:
-            m.setattr(alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", spy_tables)
+            m.setattr(builder_mod, "parent_relayouts", spy_tables)
             torch._inductor.codecache.FxGraphCache.clear()
             torch._dynamo.reset()
             a = ha.to("spyre")
@@ -1056,16 +1052,14 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
     sum's other parent matches most of each add's divisions, so pinning them
     would leave most edges uncapped."""
     kept_per_edge = []
-    orig_cap = alloc_mod.ScratchpadAllocator._cap_relayout_groups
+    orig_cap = relayouts_mod._cap_relayout_groups
 
     def spy_cap(*args):
         out = orig_cap(*args)
         kept_per_edge.append(len({c.group for c in out}))
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.ScratchpadAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
-    )
+    monkeypatch.setattr(relayouts_mod, "_cap_relayout_groups", spy_cap)
 
     def fn(x):
         producer = torch.relu(x)
@@ -1141,7 +1135,7 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
         for sym in cost_expr.free_symbols
     ), "no relayout price term reached the annealer"
     for cost_expr, score_fn in score_fns:
-        assert cost_expr is not None, "the allocator produced no cost expression"
+        assert cost_expr is not None, "the solve produced no cost expression"
         assert score_fn is not None, (
             "the annealer fell back to the memory-only objective: a symbol in the "
             "cost expression could not be bound"
@@ -2073,10 +2067,9 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     observed = _Observed(monkeypatch, force=False)
     prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
+    real_tables = builder_mod.parent_relayouts
 
     def tables(
-        allocator,
         graph,
         consumer,
         consumer_divs,
@@ -2087,7 +2080,6 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         **kwargs,
     ):
         result = real_tables(
-            allocator,
             graph,
             consumer,
             consumer_divs,
@@ -2105,14 +2097,14 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
             prefix_sources.add(parent)
             if mode == "no_copy":
                 # cap=0 means unlimited. Remove only the actual prefix edge's
-                # candidates, leaving all unrelated allocator choices intact.
+                # candidates, leaving all unrelated planner choices intact.
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_solve = alloc_mod.ScratchpadAllocator._solve
+    real_solve = Decide.solve
 
-    def solve(allocator, *args, **kwargs):
-        allocation = real_solve(allocator, *args, **kwargs)
+    def solve(state, *args, **kwargs):
+        allocation = real_solve(state, *args, **kwargs)
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
@@ -2120,8 +2112,8 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         )
         return allocation
 
-    monkeypatch.setattr(alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", tables)
-    monkeypatch.setattr(alloc_mod.ScratchpadAllocator, "_solve", solve)
+    monkeypatch.setattr(builder_mod, "parent_relayouts", tables)
+    monkeypatch.setattr(Decide, "solve", solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":
@@ -2315,10 +2307,10 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
     """The relayout shortlist prices a tiled consumer whose row count is a
     dynamic size. Its output residency is a Python bool and its rows a sympy
-    Symbol, which once failed to multiply (TypeError), so the allocator fell
+    Symbol, which once failed to multiply (TypeError), so the planner fell
     back to the copy cost alone on every such edge."""
     calls, errors = [], []
-    price = alloc_mod.ScratchpadAllocator._relayout_consumer_costs
+    price = relayouts_mod._relayout_consumer_costs
 
     def spy(*args, **kwargs):
         try:
@@ -2330,16 +2322,16 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
         return result
 
     monkeypatch.setattr(
-        alloc_mod.ScratchpadAllocator,
+        relayouts_mod,
         "_relayout_consumer_costs",
-        staticmethod(spy),
+        spy,
     )
 
     def fn(x, w):
         return torch.neg(x + torch.relu(w))
 
     # Both solver parameters compile the same function: without a reset the
-    # second reuses the first's graph and never reaches the allocator.
+    # second reuses the first's graph and never reaches the planner.
     torch._dynamo.reset()
     torch.manual_seed(0)
     hx = torch.randn(256, 4096, dtype=torch.float16)

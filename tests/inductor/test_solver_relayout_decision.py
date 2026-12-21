@@ -49,15 +49,16 @@ import sympy
 
 pytest.importorskip("ortools")
 
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
+import torch_spyre._inductor.optimizer.relayouts as relayouts_module
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools, sa_cooptimizer
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.scratchpad.allocator import (
-    ScratchpadAllocator,
+from torch_spyre._inductor.optimizer.relayouts import (
+    _cap_relayout_groups,
+    _relayout_consumer_costs,
     _sibling_pinned_divisions,
 )
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
@@ -98,9 +99,7 @@ def test_relayout_shortlist_prices_the_consumer(cap, costs, expected):
             _candidate("C", 0, 1000, group=1, j=1),
         ]
         divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
-        kept = ScratchpadAllocator._cap_relayout_groups(
-            "P", "C", candidates, divisions, costs
-        )
+        kept = _cap_relayout_groups("P", "C", candidates, divisions, costs)
         assert [c.group for c in kept] == expected
 
 
@@ -112,7 +111,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     an ordinary HBM read too."""
     consumer_op = SimpleNamespace(get_name=lambda: "C")
     monkeypatch.setattr(
-        allocator_module,
+        relayouts_module,
         "op_read_writes",
         lambda op: SimpleNamespace(
             reads=[SimpleNamespace(name="P"), SimpleNamespace(name="other")]
@@ -149,7 +148,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         Mock(side_effect=[10.0, 20.0]),
     )
 
-    costs = ScratchpadAllocator._relayout_consumer_costs(
+    costs = _relayout_consumer_costs(
         consumer_op,
         consumer_divs,
         "P",
@@ -192,7 +191,7 @@ def test_relayout_full_replica_preserves_sibling_pins(cap, pinned, expected):
             ),
         ]
         divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 3
-        kept = ScratchpadAllocator._cap_relayout_groups(
+        kept = _cap_relayout_groups(
             "P",
             "C",
             candidates,
@@ -226,7 +225,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         _candidate("C", 0, 200, group=1, j=1),
     ]
     divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
-    kept = ScratchpadAllocator._cap_relayout_groups(
+    kept = _cap_relayout_groups(
         "P", "C", candidates, divisions, pinned_consumer_divisions=pinned
     )
     assert [c.group for c in kept] == ([1] if tiled else [0])
@@ -249,7 +248,7 @@ def _candidate(
     destination_cores=4,
     parent="P",
 ) -> RelayoutCandidate:
-    """The priced candidate the allocator would enumerate for P -> consumer under
+    """The priced candidate the planner would enumerate for P -> consumer under
     source division ``i`` / consumer division ``j``, landing on destination
     view ``group``. The solver only carries the views, so their exact geometry
     is immaterial here; they must merely differ from the source and be
@@ -294,8 +293,8 @@ def _consumer(producer, name, start, end, candidates, *, matches=()) -> Box:
 
 
 def _with_copies(*buffers) -> list[Box]:
-    """The buffer set the allocator hands the solver: the graph buffers plus
-    one copy per relayout group, built by the allocator's own builder."""
+    """The buffer set the planner hands the solver: the graph buffers plus
+    one copy per relayout group, built by the planner's own builder."""
     boxes = list(buffers)
     add_relayout_copies(boxes)
     return boxes
@@ -303,7 +302,7 @@ def _with_copies(*buffers) -> list[Box]:
 
 def _objective(buffers, spill_ns=None) -> sympy.Expr:
     """Spilling a source costs its ``spill_ns`` entry (P: _SPILL_NS); every
-    copy adds its own price term, exactly as the allocator composes it."""
+    copy adds its own price term, exactly as the planner composes it."""
     spill_ns = {"P": _SPILL_NS, **(spill_ns or {})}
     expr = sympy.Integer(0)
     for b in buffers:
@@ -719,7 +718,7 @@ def test_one_destination_may_be_fed_from_sources_on_different_core_counts():
 
 
 def test_plan_carries_the_measured_spans():
-    """The plan hands the allocator the spans the enumeration measured, so the
+    """The plan hands the planner the spans the enumeration measured, so the
     committed side sizes source and destination exactly as the solver did."""
     fired = ChosenRelayout(_candidate("C1", 0, 5000.0, destination_span=48), 16)
     (group,) = FiredRelayoutGroup.from_chosen([fired])
@@ -829,7 +828,7 @@ def test_fallback_objective_never_decides_a_relayout(engine):
 
 
 def test_copy_never_resides_without_its_source(engine):
-    # P is barred from LX by the allocator (residency_reason). Its copy has a
+    # P is barred from LX by the planner (residency_reason). Its copy has a
     # profitable price and room to spare, but a copy needs its source
     # resident: it must stay out.
     p = _producer([0, 1])

@@ -2997,11 +2997,11 @@ class TestDrainMaterialization(unittest.TestCase):
 
     @staticmethod
     def _program(graph):
-        """The program the allocator would build for the spliced graph.
+        """The program the optimizer would build for the spliced graph.
 
         The fixture expands its LoopNodes (``expand``) for the flat-list editors
         these tests drive, but each member keeps the nodes it sits in
-        (``_loop_chain``). The allocator sees the nodes, so the program is built
+        (``_loop_chain``). The optimizer sees the nodes, so the program is built
         from the top-level entries: each member's outermost node, once.
         """
         entries = []
@@ -3020,7 +3020,7 @@ class TestDrainMaterialization(unittest.TestCase):
 
         # The validator reads op read/writes, which need an active graph
         # handler (op.get_read_writes -> V.graph.sizevars), exactly as in the
-        # production call site inside _prepare_buffers.
+        # production call site, optimizer.BuildOptions.run.
         with V.set_graph_handler(graph):
             return boundary_clones_module.validated_drain_plans(
                 graph,
@@ -6795,7 +6795,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
     def _spliced_graph(self, *, as_push_sees_it=False):
         """The spliced graph, flattened by ``expand``; or, with
         ``as_push_sees_it``, kept nested and shown as the flat ``OpsView``
-        a pre-scheduling pass (the allocator's push among them) works on."""
+        a pre-scheduling pass (apply_plan's push among them) works on."""
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
         )

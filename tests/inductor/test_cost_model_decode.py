@@ -936,21 +936,21 @@ def test_a_mixed_nest_scales_only_the_level_that_re_writes(monkeypatch):
     assert factors["arg1"] == 2  # re-read by the row loop, walked by the inner loop
 
 
-# ------------------- the same work on both matmul models (allocator and report)
+# ------------------- the same work on both matmul models (optimizer and report)
 #
-# The scratchpad allocator prices with ``use_bundled_cost_model=False``: the UPSTREAM
+# The LX optimizer prices with ``use_bundled_cost_model=False``: the UPSTREAM
 # model rebuilds per-trip M/N/K axes from the features and calls
 # ``work_division._matmul_execution_cost``. The report (``cost_model_pass``) uses the
 # default BUNDLED model, which reads ``matmul_macs``. Both must charge the work of
 # the whole loop, and neither may multiply a buffer that already spans the trips.
 
 
-def _allocator_compute_ns(feature):
+def _optimizer_compute_ns(feature):
     from torch_spyre._inductor import cost_model
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    assert _COST_PARAMS.use_bundled_cost_model is False
-    return cost_model._matmul_ns_upstream([feature], _COST_PARAMS)
+    assert COST_PARAMS.use_bundled_cost_model is False
+    return cost_model._matmul_ns_upstream([feature], COST_PARAMS)
 
 
 def _report_compute_ns(feature):
@@ -995,7 +995,7 @@ def _expert_matmuls(monkeypatch, trips):
 def test_loop_passes_do_not_multiply_the_batch_split_penalty_twice(monkeypatch):
     """The same physical BMM batch split costs once per invocation in either form."""
     from torch_spyre._inductor import cost_model as cm
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     E, B, M, N, K = 8, 2, 512, 128, 64
     b, m, n, r0 = sympy.symbols("b m n r0", integer=True)
@@ -1019,30 +1019,30 @@ def test_loop_passes_do_not_multiply_the_batch_split_penalty_twice(monkeypatch):
         **common,
     )
     assert (_passes(body), _passes(stacked)) == (E, 1)
-    expected = E * _COST_PARAMS.mm_batch_split_ns_per_step
+    expected = E * COST_PARAMS.mm_batch_split_ns_per_step
     assert expected > 0
-    without_batch = dataclasses.replace(_COST_PARAMS, mm_batch_split_ns_per_step=0)
+    without_batch = dataclasses.replace(COST_PARAMS, mm_batch_split_ns_per_step=0)
     for feature in (body, stacked):
-        assert cm._matmul_batch_split_ns([feature], _COST_PARAMS) == expected
-        assert _allocator_compute_ns(feature) - cm._matmul_ns_upstream(
+        assert cm._matmul_batch_split_ns([feature], COST_PARAMS) == expected
+        assert _optimizer_compute_ns(feature) - cm._matmul_ns_upstream(
             [feature], without_batch
         ) == pytest.approx(expected)
-    assert _allocator_compute_ns(body) == pytest.approx(_allocator_compute_ns(stacked))
+    assert _optimizer_compute_ns(body) == pytest.approx(_optimizer_compute_ns(stacked))
 
 
 def test_both_matmul_models_charge_every_trip_of_a_stationary_output_loop(
     monkeypatch,
 ):
-    """Review of #4996 (cyang49): the allocator's model ignored the corrected work.
+    """Review of #4996 (cyang49): the optimizer's model ignored the corrected work.
 
     A 128-expert loop whose body matmul re-writes one ``[T, N]`` buffer each trip
-    does 128 experts of work. Before, the allocator's model priced one expert: it
+    does 128 experts of work. Before, the optimizer's model priced one expert: it
     rebuilds ``B = out_elems / (M * N) = 1`` and never read ``matmul_macs``."""
     one, _ = _expert_matmuls(monkeypatch, 1)
     stationary, _ = _expert_matmuls(monkeypatch, 128)
     assert _passes(stationary) == 128
-    assert _allocator_compute_ns(stationary) == pytest.approx(
-        128 * _allocator_compute_ns(one), rel=1e-12
+    assert _optimizer_compute_ns(stationary) == pytest.approx(
+        128 * _optimizer_compute_ns(one), rel=1e-12
     )
     assert _report_compute_ns(stationary) == pytest.approx(
         128 * _report_compute_ns(one), rel=1e-12
@@ -1056,11 +1056,11 @@ def test_both_matmul_models_charge_a_stacked_output_loop_once(monkeypatch):
     one, _ = _expert_matmuls(monkeypatch, 1)
     stationary, stacked = _expert_matmuls(monkeypatch, 128)
     assert _passes(stacked) == 1
-    assert _allocator_compute_ns(stacked) == pytest.approx(
-        _allocator_compute_ns(stationary), rel=1e-12
+    assert _optimizer_compute_ns(stacked) == pytest.approx(
+        _optimizer_compute_ns(stationary), rel=1e-12
     )
-    assert _allocator_compute_ns(stacked) == pytest.approx(
-        128 * _allocator_compute_ns(one), rel=1e-12
+    assert _optimizer_compute_ns(stacked) == pytest.approx(
+        128 * _optimizer_compute_ns(one), rel=1e-12
     )
     assert _report_compute_ns(stacked) == pytest.approx(
         _report_compute_ns(stationary), rel=1e-12
@@ -1102,12 +1102,12 @@ def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_tr
         },
     )
     assert _passes(page_loop) == 16
-    assert _allocator_compute_ns(page_loop) == pytest.approx(
-        16 * _allocator_compute_ns(page_one), rel=1e-12
+    assert _optimizer_compute_ns(page_loop) == pytest.approx(
+        16 * _optimizer_compute_ns(page_one), rel=1e-12
     )
     assert _passes(row_loop) == 1
-    assert _allocator_compute_ns(row_loop) == pytest.approx(
-        _allocator_compute_ns(page_one), rel=1e-12
+    assert _optimizer_compute_ns(row_loop) == pytest.approx(
+        _optimizer_compute_ns(page_one), rel=1e-12
     )
 
     k_slices = dict(
@@ -1125,8 +1125,8 @@ def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_tr
         monkeypatch, trips=[4], tiled_out=[[]], tiled_red=[[0]], **k_slices
     )
     assert _passes(k_loop) == 4
-    assert _allocator_compute_ns(k_loop) == pytest.approx(
-        4 * _allocator_compute_ns(k_one), rel=1e-12
+    assert _optimizer_compute_ns(k_loop) == pytest.approx(
+        4 * _optimizer_compute_ns(k_one), rel=1e-12
     )
 
 
@@ -1157,15 +1157,15 @@ def test_both_matmul_models_charge_a_mixed_nest_level_by_level(monkeypatch):
         **common,
     )
     assert (_passes(single), _passes(nest)) == (1, 4)
-    assert _allocator_compute_ns(nest) == pytest.approx(
-        4 * _allocator_compute_ns(single), rel=1e-12
+    assert _optimizer_compute_ns(nest) == pytest.approx(
+        4 * _optimizer_compute_ns(single), rel=1e-12
     )
     assert _report_compute_ns(nest) == pytest.approx(
         4 * _report_compute_ns(single), rel=1e-12
     )
 
 
-def test_a_record_without_a_loop_keeps_its_allocator_price(monkeypatch):
+def test_a_record_without_a_loop_keeps_its_optimizer_price(monkeypatch):
     """A single-pass record, and a record whose MAC count is missing, are priced
     exactly as before: one call of the execution model with the rebuilt axes."""
     import dataclasses
@@ -1184,9 +1184,9 @@ def test_a_record_without_a_loop_keeps_its_allocator_price(monkeypatch):
         shared_weight=shared,
         include_hbm=False,
     )
-    assert _allocator_compute_ns(one) == pytest.approx(direct, rel=1e-12)
+    assert _optimizer_compute_ns(one) == pytest.approx(direct, rel=1e-12)
     no_macs = dataclasses.replace(one, matmul_macs=0)
-    assert _allocator_compute_ns(no_macs) == pytest.approx(direct, rel=1e-12)
+    assert _optimizer_compute_ns(no_macs) == pytest.approx(direct, rel=1e-12)
 
 
 def test_the_extractor_marks_the_reads_that_advance_with_the_loop_variable(monkeypatch):
@@ -1320,9 +1320,9 @@ def test_a_read_carrying_only_the_levels_tiled_dim_is_re_read_every_trip(
 
 
 # Through the callers. The cost builds its objective from the builder's
-# ``node_features`` (the legal menu goes in) and prices
-# with its own ``_COST_PARAMS``; the report calls ``extract_op_features(op)`` with no
-# menu and the default params.
+# ``node_features`` (the legal menu goes in) and prices with
+# ``optimizer.pricing.COST_PARAMS``; the report calls ``extract_op_features(op)``
+# with no menu and the default params.
 
 
 def _row_tiled_expert_matmul():
@@ -1351,10 +1351,10 @@ _IT_SPACE = {d0: 64, d1: 64, d2: 64}
 _MENU = [{d0: 2, d1: 4}, {d1: 8}]  # 8 cores: the delivery estimate is nonzero
 
 
-def _allocator_features(
+def _optimizer_features(
     monkeypatch, op, chosen=0, *, menu=_MENU, it_space=_IT_SPACE, graph=None, is_lx=None
 ):
-    """The allocator's extraction with its legal ``menu``. ``chosen`` is a menu
+    """The optimizer's extraction with its legal ``menu``. ``chosen`` is a menu
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
     from torch_spyre._inductor.optimizer.builder import node_features
     from torch_spyre._inductor.optimizer.solver import sa_cooptimizer
@@ -1381,9 +1381,9 @@ def _allocator_features(
 
 def _delivery_ns(feature, params=None):
     from torch_spyre._inductor.cost_model import _partitioned_operand_read_excess
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    return _partitioned_operand_read_excess([feature], params or _COST_PARAMS)
+    return _partitioned_operand_read_excess([feature], params or COST_PARAMS)
 
 
 def _without(feature, name):
@@ -1394,12 +1394,12 @@ def _without(feature, name):
     )
 
 
-def test_the_allocator_prices_loop_delivery_only_for_reads_the_loop_variable_walks(
+def test_the_optimizer_prices_loop_delivery_only_for_reads_the_loop_variable_walks(
     monkeypatch,
 ):
     """Both reads advance with ``u0``: both are walked once and both
-    get the allocator's loop-delivery estimate."""
-    walked = _allocator_features(monkeypatch, _row_tiled_expert_matmul())
+    get the optimizer's loop-delivery estimate."""
+    walked = _optimizer_features(monkeypatch, _row_tiled_expert_matmul())
     flags = {
         a.name: (a.advances_with_loop_var, a.loop_factor, a.has_partitioning_candidate)
         for a in walked.args
@@ -1412,7 +1412,7 @@ def test_the_allocator_prices_loop_delivery_only_for_reads_the_loop_variable_wal
 def test_the_report_omits_the_loop_delivery_estimate(monkeypatch):
     """The report extracts without the legal menu, so no read has partitioning
     evidence and the estimate is omitted for every shape, eligible or not. Its
-    totals therefore need not rank eligible looped-matmul plans as the allocator
+    totals therefore need not rank eligible looped-matmul plans as the optimizer
     does."""
     from torch_spyre._inductor.cost_model import CostParams
 
@@ -1506,9 +1506,9 @@ def _moe_gate(hidden=_K, cols=_N, bank_dtype=DataFormats.SEN169_FP16):
 
 def _requests_ns(ops, params=None):
     from torch_spyre._inductor.cost_model import _loop_operand_request_excess
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-    return _loop_operand_request_excess(ops, params or _COST_PARAMS)
+    return _loop_operand_request_excess(ops, params or COST_PARAMS)
 
 
 @pytest.mark.parametrize(
@@ -1599,16 +1599,16 @@ def test_operand_geometry_needs_a_menu_for_symbolic_stick_splits(monkeypatch):
 def test_a_looped_operand_read_is_charged_the_slower_of_requests_and_delivery(
     monkeypatch, shape, split, ns, cores
 ):
-    """Through the allocator's extraction and params: the bank's DMA requests and
+    """Through the optimizer's extraction and params: the bank's DMA requests and
     its loop-delivery estimate are excess time over the same bytes/peak, so the read
     is charged the larger, never the sum. Short runs add requests; long runs, or a
     delivery-bound read, keep the previous price. The report extracts without the
     legal menu, so it has no delivery estimate and charges the requests alone."""
     from torch_spyre._inductor.cost_model import CostParams, predict_ops
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     op, graph, space = _moe_gate(*shape)
-    feature = _allocator_features(
+    feature = _optimizer_features(
         monkeypatch,
         op,
         menu=[split, {d0: 8}],
@@ -1630,8 +1630,8 @@ def test_a_looped_operand_read_is_charged_the_slower_of_requests_and_delivery(
             for a in feature.args
         ],
     )
-    assert predict_ops([feature], _COST_PARAMS) - predict_ops(
-        [stripped], _COST_PARAMS
+    assert predict_ops([feature], COST_PARAMS) - predict_ops(
+        [stripped], COST_PARAMS
     ) == pytest.approx(added, rel=1e-9)
     report = _features(
         monkeypatch,
@@ -1658,14 +1658,14 @@ def test_a_looped_operand_read_is_charged_the_slower_of_requests_and_delivery(
 def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate(
     monkeypatch, menu, bank_dtype, declined
 ):
-    """The allocator's symbolic run and objective, at each legal candidate, equal
+    """The optimizer's symbolic run and objective, at each legal candidate, equal
     that candidate's concrete extraction and price. A read whose geometry is not
     proven at every candidate, or not fp16, declines everywhere, never a price for
     some candidates only. CP-SAT keeps the term at every pinned candidate."""
     from test_cost_model_replication import _solve_pinned
 
     from torch_spyre._inductor.cost_model import predict_ops
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
     op, graph, space = _moe_gate(bank_dtype=bank_dtype)
     names = {d1: "split_n", d2: "split_k", d0: "split_m"}  # _solve_pinned's order
@@ -1673,13 +1673,13 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
         d: sympy.Symbol(n, integer=True, positive=True) for d, n in names.items()
     }
     kwargs = dict(menu=menu, it_space=space, graph=graph)
-    symbolic = _allocator_features(monkeypatch, op, symbols, **kwargs)
+    symbolic = _optimizer_features(monkeypatch, op, symbols, **kwargs)
     term = sympy.sympify(_requests_ns([symbolic]))
-    objective = sympy.sympify(predict_ops([symbolic], _COST_PARAMS))
+    objective = sympy.sympify(predict_ops([symbolic], COST_PARAMS))
     pinned = [tuple(c.get(d, 1) for d in names) for c in menu]
     priced = []
     for i, candidate in enumerate(menu):
-        concrete = _allocator_features(monkeypatch, op, i, **kwargs)
+        concrete = _optimizer_features(monkeypatch, op, i, **kwargs)
         at = {symbols[d]: candidate.get(d, 1) for d in names}
         for name in ("arg0", "arg1"):
             run = _read(symbolic, name).read_run_bytes
@@ -1692,7 +1692,7 @@ def test_the_symbolic_operand_price_equals_the_concrete_price_at_every_candidate
         priced.append(expected)
         assert float(term.xreplace(at)) == pytest.approx(expected, abs=1e-3)
         assert float(objective.xreplace(at)) == pytest.approx(
-            float(predict_ops([concrete], _COST_PARAMS)), rel=1e-9
+            float(predict_ops([concrete], COST_PARAMS)), rel=1e-9
         )
         assert _solve_pinned(term, pinned, i) == pytest.approx(expected, abs=2.0)
     # At the one-stick candidate only the bank's runs are short: declined, it adds
@@ -1706,12 +1706,12 @@ def test_a_looped_read_without_a_loop_variable_keeps_loop_delivery_disabled(
     """An op in a loop that lists no loop variable moves nothing with the loop, so
     its read is re-read every trip and loop delivery stays off.
 
-    The allocator has a legal partitioning menu, but no for_each_tile variable, so
+    The optimizer has a legal partitioning menu, but no for_each_tile variable, so
     no read advances with a loop variable.
     """
     op = _row_tiled_expert_matmul()
     op.dim_hints = []
-    feature = _allocator_features(monkeypatch, op)
+    feature = _optimizer_features(monkeypatch, op)
     read = _read(feature, "arg0")
     assert read.loop_factor == 8
     assert read.has_partitioning_candidate

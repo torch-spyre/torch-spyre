@@ -83,7 +83,7 @@ class CandidateDivisionTest(TestCase):
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
         from torch_spyre._inductor.optimizer.builder import node_features
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.relayouts import _relayout_consumer_costs
 
         m, n, k = sympy.symbols("m n k", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
@@ -103,7 +103,7 @@ class CandidateDivisionTest(TestCase):
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
             patch("torch_spyre._inductor.cost_model.predict_ops", return_value=1.0),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.relayouts.op_read_writes",
                 return_value=SimpleNamespace(reads=[SimpleNamespace(name="weight")]),
             ),
             # The fake op has no read/writes to classify its split axes from;
@@ -127,7 +127,7 @@ class CandidateDivisionTest(TestCase):
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            ScratchpadAllocator._relayout_consumer_costs(
+            _relayout_consumer_costs(
                 op,
                 divisions,
                 "weight",
@@ -318,20 +318,20 @@ class SymbolicTiledFeatureTest(TestCase):
     ``explain()`` (the ``SPYRE_DUMP_COST`` report path) is deliberately NOT
     covered here: it is reached only from ``dump_cost_model``'s dump hook on the
     deterministic pre-scheduling extraction, never from
-    ``ScratchpadAllocator``'s symbolic path -- so it never sees a symbolic
+    the optimizer's symbolic path -- so it never sees a symbolic
     feature and there is no regression surface to test.
 
     Tests that model the co-optimizer's objective take its derate settings from
-    ``allocator._COST_PARAMS``, which every symbolic call in the allocator
+    ``optimizer.pricing.COST_PARAMS``, which every symbolic call in the optimizer
     passes. Those zero the coarse-underfill and LX-spill exponents, so neither
     derate keeps the split symbol. With the default params both derates are
-    fractional powers of a symbolic ``rpc``. The rest of ``_COST_PARAMS`` (the
+    fractional powers of a symbolic ``rpc``. The rest of ``COST_PARAMS`` (the
     upstream matmul model) needs matmul fields this fixture predates, so it is
     left at the defaults.
     """
 
-    #: The ``CostParams`` fields with which ``allocator._COST_PARAMS`` neutralizes
-    #: the tiling derates.
+    #: The ``CostParams`` fields with which ``optimizer.pricing.COST_PARAMS``
+    #: neutralizes the tiling derates.
     _DERATE_FIELDS = (
         "coarse_underfill_exp",
         "coarse_underfill_col_exp",
@@ -342,11 +342,11 @@ class SymbolicTiledFeatureTest(TestCase):
 
     @classmethod
     def _params(cls) -> CostParams:
-        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+        from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
         return dataclasses.replace(
             CostParams(),
-            **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
+            **{f: getattr(COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
     #: One residency symbol PER BUFFER NAME, matching ``Sym.is_lx``
@@ -357,7 +357,7 @@ class SymbolicTiledFeatureTest(TestCase):
     def _sym_is_lx(name: str) -> sympy.Symbol:
         return sympy.Symbol(f"is_lx_{name}", integer=True, nonnegative=True)
 
-    #: What the allocator's split symbols look like (see ``Sym.core_divs``):
+    #: What the optimizer's split symbols look like (see ``Sym.core_divs``):
     #: positive integer, one per stride coefficient. A single stand-in is enough here --
     #: only its SHAPE (must not survive) is under test, not its identity.
     SPLIT = sympy.Symbol("output_split_buf0_d0", integer=True, positive=True)
@@ -625,9 +625,9 @@ class SymbolicMatmulSplitCostTest(TestCase):
     M, N, K, DTYPE_BYTES = 1024, 1024, 64, 2
 
     def _params(self):
-        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+        from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
-        return _COST_PARAMS
+        return COST_PARAMS
 
     def _matmul(self) -> OpFeatures:
         """The record ``_matmul_features`` emits under symbolic work slices.
@@ -934,7 +934,7 @@ def test_loop_trip_without_a_program_raises_for_a_built_node_member():
     assert _loop_features(member, program)[0] == 4
     with pytest.raises(LoopProgramRequired, match="pass the LoopProgram"):
         _loop_features(member, None)
-    # The allocator's best-effort handlers catch these; a missing program must not
+    # The optimizer's best-effort handlers catch these; a missing program must not
     # hide behind them as an unpriced solve.
     assert not issubclass(LoopProgramRequired, (ValueError, RuntimeError, TypeError))
 

@@ -47,6 +47,7 @@ it is rejected instead.
 
 import contextlib
 import dataclasses
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -62,18 +63,30 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
 from torch_spyre._inductor import work_division
 from torch_spyre._inductor.optimizer import hardware
-from torch_spyre._inductor.optimizer import optimize as optimize_module
+from torch_spyre._inductor.optimizer import divisions as divisions_module
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer.divisions import DivisionCandidates, DivisionMap
 from torch_spyre._inductor.optimizer.graph import Box, TilingPin
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer.optimizer import (
+    BuildOptions,
+    Optimizer,
+    TilingMenus,
+)
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.optimizer.solver.errors import SolveError
+from torch_spyre._inductor.optimizer.solver.greedy import first_fit
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver.solver_type import (
+    SolverType,
+    configured_solver,
+)
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -182,10 +195,9 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         )
         return result
 
-    # The one switch for who runs the planner: the pass and LX planning ask it.
-    in_pass = mock.patch.object(
-        allocator_module, "allocator_plans_span_overflow", lambda allocator, g: False
-    )
+    # The one switch for who runs the planner: the ``Generate`` state and the
+    # planning states after it ask it.
+    in_pass = mock.patch.object(SolverType, "plans_span_overflow", False)
     torch._dynamo.reset()
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
@@ -481,34 +493,51 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
 
 @needs_ortools
 def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
-    """The predicate asks ``allocator_for``, so this states the outcome
-    independently: only CP-SAT with ortools takes the menus, and only with
-    span-overflow tiling and LX planning on, whether or not the graph has
-    sharded placements."""
-    on = {"ignore_span_overflow_hints": False, "lx_planning": True}
+    """Of the solver types config can ask for, only CP-SAT with ortools takes the
+    menus, and only with span-overflow tiling and LX planning on, whether or not
+    the graph has sharded placements."""
+    on = {
+        "ignore_span_overflow_hints": False,
+        "lx_planning": True,
+        "co_optimizing_lx_planning": True,
+    }
+    no_coopt = {"layout_solver": "cpsat", "co_optimizing_lx_planning": False}
     cases = [  # (config changes, ortools present, expected)
         ({"layout_solver": "cpsat"}, True, True),
         # Without ortools, cpsat degrades to first-fit placement, which takes
-        # no menus.
-        ({"layout_solver": "cpsat"}, False, False),
+        # no menus. It cannot choose work divisions either, so asking it to
+        # raises (below).
+        (no_coopt, False, False),
+        (no_coopt, True, False),
         ({"layout_solver": "simulated_annealing"}, True, False),
         ({"layout_solver": "cpsat", "ignore_span_overflow_hints": True}, True, False),
         ({"layout_solver": "cpsat", "lx_planning": False}, True, False),
     ]
-    decides = allocator_module.solve_decides_span_overflow_tiling
+
+    def decides():
+        solver = configured_solver()
+        return solver is not None and solver.plans_span_overflow
+
     for changes, with_ortools, expected in cases:
         cp_model = ilp_solver_ortools.cp_model if with_ortools else None
         with (
             config.patch({**on, **changes}),
             mock.patch.object(ilp_solver_ortools, "cp_model", cp_model),
         ):
-            assert decides(SimpleNamespace()) == expected, changes
-    # A graph with sharded placements is planned in the allocator too: the
+            assert decides() == expected, changes
+    with (
+        config.patch({**on, "layout_solver": "cpsat"}),
+        mock.patch.object(ilp_solver_ortools, "cp_model", None),
+        pytest.raises(ValueError, match="no core-division-capable solver"),
+    ):
+        configured_solver()
+    # A graph with sharded placements gets its menus from the same state: the
     # shard plan runs on the untiled graph, and the solve refuses a group on
     # sharded storage (``test_span_overflow_tiling_refuses_ops_on_sharded_storage``).
     sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
     with config.patch({**on, "layout_solver": "cpsat"}):
-        assert decides(sharded)
+        state = optimizer_module._after_generate(sharded, SPYRE_V1, configured_solver())
+    assert isinstance(state, TilingMenus)
 
 
 def _stand_in(name):
@@ -655,9 +684,9 @@ def _candidates(
         mock.patch.object(
             enumerate_tilings, "enumerate_tile_options", enumerate_options
         ),
-        mock.patch.object(allocator_module, "_spec_within_read_distance", within),
+        mock.patch.object(divisions_module, "_spec_within_read_distance", within),
         mock.patch.object(
-            allocator_module, "_op_read_span_is_evaluable", lambda op: evaluable
+            divisions_module, "_op_read_span_is_evaluable", lambda op: evaluable
         ),
         mock.patch.object(
             span_overflow_hint_analysis,
@@ -871,57 +900,65 @@ _OPTIMIZER_STEPS = (
     "divide_later",
     "pin_work_divisions",
     "report_output_layouts",
-    "plan_allocation",
 )
 
 
 @pytest.mark.parametrize(
-    "solve_tiles, solve_divides, generated",
+    "solver, generated, planned_first",
     [
-        (True, True, ["plan_sharded_hbm", "divide_later"]),
         (
-            False,
-            True,
+            SolverType(family=ilp_solver_ortools.OrToolsFamily, divides_work=True),
+            ["plan_sharded_hbm", "divide_later"],
+            "tiling_menus",
+        ),
+        (
+            SolverType(family=SAFamily, divides_work=True),
             [
                 "span_overflow_groups",
                 "apply_pinned_tilings",
                 "plan_sharded_hbm",
                 "divide_later",
             ],
+            "build_options",
         ),
         (
-            False,
-            False,
+            SolverType(placement=first_fit),
             [
                 "span_overflow_groups",
                 "apply_pinned_tilings",
                 "plan_sharded_hbm",
                 "pin_work_divisions",
             ],
+            "build_options",
         ),
     ],
     ids=["cpsat", "annealer", "greedy"],
 )
 def test_the_optimizer_pins_what_the_solve_does_not_decide(
-    solve_tiles, solve_divides, generated
+    solver, generated, planned_first
 ):
-    """The steps of ``optimize`` depend on the solve only while it generates the
-    graph: the tilings and the divisions are pinned unless the solve decides
-    them. The planning after it is the same for all."""
+    """``Generate`` pins the tilings and the divisions unless the solve decides
+    them. The planning after it starts with the menus of tilings where the solve
+    picks from them, and with the solve's options where it does not."""
     calls = MagicMock()
-    with mock.patch.multiple(
-        optimize_module,
-        solve_decides_span_overflow_tiling=lambda graph: solve_tiles,
-        solve_decides_work_division=lambda: solve_divides,
-        optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
-        **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
+    calls.tiling_menus.return_value = calls.build_options.return_value = None
+    with (
+        config.patch({"ignore_span_overflow_hints": False}),
+        mock.patch.multiple(
+            optimizer_module,
+            configured_solver=lambda: solver,
+            optimization_graph=lambda graph: SimpleNamespace(nodes=[]),
+            **{name: getattr(calls, name) for name in _OPTIMIZER_STEPS},
+        ),
+        mock.patch.object(TilingMenus, "run", calls.tiling_menus),
+        mock.patch.object(BuildOptions, "run", calls.build_options),
     ):
-        optimize_module.optimize(SimpleNamespace(operations=[]))
+        optimizer_module.optimize(SimpleNamespace(operations=[]))
     assert [call[0] for call in calls.mock_calls] == [
         "build_optimization_graph",
         *generated,
         "report_output_layouts",
-        "plan_allocation",
+        planned_first,
     ]
 
 
@@ -933,24 +970,25 @@ def test_the_optimizer_plans_on_its_own_graph_and_drops_it(error):
     before = pins.optimization_graph(lowering)
     planned_on = []
 
-    def plan(graph):
-        planned_on.append(pins.built_graph(graph))
+    def plan(state):
+        planned_on.append(pins.built_graph(state.lowering))
         if error is not None:
             raise error
 
     raises = pytest.raises(RuntimeError, match="raised by the test")
+    solver = SolverType(family=ilp_solver_ortools.OrToolsFamily, divides_work=True)
     with (
+        config.patch({"ignore_span_overflow_hints": False}),
         mock.patch.multiple(
-            optimize_module,
-            solve_decides_span_overflow_tiling=lambda graph: True,
-            solve_decides_work_division=lambda: True,
+            optimizer_module,
+            configured_solver=lambda: solver,
             plan_sharded_hbm=lambda graph: None,
             report_output_layouts=lambda graph: None,
-            plan_allocation=plan,
         ),
+        mock.patch.object(TilingMenus, "run", plan),
         raises if error is not None else contextlib.nullcontext(),
     ):
-        optimize_module.optimize(lowering)
+        optimizer_module.optimize(lowering)
     (graph,) = planned_on
     assert graph is not None and graph is not before
     assert pins.built_graph(lowering) is None
@@ -976,7 +1014,7 @@ def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
 
 
 def test_the_solve_tiles_a_restickify_unless_its_direct_read_is_open():
-    """The allocator may pin a restickify with an open direct graph-input read
+    """The builder may pin a restickify with an open direct graph-input read
     untiled after its menu is fixed. Any other is tiled like a pointwise op."""
     from torch_spyre._inductor import padding
 
@@ -994,22 +1032,22 @@ def test_the_solve_tiles_a_restickify_unless_its_direct_read_is_open():
         )
 
 
-def _cpsat_allocator():
+def _cpsat_solver():
     with config.patch(_CPSAT):
-        return allocator_module.allocator_for(
-            allocator_module.family_for("cpsat", SPYRE_V1)
-        )
+        return configured_solver()
 
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT ``plan_allocation`` runs the span-overflow planner. It
-    tiles the kept groups with the planner's tilings and passes the menus of the
-    others to the solve. If the solve fails, it tiles those groups too, then
-    plans the graph with the simulated annealing solver. The allocator stores
-    none of it: the same one then plans a graph without menus."""
-    allocator, graph = _cpsat_allocator(), object()
-    stored = dict(vars(allocator))
+    """Under CP-SAT the plan starts with ``TilingMenus``, which runs the
+    span-overflow planner. It tiles the kept groups with the planner's tilings
+    and passes the menus of the others on. If the solve fails, ``Replan`` tiles
+    those groups too, then plans the graph with the simulated annealing solver.
+    The optimizer stores none of it: the same one then plans a graph without
+    menus."""
+    graph = SimpleNamespace(operations=[])
+    optimizer = Optimizer(SPYRE_V1, _cpsat_solver())
+    stored = dict(vars(optimizer))
     tilings = coarse_tiling.SpanOverflowTilings(
         {"buf0": (_D0,)}, left=["left"], kept=["kept"]
     )
@@ -1017,25 +1055,27 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     def steps(*, planner_in_pass=False, error=None):
         calls = MagicMock()
         calls.solve.side_effect = error
-        fallback = allocator_module.ScratchpadAllocator
+
+        def plan(state):
+            record = calls.fallback if state.replanned else calls.solve
+            record(state.lowering, state.solver.family, menus=state.menus)
+
         with (
             config.patch(_CPSAT),
             mock.patch.multiple(
-                allocator_module,
-                allocator_for=lambda family: allocator,
-                anchor_lx_relayout_ownership=MagicMock(),
-                allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
+                optimizer_module,
                 span_overflow_tilings=lambda g: tilings,
                 apply_pinned_tilings=calls.tile,
             ),
-            mock.patch.object(allocator, "plan", calls.solve),
-            mock.patch.object(fallback, "plan", calls.fallback),
+            mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
+            mock.patch.object(BuildOptions, "run", plan),
         ):
-            allocator_module.plan_allocation(graph)
+            optimizer.plan(graph)
         return calls.mock_calls
 
     def solve(menus):
-        return mock.call.solve(graph, span_overflow_menus=menus)
+        family = ilp_solver_ortools.OrToolsFamily
+        return mock.call.solve(graph, family, menus=menus)
 
     tile_kept = mock.call.tile(graph)
     tile_left = mock.call.tile(graph, solve_failed=True)
@@ -1044,36 +1084,40 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         tile_kept,
         solve(tilings.menus),
         tile_left,
-        mock.call.fallback(graph),
+        mock.call.fallback(graph, SAFamily, menus={}),
     ]
     assert steps(planner_in_pass=True) == [solve({})]
-    assert vars(allocator) == stored
+    assert vars(optimizer) == stored
 
 
 @needs_ortools
 def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
-    """The menus reach ``_division_map``, which builds the candidates, and the
-    builder, which sets each op's menu on its node for the cost to price."""
-    allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
-    calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    """The menus reach ``division_map``, which builds the candidates, and the
+    build pass, which sets each op's menu on its node for the cost to price."""
+    calls, menus = MagicMock(), {"buf0": (_D0,)}
+    calls.divide.return_value = DivisionMap({}, set())
     calls.build.side_effect = StopIteration
     with (
-        mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.multiple(
+            optimizer_module,
+            validated_drain_plans=MagicMock(),
+            anchor_lx_relayout_ownership=MagicMock(),
+        ),
         mock.patch.object(Builder, "build_pass", calls.build),
-        mock.patch.object(allocator, "_division_map", calls.divide),
+        mock.patch.object(DivisionCandidates, "division_map", calls.divide),
         pytest.raises(StopIteration),
     ):
         graph = SimpleNamespace(operations=[])
         # Work division is left to the solve, which builds the candidates.
         pins.divide_later(pins.optimization_graph(graph), [])
-        allocator.plan(graph, span_overflow_menus=menus)
+        BuildOptions(graph, SPYRE_V1, _cpsat_solver(), menus=menus).run()
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 
 
 @needs_ortools
 def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
-    """If ``_division_map`` gives an op with a menu a candidate off that menu
+    """If ``division_map`` gives an op with a menu a candidate off that menu
     (here the op became pinned after the filter ran), it raises ``SolveError``.
     The fallback then tiles with the planner's tilings, so the compile goes on."""
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
@@ -1081,16 +1125,16 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
     with (
         config.patch({"auto_coarse_tiling": False}),
         mock.patch.multiple(
-            allocator_module,
+            divisions_module,
             _DivisionPins=pins,
             _fp8_matmul_consumer_seeds=lambda graph: {},
             _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
-            _legal_fixed_division=lambda op, divs, reason: divs,
+            legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
         graph = SimpleNamespace(operations=[op])
-        _cpsat_allocator()._division_map(
+        DivisionCandidates(_cpsat_solver()).division_map(
             graph,
             program=LoopProgram(graph),
             span_overflow_menus={"buf0": (_D0,)},
@@ -1104,13 +1148,12 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
     from torch._inductor.ir import ComputedBuffer, Pointwise
 
     op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-    allocator_class = allocator_module.ScratchpadAllocator
-    owner = MagicMock(spec=allocator_class)
+    owner = MagicMock(spec=DivisionCandidates)
     enumerate_splits = MagicMock(return_value=[{}])
     with (
         config.patch({"auto_coarse_tiling": auto}),
         mock.patch.multiple(
-            allocator_module,
+            divisions_module,
             enumerate_work_division_candidates=enumerate_splits,
             _core_division=lambda op,
             splits,
@@ -1123,7 +1166,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
             lambda op, spec: (["d"] * len(spec.axes), None),
         ),
     ):
-        divisions, _ = allocator_class._enumerate_core_divisions(
+        divisions, _ = DivisionCandidates._enumerate_core_divisions(
             owner, op, 4, tiling_menu=(_D0, _D1)
         )
     assert [d.tiling for d in divisions] == [_D0, _D1]
@@ -1227,8 +1270,9 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     """The SA co-optimizer raises rather than falls back when the apply refuses a
     tiling, so the search must not offer one the lowering will refuse (#6088).
 
-    Runs the allocator's two real entry points, ``_tiling_candidates`` (the menu)
-    and ``_division_space`` (the solver's tiling space), on a stand-in ``self``, with
+    Runs the two real entry points of ``DivisionCandidates``, ``_tiling_candidates``
+    (the menu) and ``division_space`` (the solver's tiling space), on a stand-in
+    ``self`` whose solver takes both, with
     the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
     own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
@@ -1240,10 +1284,8 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     op = SimpleNamespace(
         loop_member=None, get_operation_name=lambda: "buf0", get_name=lambda: "buf0"
     )
-    allocator = SimpleNamespace(
-        _tilings_from_menu=True,
-        _get_op_name=lambda o: "pointwise",
-        _solver_chooses_tilings=True,
+    candidates = SimpleNamespace(
+        solver=SimpleNamespace(tilings_from_menu=True, chooses_tilings=True)
     )
     calls = MagicMock()
     calls.options.return_value = [TileSpec()]
@@ -1255,10 +1297,10 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
             enumerate_tile_options=calls.options,
             build_tiling_space=calls.space,
         ),
+        mock.patch.object(divisions_module, "op_short_name", lambda o: "pointwise"),
     ):
-        allocator_class = allocator_module.ScratchpadAllocator
-        allocator_class._tiling_candidates(allocator, op, 4)
-        allocator_class._division_space(allocator, op)
+        DivisionCandidates._tiling_candidates(candidates, op, 4)
+        DivisionCandidates.division_space(candidates, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
     assert calls.mock_calls == [
@@ -1269,29 +1311,27 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
-    backstop for a new one: every call to the enumerator in ``allocator.py`` must
-    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
+    backstop for a new one: every call to the enumerator in the optimizer package
+    must pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
     ``coarse_tiling.py``: the one that builds the tiling space the span-overflow
     menus are checked against, and the one that generates their candidates.
     (``enumerate_tilings.py`` calls itself with the bound it was given, and
-    these two modules are its only other callers.)"""
+    these are its only other callers.)"""
     import ast
-    import inspect
 
-    from torch_spyre._inductor.scratchpad import allocator
-
-    def enumerator_calls(module):
+    def enumerator_calls(path):
         return [
             node
-            for node in ast.walk(ast.parse(inspect.getsource(module)))
+            for node in ast.walk(ast.parse(Path(path).read_text()))
             if isinstance(node, ast.Call)
             and getattr(node.func, "id", getattr(node.func, "attr", None))
             in ("enumerate_tile_options", "build_tiling_space")
         ]
 
-    calls = enumerator_calls(allocator)
+    package = Path(optimizer_module.__file__).parent
+    calls = [c for path in package.rglob("*.py") for c in enumerator_calls(path)]
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
-    menu_calls = enumerator_calls(coarse_tiling)
+    menu_calls = enumerator_calls(coarse_tiling.__file__)
     assert len(menu_calls) == 2, [ast.unparse(c)[:60] for c in menu_calls]
     for call in calls + menu_calls:
         bound = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}.get("max_dims")

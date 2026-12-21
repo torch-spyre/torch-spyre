@@ -987,10 +987,9 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the graph generation (optimizer.optimize.generate) pins no
-# span-overflow tiling. plan_allocation runs the planner instead, before the
-# allocator reads the graph (span_overflow_tilings, called by
-# allocator._plan_span_overflow). Each op of a planner group gets a
+# Under CP-SAT the graph generation (optimizer.optimizer.Generate) pins no
+# span-overflow tiling. The TilingMenus state runs the planner instead, before
+# the options are built (span_overflow_tilings). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
 # each menu, and apply_chosen_tilings applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
@@ -1019,7 +1018,7 @@ class _SolveTilingContext:
     graph, and each op's tiling space, built once per op."""
 
     def __init__(self, graph: GraphLowering) -> None:
-        from .allocator import _DivisionPins
+        from ..optimizer.divisions import _DivisionPins
 
         self.graph = graph
         self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
@@ -1110,7 +1109,10 @@ def _span_overflow_candidates(
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
     from ..wsr.span_overflow_hint_analysis import _reduction_range_tiling_active
-    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+    from ..optimizer.divisions import (
+        _op_read_span_is_evaluable,
+        _spec_within_read_distance,
+    )
 
     max_cores = config.sencores
     if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(
@@ -1217,9 +1219,8 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     """Run the span-overflow planner, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    ``plan_allocation`` calls this before the joint solve, when the graph
-    generation left the tilings to it (``solve_decides_span_overflow_tiling``).
-    A group whose
+    The optimizer calls this before the joint solve (``TilingMenus``), when the
+    solve picks the tilings (``SolverType.plans_span_overflow``). A group whose
     every op has a menu (:func:`_span_overflow_menu`) is left to the solve, and
     its pins say so. A group is left only whole, because it is one loop nest.
     The other groups are kept: the caller tiles them before the solve, with the

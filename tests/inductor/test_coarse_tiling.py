@@ -113,7 +113,6 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from torch_spyre._inductor.optimizer.graph import ceil_div
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -131,6 +130,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_index,
     compute_tile_stride,
 )
+from optimizer_utils import card
 from sog_boxes import box
 from utils_inductor import (
     assert_layout_equal,
@@ -7231,9 +7231,9 @@ class TestPredictFrame(unittest.TestCase):
         """What the solve prices an uneven tiling by: its footprint is the
         predicted tile of 4 rows, not 10 / 3 of them, and it runs the op over
         12 rows of a device extent of 10."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _uneven_padded_extents,
-            _uneven_tile_sizes,
+        from torch_spyre._inductor.optimizer.divisions import (
+            uneven_padded_extents,
+            uneven_tile_sizes,
         )
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -7249,10 +7249,10 @@ class TestPredictFrame(unittest.TestCase):
                 CoreDivisionAndTiling(tiling=uneven),
             ],
         )
-        buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
+        buffer.tile_sizes = uneven_tile_sizes(op, buffer)
         self.assertEqual(buffer.tile_sizes, {uneven: 4 * 64 * 2})
         self.assertEqual([buffer.per_core_size(i) for i in range(3)], [1280, 640, 512])
-        buffer.padded_extents = _uneven_padded_extents(op, buffer)
+        buffer.padded_extents = uneven_padded_extents(op, buffer)
         self.assertEqual(buffer.padded_extents, {0: (10, 10)})
         self.assertEqual(
             [buffer.padded_extent(0, cd.tiling) for cd in buffer.core_divisions],
@@ -8987,48 +8987,48 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     """
 
     def test_drain_lifetime_extension_reaches_graph_exit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.carries import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 3), "other": (2, 9)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 7), "other": (2, 9)})
 
     def test_drain_lifetime_extension_keeps_an_end_past_the_graph_exit(self):
         """max(): an end already past ``graph_end`` is kept, not shortened."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.carries import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 7)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
         self.assertEqual(live_ranges, {"buf2": (1, 7)})
 
     def test_drain_lifetime_extension_skips_a_name_with_no_range(self):
         """A drained storage with no uses has no range and no buffer to extend."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.carries import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"other": (2, 4)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"other": (2, 4)})
 
     def test_collective_drain_keeps_the_storage_lifetime(self):
         """The collective reads the storage after the drain, so the storage's
         own lifetime already covers the drain; extending it to the graph exit
         would hold every layer's carry in LX until the last layer."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.carries import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=_SentinelOp("ar"))
         live_ranges = {"buf2": (1, 3)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 3)})
 
     def test_drain_lifetime_extension_rejects_stale_in_place_handoff(self):
@@ -9036,10 +9036,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from collections import namedtuple
 
         from torch_spyre._inductor.optimizer import builder as builder_module
+        from torch_spyre._inductor.optimizer import carries as carries_module
         from torch_spyre._inductor import pass_utils as pass_utils_module
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.divisions import DivisionMap
         from torch_spyre._inductor.optimizer.graph import check_in_place_edges
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -9078,18 +9078,16 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
+        from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096)
-        allocator._validated_drain_plans = {
-            "carry": SimpleNamespace(storage_name="carry", collective=None)
-        }
+        drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
         mem_usage = {
             name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
         }
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
-            patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
+            patch.object(carries_module, "op_read_writes", side_effect=read_writes),
             # The optimization graph's build joins each op to what it reads.
             patch.object(pass_utils_module, "op_read_writes", side_effect=read_writes),
             # The program reads each op's accesses through its own import.
@@ -9097,30 +9095,29 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 loop_queries_module, "op_read_writes", side_effect=read_writes
             ),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=False
-            ),
-            patch.object(
                 builder_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(builder_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
-                allocator,
-                "_op_inputs_good_for_lx_inplace",
+                builder_module,
+                "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
-                allocator, "_residency_reasons", return_value=dict.fromkeys(by_name)
+                builder_module,
+                "residency_reasons",
+                return_value=dict.fromkeys(by_name),
             ),
-            patch.object(allocator, "_parent_residency_edges", return_value={}),
-            patch.object(allocator, "_cd_parent_matches", return_value={}),
-            patch.object(allocator, "_cd_parent_relayouts", return_value={}),
+            patch.object(builder_module, "parent_residency_edges", return_value={}),
+            patch.object(builder_module, "parent_matches", return_value={}),
+            patch.object(builder_module, "parent_relayouts", return_value={}),
         ):
             build = builder_module.BuildPass(
-                SPYRE_V1,
+                builder_module.Builder(card(4096), SolverType(family=OrToolsFamily)),
                 graph,
                 LoopProgram(graph.operations, input_names=()),
-                allocator,
-                allocator_module._DivisionMap(divisions, set()),
+                DivisionMap(divisions, set()),
+                drain_plans,
                 {},
             )
             built = build.run().boxes
@@ -9139,24 +9136,22 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def test_build_pass_rejects_a_stale_program(self):
         """The build checks its program before reading uses."""
         from torch_spyre._inductor.optimizer.builder import Builder
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
             OrToolsFamily,
         )
+        from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
-            Builder(SPYRE_V1).build_pass(
+            Builder(card(4096), SolverType(family=OrToolsFamily)).build_pass(
                 graph,
                 program=program,
-                planner=allocator,
                 division_map=SimpleNamespace(divisions={}),
             )
 

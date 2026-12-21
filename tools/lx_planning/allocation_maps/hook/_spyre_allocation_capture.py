@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capture graph-operation and LX-allocation records from allocator solves."""
+"""Capture graph-operation and LX-allocation records from the optimizer's solves."""
 
 from __future__ import annotations
 # ruff: noqa: E402, I001, RUF100
@@ -48,12 +48,12 @@ from torch._functorch._aot_autograd.logging_utils import (
 )
 
 from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
-from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer.optimizer import Decide
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_SOLVE = allocator_module.ScratchpadAllocator._solve
+_ORIGINAL_SOLVE = Decide.solve
 _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
@@ -72,22 +72,22 @@ def _capture_extract(self, solver, bufs):
     return result
 
 
-def _capture_solve(self, solver, graph, *args, **kwargs):
-    # Forward every other argument unchanged: the allocator's _solve signature
-    # gains keyword-only inputs over time, and this wrapper must not pin it.
-    allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
-    if not graph.divides_later:
+def _capture_solve(self, engine):
+    allocation = _ORIGINAL_SOLVE(self, engine)
+    if not self.graph.divides_later:
         # Only the co-optimizing solve, which chooses divisions, is captured.
         return allocation
-    self._capture_slot_spans = (
-        getattr(solver, "_capture_slot_spans", {} if not allocation else None)
-        if isinstance(solver, OrToolsFamily)
+    slot_spans = (
+        getattr(engine, "_capture_slot_spans", {} if not allocation else None)
+        if isinstance(engine, OrToolsFamily)
         else None
     )
     # Capture the solve's own result: apply_plan, which runs next, commits it
     # to the graph.
     try:
-        _capture_pre_commit(self, graph, allocation, fired_relayout_plans(solver.graph))
+        _capture_pre_commit(
+            self, allocation, slot_spans, fired_relayout_plans(engine.graph)
+        )
     except Exception:  # noqa: BLE001 - log capture errors; never break compilation
         # Inspection is best effort, but an omitted record must be visible.
         with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
@@ -105,7 +105,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
 
 
 OrToolsFamily._extract = _capture_extract
-allocator_module.ScratchpadAllocator._solve = _capture_solve
+Decide.solve = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:
@@ -318,7 +318,9 @@ def _graph_edges(graph):
     return producers, consumers, readable
 
 
-def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
+def _capture_pre_commit(state, allocation, spans, accepted_lx_relayouts):
+    graph = state.lowering
+    capacity = state.graph.capacity
     try:
         aot_path, model_name, nth_graph = get_aot_compilation_context()
         aot_graph_name = get_aot_graph_name()
@@ -352,7 +354,6 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     }
     # CP-SAT boxes use solver slots: operation i writes at 2*i and a cut's
     # optional copy executes at 2*i+1. These are not buffer.uses indices.
-    spans = allocator._capture_slot_spans
     if spans is None or set(spans) != {buffer.name for buffer in allocation}:
         raise ValueError("CP-SAT solved slot spans unavailable for capture")
 
@@ -488,7 +489,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
                 **operation,
                 "allocation_tick": index,
                 "watermark_bytes": watermark,
-                "capacity_bytes": allocator.size,
+                "capacity_bytes": capacity,
                 "active_resident_buffers": [buffer["name"] for buffer in active],
                 "buffers_at_watermark": [
                     buffer["name"]
@@ -521,13 +522,9 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         "inductor_graph_name": getattr(graph, "name", None),
         "inductor_graph_id": getattr(graph, "graph_id", None),
         "inductor_post_grad_graph_id": getattr(graph, "post_grad_graph_id", None),
-        "allocator": type(allocator).__name__,
-        "solver": (
-            allocator.layout_planning.__name__
-            if allocator.layout_planning is not None
-            else None
-        ),
-        "capacity_bytes": allocator.size,
+        "allocator": "Optimizer",
+        "solver": state.solver.name,
+        "capacity_bytes": capacity,
         "global_watermark_bytes": global_watermark,
         "max_operation_watermark_bytes": max(
             (row["watermark_bytes"] for row in timeline), default=0
@@ -537,7 +534,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
             == global_watermark
         ),
         "all_resident_spans_within_capacity": all(
-            buffer["address_bytes"] + buffer["reserved_size_bytes"] <= allocator.size
+            buffer["address_bytes"] + buffer["reserved_size_bytes"] <= capacity
             for buffer in resident
         ),
         "operation_count": len(operations),

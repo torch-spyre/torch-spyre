@@ -7,20 +7,20 @@ changes whether the division was worth taking — so solving them separately lea
 interaction on the table.
 
 For the packer it drives see [The permutation layout packer](permutation_packer.md).
-For the surrounding allocator and the other solvers, see
+For the surrounding optimizer and the other solvers, see
 [Scratchpad Planning](scratchpad_planning.md).
 
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`ScratchpadAllocator(layout_planning=SAFamily)`. It is also the family `plan_allocation` plans
-with again when a CP-SAT solve fails without a plan. Work division has left each op's split to
-the solve (`divide_later`), so the allocator's build (`Builder.build`) gives each box of the
+`SolverType(family=SAFamily, divides_work=True)`. It is also the family the `Replan` state plans
+with when a CP-SAT solve fails without a plan. Work division has left each op's split to
+the solve (`divide_later`), so the build (`Builder.build`) gives each box of the
 optimization graph its candidate division menu, the `division_pairs` compatibility relation on
 its data edges, and, where it could derive them, the per-candidate machinery that stands in for
 both (`division_space` and each edge's `residency`). The graph is then `under_constrained`, and
-the allocator calls the family's `plan_layout_and_core_divisions()`, which decides each box's
-`chosen_division` and `address` on the graph in place; `apply_plan` then writes them into the
+the `Decide` state calls the family's `plan_layout_and_core_divisions()`, which decides each box's
+`chosen_division` and `address` on the graph in place; `ApplyPlan` then writes them into the
 lowering.
 
 The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
@@ -118,7 +118,7 @@ for its share of the CPUs only.
 
 The descent (`_quench`) exists because the cool cannot resolve small differences.
 Its temperature starts at the size of a typical move and ends ten thousand times lower, which on a graph with a residency worth winning is still tens of nanoseconds.
-A difference far below that, such as the allocator's idle-core tie-break of under a nanosecond per op, is accepted in either direction with near equal odds, so the best state seen holds it at an arbitrary value.
+A difference far below that, such as the objective's idle-core tie-break of under a nanosecond per op, is accepted in either direction with near equal odds, so the best state seen holds it at an arbitrary value.
 The descent tries each op's one-step flips, takes any that lowers the score, and stops when none does or after as many tries as the cool had steps.
 It settles what one op's own division can improve, and leaves a gain that needs two ops to move together to the cool.
 On four hf-adapters models it takes 0.8% to 2.0% of the anneal's time.
@@ -164,11 +164,11 @@ already tiled is offered no tiling. This search still only finds tilings that pa
 residency.
 
 That payoff is not a derate. Every tiling-sensitive derate in the cost model is bounded by 1.0, and
-the objective's `_COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
+the objective's `COST_PARAMS` (`optimizer/pricing.py`) pins them at 1.0 besides, so none can rank a tiling above not
 tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as well as
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
-`ceil(extent / count)`, so its footprint is the tile the allocator predicts
+`ceil(extent / count)`, so its footprint is the tile the builder predicts
 (`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
 priced through `Sym.paddings`: output traffic always, compute for a pointwise op only. The companion
 charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
@@ -176,8 +176,8 @@ reads only its own extent of it. Such a count is offered only where every read a
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
 
-The tiling half is attached only where `ScratchpadAllocator._solver_chooses_tilings` holds: a
-solver that `generates_divisions()` (this engine), and `config.auto_coarse_tiling` (off by
+The tiling half is attached only where `SolverType.chooses_tilings` holds: a
+family that generates divisions (`generates_divisions`, this engine), and `config.auto_coarse_tiling` (off by
 default; see its comment).
 
 Four move types:
@@ -241,9 +241,9 @@ two revisions only once each.
 buffer's division space may tile, and the annealer binds each through the chosen config's
 `TileSpec.count_for`, 1 for an axis it leaves untiled. The builder's `node_features`
 resolves each axis to the op's loop variable and hands the symbols to the extractor as a candidate
-tiling (`dump_cost_model._candidate_tiling`). `tiles_output_dim` is then a condition over them, and
+tiling (`cost_features._candidate_tiling`). `tiles_output_dim` is then a condition over them, and
 every branch on it a `Piecewise` (`cost_model._select`). With the derates pinned and the loop
-re-read not double-counted (`_COST_PARAMS`), depth reaches the price mainly through the
+re-read not double-counted (`COST_PARAMS`), depth reaches the price mainly through the
 `loop_factor` of each operand the loop re-reads.
 
 ### Residency across a tiling boundary
@@ -254,7 +254,7 @@ Nothing gives that residency back yet; a tile-local staging copy, placed by the 
 
 ### LX relayouts
 
-The allocator hands the engine one `Relayout` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
+The builder hands the engine one `Relayout` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
 A copy is the LX destination of one (source, destination view) shuffle, and its residency is the decision that the shuffle fires.
 A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so on a given edge the divisions alone name the copy that serves it.
 
@@ -331,7 +331,7 @@ rejected move.
 
 **Memory-only** is the fallback, taken when `cost_expr` is `None` (the normal case for anything
 driving serialized captures, including the tests) or when it can't be compiled here — an
-unrecognized free symbol (e.g. a dynamic-shape symbol the allocator's build left in), or a
+unrecognized free symbol (e.g. a dynamic-shape symbol the build left in), or a
 construction error `_build_score_fn` catches. It counts the HBM traffic a spill adds over
 residency, converted once to fixed-point microseconds. Being *differential*, a resident buffer
 contributes exactly zero and only spilled buffers are summed. Its weakness is why the cost model
@@ -405,7 +405,7 @@ and resolve normally.
 
 ## Related documents
 
-* [Scratchpad Planning](scratchpad_planning.md) — the allocator, the other solvers, and the
+* [Scratchpad Planning](scratchpad_planning.md) — the optimizer, the other solvers, and the
   co-optimization concept
 * [The permutation layout packer](permutation_packer.md) — the packer the annealer drives
 * [Work Division Planning](work_division_planning.md) — where the candidate core divisions come

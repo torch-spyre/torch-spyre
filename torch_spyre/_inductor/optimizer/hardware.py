@@ -20,7 +20,11 @@ from dataclasses import dataclass
 import sympy
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation
 
-from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import (
+    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    SPYRE_LX_BYTES,
+)
 from torch_spyre._inductor.optimizer.cost import spyre_v1_cost
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.nodes import (
@@ -31,6 +35,46 @@ from torch_spyre._inductor.optimizer.nodes import (
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import op_short_name
+from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
+
+# Keep these values synchronized with Deeptools' LX memory tracker:
+#
+# * ``SenSystemDef`` removes 64 KiB of the physical 2 MiB LX for program and
+#   debug data (``dsc/sysdef.cpp``).
+# * ``MemTrackBundle::initializeMemoryTrackers`` uses one 128-byte stick as the
+#   LX allocation granularity (``sharedtools/mem_track_bundle.cpp``).
+#
+# Torch and the backend compiler independently consume ``DXP_LX_FRAC_AVAIL``:
+# dbo reads it in ``dbo/src/Transforms/ProgramLayout.cpp`` with the same 0.2
+# default.  The ``DXP_`` prefix is historical -- the variable is a cross-compiler
+# contract, so it cannot be renamed from this side alone without silently
+# reintroducing the ownership mismatch of issue #3222 (Torch would read the new
+# name while the backend kept defaulting the old one).  These constants define
+# the fixed part of that contract.
+_LX_PROGRAM_DEBUG_RESERVATION_BYTES = 64 << 10
+_LX_TRACKER_CAPACITY_BYTES = SPYRE_LX_BYTES - _LX_PROGRAM_DEBUG_RESERVATION_BYTES
+
+
+def spyre_v1_lx_capacity() -> int:
+    """Return the frontend LX reservation, matching Deeptools exactly.
+
+    The shared Torch/DXP contract partitions Deeptools' allocatable LX capacity,
+    not the physical 2 MiB.  The frontend reserves
+    ``1 - DXP_LX_FRAC_AVAIL`` from address zero, truncates the fractional byte
+    count to an integer, and rounds that reservation up to the memory tracker's
+    128-byte allocation granularity.  DXP marks that interval unavailable and
+    allocates at or above the returned exclusive upper bound.  This is the
+    ownership boundary whose mismatch was reported in torch-spyre issue #3222,
+    not a safety margin.
+    """
+    backend_fraction = config.dxp_lx_frac_avail
+    if not 0.0 <= backend_fraction <= 1.0:
+        raise ValueError("DXP_LX_FRAC_AVAIL must be >=0 and <=1")
+
+    frontend_reservation = int(_LX_TRACKER_CAPACITY_BYTES * (1.0 - backend_fraction))
+    return round_up_to_alignment(
+        frontend_reservation, SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+    )
 
 
 @dataclass(frozen=True)
@@ -42,6 +86,8 @@ class Hardware:
     span_limit: int
     #: Byte boundary every LX address is a multiple of.
     alignment: int = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+    #: The bytes of one core's LX a plan may fill, from address zero.
+    lx_capacity: Callable[[], int] = spyre_v1_lx_capacity
     #: The objective a joint solve minimizes over a graph on this card, or
     #: None where there is none to solve by.
     cost: Callable[[SpyreOptimizationGraph], sympy.Expr | None] = spyre_v1_cost

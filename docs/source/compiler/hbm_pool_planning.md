@@ -146,7 +146,7 @@ For each top-level entry (bundle) in the post-fusion node list:
    `V.graph.hbm_pool_sizes[bundle_name]`.
 
 Step 3 uses the loop rules that apply before scheduling (`LoopProgram`), so
-the pool and the LX allocator agree on lifetimes:
+the pool and LX planning agree on lifetimes:
 
 - a temporary used only inside a loop body is live over its own uses, so a
   later temporary in the same body can reuse its bytes;

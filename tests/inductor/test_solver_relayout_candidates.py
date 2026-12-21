@@ -34,7 +34,7 @@ from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import _intern_view_group
+from torch_spyre._inductor.optimizer.relayouts import _intern_view_group
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.scratchpad.lx_relayout import (

@@ -502,7 +502,7 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 # Set SPYRE_INDUCTOR_SDSC_CACHE=0 to disable.
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
-# How LX planning (scratchpad.allocator) decides placement. Options:
+# How LX planning (optimizer.optimizer) decides placement. Options:
 #  "bestfit":      the best_fit greedy placement routine (optimizer.solver.greedy),
 #  "firstfit":     the first_fit greedy placement routine,
 #  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer,
@@ -523,8 +523,8 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
 # "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
-# "cpsat" without ortools -- raises ValueError in plan_allocation(); set
-# co_optimizing_lx_planning=False to use placement-only solving.
+# "cpsat" without ortools -- raises ValueError in configured_solver();
+# set co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
 # The co-optimizing solve normally passes a cost expression, which is
@@ -538,7 +538,7 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
-# plan_allocation plans the graph with the simulated annealing solver instead.
+# the optimizer plans the graph with the simulated annealing solver instead.
 # A solve that proves no plan exists raises InfeasiblePlan and the compile
 # fails. Raise it for graphs that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(

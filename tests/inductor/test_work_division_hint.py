@@ -80,9 +80,10 @@ from torch_spyre._inductor.op_spec import (
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
-from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-from torch_spyre._inductor.optimizer.solver.greedy import first_fit
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+from torch_spyre._inductor.optimizer import residency as residency_module
+from torch_spyre._inductor.optimizer.hardware import target_hardware
+from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs
 from torch_spyre._inductor.core_mapping import remap_work_division
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
@@ -866,24 +867,40 @@ def _allocation_graph(*operation_names):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_lx_anchor_pass_respects_planning_switch(enabled):
     """With LX planning off there is no plan to apply, and so no ``apply_plan`` to
-    remove the proven read copies; ``plan_allocation`` does it itself."""
+    remove the proven read copies; the optimizer does it itself."""
     graph = SimpleNamespace()
     with (
-        config.patch({"lx_planning": enabled}),
-        mock_patch.object(allocator_module, "anchor_lx_relayout_ownership") as anchor,
-        mock_patch.object(allocator_module, "_plan_with") as allocate,
-        mock_patch.object(allocator_module, "allocator_for") as build,
-        mock_patch.object(allocator_module, "elide_proven_read_copies") as elide,
+        # The annealer needs neither ortools nor the span-overflow planner.
+        config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
+        mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
+        mock_patch.object(optimizer_module, "Builder") as builder,
+        mock_patch.object(optimizer_module, "Decide") as decide,
+        mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
+        # ``graph`` has no ops for these to read.
+        mock_patch.object(optimizer_module, "LoopProgram"),
+        mock_patch.object(optimizer_module, "validated_drain_plans"),
+        mock_patch.object(optimizer_module, "optimization_graph"),
+        mock_patch.object(optimizer_module, "build_pending_loop_nodes"),
+        mock_patch.object(optimizer_module, "check_loops"),
     ):
-        allocator_module.plan_allocation(graph)
+        # Deciding ends the run: there is no plan here to apply.
+        decide.return_value.step = "decide"
+        decide.return_value.run.return_value = None
+        solver = configured_solver()
+        optimizer_module.Optimizer(target_hardware(), solver).plan(graph)
     if enabled:
         elide.assert_not_called()
         anchor.assert_called_once_with(graph)
-        allocate.assert_called_once_with(graph, build.return_value)
+        builder.assert_called_once_with(target_hardware(), solver)
+        build = builder.return_value.build
+        build.assert_called_once()
+        assert build.call_args.args == (graph,)
+        decide.return_value.run.assert_called_once_with()
     else:
         elide.assert_called_once_with(graph)
         anchor.assert_not_called()
-        allocate.assert_not_called()
+        builder.assert_not_called()
+        decide.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1010,7 +1027,6 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
-    allocator = ScratchpadAllocator(None, 256, pin=first_fit)
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
     producer = SimpleNamespace(name="source", get_name=lambda: "source")
@@ -1028,17 +1044,17 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         with (
             config.patch({"lx_planner_relayout": enabled}),
             mock_patch.object(
-                allocator_module,
+                residency_module,
                 "is_restickify_op",
                 return_value=structural_restickify,
             ),
-            mock_patch.object(allocator_module, "ComputedBuffer", SimpleNamespace),
-            mock_patch.object(allocator_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(residency_module, "ComputedBuffer", SimpleNamespace),
+            mock_patch.object(residency_module, "MemoryDep", SimpleNamespace),
             mock_patch.object(
-                allocator_module, "op_read_writes", side_effect=read_writes
+                residency_module, "op_read_writes", side_effect=read_writes
             ),
             mock_patch.object(
-                allocator_module,
+                residency_module,
                 "_per_core_view_on_buf",
                 side_effect=lambda op, *_args: (
                     write_view if op is producer else expected,
@@ -1047,7 +1063,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
                 ),
             ),
         ):
-            return allocator._restickify_barrier(graph, "source", [1])
+            return residency_module._restickify_barrier(graph, "source", [1])
 
     assert prove(expected, enabled=False, structural_restickify=False) is None
     assert prove(expected, enabled=False) == "read by restickify (cross-frame barrier)"
@@ -1063,7 +1079,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         "lx_planner_relayout": True,
         "layout_solver": "firstfit",
         # co_optimizing_lx_planning defaults on; firstfit has no
-        # core-division-capable solver to co-optimize with (allocator_for).
+        # core-division-capable solver to co-optimize with (configured_solver).
         "co_optimizing_lx_planning": False,
     }
 )
@@ -1316,7 +1332,7 @@ def test_work_division_from_view_examples(
         # pin firstfit so the test doesn't also depend on ortools being
         # installed for the unrelated default cpsat layout_solver, and turn
         # the co-optimizing path off: firstfit has no core-division-capable
-        # solver to co-optimize with (allocator_for refuses the pair).
+        # solver to co-optimize with (configured_solver refuses the pair).
         "layout_solver": "firstfit",
         "co_optimizing_lx_planning": False,
     }
@@ -1868,7 +1884,7 @@ def _materialize_test_graph(*, source_lx_address=0, source_view=_SOURCE_VIEW):
     ids=["no_address", "no_movement"],
 )
 def test_materialize_lx_relayouts_rejects_an_unplaceable_plan(bad_plan, match):
-    """materialize_lx_relayouts's own guards, direct: a plan the allocator never
+    """materialize_lx_relayouts's own guards, direct: a plan the optimizer never
     finished placing, or one whose two views are the same physical partition
     (checked via a differently spelled but equal view, not identity), must
     both refuse before touching the graph."""
@@ -2059,7 +2075,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "allow_all_ops_in_lx_planning": True,
         "layout_solver": "firstfit",
         # firstfit has no core-division-capable solver to co-optimize with
-        # (allocator_for).
+        # (configured_solver).
         "co_optimizing_lx_planning": False,
     }
 )

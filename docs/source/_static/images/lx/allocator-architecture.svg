@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 640" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 510" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">
   <defs>
     <marker id="ah2" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
       <path d="M0,0 L0,6 L9,3 z" fill="#444"/>
@@ -7,84 +7,71 @@
     <style>
       .title   { fill: #222; font-size: 16px; font-weight: 700; }
       .caption { fill: #555; font-size: 12px; font-style: italic; }
-      .panel   { fill: #222; font-size: 13px; font-weight: 700; }
       .lx      { fill: #d6efd6; stroke: #2d7a2d; stroke-width: 1.4; }
       .hbm     { fill: #ffe0e0; stroke: #a32020; stroke-width: 1.4; }
       .op      { fill: #e6f0ff; stroke: #2c5aa0; stroke-width: 1.4; }
-      .frame   { fill: #fafafa; stroke: #888; stroke-width: 1.2; stroke-dasharray: 6 4; }
       .lbl     { fill: #222; font-size: 13px; font-weight: 600; }
       .sub     { fill: #444; font-size: 11px; }
       .arrow   { stroke: #444; stroke-width: 1.6; fill: none; }
     </style>
   </defs>
 
-  <text x="340" y="26" text-anchor="middle" class="title">LX planning: one graph, one apply_plan</text>
-  <text x="340" y="46" text-anchor="middle" class="caption">A greedy routine pins every address, or a solver family solves what is left open.</text>
+  <text x="340" y="26" text-anchor="middle" class="title">One run of the optimizer, state by state</text>
+  <text x="340" y="46" text-anchor="middle" class="caption">Each state does one step on the lowering and returns the next.</text>
 
-  <!-- ===== Entry: plan_allocation ===== -->
-  <rect class="op" x="30" y="64" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="83" text-anchor="middle">plan_allocation</text>
-  <text class="sub" x="200" y="99" text-anchor="middle">allocator_for(family_for(LAYOUT_SOLVER))</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,108 L200,122"/>
+  <!-- Generate -->
+  <rect class="op" x="40" y="64" width="330" height="60" rx="8"/>
+  <text class="lbl" x="205" y="83" text-anchor="middle">Generate</text>
+  <text class="sub" x="205" y="99" text-anchor="middle">builds the optimization graph and pins</text>
+  <text class="sub" x="205" y="114" text-anchor="middle">every decision the solve does not take</text>
 
-  <rect class="op" x="30" y="124" width="340" height="34" rx="8"/>
-  <text class="lbl" x="200" y="146" text-anchor="middle">anchor_lx_relayout_ownership</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,158 L200,172"/>
+  <!-- TilingMenus -->
+  <rect class="op" x="40" y="152" width="330" height="44" rx="8"/>
+  <text class="lbl" x="205" y="171" text-anchor="middle">TilingMenus</text>
+  <text class="sub" x="205" y="187" text-anchor="middle">only when the solve picks span-overflow tilings</text>
 
-  <rect class="op" x="30" y="174" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="193" text-anchor="middle">span-overflow menus</text>
-  <text class="sub" x="200" y="209" text-anchor="middle">tilings left to the solve (CP-SAT co-optimization)</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,218 L200,236"/>
+  <!-- BuildOptions -->
+  <rect class="op" x="40" y="224" width="330" height="60" rx="8"/>
+  <text class="lbl" x="205" y="243" text-anchor="middle">BuildOptions</text>
+  <text class="sub" x="205" y="259" text-anchor="middle">a box per buffer: divisions, tilings, residency,</text>
+  <text class="sub" x="205" y="274" text-anchor="middle">relayout copies; then the prices</text>
 
-  <!-- ===== ScratchpadAllocator.plan ===== -->
-  <rect class="frame" x="16" y="238" width="368" height="388" rx="10"/>
-  <text class="panel" x="30" y="258">ScratchpadAllocator.plan</text>
+  <!-- Decide -->
+  <rect class="op" x="40" y="320" width="330" height="60" rx="8"/>
+  <text class="lbl" x="205" y="339" text-anchor="middle">Decide</text>
+  <text class="sub" x="205" y="355" text-anchor="middle">a greedy routine places every box,</text>
+  <text class="sub" x="205" y="370" text-anchor="middle">or a solver family solves what is open</text>
 
-  <rect class="op" x="30" y="268" width="340" height="32" rx="8"/>
-  <text class="lbl" x="200" y="289" text-anchor="middle">pre-passes</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,300 L200,314"/>
+  <!-- ApplyPlan -->
+  <rect class="lx" x="40" y="430" width="330" height="60" rx="8"/>
+  <text class="lbl" x="205" y="449" text-anchor="middle">ApplyPlan</text>
+  <text class="sub" x="205" y="465" text-anchor="middle">writes the plan into the lowering, once; then saves</text>
+  <text class="sub" x="205" y="480" text-anchor="middle">and restores LX around opaque calls, if asked to</text>
 
-  <rect class="op" x="30" y="316" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="335" text-anchor="middle">Builder.build</text>
-  <text class="sub" x="200" y="351" text-anchor="middle">the boxes of the optimization graph, built once</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,360 L200,374"/>
+  <!-- ElideReadCopies -->
+  <rect class="op" x="420" y="70" width="244" height="48" rx="8"/>
+  <text class="lbl" x="542" y="89" text-anchor="middle">ElideReadCopies</text>
+  <text class="sub" x="542" y="105" text-anchor="middle">LX planning off: the only other step</text>
 
-  <rect class="op" x="30" y="376" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="395" text-anchor="middle">pin: first_fit or best_fit</text>
-  <text class="sub" x="200" y="411" text-anchor="middle">firstfit, bestfit: pins every address; no family</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,420 L200,434"/>
+  <!-- Replan -->
+  <rect class="hbm" x="420" y="226" width="244" height="56" rx="8"/>
+  <text class="lbl" x="542" y="245" text-anchor="middle">Replan</text>
+  <text class="sub" x="542" y="261" text-anchor="middle">tiles with the planner's tilings and</text>
+  <text class="sub" x="542" y="276" text-anchor="middle">switches to simulated annealing</text>
 
-  <rect class="op" x="30" y="436" width="340" height="58" rx="8"/>
-  <text class="lbl" x="200" y="455" text-anchor="middle">if graph.under_constrained: family.solve</text>
-  <text class="sub" x="200" y="471" text-anchor="middle">OrToolsFamily (cpsat) or SAFamily (simulated_annealing)</text>
-  <text class="sub" x="200" y="486" text-anchor="middle">skipped when nothing is left open</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,494 L200,508"/>
-
-  <rect class="op" x="30" y="510" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="529" text-anchor="middle">apply_plan, once</text>
-  <text class="sub" x="200" y="545" text-anchor="middle">tilings, divisions, relayouts, LX views, addresses</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M200,554 L200,568"/>
-
-  <rect class="op" x="30" y="570" width="340" height="44" rx="8"/>
-  <text class="lbl" x="200" y="589" text-anchor="middle">post-passes</text>
-  <text class="sub" x="200" y="605" text-anchor="middle">LxContextSwitchingPass, when context switching is on</text>
-
-  <!-- ===== Right column: the graph and the failure paths ===== -->
-  <rect class="lx" x="420" y="300" width="244" height="76" rx="8"/>
-  <text class="lbl" x="542" y="320" text-anchor="middle">optimization graph</text>
-  <text class="sub" x="542" y="337" text-anchor="middle">pins from the earlier passes:</text>
-  <text class="sub" x="542" y="352" text-anchor="middle">layout, restickify, tiling, shard,</text>
-  <text class="sub" x="542" y="367" text-anchor="middle">division or divide_later</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M420,338 L374,338"/>
-
-  <rect class="hbm" x="420" y="412" width="244" height="44" rx="8"/>
-  <text class="lbl" x="542" y="431" text-anchor="middle">InfeasiblePlan</text>
-  <text class="sub" x="542" y="447" text-anchor="middle">the compile fails</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M370,456 L396,456 L396,434 L416,434"/>
-
-  <rect class="hbm" x="420" y="474" width="244" height="58" rx="8"/>
-  <text class="lbl" x="542" y="493" text-anchor="middle">any other SolveError</text>
-  <text class="sub" x="542" y="509" text-anchor="middle">pinned tilings applied, then planned</text>
-  <text class="sub" x="542" y="524" text-anchor="middle">again with SAFamily</text>
-  <path class="arrow" marker-end="url(#ah2)" d="M370,474 L396,474 L396,503 L416,503"/>
+  <!-- InfeasiblePlan -->
+  <rect class="hbm" x="420" y="384" width="244" height="44" rx="8"/>
+  <text class="lbl" x="542" y="403" text-anchor="middle">InfeasiblePlan</text>
+  <text class="sub" x="542" y="419" text-anchor="middle">no plan exists: the compile fails</text>
+  <path class="arrow" marker-end="url(#ah2)" d="M205,124 L205,150"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M205,196 L205,222"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M205,284 L205,318"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M205,380 L205,428"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M40,94 L20,94 L20,254 L38,254"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M370,94 L418,94"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M370,340 L542,340 L542,284"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M420,254 L372,254"/>
+  <path class="arrow" marker-end="url(#ah2)" d="M370,362 L542,362 L542,382"/>
+  <text class="sub" x="534" y="334" text-anchor="end">any other failed solve</text>
+  <text class="sub" x="534" y="377" text-anchor="end">proven infeasible</text>
 </svg>

@@ -474,8 +474,7 @@ def test_a_time_limited_solve_is_counted_not_failed(monkeypatch):
 
 def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-    from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.optimizer.solver import solver_type
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
     monkeypatch.setattr(
@@ -483,15 +482,15 @@ def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
         "_solve_and_record",
         lambda self, solver, model, **kw: solver.status,
     )
-    monkeypatch.setattr(allocator, "family_for", lambda solver, hardware: OrToolsFamily)
+    monkeypatch.setattr(solver_type, "family_for", lambda layout_solver: OrToolsFamily)
     monkeypatch.setattr(pp, "_time_limited", 0)
     monkeypatch.setattr(pp, "_label", "graph 7 (9 nodes)")
     warnings = []
     monkeypatch.setattr(pp.logger, "warning", lambda *a: warnings.append(a))
     pp._count_time_limited_solves()  # what a child does at setup
     # the first plan asks, and it hooks once
-    assert allocator.family_for("cpsat", SPYRE_V1) is OrToolsFamily
-    assert allocator.family_for("cpsat", SPYRE_V1) is OrToolsFamily
+    assert solver_type.family_for("cpsat") is OrToolsFamily
+    assert solver_type.family_for("cpsat") is OrToolsFamily
     parameters = types.SimpleNamespace(max_time_in_seconds=60.0, num_search_workers=16)
     solver = types.SimpleNamespace(
         status=cp_model.FEASIBLE, parameters=parameters, WallTime=lambda: 60.2

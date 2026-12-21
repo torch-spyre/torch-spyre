@@ -1620,7 +1620,7 @@ class SAModel:
 
         What prevents it is a coupling across three files: ``mem_usage_by_buf``
         emits ``-1`` on exactly the conditions ``_op_output_good_for_lx_reuse``
-        (``allocator.py``) refuses, so the allocator pins every such buffer and
+        (``optimizer/residency.py``) refuses, so the builder pins every such buffer and
         the pin gate rejects it first. Nothing in the search re-derives that, so
         assert it rather than depend on the three staying in lockstep.
         """

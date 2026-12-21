@@ -48,6 +48,11 @@ from torch_spyre._inductor.loop_facts import (
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import relayout_copy_name
+from torch_spyre._inductor.optimizer.carries import loop_carry_update_edge
+from torch_spyre._inductor.optimizer.divisions import (
+    hard_domain_violation,
+    split_option_is_legal,
+)
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     CoreDivisionAndTiling,
@@ -301,16 +306,13 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     Runs on the tiled graph, where ``planned_splits`` restates each
     division. One it cannot restate raises ``Unsupported``, not
     ``SolveError``: the tilings are already applied, so the annealer
-    ``plan_allocation`` runs after a failed solve would replan a graph it
-    did not see.
+    that plans again after a failed solve (``optimizer.Replan``) would plan a
+    graph it did not see.
 
     An op whose work division was left to this solve (``divide_later``)
     counts as divided by the work-division pass: committing here decides it,
     and pins the division on its node.
     """
-    # The hard-domain checks are the allocator's, shared with its menus.
-    from torch_spyre._inductor.scratchpad import allocator
-
     splits, violations = planned_splits(lowering, graph.boxes)
     if violations:
         raise Unsupported("; ".join(violations))
@@ -344,11 +346,9 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
         # on the resized ranges of the op the apply built.
         if not getattr(
             op, JOINT_TILING_AND_DIVISION_ATTR, False
-        ) and not allocator._split_option_is_legal(op, op_splits):
+        ) and not split_option_is_legal(op, op_splits):
             raise Unsupported(
-                allocator._hard_domain_violation(
-                    op, op_splits, _chosen_division(graph, op.name)
-                )
+                hard_domain_violation(op, op_splits, _chosen_division(graph, op.name))
             )
         commits.append((node, op_splits))
     for node, op_splits in commits:
@@ -397,7 +397,7 @@ def commit_lx_views(
     # still reads the source directly, so it reports the pair as a
     # mismatch and withholds a view. The plan carries the source view the
     # enumeration priced and the solver committed, so it is authoritative
-    # here - the same precedence the fixed-division allocator gives
+    # here - the same precedence a plan with fixed divisions gives
     # ``plan.source_view`` when it builds its buffers.
     source_views = {
         plan.source_name: plan.source_view for plan in accepted_lx_relayouts
@@ -903,9 +903,6 @@ def _assert_drain_plan_committed(
     storage whose update does not actually match its slicing can never emit a
     drain.
     """
-    # Local import: the allocator imports this module.
-    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
     if plan.anchor_op not in lowering.operations:
         raise AssertionError(
             f"drain plan for {plan.storage_name}: lowered anchor "
@@ -946,7 +943,7 @@ def _assert_drain_plan_committed(
             f"drain plan for {plan.storage_name}: solver left the storage or "
             "update division unchosen"
         )
-    edge = ScratchpadAllocator._loop_carry_update_edge(
+    edge = loop_carry_update_edge(
         update_op, lowering.try_get_buffer, {}, graph=lowering
     )
     pairs = (

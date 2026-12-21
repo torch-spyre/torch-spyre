@@ -969,8 +969,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         solve placed it in LX. ``pool`` (``arg1_1``) is read at the same
         addresses on each of the loop's 4 trips."""
         from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+        from torch_spyre._inductor.optimizer import builder as builder_module
         from torch_spyre._inductor.optimizer.builder import Builder
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
         tokens, k, experts = 4, 8, 16
         idx = torch.randint(
@@ -984,12 +984,12 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         reasons: dict[str, set] = {}
         built: dict[str, int | None] = {}
         placed: set[str] = set()
-        orig_reason = ScratchpadAllocator._input_residency_reason
+        orig_reason = builder_module.input_residency_reason
         orig_build = Builder.build_pass
         orig_push = apply_plan_module._push_allocation
 
-        def record_reason(self, graph, name, uses, **kwargs):
-            reason = orig_reason(self, graph, name, uses, **kwargs)
+        def record_reason(graph, name, uses, **kwargs):
+            reason = orig_reason(graph, name, uses, **kwargs)
             reasons.setdefault(name, set()).add(reason)
             return reason
 
@@ -1007,7 +1007,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             config.patch(lx_planning=True, co_optimizing_lx_planning=co_optimizing),
             # A cache hit would skip the planner this test inspects.
             torch._inductor.config.patch(force_disable_caches=True),
-            patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
+            patch.object(builder_module, "input_residency_reason", record_reason),
             # Both planners build their graph here.
             patch.object(Builder, "build_pass", record_build),
             patch.object(apply_plan_module, "_push_allocation", record_push),

@@ -16,7 +16,7 @@
 
 The plan holds positions and a trip count and nothing that can be read back from the
 graph. The builder is checked on real graphs at the call of ``tile_groups`` (the graph is
-still undivided); the lowering by what it refuses, what it builds and what the allocator
+still undivided); the lowering by what it refuses, what it builds and what the planner
 reads after it.
 """
 
@@ -30,7 +30,7 @@ import torch  # noqa: F401  (must precede torch_spyre._inductor imports)
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config, passes
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_node import flat_view, top_level
@@ -91,12 +91,9 @@ def _before_tile_groups(before):
 
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
-        # The one switch for who runs the planner: the pass and LX planning ask it.
-        mock.patch.object(
-            allocator_module,
-            "allocator_plans_span_overflow",
-            lambda allocator, g: False,
-        ),
+        # The one switch for who runs the planner: the ``Generate`` state and the
+        # planning states after it ask it.
+        mock.patch.object(SolverType, "plans_span_overflow", False),
     ):
         yield
 
@@ -336,8 +333,8 @@ def test_an_inexpressible_group_raises():
         compile_span_overflow(*case_inputs("matmul_k_tiled"), in_solve=False)
 
 
-def _allocator_post_call_state():
-    """Compile ``(x + y) * 2`` with the allocator tiling every op d0 by 4, under
+def _solve_post_call_state():
+    """Compile ``(x + y) * 2`` with the solve tiling every op d0 by 4, under
     the plan; per op in a loop: ``(has symbols_on_tile, joint-division flag)``."""
     from test_solver_auto_coarse_tiling import (
         _D0_BY_4,
@@ -346,7 +343,7 @@ def _allocator_post_call_state():
     from torch._inductor import config as t_inductor_config
 
     from torch_spyre._inductor.loop_node import all_ops
-    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+    from torch_spyre._inductor.optimizer.divisions import DivisionCandidates
     from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
     from torch_spyre.constants import DEVICE_NAME
 
@@ -372,7 +369,7 @@ def _allocator_post_call_state():
     torch._dynamo.reset()
     with (
         mock.patch.object(
-            ScratchpadAllocator, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
+            DivisionCandidates, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
@@ -392,10 +389,10 @@ def _allocator_post_call_state():
 
 
 def test_the_post_call_contract_is_kept():
-    """The allocator reads two things after the lowering returns: ``symbols_on_tile`` on
+    """The planner reads two things after the lowering returns: ``symbols_on_tile`` on
     each op it tiled, and ``JOINT_TILING_AND_DIVISION_ATTR`` on the tiled ops and on
     the ops the lowering added. Both are set by ``apply_tilings`` around the call."""
-    state = _allocator_post_call_state()
+    state = _solve_post_call_state()
     assert state, "no op was tiled"
     assert any(n.startswith("coarse_tile_copy_") for n in state), sorted(state)
     assert all(joint for _, joint in state.values()), state
@@ -501,12 +498,12 @@ def test_a_member_the_loop_does_not_tile_may_not_read_a_tiled_members_tile():
 
 
 def _compile_with_menu(fn, args, menu):
-    """Compile ``fn`` under the plan with the allocator offered ``menu(op)`` for each
+    """Compile ``fn`` under the plan with the solve offered ``menu(op)`` for each
     op; returns ``(device result, cpu result, {op: loop_member}, {op: per-read advances})``."""
     from test_solver_auto_coarse_tiling import CollectTilingPasses
     from torch._inductor import config as t_inductor_config
 
-    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+    from torch_spyre._inductor.optimizer.divisions import DivisionCandidates
 
     cpu = fn(*args)
     torch._dynamo.reset()
@@ -514,7 +511,7 @@ def _compile_with_menu(fn, args, menu):
     CollectTilingPasses.read_advances = {}
     with (
         mock.patch.object(
-            ScratchpadAllocator, "_tiling_candidates", lambda a, op, cores: menu(op)
+            DivisionCandidates, "_tiling_candidates", lambda a, op, cores: menu(op)
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
@@ -675,7 +672,7 @@ def test_a_loop_member_may_not_read_a_reductions_partial_result():
 
 
 def test_both_callers_tile_through_tile_groups():
-    """The planner's tilings (``apply_pinned_tilings``) and the allocator's
+    """The planner's tilings (``apply_pinned_tilings``) and the solve's
     ``apply_tilings`` reach the lowering through one entry point, ``tile_groups``,
     and both pass it the groups they built."""
     from torch_spyre._inductor.wsr import loop_tiling_lowering as lowering

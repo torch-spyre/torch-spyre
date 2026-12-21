@@ -14,10 +14,10 @@
 
 """Rehydrate captured co-optimizer dumps into **real** substrate objects.
 
-The fixture JSON is produced by running the real ``ScratchpadAllocator`` over
-softmax/mlp/swiglu/sdpa/... and serializing the buffers handed to the solver
-(candidate menus + ``cd_parent_matches`` + placement/cost fields) plus the
-solver's chosen division + address per buffer.
+The fixture JSON is produced by planning LX for softmax/mlp/swiglu/sdpa/... and
+serializing the buffers handed to the solver (candidate menus +
+``cd_parent_matches`` + placement/cost fields) plus the solver's chosen division +
+address per buffer.
 
 Two capture fields predate the landed data model and are mapped on load:
 
@@ -131,7 +131,7 @@ def load_captures(
 
 
 # The capture pins the committed/legacy division at ``core_divisions[0]`` (the
-# allocator's fixed-division seed), so the SA seed is ``chosen_division = 0`` for
+# division each op had before the solve), so the SA seed is ``chosen_division = 0`` for
 # every buffer, with pi from a FirstFit pass over the sizes.
 SEED_DIVISION_INDEX = 0
 

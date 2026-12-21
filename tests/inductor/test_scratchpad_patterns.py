@@ -24,16 +24,14 @@ import os
 import torch
 
 from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.allocator import (
-    _lx_planning_size,
-)
+from torch_spyre._inductor.optimizer.hardware import spyre_v1_lx_capacity
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     best_fit,
     first_fit,
 )
 from sog_boxes import box, edge, graph_of
 
-AVAILABLE_LX_SIZE = _lx_planning_size()
+AVAILABLE_LX_SIZE = spyre_v1_lx_capacity()
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 

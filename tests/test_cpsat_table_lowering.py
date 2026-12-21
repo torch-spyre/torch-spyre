@@ -66,7 +66,7 @@ from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
 )
 from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_ops
 from torch_spyre._inductor.optimizer.solver import cpsat_table_lowering as lowering
-from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 from torch_spyre._inductor.optimizer.steps import RelayoutCharge
 
 CAP = 8192
@@ -1526,7 +1526,7 @@ def test_the_cost_models_objective_has_the_annealers_values(rows):
     table is sympy.lambdify with the math module, the annealer's evaluator, at its
     candidate and residency. At decode it holds the delivery-price functions, which
     take scalars only."""
-    expr = sympy.sympify(predict_ops([_gate_up(rows)], _COST_PARAMS))
+    expr = sympy.sympify(predict_ops([_gate_up(rows)], COST_PARAMS))
     case = Case()
     candidate = case.model.new_int_var(0, len(MENU) - 1, "division_mm")
     lit = case.model.new_bool_var("is_lx")
@@ -1548,7 +1548,7 @@ def test_the_cost_models_objective_has_the_annealers_values(rows):
 def test_the_projection_objective_differs_by_candidate():
     """The test above reads a real objective: one that depends on the splits and the
     weight's residency."""
-    expr = sympy.sympify(predict_ops([_gate_up(8)], _COST_PARAMS))
+    expr = sympy.sympify(predict_ops([_gate_up(8)], COST_PARAMS))
     assert {SPLIT_M, SPLIT_N, SPLIT_K, WEIGHT_LX} <= expr.free_symbols
     at = sympy.lambdify([SPLIT_M, SPLIT_N, SPLIT_K, WEIGHT_LX], expr, modules="math")
     assert len({round(at(*split, 0), 3) for split in MENU}) > 1

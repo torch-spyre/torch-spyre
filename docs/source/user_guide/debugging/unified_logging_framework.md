@@ -373,8 +373,9 @@ The full list of dynamic loggers in the codebase:
 | `"pass_utils"` | `spyre.inductor.pass_utils` | `_inductor/pass_utils.py` |
 | `"sdsc_compile"` | `spyre.inductor.sdsc_compile` | `_inductor/codegen/bundle.py` |
 | `"codegen.superdsc"` | `spyre.inductor.codegen.superdsc` | `_inductor/codegen/superdsc.py` |
-| `"kernel_runner"` | `spyre.inductor.kernel_runner` | `_inductor/execution/kernel_runner.py` |
-| `"scratchpad.allocator"` | `spyre.inductor.scratchpad.allocator` | `_inductor/scratchpad/allocator.py` |
+| `"kernel_runner"` | `spyre.inductor.kernel_runner` | `execution/kernel_runner.py` |
+| `"scratchpad.allocator"` | `spyre.inductor.scratchpad.allocator` | `optimizer.py`, `builder.py` (cost), `divisions.py`, `residency.py`, `carries.py`, `matches.py`, `relayouts.py`, `cost.py`, `apply_plan.py` and `solver/solver_type.py` in `_inductor/optimizer/` |
+| `"optimizer.builder"` | `spyre.inductor.optimizer.builder` | `_inductor/optimizer/builder.py` |
 | `"optimizer.cost_record"` | `spyre.inductor.optimizer.cost_record` | `_inductor/optimizer/cost_record.py` |
 | `"wsr.assign_dim_hints"` | `spyre.inductor.wsr.assign_dim_hints` | `_inductor/wsr/propagate_named_dims.py` |
 | `"wsr.coarse_tile"` | `spyre.inductor.wsr.coarse_tile` | `_inductor/wsr/coarse_tile.py`, `_inductor/wsr/coarse_tile_span_overflow.py` |

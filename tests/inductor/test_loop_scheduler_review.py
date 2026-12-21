@@ -57,8 +57,11 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor.optimizer import optimize as optimize_module
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 from torch_spyre._inductor.optimizer import pins
+from torch_spyre._inductor.optimizer.solver.errors import SolveError
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
@@ -74,7 +77,6 @@ from torch_spyre._inductor.loop_node import (
 )
 from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.wsr import for_each_tile
@@ -361,14 +363,14 @@ def _recording_deferral(record: dict):
     """Record whether the graph generation deferred work division, and which
     ops it left to the solve (the ``divide_later`` pins on the optimization
     graph)."""
-    real = optimize_module.divide_later
+    real = optimizer_module.divide_later
 
     def defer(graph, nodes):
         real(graph, nodes)
         record["deferred"] = {node.name for node in nodes if node.pins.divide_later}
         record["body_ops"] = {node.name for node in nodes if is_looped(node.op)}
 
-    with mock.patch.object(optimize_module, "divide_later", defer):
+    with mock.patch.object(optimizer_module, "divide_later", defer):
         yield
 
 
@@ -389,7 +391,7 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
             stack.enter_context(_recording_deferral(record))
             if extra_patch is not None:
                 stack.enter_context(extra_patch())
-            assert allocator_module.solve_decides_work_division() is solve_decides
+            assert configured_solver().divides_work is solve_decides
             yield
 
     args = make_args()
@@ -417,17 +419,17 @@ def test_deferred_division_when_the_solve_fails(case):
     divide the loop body, as the CP-SAT solve does."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_solve = allocator_module.ScratchpadAllocator._solve
+    real_solve = optimizer_module.Decide.solve
 
-    def fail(self, solver, graph, **kwargs):
-        if self.layout_planning is not allocator_module.SAFamily:
-            raise allocator_module.SolveError("forced by the test")
-        left.append(_left_to_the_solve(graph))
-        return real_solve(self, solver, graph, **kwargs)
+    def fail(self, engine):
+        if self.solver.family is not SAFamily:
+            raise SolveError("forced by the test")
+        left.append(_left_to_the_solve(self.lowering))
+        return real_solve(self, engine)
 
     @contextlib.contextmanager
     def patch():
-        with mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail):
+        with mock.patch.object(optimizer_module.Decide, "solve", fail):
             yield
 
     args = make_args()
@@ -520,7 +522,7 @@ def test_lx_local_read_contract_with_a_loop_in_the_graph(monkeypatch):
 
 
 def test_lx_input_clone_hoisted_before_a_loop_runs_once():
-    """The LX allocator hoists an input clone "before its consumers' loop
+    """The LX planner hoists an input clone "before its consumers' loop
     entry" (``push_allocation_with_clone``). It used to insert it at the flat
     position of the loop's first member, which through ``OpsView`` is inside
     the LoopNode's body and ran it every trip. It is placed before the loop's
@@ -587,9 +589,9 @@ def test_lx_input_clone_hoisted_before_a_loop_runs_once():
     nodes = _compile(paged_gather_kv_one_hinted_fn, paged_gather_kv_inputs(), patch)
     # The clones are placed outside the loop; none ever sat at the edge of a body.
     assert seen["edge_non_members"] == [], seen["edge_non_members"]
-    # ... and the clones the allocator hoisted (it passed ``lower_before``) sit right
+    # ... and the clones the planner hoisted (it passed ``lower_before``) sit right
     # before a node, not merely some op that happens to precede one.
-    assert seen["hoisted_total"], "the allocator hoisted no input clone"
+    assert seen["hoisted_total"], "the planner hoisted no input clone"
     assert seen["misplaced"] == [], seen["misplaced"]
     _assert_compiled_with_nodes(nodes)
     # The clones are kernels outside every loop, so each runs once.

@@ -28,7 +28,7 @@ after, so any buffer this graph still needs LX-resident survives the call
 regardless of what the opaque kernel does to LX -- replacing PR3683's
 "never pin the buffer to LX at all" guard with a real fix instead of a
 blanket restriction. See config.enable_lx_context_switching and the matching
-comments in scratchpad/allocator.py's residency-reason functions.
+comments in optimizer/residency.py's residency-reason functions.
 """
 
 import torch
@@ -51,7 +51,6 @@ from torch_spyre._inductor.pass_utils import (
     copy_op_metadata,
     register_operation_after_graph_edit,
 )
-from torch_spyre._inductor.scratchpad.allocator import ScratchpadOptimizationPass
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre.ops.fallbacks import fallback_ops
 
@@ -147,7 +146,7 @@ def _select_bracket_targets(
     that alone is not the signal; len(op.outputs) > 1 is) are skipped with a
     warning: the WeakDep target resolution in _order_around_bracket is only
     confirmed correct for single-output kernels. Left unbracketed rather than
-    risk an incorrect fix; allocator.py's
+    risk an incorrect fix; optimizer/residency.py's
     _multi_output_extern_kernel_in_live_range refuses LX residency outright
     for any buffer live across one of these, so the gap here does not leave
     a buffer unprotected -- it just falls back to the conservative
@@ -370,11 +369,11 @@ def _order_around_bracket(
         )
 
 
-class LxContextSwitchingPass(ScratchpadOptimizationPass):
+class LxContextSwitchingPass:
     """Bracket risky FallbackKernel calls with per-buffer LX dump/restore.
 
-    Registered as a ScratchpadAllocator post_optimization_pass by
-    allocator_for() (allocator.py), gated on
+    The optimizer runs it once a plan is applied, for a solver type that
+    switches context (``SolverType.switches_context``), gated on
     config.enable_lx_context_switching -- see the matching comments on
     PR3683's _extern_kernel_in_live_range residency guard, which this pass is
     the intended long-term replacement for.

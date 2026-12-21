@@ -100,10 +100,13 @@ torch.compile(model)
   → Inductor LoopLevelIR lowering (lowering.py)
   → Scheduler passes (passes.py):
       1. Layout propagation (propagate_layouts.py) — stamp FixedTiledLayout on every buffer
-      2. Optimization graph (optimizer/pins.py) — one node per op; later passes pin decisions on it
-      3. Work division (work_division.py) — split each op across cores, unless
-         the co-optimizing LX solve chooses the splits
-      4. LX planning (scratchpad/allocator.py) — place buffers in the LX scratchpad
+      2. The optimizer (optimizer/optimizer.py), the last pass. Its states:
+         a. Generate — build the optimization graph (one node per op) and pin
+            what the solve does not decide: span-overflow tilings, shard plans,
+            work division (work_division.py)
+         b. TilingMenus, BuildOptions, Decide, ApplyPlan — LX planning: build the
+            options, solve for LX addresses (and core divisions, by default),
+            write the plan
   → SpyreKernel codegen (spyre_kernel.py) — LoopLevelIR → OpSpec
   → SuperDSC generation (codegen/superdsc.py) — OpSpec → JSON descriptor
   → dbo-opt (backend compiler) — bundle.mlir + JSON → spyreCodeDir/
@@ -122,8 +125,8 @@ torch.compile(model)
 | `customops.py` | `spyre::*` custom op definitions (compact, swap, slice, gelu, etc.) |
 | `propagate_layouts.py` | Layout propagation pass — assigns FixedTiledLayout to each node |
 | `work_division.py` | Multi-core work division planning (up to 32 cores) |
-| `optimizer/` | The optimization graph, its pins, the greedy placement routines, the cost and `apply_plan` |
-| `scratchpad/` | LX scratchpad planning (2MB on-chip, `LX_PLANNING=1`, on by default): `allocator.py` and the solver families |
+| `optimizer/` | The `optimize` pass: `optimizer.py` (the states), the optimization graph and its pins, the builder, the cost, the solvers (`solver/`) and `apply_plan` |
+| `scratchpad/` | What LX planning (2MB on-chip, `LX_PLANNING=1`, on by default) edits the graph with: residency rules, boundary clones, coarse tiling, relayouts, context switching |
 | `passes.py` | `CustomPreSchedulingPasses`, the ordered pre-scheduling pass list |
 | `spyre_kernel.py` | `SpyreKernel` — translates LoopLevelIR to `OpSpec` |
 | `scheduler.py` | `SuperDSCScheduling` — emits kernel definition code |

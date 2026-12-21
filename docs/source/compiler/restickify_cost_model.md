@@ -49,7 +49,7 @@ the actual rewrite.
 
 Deferred direct reads retain their committed legal division unless every
 ordinary candidate is both provable and covered by the transport calibration.
-This check uses the allocator's actual input-clone and scratchpad-shuffle
+This check uses the builder's actual input-clone and scratchpad-shuffle
 candidates, not just an isolated operation. If a read must be pinned, rebuild
 that allocation context and recheck the remaining expanded reads. Unsupported
 geometry, disabled pricing, and uncalibrated core counts keep the fixed fallback;
@@ -102,9 +102,9 @@ instead of introducing exact-size or preferred-split gates.
 
 Deterministic tests should check geometry extraction, residency handling,
 copy-removal proof failures, and the solver's selected divisions and objective
-values. Exercise candidate construction through the real allocator as well as
+values. Exercise candidate construction through the real builder as well as
 cost expressions over supplied menus: correct prices cannot help when the
-allocator has excluded the alternatives. Hardware timing does not belong in
+builder has excluded the alternatives. Hardware timing does not belong in
 deterministic unit-test assertions.
 
 For end-to-end validation, compare full-model runs on the same hardware and

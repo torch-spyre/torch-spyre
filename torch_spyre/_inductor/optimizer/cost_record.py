@@ -16,12 +16,19 @@
 fixes them, and the dump record of one solve (``config.dump_cost_expr_file``)."""
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import sympy
+from torch._inductor.graph import GraphLowering
 
+from torch_spyre._inductor import config
+from torch_spyre._inductor.dump_common import emit_json_line, origin_op_name
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.optimizer import cost
 from torch_spyre._inductor.optimizer.cost import relayout_charge
 from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.symbols import Sym
 
@@ -239,3 +246,56 @@ def cost_expr_record(
             "" if objective_ns is not None else " (whole objective too)",
         )
     return record
+
+
+def dump_solve(engine: Any, result: Sequence[Box], lowering: GraphLowering) -> None:
+    """Append the record of ``engine``'s solve, which returned ``result``, to
+    ``config.dump_cost_expr_file``: the objective as solved, with its terms, the
+    chosen symbol values and the evaluated prices, for the summarize-sdsc skill."""
+    # No graph identity: the kernel name and directory hash are
+    # assigned at codegen, and `get_output_names()` is empty here. A
+    # reader pairs records to kernels by position -- they are appended
+    # in solve order -- so a counter would add only process-global state.
+    #
+    # Ops are named twice because the numeric cost dump names them
+    # twice: `op_names` matches its block heading and is what a human
+    # reads, `op_ids` matches its `output opN` line and is unique, so it
+    # is the key that joins the two dumps.
+    op_names, op_ids = {}, {}
+    for op in flat_view(lowering.operations):
+        # All three names or none: a half-written pair would leave the
+        # two maps disagreeing about which ops exist.
+        try:
+            named = (op.get_name(), origin_op_name(op), op.get_operation_name())
+        except Exception:  # pragma: no cover - naming is best-effort
+            continue
+        op_names[named[0]], op_ids[named[0]] = named[1], named[2]
+    graph = engine.graph
+    context = {
+        "op_names": op_names,
+        "op_ids": op_ids,
+        "env": {
+            # Per SOLVE, not per run: the head-major attention path
+            # caps it for its own compile and leaves the rest at 32.
+            "sencores": config.sencores,
+            "lx_capacity": graph.capacity,
+            "solver": type(engine).__name__,
+            # The joint flow, named as the dump always named it.
+            "allocator": "CoOptimizingAllocator",
+        },
+        "solve": dict(getattr(engine, "last_solve_stats", {}) or {}),
+    }
+    emit_json_line(
+        config.dump_cost_expr_file,
+        cost_expr_record(
+            engine.cost_expr,
+            cost.bundle_terms(graph),
+            result,
+            COST_PARAMS,
+            engine.off_expression_ns(),
+            engine.score_ns(),
+            context=context,
+            core_tiebreak=cost.core_tiebreak(graph),
+            tile_tiebreak=cost.tile_tiebreak(graph),
+        ),
+    )

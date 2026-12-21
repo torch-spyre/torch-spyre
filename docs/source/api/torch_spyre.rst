@@ -717,13 +717,13 @@ Environment Variables
    * - ``DXP_LX_FRAC_AVAIL``
      - Fraction of LX scratchpad available to the planner (default ``0.2``)
    * - ``LX_PLANNING``
-     - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
-       ``plan_allocation`` step)
+     - Enable LX scratchpad planning (default ``1``; set ``0`` to
+       place no buffer in LX)
    * - ``SPYRE_LX_PLANNER_RELAYOUT``
      - Enable certified LX-to-LX movement, exact fused-axis views,
        consumer-compatible producer ordering and same-core restickify
        residency (default ``1``). Set ``0`` to disable these optional
-       optimizations; ownership and capacity checks remain active. Allocator
+       optimizations; ownership and capacity checks remain active. Solver
        selection and the LX budget are unchanged. Unsupported ownership or
        insufficient space still uses HBM.
    * - ``CO_OPTIMIZING_LX_PLANNING``

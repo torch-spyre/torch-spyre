@@ -383,7 +383,7 @@ TRANSFER_CERTIFICATES = (
     ),
     TransferCertificate(
         "Full-replica shortlist reservation",
-        "torch_spyre._inductor.scratchpad.allocator.ScratchpadAllocator._cap_relayout_groups",
+        "torch_spyre._inductor.optimizer.relayouts._cap_relayout_groups",
         "ownership flag ON; cheapest priced full replica; an existing unpinned "
         "slot; sibling pins, prices and cap preserved; solver may decline the copy",
         (

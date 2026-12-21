@@ -36,12 +36,17 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Optional
 
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.optimizer.carries import mutation_target_names
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     SpyreOptimizationGraph,
     connect,
 )
 from torch_spyre._inductor.optimizer.nodes import InputNode
+from torch_spyre._inductor.optimizer.residency import (
+    input_residency_reason,
+    residency_reasons,
+)
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.solver import firstfit_bestfit_solver as fit
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -61,7 +66,6 @@ if TYPE_CHECKING:
     from torch._inductor.graph import GraphLowering
 
     from torch_spyre._inductor.loop_queries import LoopProgram
-    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
 __all__ = ["best_fit", "first_fit"]
 
@@ -75,28 +79,25 @@ def first_fit(
     graph: SpyreOptimizationGraph,
     lowering: "GraphLowering",
     program: "LoopProgram",
-    planner: "ScratchpadAllocator",
 ) -> None:
     """Decide every box of ``graph``, placing each in the first gap that fits."""
-    _place(graph, lowering, program, planner, fit.first_fit)
+    _place(graph, lowering, program, fit.first_fit)
 
 
 def best_fit(
     graph: SpyreOptimizationGraph,
     lowering: "GraphLowering",
     program: "LoopProgram",
-    planner: "ScratchpadAllocator",
 ) -> None:
     """Decide every box of ``graph``, placing each in the gap that leaves the
     smallest remainder."""
-    _place(graph, lowering, program, planner, fit.best_fit)
+    _place(graph, lowering, program, fit.best_fit)
 
 
 def _place(
     graph: SpyreOptimizationGraph,
     lowering: "GraphLowering",
     program: "LoopProgram",
-    planner: "ScratchpadAllocator",
     pack: Callable[[SpyreOptimizationGraph], list[Box]],
 ) -> None:
     """Pack a footprint for each box of ``graph`` that may reside with
@@ -105,7 +106,7 @@ def _place(
         "a greedy routine places committed divisions; work division was left "
         "to the solve"
     )
-    reasons, sizes = _committed_residency(graph, lowering, program, planner)
+    reasons, sizes = _committed_residency(graph, lowering, program)
     mem_usage = mem_usage_by_buf(lowering)
     ops = [b for b in graph.boxes if b.name in mem_usage and b.uses]
     inputs = [b for b in graph.boxes if isinstance(b, InputNode)]
@@ -149,18 +150,14 @@ def _committed_residency(
     graph: SpyreOptimizationGraph,
     lowering: "GraphLowering",
     program: "LoopProgram",
-    planner: "ScratchpadAllocator",
 ) -> tuple[dict[str, Optional[str]], dict[str, int]]:
     """Why each op output and each cloned input of ``graph`` may not reside
     under its committed division, if it may not, and its per-core footprint."""
-    # Local import: the allocator imports this module.
-    from torch_spyre._inductor.scratchpad.allocator import _mutation_target_names
-
     uses_by_buffer = liveness(program)
     served_reads = served_reads_by_buffer(program)
     ncores, ncores_reasons, lx_views = get_ncores_for_buffers(lowering)
     mem_usage = mem_usage_by_buf(lowering)
-    reasons = planner._residency_reasons(
+    reasons = residency_reasons(
         lowering,
         list(mem_usage),
         division_is_fixed=True,
@@ -177,11 +174,11 @@ def _committed_residency(
     inputs = [b.name for b in graph.boxes if isinstance(b, InputNode)]
     if not inputs:
         return reasons, sizes
-    mutated_buffers = _mutation_target_names(lowering)
+    mutated_buffers = mutation_target_names(lowering)
     partial_lx_reads = partial_lx_read_names(lowering)
     buffer_users = get_buffer_users(lowering)
     for name in inputs:
-        reason = planner._input_residency_reason(
+        reason = input_residency_reason(
             lowering,
             name,
             uses_by_buffer[name],

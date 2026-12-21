@@ -1676,8 +1676,7 @@ def _axis_by_host_dim(
     """Output host dim -> the iteration axis it cuts, for each dim the
     lowering's ``try_resolve_tile_axis_loop_vars`` resolves to one of
     ``axes``. A level's ``count`` plays no part in that resolution."""
-    # Local import: ``scratchpad.coarse_tiling`` imports the allocator, which
-    # imports this module.
+    # Local import: ``scratchpad.coarse_tiling`` imports this module.
     from .scratchpad.coarse_tiling import try_resolve_tile_axis_loop_vars
 
     resolved: dict[int, sympy.Symbol] = {}

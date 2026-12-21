@@ -84,16 +84,17 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer is reached through the `ScratchpadAllocator` (built by
-`plan_allocation` in `torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
-(env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`.
+The co-optimizer runs inside the `optimize` pass (`Optimizer` in
+`torch_spyre/_inductor/optimizer/optimizer.py`), gated by `config.co_optimizing_lx_planning`
+(env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`;
+`configured_solver` (`optimizer/solver/solver_type.py`) turns the two into a `SolverType`.
 Under it, work division pins no division: it marks each op it would divide (`divide_later`),
-and the allocator builds the graph's boxes with every legal division on each op's menu. The
+and the `Builder` builds the graph's boxes with every legal division on each op's menu. The
 graph is then `under_constrained`, and the solver family's solve
 (`plan_layout_and_core_divisions`) decides residency, address and division together; a graph
 with nothing open, such as an empty one, is not solved. `apply_plan` then commits the chosen
 divisions, and the division work division would have given to every op the solve left
-undivided. It runs inside a pre-scheduling pass (`optimize`): `V.graph` is live but `V.graph.scheduler` is still `None`, so
+undivided. `optimize` is a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
 fusion hasn't happened yet. The cost model therefore can't read a kernel's real fused grouping
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
 Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it
@@ -106,10 +107,10 @@ so the graph is never `under_constrained` and nothing is solved.
 `layout_solver`'s options are `"cpsat"`, `"simulated_annealing"`, `"firstfit"`, and
 `"bestfit"`, but only `"simulated_annealing"`, and `"cpsat"` *with `ortools` installed*, are
 natively core-division-capable and reach a purpose-built joint solver directly.
-`allocator_for` rejects every other combination with a `ValueError` naming the
+`configured_solver` rejects every other combination with a `ValueError` naming the
 supported solvers; set `co_optimizing_lx_planning=False` to use placement-only solving
 instead. When a solve fails with any `SolveError` other than `InfeasiblePlan`,
-`plan_allocation` plans the graph again with `SAFamily` (see
+the `Replan` state plans the graph again with `SAFamily` (see
 [A solve with no plan](scratchpad_planning.md#a-solve-with-no-plan)).
 
 ### The production solvers
@@ -141,7 +142,7 @@ the same inputs and the same cost model:
 ### Co-optimizer will honor `spyre_hint` for work divisions
 
 A resolved `spyre_hint(work_div=...)` is still honored under the co-optimizer, not overridden
-by the joint search. `allocator.py` pins a hinted op to the division work division gives it
+by the joint search. `optimizer/divisions.py` pins a hinted op to the division work division gives it
 (dividing it first, `decide_division`, when work division was left to the solve), so its
 candidate-division list holds that one division *before* either solver runs — the hint acts
 upstream of the search, not as a rule the search itself has to learn or respect. Everything else in the graph stays
@@ -222,14 +223,14 @@ side that traffic term is the first level of the lexicographic ladder in
 [OrToolsFamily](scratchpad_planning.md#ortoolsfamily), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
 that ladder whenever `auto_coarse_tiling` is on, since it then ranks tilings by the ladder and
-the allocator builds it no expression (the model ranks tilings unlike the ladder, unmeasured
+the builder prices nothing for it (the model ranks tilings unlike the ladder, unmeasured
 on the device). An expression the table lowering cannot lower raises `TableLoweringError`
 rather than falling back, unless `config.cpsat_table_lowering_fallback`
 (`CPSAT_TABLE_LOWERING_FALLBACK=1`) is on: the solve then warns and takes the ladder.
 
 :::{warning}
 Even when the expression survives, parts of the model go quiet. Both engines price the *same*
-expression, built once by the allocator, so both inherit the same limitation: a term cannot
+expression, built once from the features the builder extracts, so both inherit the same limitation: a term cannot
 branch on a decision the solver has not made yet (issue `#4233`). Terms that would branch on a
 still-symbolic shape or residency guard themselves (`_is_sym`, or an
 `isinstance(..., sympy.Basic)` check) and return their neutral value instead — the coarse
@@ -243,12 +244,12 @@ it goes through `underfill_eff`, which a coarse-tiled matmul bypasses outright f
 data to fit (`_select(tiles_output_dim, ...)` takes the un-derated branch), while the
 matmul-calibrated `coarse_underfill_eff_matmul` curve reaches only the `SPYRE_DUMP_COST`
 report text, never the minimized expression. A branch that cannot guard itself costs more —
-reading `ArgTraffic.mem` raises on a symbolic `is_lx`, which the allocator catches and turns
+reading `ArgTraffic.mem` raises on a symbolic `is_lx`, which the optimizer catches and turns
 into the memory-only fallback for the whole graph; see the warning under [The
 objective](sa_co_optimization.md#the-objective) for the paths that still read it.
 :::
 
-The allocator adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`idle_core_tiebreak` in `optimizer/cost.py`).
+The objective adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`idle_core_tiebreak` in `optimizer/cost.py`).
 Most of the model does not depend on an op's core count, so plans that differ only in how many cores an op uses are priced equally, and without the term the solver returns any of them, 1 core as readily as 32 (issues `#6330` and `#6753`).
 The term charges `CostParams.idle_core_tiebreak_ns` (1/32 ns) for every core an op leaves idle, at most 1 ns per op on 32 cores, so it orders ties toward more cores and cannot outweigh a difference the model does price.
 It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it apart from the bundles as `core_tiebreak`.
@@ -269,7 +270,7 @@ Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_C
 
 **Controlling it**: `config.co_optimizing_lx_planning` and `config.layout_solver` gate both
 subsections below — see [How it works in general](#how-it-works-in-general) for their options
-and the combinations `plan_allocation` refuses. Those two are all (a) needs; (b) adds one more on top,
+and the combinations `configured_solver` refuses. Those two are all (a) needs; (b) adds one more on top,
 `config.auto_coarse_tiling` (env `AUTO_COARSE_TILING`, off by default) — the dedicated switch
 for adding coarse tiling to the pair in (a), inert unless `layout_solver` is `"cpsat"` or
 `"simulated_annealing"`. The search offers one loop level only (a nested tiling is refused when
@@ -356,7 +357,7 @@ the tiled graph's ops, and the placement stands.
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
-- **Span-overflow tilings (CP-SAT)**: `plan_allocation` runs the span-overflow planner
+- **Span-overflow tilings (CP-SAT)**: the `TilingMenus` state runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
   tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
   with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
@@ -604,7 +605,7 @@ Known gaps in the co-optimizer and its cost model:
   iteration-space shape and candidate menus, not the committed division), checked against a
   cache before `plan_layout_and_core_divisions` runs, with a defined policy for a
   near-but-not-exact shape match (reuse as a warm start vs. require an exact key). No such
-  layer, warm-start or otherwise, exists today in `allocator.py`, `ilp_solver_ortools.py`, or
+  layer, warm-start or otherwise, exists today in `optimizer.py`, `ilp_solver_ortools.py`, or
   `sa_cooptimizer.py`.
 
 ## Related documents
@@ -612,7 +613,7 @@ Known gaps in the co-optimizer and its cost model:
 - [Analytical Cost Model](cost_model.md) — the model in full: how a kernel is priced, every
   `SPYRE_DUMP_COST` output shape, the measure-and-score workflow, and the current accuracy
   table
-- [Scratchpad Planning](scratchpad_planning.md) — the allocator architecture, the solvers, LX
+- [Scratchpad Planning](scratchpad_planning.md) — the optimizer's states, the solvers, LX
   eligibility rules, and the memory-hierarchy background
 - [Work Division Planning](work_division_planning.md) — the standalone work-division planner
   and the candidate space the co-optimizer searches

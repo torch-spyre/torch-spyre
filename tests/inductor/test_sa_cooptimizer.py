@@ -53,8 +53,8 @@ import sympy
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
 from torch_spyre._inductor.optimizer.cost import idle_core_tiebreak
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa_module
+from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
     DivisionConfig,
@@ -467,7 +467,7 @@ class UnsizedBufferTest(TestCase):
     capacity gate -- so an unsized buffer that ever reached the search would be
     placed occupying no space and the buffer above it would land on the same
     address. What prevents that is a coupling across ``utils.mem_usage_by_buf``,
-    ``allocator._op_output_good_for_lx_reuse`` and ``_eligible``'s pin gate,
+    ``residency._op_output_good_for_lx_reuse`` and ``_eligible``'s pin gate,
     which no single file states. ``_assert_unsized_buffers_are_pinned`` states
     it; these pin that it holds on the corpus and that it actually bites.
     """
@@ -1997,9 +1997,9 @@ class ForeignParentTest(TestCase):
 
 
 class MemoryOnlyFallbackTest(TestCase):
-    """With no ``cost_expr`` -- built by the caller from a live ``V.graph``,
-    see ``ScratchpadAllocator._solve`` -- the engine falls back to the
-    memory-only spill-traffic objective.
+    """With no ``cost_expr`` -- ``Hardware.cost`` of a graph whose ops the
+    builder did not price -- the engine falls back to the memory-only
+    spill-traffic objective.
 
     That is the path the whole capture-driven suite above runs on, so it has to be
     the memory-only formula exactly rather than an approximation of it.
@@ -2296,9 +2296,9 @@ class ConfigStateTest(TestCase):
             )
 
     def test_write_back_reports_the_position_of_the_config_it_ended_on(self):
-        # The allocator re-indexes ``core_divisions`` with ``chosen_division``
-        # (``allocator.py``), so the written index has to name the division the
-        # engine actually settled on -- not merely be in range.
+        # ``apply_plan`` indexes ``core_divisions`` with ``chosen_division``, so the
+        # written index has to name the division the engine actually settled on --
+        # not merely be in range.
         for case, gi, buffers in _all_cases():
             solver, solved = _solved(
                 graph_of(copy.deepcopy(buffers), max(1, _seed_footprint(buffers) // 2))
@@ -2835,12 +2835,6 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     """Only the annealer may choose a coarse tiling, and only with
     ``auto_coarse_tiling`` on."""
 
-    @staticmethod
-    def _allocator(layout_planning):
-        return allocator_module.ScratchpadAllocator(
-            layout_planning=layout_planning, size=1
-        )
-
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
         """Only a search that generates divisions can carry a ``TileSpec``:
         CP-SAT chooses tilings too, but off the menu."""
@@ -2853,11 +2847,8 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                 self.subTest(auto_coarse_tiling=flag),
                 mock.patch.object(ts_config, "auto_coarse_tiling", flag),
             ):
-                self.assertEqual(
-                    self._allocator(SAFamily)._solver_chooses_tilings,
-                    flag,
-                )
-                self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
+                self.assertEqual(SolverType(family=SAFamily).chooses_tilings, flag)
+                self.assertFalse(SolverType(family=OrToolsFamily).chooses_tilings)
 
 
 def _run_buffer(name, position, space=None):
@@ -3029,7 +3020,7 @@ class ApplyGroupAgreementTest(TestCase):
         self.enterContext(patch_row_major_out_coords())
 
     def _solver(self, operations):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.divisions import tile_reads as reads_of
 
         from torch._inductor.virtualized import V
 
@@ -3040,9 +3031,7 @@ class ApplyGroupAgreementTest(TestCase):
             buf = _run_buffer(
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
-            tile_reads[buf.name] = ScratchpadAllocator._tile_reads(
-                V.graph, op, op_by_name
-            )
+            tile_reads[buf.name] = reads_of(V.graph, op, op_by_name)
             bufs.append(buf)
         wire(
             bufs,

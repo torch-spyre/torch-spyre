@@ -61,6 +61,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
+from optimizer_utils import card
 from sog_boxes import box, edge, graph_of
 
 from torch_spyre._C import (
@@ -73,7 +74,6 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes
 from torch_spyre._inductor.optimizer import hardware as hardware_module
-from torch_spyre._inductor.optimizer import optimize as optimize_module
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
 from torch_spyre._inductor.constants import (
@@ -96,15 +96,30 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer import builder as builder_module
+from torch_spyre._inductor.optimizer import carries as carries_module
+from torch_spyre._inductor.optimizer import divisions as divisions_module
+from torch_spyre._inductor.optimizer import matches as matches_module
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+from torch_spyre._inductor.optimizer import relayouts as relayouts_module
+from torch_spyre._inductor.optimizer import residency as residency_module
 from torch_spyre._inductor.optimizer.builder import Builder
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer.divisions import (
+    DivisionCandidates,
+    DivisionMap,
+)
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.optimizer.solver.greedy import first_fit
+from torch_spyre._inductor.optimizer.solver.greedy import best_fit, first_fit
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver import solver_type as solver_type_module
+from torch_spyre._inductor.optimizer.solver.solver_type import (
+    SolverType,
+    configured_solver,
+)
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.division_frame import (
@@ -180,7 +195,7 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 )
 
 
-# A family for allocator tests that never solve: never built, only asked for
+# A family for tests that never solve: never built, only asked for
 # its capability. It generates no divisions: it takes them off the menu.
 class _UnbuiltJointSolver:
     @classmethod
@@ -192,6 +207,11 @@ class _UnbuiltJointSolver:
 
 
 _UNBUILT_SOLVER = _UnbuiltJointSolver
+
+
+def _division_candidates() -> DivisionCandidates:
+    """The division menus of a co-optimizing solve that takes them off the menu."""
+    return DivisionCandidates(SolverType(family=_UNBUILT_SOLVER, divides_work=True))
 
 
 def _isym(name):
@@ -253,15 +273,11 @@ def _residency_graph(producer, output_names=()):
 
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
-    def setUp(self):
-        self.allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
-
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
-        from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
+        from torch_spyre._inductor.optimizer.residency import _BufferResidencyChecks
 
         op = _computed_buffer((64, 64), name="buf")
         checks = _BufferResidencyChecks(
-            allocator=self.allocator,
             graph=_residency_graph(op),
             name="buf",
             uses=[0, 1],
@@ -279,15 +295,15 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             served_reads=1,
         )
         with (
-            allocator_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
+            residency_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                residency_module, "clone_at_graph_boundaries", return_value=True
             ) as clone,
             patch.object(
-                allocator_module, "prefix_lx_gather_source", return_value=True
+                residency_module, "prefix_lx_gather_source", return_value=True
             ) as prefix,
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                residency_module, "buffer_not_read_in_full", return_value=False
             ),
         ):
             clone.assert_not_called()
@@ -313,12 +329,11 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
         """``lx_solver_relayout=0`` keeps a solver from relayouting at all: a
         prefix-gather source whose division the solver chooses gets no gather
         either, so its consumers' differing views spill to HBM."""
-        from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
+        from torch_spyre._inductor.optimizer.residency import _BufferResidencyChecks
 
         op = _computed_buffer((64, 64), name="buf")
         for enabled in (True, False):
             checks = _BufferResidencyChecks(
-                allocator=self.allocator,
                 graph=_residency_graph(op),
                 name="buf",
                 uses=[0, 1],
@@ -337,13 +352,13 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             )
             with (
                 self.subTest(lx_solver_relayout=enabled),
-                allocator_module.config.patch(
+                residency_module.config.patch(
                     lx_planner_relayout=True,
                     lx_solver_relayout=enabled,
                     ktir_emitter=False,
                 ),
                 patch.object(
-                    allocator_module, "prefix_lx_gather_source", return_value=True
+                    residency_module, "prefix_lx_gather_source", return_value=True
                 ),
             ):
                 self.assertEqual(checks.prefix_gather(), enabled)
@@ -406,7 +421,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "buf_user_deps": {},
                 }
                 stack.enter_context(
-                    allocator_module.config.patch(
+                    residency_module.config.patch(
                         lx_planner_relayout=False,
                         enable_lx_context_switching=rule
                         in ("multi_output_extern", "collective"),
@@ -423,7 +438,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "_would_produce_lx_back_gap",
                 ):
                     stack.enter_context(
-                        patch.object(allocator_module, name, return_value=False)
+                        patch.object(residency_module, name, return_value=False)
                     )
                 for name, value in (
                     ("_op_output_good_for_lx_reuse", True),
@@ -431,17 +446,17 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     ("_restickify_barrier", None),
                 ):
                     stack.enter_context(
-                        patch.object(self.allocator, name, return_value=value)
+                        patch.object(residency_module, name, return_value=value)
                     )
                 stack.enter_context(
                     patch.object(
-                        allocator_module, "clone_at_graph_boundaries", return_value=True
+                        residency_module, "clone_at_graph_boundaries", return_value=True
                     )
                 )
-                self.assertIsNone(self.allocator._buffer_residency_reason(**common))
+                self.assertIsNone(residency_module._output_residency_reason(**common))
                 late = stack.enter_context(
                     patch.object(
-                        allocator_module,
+                        residency_module,
                         "_would_produce_lx_back_gap",
                         return_value=True,
                     )
@@ -449,7 +464,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 if rule == "op_allowed":
                     stack.enter_context(
                         patch.object(
-                            self.allocator,
+                            residency_module,
                             "_op_output_good_for_lx_reuse",
                             return_value=False,
                         )
@@ -462,7 +477,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                         common["graph_output_names"].add("buf")
                         stack.enter_context(
                             patch.object(
-                                allocator_module,
+                                residency_module,
                                 "clone_at_graph_boundaries",
                                 return_value=False,
                             )
@@ -478,16 +493,11 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     common["graph_output_names"].add("buf")
                     common["reinterpret_output_names"].add("buf")
                 elif predicate != "_would_produce_lx_back_gap":
-                    owner = (
-                        self.allocator
-                        if predicate == "_is_index_or_indirectly_accessed"
-                        else allocator_module
-                    )
                     stack.enter_context(
-                        patch.object(owner, predicate, return_value=True)
+                        patch.object(residency_module, predicate, return_value=True)
                     )
                 self.assertEqual(
-                    self.allocator._buffer_residency_reason(**common), expected
+                    residency_module._output_residency_reason(**common), expected
                 )
                 if rule != "back_gap":
                     late.assert_not_called()
@@ -523,7 +533,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    residency_module, "clone_at_graph_boundaries", return_value=True
                 )
             )
             for name in (
@@ -533,7 +543,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 "_would_produce_lx_back_gap",
             ):
                 stack.enter_context(
-                    patch.object(allocator_module, name, return_value=False)
+                    patch.object(residency_module, name, return_value=False)
                 )
             for name, value in (
                 ("_op_output_good_for_lx_reuse", True),
@@ -541,14 +551,14 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ("_restickify_barrier", None),
             ):
                 stack.enter_context(
-                    patch.object(self.allocator, name, return_value=value)
+                    patch.object(residency_module, name, return_value=value)
                 )
-            reason = self.allocator._buffer_residency_reason
-            with allocator_module.config.patch(enable_lx_context_switching=True):
+            reason = residency_module._output_residency_reason
+            with residency_module.config.patch(enable_lx_context_switching=True):
                 self.assertEqual(reason(**common), "read by a collective")
                 # A validated drain plan repoints the collective at an HBM copy.
                 self.assertIsNone(reason(**common, drain_plans={"buf"}))
-            with allocator_module.config.patch(enable_lx_context_switching=False):
+            with residency_module.config.patch(enable_lx_context_switching=False):
                 # The extern guard covers it when the flag is off.
                 self.assertEqual(
                     reason(**common),
@@ -566,14 +576,16 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
 
     def test_loop_carry_bypasses_output_profitability_denylist(self):
         op = self._tagged_carry()
-        with patch.object(self.allocator, "_get_op_name", return_value="convolution"):
-            self.assertTrue(self.allocator._op_output_good_for_lx_reuse(op))
+        with patch.object(
+            residency_module, "op_short_name", return_value="convolution"
+        ):
+            self.assertTrue(residency_module._op_output_good_for_lx_reuse(op))
 
             op._loop_carry_record = LoopCarryRecord(
                 storage_name="some_other_buffer",
                 update_name="carry_update",
             )
-            self.assertFalse(self.allocator._op_output_good_for_lx_reuse(op))
+            self.assertFalse(residency_module._op_output_good_for_lx_reuse(op))
 
     def test_only_joint_solver_accepts_tagged_loop_carry_mutation_target(self):
         ordinary = _computed_buffer((64, 64), name="carry")
@@ -593,39 +605,39 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "buf_user_deps": {},
         }
         self.assertEqual(
-            self.allocator._buffer_residency_reason(op=ordinary, **common),
+            residency_module._output_residency_reason(op=ordinary, **common),
             "mutation target",
         )
 
         carry = self._tagged_carry()
         common["graph"] = _residency_graph(carry)
         with (
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(residency_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                residency_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                residency_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                residency_module, "buffer_not_read_in_full", return_value=False
             ),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
+                residency_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(self.allocator, "_restickify_barrier", return_value=None),
+            patch.object(residency_module, "_restickify_barrier", return_value=None),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                residency_module, "_is_index_or_indirectly_accessed", return_value=False
             ),
         ):
             self.assertIsNone(
-                self.allocator._buffer_residency_reason(op=carry, **common)
+                residency_module._output_residency_reason(op=carry, **common)
             )
             common["division_is_fixed"] = True
             self.assertEqual(
-                self.allocator._buffer_residency_reason(op=carry, **common),
+                residency_module._output_residency_reason(op=carry, **common),
                 "mutation target",
             )
 
@@ -655,34 +667,34 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "buf_user_deps": {},
         }
         with (
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(residency_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                residency_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                residency_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                residency_module, "buffer_not_read_in_full", return_value=False
             ),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
+                residency_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(self.allocator, "_restickify_barrier", return_value=None),
+            patch.object(residency_module, "_restickify_barrier", return_value=None),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                residency_module, "_is_index_or_indirectly_accessed", return_value=False
             ),
         ):
             # No plan: today's refusal stands.
             self.assertEqual(
-                self.allocator._buffer_residency_reason(op=carry, **common),
+                residency_module._output_residency_reason(op=carry, **common),
                 "graph output mutated after production",
             )
             # A validated plan clears exactly this branch.
             self.assertIsNone(
-                self.allocator._buffer_residency_reason(
+                residency_module._output_residency_reason(
                     op=carry, drain_plans={"carry"}, **common
                 )
             )
@@ -690,7 +702,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             # the earlier mutation-target refusal still fires first.
             common["division_is_fixed"] = True
             self.assertEqual(
-                self.allocator._buffer_residency_reason(
+                residency_module._output_residency_reason(
                     op=carry, drain_plans={"carry"}, **common
                 ),
                 "mutation target",
@@ -711,7 +723,6 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     """
 
     def setUp(self):
-        self.allocator = ScratchpadAllocator(_UNBUILT_SOLVER, 2**20)
         self.op = _computed_buffer((64, 64), name="buf")
         self.common = {
             "graph": _residency_graph(self.op),
@@ -731,42 +742,42 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     def test_joint_path_does_not_consult_the_barrier(self):
         with (
             patch.object(
-                self.allocator, "_op_output_good_for_lx_reuse", return_value=True
+                residency_module, "_op_output_good_for_lx_reuse", return_value=True
             ),
-            patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(residency_module, "is_empty_tiled_layout", return_value=False),
+            patch.object(residency_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                residency_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                residency_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                residency_module, "_is_index_or_indirectly_accessed", return_value=False
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                residency_module, "buffer_not_read_in_full", return_value=False
             ),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
+                residency_module, "_would_produce_lx_back_gap", return_value=False
             ),
             patch.object(
-                self.allocator,
+                residency_module,
                 "_restickify_barrier",
                 return_value="read by restickify (local-read proof failed)",
             ) as barrier,
         ):
             self.assertIsNone(
-                self.allocator._buffer_residency_reason(
+                residency_module._output_residency_reason(
                     division_is_fixed=False, **self.common
                 )
             )
             barrier.assert_not_called()
 
             self.assertEqual(
-                self.allocator._buffer_residency_reason(
+                residency_module._output_residency_reason(
                     division_is_fixed=True, **self.common
                 ),
                 "read by restickify (local-read proof failed)",
@@ -805,11 +816,10 @@ class TestEmptyLxEligibility(unittest.TestCase):
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(layout=empty)
         )
-        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         with patch.object(
-            allocator_module, "clone_at_graph_boundaries", return_value=True
+            residency_module, "clone_at_graph_boundaries", return_value=True
         ):
-            reason = allocator._input_residency_reason(
+            reason = residency_module.input_residency_reason(
                 graph,
                 "value",
                 [0, 1],
@@ -820,8 +830,10 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 division_is_fixed=False,
             )
         self.assertEqual(reason, "empty tensor")
-        with patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True):
-            reason = allocator._buffer_residency_reason(
+        with patch.object(
+            residency_module, "_op_output_good_for_lx_reuse", return_value=True
+        ):
+            reason = residency_module._output_residency_reason(
                 graph,
                 "value",
                 [0, 1],
@@ -842,7 +854,6 @@ class TestEmptyLxEligibility(unittest.TestCase):
 class TestMutatedInputLxEligibility(unittest.TestCase):
     def test_input_written_in_place_is_not_cloned(self):
         """Both planners refuse to clone a graph input the graph writes in place."""
-        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         nonempty = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -854,12 +865,12 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
             )
         )
         with patch.object(
-            allocator_module, "clone_at_graph_boundaries", return_value=True
+            residency_module, "clone_at_graph_boundaries", return_value=True
         ):
             for division_is_fixed in (False, True):
                 with self.subTest(division_is_fixed=division_is_fixed):
                     self.assertEqual(
-                        allocator._input_residency_reason(
+                        residency_module.input_residency_reason(
                             nonempty,
                             "value",
                             [0, 1],
@@ -873,7 +884,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     )
             # Writing a different buffer does not refuse this input.
             self.assertEqual(
-                allocator._input_residency_reason(
+                residency_module.input_residency_reason(
                     empty,
                     "value",
                     [0, 1],
@@ -894,7 +905,6 @@ class TestServedReadsGate(unittest.TestCase):
     _GATE = "no consumer reads it from LX"
 
     def test_an_input_read_every_trip_passes_the_count_gate(self):
-        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -902,7 +912,7 @@ class TestServedReadsGate(unittest.TestCase):
         )
 
         def reason(served_reads):
-            return allocator._input_residency_reason(
+            return residency_module.input_residency_reason(
                 graph,
                 "value",
                 [0],  # one flat use: the reader inside the loop
@@ -916,10 +926,10 @@ class TestServedReadsGate(unittest.TestCase):
         # The check after the count gate answers, so the count gate passed.
         with (
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                residency_module, "clone_at_graph_boundaries", return_value=True
             ),
             patch.object(
-                allocator, "_is_index_or_indirectly_accessed", return_value=True
+                residency_module, "_is_index_or_indirectly_accessed", return_value=True
             ),
         ):
             self.assertEqual(reason(3), "index tensor or indirectly accessed")
@@ -929,7 +939,6 @@ class TestServedReadsGate(unittest.TestCase):
         """``partial_lx_reads`` (the judge's rule, until #7370) refuses an input
         only when the served count admits it and the flat count would not, so
         every input the flat count already admitted is judged as on main."""
-        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -937,7 +946,7 @@ class TestServedReadsGate(unittest.TestCase):
         )
 
         def reason(uses, served_reads):
-            return allocator._input_residency_reason(
+            return residency_module.input_residency_reason(
                 graph,
                 "value",
                 uses,
@@ -952,23 +961,23 @@ class TestServedReadsGate(unittest.TestCase):
         after = "read after in-place mutation"
         with (
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                residency_module, "clone_at_graph_boundaries", return_value=True
             ),
             patch.object(
-                allocator, "_is_index_or_indirectly_accessed", return_value=False
+                residency_module, "_is_index_or_indirectly_accessed", return_value=False
             ),
             patch.object(
-                allocator_module, "_extern_kernel_in_live_range", return_value=False
+                residency_module, "_extern_kernel_in_live_range", return_value=False
             ),
             patch.object(
-                allocator_module.GraphEditor,
+                residency_module.GraphEditor,
                 "all_uses_are_rewritable",
                 return_value=True,
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                residency_module, "buffer_not_read_in_full", return_value=False
             ),
-            patch.object(allocator_module, "_read_after_mutation", return_value=True),
+            patch.object(residency_module, "_read_after_mutation", return_value=True),
         ):
             # One flat use, read on 4 trips: admitted by the served count only.
             self.assertEqual(reason([0], 3), "partial/offset read")
@@ -977,8 +986,7 @@ class TestServedReadsGate(unittest.TestCase):
             self.assertEqual(reason([0, 1], 5), after)
 
     def test_an_intermediate_read_every_trip_passes_the_untiled_bar(self):
-        allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
-        bar = allocator._untiled_residency_bar
+        bar = residency_module.untiled_residency_bar
         self.assertIsNone(bar("buf", served_reads=3, graph_output_names=set()))
         self.assertEqual(
             bar("buf", served_reads=0, graph_output_names=set()), self._GATE
@@ -4139,7 +4147,6 @@ class TestSpanFloors(unittest.TestCase):
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
         sog = optimization_graph(graph)
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4151,7 +4158,7 @@ class TestSpanFloors(unittest.TestCase):
                 default_division(sog.node(op), max_cores=32)
             divide_later(sog, [sog.node(op)])
             with self.assertRaises(Unsupported) as solve:
-                allocator._enumerate_core_divisions(op, 32, graph)
+                _division_candidates()._enumerate_core_divisions(op, 32, graph)
         self.assertEqual(str(solve.exception), str(no_solve.exception))
         # Raised by the fallback, not by the menu alone: dividing the op left
         # to the solve took its pin off.
@@ -4299,9 +4306,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         return (views[index], partial[index], repr_ok[index])
 
     def _patches(self):
-        # ``op_read_writes`` is called from both modules -- the allocator reads
-        # the consumer's, the edge its producer's -- so each name is patched
-        # wherever it is bound.
+        # ``op_read_writes`` is called from several modules -- ``matches`` and
+        # ``carries`` read the consumer's, the edge its producer's -- so each
+        # name is patched wherever it is bound.
         stack = ExitStack()
         # This ownership-policy fixture supplies views, not physical read geometry.
         stack.enter_context(
@@ -4328,24 +4335,27 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             ),
         ]:
             for module in (
-                allocator_module,
                 boundary_clones_module,
+                carries_module,
+                divisions_module,
+                matches_module,
+                relayouts_module,
+                residency_module,
                 work_division_module,
             ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
 
-    def _table(self, allocator):
-        edges = allocator._parent_residency_edges(
+    def _table(self):
+        edges = matches_module.parent_residency_edges(
             self.consumer_op, self.parent_names, self.op_by_name, {}, self.residency
         )
-        return allocator._cd_parent_matches(edges, self.consumer_divs, self.divisions)
+        return matches_module.parent_matches(edges, self.consumer_divs, self.divisions)
 
     def test_match_table_is_the_expected_pairs(self):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            actual = self._table(allocator)
+            actual = self._table()
         # A rejected producer ("spilled") gets no entry. The wide matmul
         # matches only the same two-axis consumer. Consumer
         # index 2 slices the buffer like index 0 but on 8 cores, so the
@@ -4362,7 +4372,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         )
 
     def test_multi_axis_matmul_requires_a_representable_finished_write(self):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         for partial, representable in ((True, True), (False, False)):
             with self.subTest(partial=partial, representable=representable):
                 self.parents["matmul"] = (
@@ -4372,7 +4381,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     True,
                 )
                 with self._patches():
-                    self.assertEqual(self._table(allocator)["matmul"], [(1, 1)])
+                    self.assertEqual(self._table()["matmul"], [(1, 1)])
 
     def test_a_producer_read_twice_pairs_only_where_both_reads_match(self):
         # The consumer reads "plain" a second time through another index, and
@@ -4392,20 +4401,18 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 return (second_views[index], False, True)
             return self._view_for_div(op, dep, buf_name, division, prep_cache)
 
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with (
             self._patches(),
             patch.object(
                 work_division_module, "_view_for_div", side_effect=view_for_div
             ),
         ):
-            pairs = self._table(allocator).get("plain", [])
+            pairs = self._table().get("plain", [])
         self.assertLessEqual(
             set(pairs), {(1, 1)}, "a pair must hold for every read of the producer"
         )
 
     def test_loop_carry_update_is_a_storage_ownership_edge(self):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         storage_op = self.op_by_name["plain"]
         record = LoopCarryRecord(
             storage_name=storage_op.get_name(),
@@ -4415,7 +4422,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.consumer_op._loop_carry_record = record
 
         with self._patches():
-            edge = allocator._loop_carry_update_edge(
+            edge = carries_module.loop_carry_update_edge(
                 self.consumer_op,
                 self.op_by_name.get,
                 {},
@@ -4450,18 +4457,19 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         # The update writes through the carry's storage, so a later read of the
         # update's name reads the storage's LX bytes: it needs the storage's
         # ownership, although the update itself is never an LX buffer.
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         update_op = self._carry_update()
         x = _isym("x")
         self.rw[self.consumer_op].reads.append(MemoryDep("update", x, (x,), (8,)))
 
         with self._patches():
             carry_edges = {
-                "update": allocator._loop_carry_update_edge(
+                "update": carries_module.loop_carry_update_edge(
                     update_op, self.op_by_name.get, {}
                 )
             }
-            edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
+            edges = carries_module.loop_carry_read_edges(
+                self.consumer_op, carry_edges, {}
+            )
             self.assertEqual(set(edges), {"plain"})
             edge = edges["plain"]
             self.assertIs(edge.consumer_op, self.consumer_op)
@@ -4472,7 +4480,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             # The update's own write is the carry edge, not a read edge.
             self.assertEqual(
-                allocator._loop_carry_read_edges(update_op, carry_edges, {}), {}
+                carries_module.loop_carry_read_edges(update_op, carry_edges, {}), {}
             )
 
     @staticmethod
@@ -4543,12 +4551,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096)
+        solver = SolverType(family=OrToolsFamily, divides_work=True)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
-                ("allocator.clone_at_graph_boundaries", {"return_value": True}),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
             ):
                 stack.enter_context(
@@ -4557,14 +4564,14 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             stack.enter_context(
                 patch.object(apply_plan_module, "materialize_lx_relayouts")
             )
-            # The builder reads them through its own imports.
-            for target, kwargs in (
-                ("clone_at_graph_boundaries", {"return_value": True}),
-                ("mem_usage_by_buf", {"return_value": mem_usage}),
+            # The residency checks and the builder read them through their own
+            # imports.
+            for module, target, kwargs in (
+                (residency_module, "clone_at_graph_boundaries", {"return_value": True}),
+                (builder_module, "clone_at_graph_boundaries", {"return_value": True}),
+                (builder_module, "mem_usage_by_buf", {"return_value": mem_usage}),
             ):
-                stack.enter_context(
-                    patch(f"torch_spyre._inductor.optimizer.builder.{target}", **kwargs)
-                )
+                stack.enter_context(patch.object(module, target, **kwargs))
             # The program reads each op's accesses through its own import.
             stack.enter_context(
                 patch(
@@ -4584,21 +4591,21 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             stack.enter_context(
                 patch.object(
-                    allocator,
-                    "_residency_reasons",
+                    builder_module,
+                    "residency_reasons",
                     side_effect=lambda *a, **k: dict(residency),
                 )
             )
             stack.enter_context(
                 patch.object(
-                    allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
+                    builder_module, "parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
             # The gate under test is the carry read's, so no op reuses a slot in
             # place.
             stack.enter_context(
                 patch.object(
-                    allocator, "_op_inputs_good_for_lx_inplace", return_value=[]
+                    builder_module, "op_inputs_good_for_lx_inplace", return_value=[]
                 )
             )
             stack.enter_context(patch.object(apply_plan_module, "_set_one_allocation"))
@@ -4606,7 +4613,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 patch.object(apply_plan_module, "GraphEditor")
             )
             stack.enter_context(
-                patch.object(allocator_module, "GraphEditor", editor_cls)
+                patch.object(residency_module, "GraphEditor", editor_cls)
             )
             # The validator asks the real editor which accesses it rewrites.
             editor_cls.collective_operand_name.side_effect = (
@@ -4620,15 +4627,14 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
-            allocator._validated_drain_plans = plans
-            built = Builder(SPYRE_V1).build_pass(
+            built = Builder(card(4096), solver).build_pass(
                 graph,
                 program=program,
-                planner=allocator,
-                division_map=allocator_module._DivisionMap(divisions, set()),
+                division_map=DivisionMap(divisions, set()),
+                drain_plans=plans,
             )
-            solver = allocator.layout_planning(built)
-            solved = {b.name: b for b in solver.plan_layout_and_core_divisions()}
+            engine = solver.family(built)
+            solved = {b.name: b for b in engine.plan_layout_and_core_divisions()}
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
@@ -4667,7 +4673,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             "consumer": {"size": 256, "op_inputs": ["update"]},
             "tail": {"size": 256, "op_inputs": []},
         }
-        # The verdicts _residency_reasons gives these ops: the plan clears the
+        # The verdicts residency_reasons gives these ops: the plan clears the
         # storage's "graph output mutated after production" refusal
         # (TestLoopCarryLxEligibility covers that branch); the update is a
         # mutation alias, never an LX buffer itself.
@@ -4926,9 +4932,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         return consumer_view is not None and parent_view.same_partition(consumer_view)
 
     def test_compatible_agrees_with_the_table(self):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            table = self._table(allocator)
+            table = self._table()
             for parent, pairs in table.items():
                 edge = work_division_module.build_residency_edge(
                     parent,
@@ -4952,7 +4957,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions["clone"] = [self.consumer_divs[2]]
         read = self.rw[clone].reads[0].rename({"src": "plain"})
         with self._patches():
-            edge = allocator_module.build_residency_edge(
+            edge = work_division_module.build_residency_edge(
                 "plain", producer, clone, [read], None, {}
             )
             self.assertIsNotNone(edge)
@@ -4990,7 +4995,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self._patches(),
                             patch.object(self.rw[producer], "writes", writes),
                         ):
-                            edge = allocator_module.build_residency_edge(
+                            edge = work_division_module.build_residency_edge(
                                 "plain", producer, self.consumer_op, reads, None, {}
                             )
                         if memory in reads and memory in writes:
@@ -5000,10 +5005,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self.assertIsNone(edge)
 
     def test_no_consumer_op_matches_nothing(self):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            edges = allocator._parent_residency_edges(None, [], {}, {}, self.residency)
-            self.assertEqual(allocator._cd_parent_matches(edges, [], {}), {})
+            edges = matches_module.parent_residency_edges(
+                None, [], {}, {}, self.residency
+            )
+            self.assertEqual(matches_module.parent_matches(edges, [], {}), {})
 
 
 class TestCarryWriterEdges(unittest.TestCase):
@@ -5032,7 +5038,6 @@ class TestCarryWriterEdges(unittest.TestCase):
         storage._loop_carry_record = record
         self.update._loop_carry_record = record
         self.graph.graph_outputs = [TensorBox(StorageBox(self.update))]
-        self.allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         self.residency = {"storage": None}
 
     def _op(self, name, reads, size=SHAPE, body=Pointwise):
@@ -5081,11 +5086,11 @@ class TestCarryWriterEdges(unittest.TestCase):
         """The carry edges ``Builder.build`` would build."""
         apply_loop_carries(self.graph)
         op_by_name = {op.get_name(): op for op in self.graph.operations}
-        update_edge = self.allocator._loop_carry_update_edge(
+        update_edge = carries_module.loop_carry_update_edge(
             op_by_name["upd"], op_by_name.get, {}, graph=self.graph
         )
         edges = {"upd": update_edge}
-        self.writers = self.allocator._add_carry_writer_edges(
+        self.writers = carries_module.add_carry_writer_edges(
             self.graph, op_by_name, {}, self.residency, edges
         )
         return edges
@@ -5154,7 +5159,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         the first copy-back's."""
         self._copy_back("copy_back")
         self._copy_back("no_write", body=Loops)
-        with self.assertLogs(allocator_module.logger, "WARNING") as logs:
+        with self.assertLogs(carries_module.logger, "WARNING") as logs:
             edges = self._carry_edges()
         self.assertEqual(len(logs.output), 1)
         self.assertIn("no_write has no ownership edge", logs.output[0])
@@ -5175,16 +5180,16 @@ class TestCarryWriterEdges(unittest.TestCase):
         carry_writers = self.writers
         asked = []
         with (
-            allocator_module.config.patch(lx_solver_relayout=True, ktir_emitter=False),
+            relayouts_module.config.patch(lx_solver_relayout=True, ktir_emitter=False),
             patch.object(
-                allocator_module,
+                relayouts_module,
                 "solver_relayout_edge_context",
                 lambda graph, producer, *args, **kwargs: asked.append(
                     producer.get_name()
                 ),
             ),
         ):
-            relayouts = self.allocator._cd_parent_relayouts(
+            relayouts = relayouts_module.parent_relayouts(
                 self.graph,
                 reader,
                 [CoreDivisionAndTiling()],
@@ -5197,6 +5202,7 @@ class TestCarryWriterEdges(unittest.TestCase):
                 pair_costs={},
                 view_groups={},
                 program=LoopProgram(self.graph),
+                capacity=1,
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
@@ -5218,7 +5224,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
 
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
-    here and the broadcast check in ``_clone_divisions_and_matches`` is the
+    here and the broadcast check in ``clone_divisions_and_matches`` is the
     only thing standing between a broadcast read and a plan ``apply_plan`` can
     only reject.
     """
@@ -5250,19 +5256,13 @@ class TestCloneDivisionMatching(unittest.TestCase):
         return (self.views[index], False, True)
 
     def _menu(self, **menu_kwargs):
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
         with ExitStack() as stack:
             for target, kwargs in [
                 ("_view_for_div", {"side_effect": self._view_for_div}),
                 ("op_read_writes", {"return_value": self.rw}),
             ]:
-                stack.enter_context(
-                    patch(
-                        f"torch_spyre._inductor.scratchpad.allocator.{target}",
-                        **kwargs,
-                    )
-                )
-            return allocator._clone_divisions_and_matches(
+                stack.enter_context(patch.object(matches_module, target, **kwargs))
+            return matches_module.clone_divisions_and_matches(
                 "inp",
                 [self.consumer],
                 {"consumer": self.consumer_divs},
@@ -5298,40 +5298,40 @@ class TestCloneDivisionMatching(unittest.TestCase):
         self.assertEqual(matches, {"consumer": []})
 
 
-class TestJointScratchpadAllocator(unittest.TestCase):
+class TestJointWorkDivision(unittest.TestCase):
     def test_deferred_direct_read_restickify_keeps_committed_division(self):
         head, sequence = _isym("head"), _isym("sequence")
         op = _computed_buffer((2, 128, 1024), name="direct_read_restickify")
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
+        candidates = _division_candidates()
         fixed = CoreDivisionAndTiling(splits={head: 2, sequence: 16})
 
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.divisions."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fused_layout_group_ops",
+                "torch_spyre._inductor.optimizer.divisions._fused_layout_group_ops",
                 return_value={},
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.is_restickify_op",
+                "torch_spyre._inductor.optimizer.divisions.is_restickify_op",
                 return_value=True,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fixed_core_division",
+                "torch_spyre._inductor.optimizer.divisions.fixed_core_division",
                 return_value=fixed,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.divisions.split_option_is_legal",
                 return_value=True,
             ),
-            patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
+            patch.object(candidates, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(
+            divisions = candidates.division_map(
                 graph, program=LoopProgram(graph)
             ).divisions
 
@@ -5361,11 +5361,11 @@ class TestJointScratchpadAllocator(unittest.TestCase):
                 work_division_module, "work_division_context_for_op", return_value=ctx
             ),
             patch.object(
-                allocator_module, "work_division_context_for_op", return_value=ctx
+                divisions_module, "work_division_context_for_op", return_value=ctx
             ),
         ):
             with self.assertRaises(Unsupported) as caught:
-                allocator_module._legal_fixed_division(
+                divisions_module.legal_fixed_division(
                     op, [CoreDivisionAndTiling(splits=splits)], "pinned"
                 )
             message = str(caught.exception)
@@ -5414,11 +5414,11 @@ class TestJointScratchpadAllocator(unittest.TestCase):
         ctx.meets_span_floors.return_value = False
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.apply_plan.split_option_is_legal",
                 return_value=False,
             ),
             patch.object(
-                allocator_module, "work_division_context_for_op", return_value=ctx
+                divisions_module, "work_division_context_for_op", return_value=ctx
             ),
             self.assertRaises(Unsupported) as caught,
         ):
@@ -5451,32 +5451,32 @@ class TestJointScratchpadAllocator(unittest.TestCase):
         rw = MagicMock()
         rw.writes = [MagicMock(index=0)]
         rw.reads = []
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
+        candidates = _division_candidates()
 
         fixed = CoreDivisionAndTiling(splits={1: 2})
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.divisions.op_read_writes",
                 return_value=rw,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fixed_core_division",
+                "torch_spyre._inductor.optimizer.divisions.fixed_core_division",
                 return_value=fixed,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.divisions."
                 "enumerate_work_division_candidates",
                 return_value=[],
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.divisions.split_option_is_legal",
                 return_value=True,
             ),
         ):
             # Not an enumeration, so a solver may not generate divisions for
             # this op: the committed one is all it is allowed.
             self.assertEqual(
-                allocator._enumerate_core_divisions(op, max_cores=32),
+                candidates._enumerate_core_divisions(op, max_cores=32),
                 ([fixed], False),
             )
 
@@ -5491,19 +5491,19 @@ class TestJointScratchpadAllocator(unittest.TestCase):
         batch, m = _isym("batch"), _isym("m")
         op = _computed_buffer((4, 64), name="over_budget_out")
         graph = MagicMock(operations=[op])
-        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1)
+        candidates = _division_candidates()
         # 64 cores against a 32-core budget
         over_budget = CoreDivisionAndTiling(splits={batch: 4, m: 16})
 
         with (
-            patch.object(allocator_module.config, "sencores", 32),
+            patch.object(divisions_module.config, "sencores", 32),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.divisions."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
             patch.object(
-                allocator,
+                candidates,
                 "_enumerate_core_divisions",
                 return_value=([over_budget], True),
             ),
@@ -5511,7 +5511,7 @@ class TestJointScratchpadAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph, program=LoopProgram(graph))
+            candidates.division_map(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -5553,10 +5553,11 @@ class TestJointScratchpadAllocator(unittest.TestCase):
 class TestDeferredWorkDivision(unittest.TestCase):
     """Work division left to the co-optimizing LX solve (``divide_later``)."""
 
-    def test_solve_decides_work_division_matches_allocator_for(self):
-        """The predicate holds exactly where ``allocator_for`` builds a
-        co-optimizing allocator that chooses every split itself, and never when LX planning
-        is off or the config is refused."""
+    def test_configured_solver_divides_work_only_when_co_optimizing(self):
+        """Work division is left to the solve exactly where config asks for a
+        co-optimizing solve and names a family that can choose divisions. LX
+        planning off gives no solver, and a co-optimizing config without such a
+        family is refused."""
         from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
@@ -5564,26 +5565,37 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ortools_states = (
             (False, True) if ilp_solver_ortools.cp_model is not None else (False,)
         )
-        solvers = ("bestfit", "firstfit", "simulated_annealing", "cpsat")
+        # What decides the plan under each solver, by whether ortools is there.
+        decides = {
+            ("bestfit", False): best_fit,
+            ("bestfit", True): best_fit,
+            ("firstfit", False): first_fit,
+            ("firstfit", True): first_fit,
+            ("simulated_annealing", False): SAFamily,
+            ("simulated_annealing", True): SAFamily,
+            ("cpsat", False): first_fit,
+            ("cpsat", True): OrToolsFamily,
+        }
+        families = (SAFamily, OrToolsFamily)
         cases = itertools.product(
             (True, False),
             (True, False),
             # "bogus" is unknown: family_for's ValueError to raise.
-            (*solvers, "bogus"),
+            ("bestfit", "firstfit", "simulated_annealing", "cpsat", "bogus"),
             ortools_states,
         )
-        for lx_planning, co_optimizing, solver, ortools in cases:
+        for lx_planning, co_optimizing, layout_solver, ortools in cases:
             with (
                 self.subTest(
                     lx_planning=lx_planning,
                     co_optimizing=co_optimizing,
-                    solver=solver,
+                    solver=layout_solver,
                     ortools=ortools,
                 ),
-                allocator_module.config.patch(
+                solver_type_module.config.patch(
                     lx_planning=lx_planning,
                     co_optimizing_lx_planning=co_optimizing,
-                    layout_solver=solver,
+                    layout_solver=layout_solver,
                     _cpsat_warn_on_cost_expr=False,
                 ),
                 ExitStack() as stack,
@@ -5592,20 +5604,21 @@ class TestDeferredWorkDivision(unittest.TestCase):
                     stack.enter_context(
                         patch.object(ilp_solver_ortools, "cp_model", None)
                     )
-                try:
-                    allocator = allocator_module.allocator_for(
-                        allocator_module.family_for(solver, SPYRE_V1)
-                    )
-                except ValueError:
+                if not lx_planning:
+                    self.assertIsNone(configured_solver())
+                    continue
+                expected = decides.get((layout_solver, ortools))
+                if expected is None or (co_optimizing and expected not in families):
                     # Refused: the compile fails and nothing is planned.
-                    allocator = None
-                expected = lx_planning and co_optimizing and allocator is not None
-                self.assertEqual(
-                    allocator_module.solve_decides_work_division(), expected
-                )
+                    with self.assertRaises(ValueError):
+                        configured_solver()
+                    continue
+                solver = configured_solver()
+                self.assertIs(solver.family or solver.placement, expected)
+                self.assertEqual(solver.divides_work, co_optimizing)
 
     def test_pinned_op_keeps_the_pass_split(self):
-        """An op the allocator pins ends with the split work division
+        """An op the division menu pins ends with the split work division
         commits up front, though with work division deferred only the pin
         divides it.
 
@@ -5634,8 +5647,8 @@ class TestDeferredWorkDivision(unittest.TestCase):
             pins: dict[str, str] = {}
             divided_by_pin: set[str] = set()
             splits: dict[str, dict[str, int]] = {}
-            real_legal_fixed = allocator_module._legal_fixed_division
-            real_divide = allocator_module.decide_division
+            real_legal_fixed = divisions_module.legal_fixed_division
+            real_divide = divisions_module.decide_division
             real_finalize = passes.finalize_work_division_for_scheduler
 
             def legal_fixed(op, fixed, reason):
@@ -5663,11 +5676,13 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 stack.enter_context(
                     torch._inductor.config.patch(force_disable_caches=True)
                 )
+                # The menu pins through one binding, the build through the other.
+                for module in (divisions_module, builder_module):
+                    stack.enter_context(
+                        patch.object(module, "legal_fixed_division", legal_fixed)
+                    )
                 stack.enter_context(
-                    patch.object(allocator_module, "_legal_fixed_division", legal_fixed)
-                )
-                stack.enter_context(
-                    patch.object(allocator_module, "decide_division", divide)
+                    patch.object(divisions_module, "decide_division", divide)
                 )
                 stack.enter_context(
                     patch.object(
@@ -5679,23 +5694,25 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 if not defer:
                     stack.enter_context(
                         patch.object(
-                            optimize_module,
-                            "solve_decides_work_division",
-                            return_value=False,
+                            optimizer_module,
+                            "configured_solver",
+                            return_value=dataclasses.replace(
+                                configured_solver(), divides_work=False
+                            ),
                         )
                     )
                 torch.compile(fn)(x).cpu()
             return pins, divided_by_pin, splits
 
         self.addCleanup(torch._dynamo.reset)
-        with allocator_module.config.patch(
+        with divisions_module.config.patch(
             lx_planning=True,
             co_optimizing_lx_planning=True,
             layout_solver="cpsat",
             sencores=32,
             _cpsat_warn_on_cost_expr=False,
         ):
-            self.assertTrue(allocator_module.solve_decides_work_division())
+            self.assertTrue(configured_solver().divides_work)
             pins, divided_by_pin, deferred = compile_and_capture(defer=True)
             upfront_pins, upfront_divided, upfront = compile_and_capture(defer=False)
 
@@ -5703,7 +5720,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
             name for name, reason in pins.items() if reason == "offset slice read"
         }
         self.assertTrue(sliced, f"no op was pinned as an offset slice read: {pins}")
-        # Up front, the passes divided every op before the allocator ran, and
+        # Up front, the passes divided every op before the solve, and
         # the build reads each op's committed division, so nothing is pinned.
         self.assertEqual(upfront_pins, {})
         self.assertEqual(upfront_divided, set())
@@ -5919,7 +5936,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
 
     def setUp(self):
         self.m, self.n = _isym("m"), _isym("n")
-        self.allocator = ScratchpadAllocator(MagicMock(), size=1)
+        self.candidates = DivisionCandidates(SolverType(family=MagicMock()))
 
     def test_consumer_map(self):
         """Only direct readers of an fp8 matmul are aligned; operand producers
@@ -5935,13 +5952,13 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             dep = [MemoryDep(p, n, (n,), (256,)) for p, c in edges if c == op.name]
             return MagicMock(writes=[MemoryDep(op.name, n, (n,), (256,))], reads=dep)
 
-        with patch.multiple(allocator_module, op_read_writes=rw):
-            seeds = allocator_module._fp8_matmul_consumer_seeds(
+        with patch.multiple(divisions_module, op_read_writes=rw):
+            seeds = divisions_module._fp8_matmul_consumer_seeds(
                 MagicMock(operations=ops)
             )
             # No fp8 matmul, nothing to align.
             plain = [op for op in ops if op.name in ("q", "total", "after")]
-            no_seeds = allocator_module._fp8_matmul_consumer_seeds(
+            no_seeds = divisions_module._fp8_matmul_consumer_seeds(
                 MagicMock(operations=plain)
             )
         found = {k: [s.name for s in v] for k, v in seeds.items()}
@@ -5970,12 +5987,12 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             return (_physical_view(*[d for d in dims if d[1] > 1]), False, True)
 
         with (
-            patch.object(allocator_module.config, "sencores", 32),
+            patch.object(divisions_module.config, "sencores", 32),
             patch.multiple(
-                allocator_module,
+                divisions_module,
                 op_read_writes=lambda op: rw[op.name],
-                _fixed_core_division=lambda op: CoreDivisionAndTiling(fixed[op.name]),
-                _split_option_is_legal=lambda _, splits: splits != {n: 7},
+                fixed_core_division=lambda op: CoreDivisionAndTiling(fixed[op.name]),
+                split_option_is_legal=lambda _, splits: splits != {n: 7},
             ),
             # The edge (build_residency_edge, match_pairs) is in work_division.
             patch.multiple(
@@ -5984,13 +6001,13 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 op_read_writes=lambda op: rw[op.name],
             ),
             patch.object(
-                self.allocator,
+                self.candidates,
                 "_enumerate_core_divisions",
                 return_value=([CoreDivisionAndTiling(s) for s in menu], True),
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
-            got = self.allocator._seed_aligned_division(consumer, mm, 32, {})
+            got = self.candidates._seed_aligned_division(consumer, mm, 32, {})
         return None if got is None else got.splits
 
     def test_alignment_rule(self):
@@ -6027,23 +6044,23 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         group["kbi"] = "keep_by_index layout group"  # reads mm too, keeps its pin
         with (
             patch.multiple(
-                allocator_module,
+                divisions_module,
                 ops_in_offset_mutation_component=lambda graph: set(),
                 _fused_layout_group_ops=lambda graph, seeds: group,
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")
                 },
-                _fixed_core_division=lambda op: fixed,
-                _split_option_is_legal=lambda op, splits: True,
+                fixed_core_division=lambda op: fixed,
+                split_option_is_legal=lambda op, splits: True,
             ),
             patch.object(  # mul aligns; mul2 finds nothing and keeps its own
-                self.allocator,
+                self.candidates,
                 "_seed_aligned_division",
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,
         ):
             graph = MagicMock(operations=list(ops.values()))
-            division_map = self.allocator._division_map(
+            division_map = self.candidates.division_map(
                 graph, program=LoopProgram(graph)
             )
         self.assertEqual(
@@ -6073,12 +6090,12 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                 qa, qb, scale_a=sa, scale_b=sb, bias=bias, out_dtype=torch.float16
             )
 
-        plan = allocator_module.ScratchpadAllocator.plan
+        run = optimizer_module.Optimizer.run
         planned = []
 
-        def plan_and_record(allocator, graph, **kwargs):
-            plan(allocator, graph, **kwargs)
-            seeds = allocator_module._fp8_matmul_consumer_seeds(graph)
+        def run_and_record(optimizer, lowering):
+            run(optimizer, lowering)
+            seeds = divisions_module._fp8_matmul_consumer_seeds(lowering)
             planned.extend(
                 "lx" in mm.get_layout().allocation for (mm,) in seeds.values()
             )
@@ -6089,7 +6106,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
             "co_optimizing_lx_planning": True,
             "layout_solver": "cpsat",
         }
-        with fresh_cache(), allocator_module.config.patch(sencores=32, **lx):
+        with fresh_cache(), optimizer_module.config.patch(sencores=32, **lx):
             qa = torch.compile(
                 lambda x, s: torch.ops.spyre.quantize_fp8_with_scale(x, s)
             )(a.to(dev), s.to(dev))
@@ -6102,9 +6119,9 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                     wraps=lx_relayout.demote_lx_relayout_group,
                 ) as demote,
                 patch.object(
-                    allocator_module.ScratchpadAllocator,
-                    "plan",
-                    plan_and_record,
+                    optimizer_module.Optimizer,
+                    "run",
+                    run_and_record,
                 ),
             ):
                 out = torch.compile(scaled_mm)(

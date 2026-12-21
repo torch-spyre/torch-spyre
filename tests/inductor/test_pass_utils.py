@@ -640,7 +640,7 @@ def test_dedup_freed_name_is_not_reissued_during_spyre_compile():
     3. split_multi_ops registers a new op (gets op5); operations is now len 4.
     4. dedup_and_promote_constants removes one op from operations (len->3) and
        pops op3 from name_to_op entirely.
-    5. plan_allocation registers another op: len(operations)==3 so
+    5. apply_plan registers another op: len(operations)==3 so
        it tries op3 first, finds it not in name_to_op, and reissues it.
     """
     old_ops = [types.SimpleNamespace(operation_name=f"op{i}") for i in range(5)]
@@ -662,7 +662,7 @@ def test_dedup_freed_name_is_not_reissued_during_spyre_compile():
         graph.operations.remove(old_ops[2])
         graph.name_to_op.pop("op3")
 
-        # Step 5: scratchpad registers another op. len(operations)==3, so it
+        # Step 5: apply_plan registers another op. len(operations)==3, so it
         # tries op3 first — which is no longer in name_to_op. Bug: reissues op3.
         inserted = types.SimpleNamespace(operation_name=None)
         name = GraphLowering.register_operation(graph, inserted)
