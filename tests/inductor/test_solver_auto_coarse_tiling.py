@@ -69,6 +69,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
+    SolveError,
     TileAxis,
     TileSpec,
     relayout_copy_name,
@@ -960,6 +961,28 @@ def _reads_graph_inputs_only(op) -> bool:
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
 
 
+@contextlib.contextmanager
+def _solve_errors():
+    """The ``SolveError`` each joint LX solve inside the block raises.
+
+    ``scratchpad_planning`` catches it and plans the graph again with first-fit
+    placement, so the compile succeeds and the results match CPU either way:
+    a case about the solve has to look here to fail.
+    """
+    errors: list[SolveError] = []
+    plan_allocation = CoOptimizingAllocator.plan_allocation
+
+    def recording(allocator, *args, **kwargs):
+        try:
+            return plan_allocation(allocator, *args, **kwargs)
+        except SolveError as error:
+            errors.append(error)
+            raise
+
+    with patch.object(CoOptimizingAllocator, "plan_allocation", recording):
+        yield errors
+
+
 def _hold_division_along_tiled_dim(cores: int):
     """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
 
@@ -1460,12 +1483,17 @@ class TileOwnershipGroupingTests(unittest.TestCase):
     def test_narrowing_consumer_stays_out_of_its_producers_nest(self):
         # The consumer takes half the producer's rows, and the only tiling on
         # offer for either would walk them in one nest. A buffer read in part
-        # gets no pairs, so the solve may not pick that.
+        # gets no pairs, so the solve may not pick that: the nest breaks at the
+        # consumer, as derive_tiling_groups breaks it. The CP-SAT model once
+        # joined the two anyway, found no plan (INFEASIBLE), and the first-fit
+        # re-plan hid it.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        cpu, device, tiling = self._compile(
-            lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
-        )
+        with _solve_errors() as errors:
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y)[:32] * 2, (x, y), consumer_menu=[_D0_BY_4]
+            )
+        self.assertEqual(errors, [], "the CP-SAT solve found no plan")
         self._assert_close(device, cpu)
         for nest in _nests(tiling).values():
             self.assertLess(len(self._model_ops(nest)), 2, _describe(tiling))

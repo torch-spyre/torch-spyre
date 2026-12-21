@@ -275,6 +275,51 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+@torch.library.custom_op("spyre::topk", mutates_args=(), device_types="spyre")
+def topk(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``torch.topk`` with the index returned in ``dtype``, as ``spyre::argmax``.
+
+    For decompositions that use the index as a value: the device ranks with a
+    topk whose index is a float, so asking for a float dtype skips the integer
+    conversion that ``torch.topk`` needs, and a conversion back after it.
+
+    dtype is torch.int64 or torch.int32 (the index converted as torch.topk
+    does), torch.float32 (exact for any supported dim), or the input dtype
+    itself for a dim whose index it holds exactly: float16 up to 1024 elements,
+    bfloat16 up to 256. A longer one raises Unsupported rather than rounding
+    the index.
+
+    The implementation is the decomposition in decompositions.py, so this MUST
+    be called under torch.compile; an eager call raises Unsupported.
+    """
+    raise Unsupported("spyre::topk must be called under torch.compile")
+
+
+@topk.register_fake
+def _(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if dim is None:
+        dim = -1
+    norm_dim = canonicalize_dim(input.dim(), dim)
+    out_size = list(input.size())
+    if out_size:
+        out_size[norm_dim] = k
+    return input.new_empty(out_size), input.new_empty(out_size, dtype=dtype)
+
+
 def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
     """Host dtype of the ``non_zero_pos_to_idx`` result.
 
@@ -704,6 +749,37 @@ def _(
     min: Optional[torch.types.Number] = None,
     max: Optional[torch.types.Number] = None,
 ):
+    return input.new_empty(input.size())
+
+
+@torch.library.custom_op("spyre::shift_left", mutates_args=(), device_types="spyre")
+def shift_left(input: torch.Tensor, amount: int) -> torch.Tensor:
+    """``input << amount`` in each lane of an int32 tensor.
+
+    ``amount`` is a constant below the lane width, 32 bits. It is an
+    instruction immediate on the device, so it is an ``int`` rather than a tensor;
+    the ``aten`` shift decompositions bring other amounts to their torch result
+    before reaching this op.
+    """
+    pass
+
+
+@shift_left.register_fake
+def _(input: torch.Tensor, amount: int):
+    return input.new_empty(input.size())
+
+
+@torch.library.custom_op("spyre::shift_right", mutates_args=(), device_types="spyre")
+def shift_right(input: torch.Tensor, amount: int) -> torch.Tensor:
+    """``input >> amount``, sign-filling, in each lane of an int32 tensor.
+
+    See ``shift_left``.
+    """
+    pass
+
+
+@shift_right.register_fake
+def _(input: torch.Tensor, amount: int):
     return input.new_empty(input.size())
 
 

@@ -41,6 +41,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.cost_features as dcm
+import torch_spyre._inductor.pass_utils as pass_utils
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor import pass_counters
@@ -552,7 +553,7 @@ def test_each_repeating_level_is_estimated_as_its_own_trip_count(monkeypatch):
         estimated.append(count)
         return 10
 
-    monkeypatch.setattr(dcm, "trip_count_estimate", estimate)
+    monkeypatch.setattr(pass_utils, "trip_count_estimate", estimate)
     op = _op([2 * s0, 3], _hint(u0, 2 * s0), _hint(u1, 3))
     assert _factor(d0, op) == 100
     assert estimated == [2 * s0, 3]
@@ -755,7 +756,7 @@ def test_a_loop_variable_with_a_symbolic_trip_count_advances_its_read(monkeypatc
     count (``s70``) never does, so a read walked by ``32*u0`` was priced as
     re-read every trip."""
     s70 = sympy.Symbol("s70", integer=True, positive=True)
-    monkeypatch.setattr(dcm, "trip_count_estimate", lambda count: 16)
+    monkeypatch.setattr(pass_utils, "trip_count_estimate", lambda count: 16)
     op = _looped_op(
         [s70],
         [[]],
