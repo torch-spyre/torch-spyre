@@ -105,13 +105,18 @@ def test_slot_ignores_dim_order_and_separates_dims():
     assert a != facts.compute_slot("projection", "m", "p", "t", {"x": "1", "y": "3"})
 
 
-def test_digest_ignores_round_and_reason_but_not_value():
+def test_same_content_ignores_round_and_reason_but_not_value():
     a = facts.normalize(_fact(round_id="r1", reason="a"))
-    b = facts.normalize(_fact(round_id="r2", reason="b"))
-    assert facts.content_digest(a) == facts.content_digest(b)
-    assert facts.content_digest(a) != facts.content_digest(
-        facts.normalize(_fact(value=11))
+    a["slot"] = facts.compute_slot(
+        "projection", a["subject"], a["series"], a["metric"], a["dims"]
     )
+    row = dict(a, round_id="r2", reason="b", margin_pct=None)
+    assert facts.same_content(a, row)
+    assert not facts.same_content(a, dict(row, value=11.0))
+    est = dict(a, margin_pct=12.3)
+    assert facts.same_content(
+        est, dict(est, margin_pct=12.300000190734863)
+    )  # Float32 round trip
 
 
 def test_load_file_reads_a_list_or_a_mapping_with_defaults(tmp_path):
@@ -591,3 +596,65 @@ def test_seed_and_register_do_not_reactivate_a_deactivated_kind_without_yes(stor
         _run(store, "kinds", "register", "gap")
     _run(store, "kinds", "seed", "--yes")
     assert store.all_kinds()["gap"]["active"] is True
+
+
+def test_a_forged_props_digest_cannot_make_a_real_proposal_be_skipped(store, tmp_path):
+    _run(
+        store,
+        "propose",
+        _file(tmp_path, [_fact(props={"digest": "forged"})], round_id="r1"),
+    )
+    _run(
+        store,
+        "propose",
+        _file(
+            tmp_path,
+            [_fact(value=11, props={"digest": "forged"})],
+            "g.json",
+            round_id="r2",
+        ),
+    )
+    assert len(_one(store, "SELECT * FROM v_curated_fact_pending")) == 2
+
+
+def test_a_proposal_is_skipped_by_comparing_with_the_server_rows(
+    store, tmp_path, capsys
+):
+    path = _file(tmp_path, [_fact()], round_id="r1")
+    _run(store, "propose", path)
+    capsys.readouterr()
+    _run(store, "propose", path)
+    assert "identical proposal already pending" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "dims",
+    [
+        {"a": "b=c"},
+        {"a=b": "c"},
+        {"a": "b|c"},
+        {"a": "b\x1fc"},
+        {"a": "b\tc"},
+        {"a": "\uff1d"},
+    ],
+)
+def test_dims_with_separators_or_control_characters_are_refused(dims):
+    with pytest.raises(facts.FactError, match="dims"):
+        facts.normalize(_fact(dims=dims))
+
+
+def test_names_are_nfkc_normalised_so_composed_and_decomposed_agree():
+    assert facts.normalize(_fact(subject="Cafe\u0301"))["subject"] == "caf\u00e9"
+
+
+def test_a_proposal_for_an_existing_fact_id_cannot_overwrite_it(store, tmp_path):
+    _run(store, "propose", _file(tmp_path, [_fact()], round_id="r1"))
+    _run(store, "approve", "--round", "r1", actor="bob@example.com")
+    first = got_id(store)
+    assert (
+        _one(store, "SELECT fact_id FROM v_curated_fact_versions")[0]["fact_id"]
+        == first
+    )
+    # a second proposal always gets its own fact_id
+    _run(store, "propose", _file(tmp_path, [_fact(value=11)], "g.json", round_id="r2"))
+    assert len(_one(store, "SELECT * FROM v_curated_fact_versions")) == 2

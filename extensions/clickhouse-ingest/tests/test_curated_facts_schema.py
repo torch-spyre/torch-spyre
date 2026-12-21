@@ -332,17 +332,38 @@ def test_a_rejected_version_never_shows(chdb_session):
     assert _rows(s, "SELECT * FROM v_curated_fact_pending") == []
 
 
+def test_an_untrusted_approval_does_not_reach_the_production_view(chdb_session):
+    s = chdb_session
+    _trust(s, "cli")  # the writer is not a trusted dashboard
+    _insert(s, "curated_fact_events", _fact(1))
+    _decision(
+        s, 1, 1, decided_by="mallory2@example.com"
+    )  # proposer approves under a second name
+    assert _rows(s, "SELECT * FROM v_curated_facts") == []
+    assert _rows(s, "SELECT ignored_because AS i FROM v_curated_fact_pending") == [
+        {"i": "needs_trusted_approval"}
+    ]
+    assert _rows(s, "SELECT value FROM v_curated_facts_unverified") == [
+        {"value": 100.0}
+    ]
+    _trust(s, "dashboard")  # the same decision, once its writer is trusted
+    assert len(_rows(s, "SELECT * FROM v_curated_facts")) == 1
+
+
 def test_an_untrusted_reject_is_not_final_but_a_trusted_human_one_is(chdb_session):
     s = chdb_session
     _insert(s, "curated_fact_events", _fact(1))
-    _trust(s, "cli")  # the writer is no longer a trusted dashboard
+    _trust(s, "cli")
     _decision(s, 1, 1, "reject", reason="no source")
-    _decision(s, 2, 1)
-    assert len(_rows(s, "SELECT * FROM v_curated_facts")) == 1
-    _trust(s, "dashboard")
-    _decision(s, 3, 1, "reject", reason="no source")
-    _decision(s, 4, 1)  # a later approval cannot override a trusted human reject
+    _decision(s, 2, 1)  # newer, equally untrusted: the newest wins
+    assert [
+        r["value"] for r in _rows(s, "SELECT value FROM v_curated_facts_unverified")
+    ] == [100.0]
+    _trust(
+        s, "dashboard"
+    )  # now both decisions are trusted human ones: the reject is final
     assert _rows(s, "SELECT * FROM v_curated_facts") == []
+    assert _rows(s, "SELECT * FROM v_curated_facts_unverified") == []
     assert _rows(s, "SELECT * FROM v_curated_fact_pending") == []
 
 
@@ -375,7 +396,7 @@ def test_self_approval_needs_a_reason_and_a_trusted_writer(chdb_session):
     _decision(s, 1, 1, decided_by="amy@example.com")
     assert _rows(s, "SELECT * FROM v_curated_facts") == []
     assert _rows(s, "SELECT ignored_because AS i FROM v_curated_fact_pending") == [
-        {"i": "self_needs_trusted_reason"}
+        {"i": "self_needs_reason"}
     ]
     _decision(
         s, 2, 1, decided_by="amy@example.com", reason="owner away", self_approved=True
@@ -572,20 +593,117 @@ def test_as_of_outranks_a_later_decision(chdb_session):
     assert _rows(s, "SELECT value FROM v_curated_facts") == [{"value": 100.0}]
 
 
-def test_an_approval_binds_to_content_not_to_the_fact_id(chdb_session):
+def test_a_reinserted_fact_id_cannot_replace_an_approved_version(chdb_session):
     s = chdb_session
     _insert(s, "curated_fact_events", _fact(1, value=1.0))
     _approve(s, 1)
-    assert _rows(s, "SELECT value FROM v_curated_facts") == [{"value": 1.0}]
     _insert(
         s, "curated_fact_events", _fact(1, value=999.0)
     )  # same fact_id, new content
-    assert _rows(s, "SELECT * FROM v_curated_facts") == []
-    pending = _rows(s, "SELECT value, ignored_because AS i FROM v_curated_fact_pending")
-    assert pending == [{"value": 999.0, "i": "content_changed"}]
+    assert _rows(s, "SELECT value FROM v_curated_facts") == [{"value": 1.0}]
     assert _rows(s, "SELECT count() AS n FROM v_curated_fact_versions") == [{"n": 1}]
-    _decision(s, 2, 1)  # approving what is there now shows it
-    assert _rows(s, "SELECT value FROM v_curated_facts") == [{"value": 999.0}]
+    conflicts = _rows(
+        s,
+        "SELECT fact_id, ignored_digest != version_digest AS d FROM v_curated_fact_conflicts",
+    )
+    assert conflicts == [{"fact_id": "018f0000-0000-7000-8000-000000000001", "d": True}]
+    assert _rows(s, "SELECT count() AS n FROM v_curated_fact_pending") == [{"n": 0}]
+
+
+def test_a_reinsert_cannot_rewrite_actor_round_or_lineage(chdb_session):
+    s = chdb_session
+    _insert(s, "curated_fact_events", _fact(1))
+    _approve(s, 1)
+    evil = _fact(
+        1,
+        actor="bob@example.com",
+        round_id="evil",
+        actor_kind="service",
+        reason="x",
+        props={"a": "b"},
+        supersedes="018f0000-0000-7000-8000-000000000009",
+    )
+    _insert(s, "curated_fact_events", evil)
+    got = _rows(
+        s,
+        "SELECT actor, round_id, actor_kind, ignored_because AS i, self_approved AS sa FROM v_curated_fact_state",
+    )
+    assert got == [
+        {
+            "actor": "amy@example.com",
+            "round_id": "",
+            "actor_kind": "human",
+            "i": "",
+            "sa": False,
+        }
+    ]
+    assert len(_rows(s, "SELECT * FROM v_curated_fact_conflicts")) == 1
+
+
+def test_a_changed_dims_map_has_its_own_digest_and_inherits_no_approval(chdb_session):
+    s = chdb_session
+    _insert(
+        s, "curated_fact_events", _fact(1, dims={"input_len": "512", "output_len": "1"})
+    )
+    _insert(
+        s,
+        "curated_fact_events",
+        _fact(2, dims={"input_len": "512", "output_len": "2"}, as_of="2026-12-01"),
+    )
+    _approve(s, 1)
+    assert _digest(s, 1) != _digest(s, 2)
+    # a re-insert of fact 1 with other dims is a conflict, not a replacement
+    _insert(
+        s, "curated_fact_events", _fact(1, dims={"input_len": "512", "output_len": "9"})
+    )
+    assert [r["value"] for r in _rows(s, "SELECT value FROM v_curated_facts")] == [
+        100.0
+    ]
+    assert len(_rows(s, "SELECT * FROM v_curated_fact_conflicts")) == 1
+
+
+@pytest.mark.parametrize(
+    "dims",
+    [
+        {"input_len": "512\x1foutput_len=1"},
+        {"a=b": "c"},
+        {"a": "b|c"},
+        {"a": "b\tc"},
+        {"a\x1fb": "c"},
+    ],
+)
+def test_dims_that_could_alias_another_dims_map_are_refused(chdb_session, dims):
+    with pytest.raises(Exception, match="VIOLATED_CONSTRAINT|violated"):
+        _insert(chdb_session, "curated_fact_events", _fact(1, dims=dims))
+
+
+def test_the_digest_covers_dims_actor_round_and_lineage(chdb_session):
+    s = chdb_session
+    variants = [
+        {},
+        {"dims": {"tp": "8"}},
+        {"actor": "bob@example.com"},
+        {"actor_kind": "agent"},
+        {"round_id": "r2"},
+        {"supersedes": "018f0000-0000-7000-8000-000000000009"},
+        {"source_kind": "meeting"},
+    ]
+    seen = set()
+    for n, over in enumerate(variants, 1):
+        _insert(
+            s, "curated_fact_events", _fact(n, as_of="2026-12-01", value=1.0, **over)
+        )
+        seen.add(_digest(s, n))
+    assert len(seen) == len(variants)
+
+
+@pytest.mark.parametrize("field", ["subject", "series", "metric"])
+def test_a_decomposed_unicode_name_is_refused_so_nfc_and_nfd_cannot_both_exist(
+    chdb_session, field
+):
+    _insert(chdb_session, "curated_fact_events", _fact(1, **{field: "caf\u00e9"}))
+    with pytest.raises(Exception, match="VIOLATED_CONSTRAINT|violated"):
+        _insert(chdb_session, "curated_fact_events", _fact(2, **{field: "cafe\u0301"}))
 
 
 def test_the_digest_is_computed_by_the_server_over_the_content(chdb_session):
@@ -654,7 +772,7 @@ def test_an_import_or_service_round_needs_a_trusted_human_approval(chdb_session)
     )  # a service decision, even from the trusted writer
     assert _rows(s, "SELECT * FROM v_curated_facts") == []
     assert _rows(s, "SELECT ignored_because AS i FROM v_curated_fact_pending") == [
-        {"i": "needs_trusted_human"}
+        {"i": "needs_trusted_approval"}
     ]
     _trust(s, "cli")  # a human decision from an untrusted writer is not enough either
     _decision(s, 2, 1)
@@ -669,7 +787,7 @@ def test_verified_means_a_trusted_dashboard_writer_and_follows_the_trust_table(
     s = chdb_session
     _insert(s, "curated_fact_events", _fact(1))
     _approve(s, 1)
-    q = "SELECT verified AS p, approved_by_verified AS a FROM v_curated_facts"
+    q = "SELECT verified AS p, approved_by_verified AS a FROM v_curated_fact_state_all"
     assert _rows(s, q) == [{"p": True, "a": True}]
     _trust(s, "service")
     assert _rows(s, q) == [{"p": False, "a": False}]
@@ -707,7 +825,7 @@ def test_every_view_gives_the_same_rows_under_join_use_nulls_0_and_1(chdb_sessio
             "SELECT name FROM system.tables WHERE database = currentDatabase() AND name LIKE 'v_curated%' ORDER BY name",
         )
     ]
-    assert len(views) >= 14
+    assert len(views) >= 18
     for view in views:
         sql = "SELECT * FROM {v} ORDER BY toString(tuple(*)) SETTINGS join_use_nulls = {n}"
         assert _rows(s, sql.format(v=view, n=0)) == _rows(s, sql.format(v=view, n=1)), (

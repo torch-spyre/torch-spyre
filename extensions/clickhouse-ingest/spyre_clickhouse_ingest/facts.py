@@ -22,7 +22,9 @@ The actor is a name the caller types (--actor or FACTS_ACTOR; NFKC, trimmed, low
 [a-z0-9._@+-] only), not an authenticated login, so rows from this CLI are unverified: approve,
 reject, retract and `kinds` changes refuse without --unverified-ok (dev and seed use). The views
 call a row verified only when its server-assigned writer_login is a trusted dashboard writer
-(curated_fact_trusted_writers), so the approver-differs rule is as strong as that table's grants.
+(curated_fact_trusted_writers), and v_curated_facts shows only versions a trusted human approved,
+so approvals from this CLI reach only v_curated_facts_unverified (dev and preview).
+A version is its first row: a change is a new fact_id, which `propose` always generates.
 The newest decision per version wins, so a later approve overrides an earlier reject at the
 database (the CLI refuses it). `supersedes` is informational lineage; the views never follow it.
 The login needs INSERT on the three curated_fact tables plus SELECT.
@@ -48,6 +50,7 @@ EVENT_COLUMNS = (
 ).split()
 DECISION_COLUMNS = "decision_id fact_id decision decided_by actor_kind approved_digest self_approved reason props".split()
 KIND_COLUMNS = "kind description value_required ignores_validity required_attrs required_dims active actor".split()
+DIMS_FORBIDDEN = r"[=|\p{Cc}]"
 ACTOR_NAME = "^[a-z0-9._@+-]{1,128}$"
 KIND_NAME = "^[a-z][a-z0-9_]{1,31}$"
 # Kinds whose valid_from/valid_to never hide a version.
@@ -124,14 +127,31 @@ def norm_actor(text):
 
 def _fold(text):
     """Lower case with single spaces: 'Model  A' and 'model a' are one subject."""
-    return " ".join(str(text or "").lower().split())
+    return " ".join(unicodedata.normalize("NFKC", str(text or "").lower()).split())
 
 
-def content_digest(fact):
-    """Hash of the fields a reviewer reads, so an identical re-proposal is a no-op."""
-    keys = sorted(set(fact) - {"round_id", "reason", "retrieved_at"})
-    blob = json.dumps({k: fact[k] for k in keys}, sort_keys=True, default=str)
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+SAME_FIELDS = (
+    "kind slot subject series metric dims attrs items value unit text status evidence_class margin_pct as_of "
+    "valid_from valid_to review_by source_kind source_title source_url source_doc source_page source_locator "
+    "source_digest owner"
+).split()
+
+
+def same_content(fact, row):
+    """True when a stored row (read back from the server) carries the proposed content.
+
+    Compared field by field against what the server holds, never against a client-set digest.
+    """
+    for name in SAME_FIELDS:
+        old, new = row.get(name), fact.get(name)
+        if name == "margin_pct" and old is not None and new is not None:
+            if not math.isclose(old, new, rel_tol=1e-6):
+                return False
+        elif old != new and not (
+            old in ("", None, {}, []) and new in ("", None, {}, [])
+        ):
+            return False
+    return True
 
 
 def load_file(path):
@@ -225,7 +245,17 @@ def normalize(raw, defaults=None):
     out["source_page"] = str(merged.get("source_page") or "").strip()
     for name in MAP_FIELDS:
         out[name] = _text_map(merged.get(name), name)
+    for k, v in out["dims"].items():
+        if re.search(DIMS_FORBIDDEN, k + v):
+            raise FactError(
+                f"dims {k!r}: '=', '|' and control characters are not allowed"
+            )
     out["dims"] = {_fold(k): _fold(v) for k, v in out["dims"].items()}
+    for k, v in out["dims"].items():
+        if re.search(DIMS_FORBIDDEN, k + v):
+            raise FactError(
+                f"dims {k!r}: '=', '|' and control characters are not allowed"
+            )
     items = merged.get("items") or []
     if not isinstance(items, list) or any(isinstance(i, (dict, list)) for i in items):
         raise FactError("items: expected a list of strings")
@@ -394,7 +424,6 @@ class FactStore:
                     fact["dims"],
                 )
                 fact["dims_key"] = dims_key(fact["dims"])
-                fact["digest"] = content_digest(fact)
                 facts.append(fact)
         if errors:
             raise FactError("\n".join(errors))
@@ -404,18 +433,17 @@ class FactStore:
                 "two facts in the file share a slot (kind, subject, series, metric, dims)"
             )
         current, pending = self.current(slots), self.pending(slots)
-        pending_digests = {
-            (p["slot"], (p["props"] or {}).get("digest")) for p in pending
-        }
         lines, rows = [], []
         for fact in facts:
             cur = current.get(fact["slot"])
-            if (fact["slot"], fact["digest"]) in pending_digests:
+            if any(
+                p["slot"] == fact["slot"] and same_content(fact, p) for p in pending
+            ):
                 lines.append(
                     f"= {fact['slot']}: identical proposal already pending, skipped"
                 )
                 continue
-            if cur and (cur["props"] or {}).get("digest") == fact["digest"]:
+            if cur and same_content(fact, cur):
                 lines.append(
                     f"= {fact['slot']}: identical to the approved version, skipped"
                 )
@@ -432,7 +460,7 @@ class FactStore:
                 "supersedes": str(cur["fact_id"]) if cur else None,
                 "actor": actor,
                 "actor_kind": actor_kind,
-                "props": {**fact["props"], "digest": fact["digest"]},
+                "props": fact["props"],
             }
             rows.append(row)
         if rows and not dry_run:
