@@ -140,6 +140,7 @@ from .op_spec import (
     is_lx_relayout_identity,
     walk_loop_specs,
 )
+from .indirect_access import mark_split_indirect_max_dims
 from .op_spec_validation import check_staggered_stick_reduction, validate_op_specs
 from .provenance import build_debug_handle
 from .padding import pad_iteration_space
@@ -2847,6 +2848,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
                                 )
+                            if arg.indirect_max_dim_sizes:
+                                buf.writeline(
+                                    "indirect_max_dim_sizes="
+                                    f"{arg.indirect_max_dim_sizes!r},"
+                                )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(
                                     "device_tile_advance_expr="
@@ -3295,6 +3301,9 @@ def simplify_op_spec(
             arg.device_coordinates = [
                 c.xreplace(indirect_access_subs) for c in arg.device_coordinates
             ]
+
+    if indirect_access_subs:
+        mark_split_indirect_max_dims(op_spec, work_division_remap)
 
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)

@@ -91,6 +91,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "non_unified_shard_dim": "Symbol | None",
     "non_unified_offset_bytes": "int",
     "stride_map": "list[int] | None",
+    "indirect_max_dim_sizes": "dict[str, int]",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
     "work_slices": "dict[Symbol, int]",
@@ -383,6 +384,13 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # different offsets are different kernels.
     if arg.non_unified_offset_bytes:
         result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
+    # Emitted only when set (split indirect value dims, see
+    # indirect_access.mark_split_indirect_max_dims): it changes the SDSC's max
+    # dim sizes, so it belongs in the identity; other kernels keep their key.
+    if arg.indirect_max_dim_sizes:
+        result["indirect_max_dim_sizes"] = _canonical_value(
+            dict(arg.indirect_max_dim_sizes)
+        )
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result

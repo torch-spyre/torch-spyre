@@ -348,6 +348,11 @@ class TensorArg:
     device_coordinates: list[Expr]
     allocation: dict[str, Any]
     name: str | None = None
+    # Max dim size per iteration-symbol name for an indirect value access, for dims
+    # that are pieces of one split of an index's entries (set by
+    # indirect_access.mark_split_indirect_max_dims). Consulted before the
+    # superdsc rules.
+    indirect_max_dim_sizes: dict[str, int] = dataclasses.field(default_factory=dict)
     device_tile_advance_expr: Expr | None = None
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD

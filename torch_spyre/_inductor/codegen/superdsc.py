@@ -1918,6 +1918,17 @@ def _create_sdsc_tensors(
             reduced_dims = reduced_dims + batch_reuse
             dim_order = dim_order + batch_reuse
 
+        # A fused gather matmul's value tensor is paged on the injected stick dim of
+        # its index (size 1, one row per index). The value has no such device dim, so
+        # add it at stride 0: the matmul kernel's dim_order otherwise leaves the index
+        # stick unmatched, and dbo rejects it (see the strides block below).
+        value_stick_dims: list[Symbol] = []
+        if is_matmul and is_indirect_value_tensor(arg) and index_stick_syms:
+            for idx_stick in index_stick_syms.values():
+                if idx_stick not in dim_order:
+                    dim_order = dim_order + [idx_stick]
+                    value_stick_dims.append(idx_stick)
+
         # Step 3: Handle missing stick dimension — skip for index tensors.
         topk_stick_fallback_sym = injected_dims.get("topk_stick_fallback_sym")
         if op_stick_dim is None and not (
@@ -2041,6 +2052,10 @@ def _create_sdsc_tensors(
             ):
                 strides[dim] = 1
                 dim_device_stride = 1
+            elif dim in value_stick_dims:
+                # The value does not vary along its index's injected stick.
+                strides[dim] = 0
+                dim_device_stride = 0
             else:
                 strides[dim] = _calculate_device_stride(stride_idx, arg.device_size)
                 dim_device_stride = math.prod(arg.device_size[-stride_idx - 1 :])
@@ -2217,12 +2232,14 @@ def _create_sdsc_tensors(
             offsets[mb_sym] = 0
             injected_dim_sizes[mb_sym] = 1 if is_indirect_value_tensor(arg) else -1
 
-        # Injected stick dims: set max_dim_size=1 for all tensors
-        # that carry them in dim_order.
+        # Injected stick dims: max_dim_size=1 for value/output tensors that
+        # carry them in dim_order. Index tensors are always -1 (all dims).
         if index_stick_syms:
             for idx, stick_sym in index_stick_syms.items():
                 if stick_sym in dim_order:
-                    injected_dim_sizes[stick_sym] = 1
+                    injected_dim_sizes[stick_sym] = (
+                        -1 if i in index_tensor_indices else 1
+                    )
 
         for dim, size in injected_dim_sizes.items():
             max_dim_sizes[dim] = size
