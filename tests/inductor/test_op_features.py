@@ -48,7 +48,8 @@ from torch_spyre._inductor.cost_model import (
     predict_ops,
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import _work_slices
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
 
@@ -75,27 +76,28 @@ class CandidateDivisionTest(TestCase):
         )
         expected = {m: 8, n: 1, kk: 2}
         with patch(
-            "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+            "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
             return_value={m: 1024, n: 1024, kk: 2048},
         ):
             self.assertEqual(_work_slices(op, division), expected)
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
+        from torch_spyre._inductor.optimizer.builder import node_features
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
-        m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
+        m, n, k = sympy.symbols("m n k", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
         divisions = [
             CoreDivisionAndTiling(splits={m: 16}),
             CoreDivisionAndTiling(splits={m: 8, n: 2}),
         ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
-        buffers = {
-            "out": SimpleNamespace(sym_core_divs={m: split}, core_divisions=divisions)
-        }
+        node = SimpleNamespace(
+            name="out", core_divisions=divisions, span_overflow_menu=None
+        )
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
                 return_value={m: 32, n: 128, k: 64},
             ),
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
@@ -107,19 +109,20 @@ class CandidateDivisionTest(TestCase):
             # The fake op has no read/writes to classify its split axes from;
             # this test is about the candidate menu, not the reduction axes.
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                "torch_spyre._inductor.work_division._reduction_syms",
                 return_value=frozenset(),
             ),
         ):
             program = object()  # forwarded as is: extract_op_features is patched
-            CoOptimizingAllocator._extract_op_features(
-                None, None, "out", buffers, {}, program=program, op=op
-            )
+            node_features(node, op, {}, program=program)
             self.assertEqual(
                 extract.call_args.kwargs["candidate_work_slices"], expected
             )
             self.assertIs(extract.call_args.kwargs["program"], program)
-            self.assertEqual(extract.call_args.args[1], {m: split, n: 1, k: 1})
+            self.assertEqual(
+                extract.call_args.args[1],
+                {m: Sym.split("out", m), n: Sym.split("out", n), k: 1},
+            )
             extract.reset_mock()
 
             # Shortlisting prices only candidate 0, but applicability must still
@@ -140,18 +143,16 @@ class CandidateDivisionTest(TestCase):
 
     def test_an_uneven_candidate_is_priced_with_its_padding(self):
         """A candidate tiling of 3 over a range of 10 runs the op over 12 (#741
-        stage 2). The allocator hands the extractor that as ``sym_padding``:
+        stage 2). The builder hands the extractor that as ``sym_padding``:
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionBuffer,
-        )
+        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.builder import node_features
         from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             "out",
             640,
             [0, 1],
@@ -161,7 +162,7 @@ class CandidateDivisionTest(TestCase):
             ],
         )
         buffer.padded_extents = {0: (10, 10)}
-        (padding,) = buffer.sym_paddings.values()
+        (padding,) = Sym.paddings(buffer).values()
         op = SimpleNamespace(get_name=lambda: "out")
         for menu, expected in (
             ([uneven], {row: sympy.Rational(6, 5)}),
@@ -170,7 +171,7 @@ class CandidateDivisionTest(TestCase):
             with (
                 self.subTest(menu=len(menu)),
                 patch(
-                    "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                    "torch_spyre._inductor.optimizer.solver.sa_cooptimizer.iteration_space_from_op",
                     return_value={row: 10},
                 ),
                 patch(
@@ -181,20 +182,12 @@ class CandidateDivisionTest(TestCase):
                     return_value=([row], None),
                 ),
                 patch(
-                    "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                    "torch_spyre._inductor.work_division._reduction_syms",
                     return_value=frozenset(),
                 ),
             ):
-                CoOptimizingAllocator._extract_op_features(
-                    None,
-                    None,
-                    "out",
-                    {"out": buffer},
-                    {},
-                    program=object(),
-                    op=op,
-                    menu=menu,
-                )
+                buffer.span_overflow_menu = tuple(menu)
+                node_features(buffer, op, {}, program=object())
                 self.assertEqual(extract.call_args.kwargs["sym_padding"], expected)
 
 
@@ -315,7 +308,7 @@ class OpColsTest(TestCase):
 class SymbolicTiledFeatureTest(TestCase):
     """Coarse-tiled features carrying the co-optimizer's UNDECIDED symbols.
 
-    ``CoOptimizingAllocator._extract_op_features`` keys ``is_lx`` and the core
+    The builder's ``node_features`` keys ``is_lx`` and the core
     splits on the solver's own variables, so a coarse-tiled op reaches
     ``predict_ops`` with a symbolic per-core tile height. Every tiling surface
     keyed on it is a piecewise power law, and branching on a symbol raised
@@ -356,15 +349,15 @@ class SymbolicTiledFeatureTest(TestCase):
             **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
-    #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
-    #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
+    #: One residency symbol PER BUFFER NAME, matching ``Sym.is_lx``
+    #: (optimizer/graph.py) and how ``cost_features.extract_op_features`` looks each arg's
     #: own buffer name up in the co-optimizer's buffer map --
     #: two different buffers get two DIFFERENT symbols, not one shared symbol.
     @staticmethod
     def _sym_is_lx(name: str) -> sympy.Symbol:
         return sympy.Symbol(f"is_lx_{name}", integer=True, nonnegative=True)
 
-    #: What the allocator's split symbols look like (see ``plan_solver.sym_core_divs``):
+    #: What the allocator's split symbols look like (see ``Sym.core_divs``):
     #: positive integer, one per stride coefficient. A single stand-in is enough here --
     #: only its SHAPE (must not survive) is under test, not its identity.
     SPLIT = sympy.Symbol("output_split_buf0_d0", integer=True, positive=True)
@@ -420,7 +413,7 @@ class SymbolicTiledFeatureTest(TestCase):
             from ortools.sat.python import cp_model
         except ImportError:
             self.skipTest("the table lowering needs ortools")
-        from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
             lower_cost_with_tables,
         )
 
@@ -573,8 +566,8 @@ class SymbolicTiledFeatureTest(TestCase):
         )
 
     def test_predict_by_bundle_handles_a_mixed_symbolic_and_concrete_bundle(self):
-        """``predict_by_bundle`` -- what ``CoOptimizingAllocator._solve`` actually
-        calls (allocator.py:1845) -- groups ``operations`` via
+        """``predict_by_bundle`` -- the grouping and pricing ``spyre_v1_cost``
+        prices the builder's bundles by -- groups ``operations`` via
         ``fusion.estimate_bundles`` before any op reaches ``predict_ops``. Real IR
         operations aren't available from this JSON fixture, so the grouping is
         stubbed to put one symbolic-tiled op and one concrete op in the SAME
@@ -614,8 +607,8 @@ class SymbolicTiledFeatureTest(TestCase):
 class SymbolicMatmulSplitCostTest(TestCase):
     """A matmul whose CORE SPLITS -- not just ``is_lx`` -- are undecided symbols.
 
-    ``CoOptimizingAllocator._extract_op_features`` builds the work slices from
-    ``plan_solver.sym_core_divs``, so ``cost_features._matmul_features`` sees one
+    The builder's ``node_features`` builds the work slices from
+    ``Sym.core_divs``, so ``cost_features._matmul_features`` sees one
     ``sympy.Symbol`` per split and a matmul reaches ``predict_ops`` with symbolic
     ``m``/``n``/``k``, symbolic ``cores`` and a symbolic ``matmul_rows_per_core``.
     That is a DIFFERENT shape from ``SymbolicTiledFeatureTest``, which symbolises
@@ -627,7 +620,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     lowering.
     """
 
-    #: One symbol per split, exactly as ``plan_solver.sym_core_divs`` declares them.
+    #: One symbol per split, exactly as ``Sym.core_divs`` declares them.
     #: ``integer`` + ``positive`` lets sympy collapse ``Max(1, split)`` to ``split``
     #: and lets ``expand_log`` split ``log(a/split)``.
     M_SPLIT = sympy.Symbol("split_buf5_i0", integer=True, positive=True)
@@ -635,7 +628,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     K_SPLIT = sympy.Symbol("split_buf5_r0", integer=True, positive=True)
     IS_LX = sympy.Symbol("is_lx_buf5", integer=True, nonnegative=True)
 
-    #: The candidate splits a ``CoreDivisionBuffer`` would offer: each split's value at
+    #: The candidate splits a division box would offer: each split's value at
     #: each of its division's candidates.
     RAW_SPLITS = (1, 2, 4, 8, 16, 32)
 
@@ -758,7 +751,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     def test_the_symbolic_split_cost_expression_linearizes(self):
         """Run the real table lowering, not a structural proxy.
 
-        ``sym_map``/``buffer_map`` mirror ``CpSatLayoutSolver._minimize_cost_expr``:
+        ``sym_map``/``buffer_map`` mirror ``OrToolsFamily._minimize_cost_expr``:
         the split variable in ``sym_map``, and a ``buffer_map`` entry giving its value
         at each candidate division.
         """
@@ -768,7 +761,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
             from ortools.sat.python import cp_model
         except ImportError:
             self.skipTest("the table lowering needs ortools")
-        from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
             lower_cost_with_tables,
         )
 

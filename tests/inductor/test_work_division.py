@@ -20,12 +20,14 @@ root, include tests/inductor in PYTHONPATH.
 """
 
 import dataclasses
+import functools
 import itertools
 import math
+import operator
 import unittest
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -46,6 +48,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -58,6 +61,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
+from sog_boxes import box, edge, graph_of
 
 from torch_spyre._C import (
     DataFormats,
@@ -67,7 +71,8 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
-from torch_spyre._inductor import passes, work_division_constraints
+from torch_spyre._inductor import passes
+from torch_spyre._inductor.optimizer import hardware as hardware_module
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
 from torch_spyre._inductor.constants import (
@@ -76,6 +81,7 @@ from torch_spyre._inductor.constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     DEPTHWISE_CONV2D_OP,
+    POOL_OPS,
     TOPK_OPS,
 )
 from torch_spyre._inductor.errors import Unsupported
@@ -84,7 +90,10 @@ from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -92,15 +101,38 @@ from torch_spyre._inductor.scratchpad.allocator import (
     ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
-    LifetimeBoundBuffer,
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
+from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
+from torch_spyre._inductor.optimizer import rules as rules_module
+from torch_spyre._inductor.optimizer.division_frame import (
+    ConstraintResult,
+    DivisionFrame,
 )
+from torch_spyre._inductor.optimizer.rules import (
+    constraints_for_op,
+    overlapping_coordinate_extents,
+)
+from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
+from torch_spyre._inductor.optimizer.nodes import (
+    COMPUTE_KINDS,
+    CoarseTileLocal,
+    ComputeNode,
+    coarse_tile_local_of,
+    KeepByIndexNode,
+    MatmulNode,
+    OpaqueNode,
+    PointwiseNode,
+    ReductionNode,
+    ScanNode,
+    TopKNode,
+    WindowedReductionNode,
+)
+from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -144,29 +176,6 @@ from torch_spyre._inductor.padding import (
     carry_input_padding,
 )
 from torch_spyre._inductor.loop_node import flat_view
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
-    ConstraintResult,
-    WorkDivConstraintContext,
-    aligned_ownership_split_domains,
-    coarse_tile_local_dim_split_domains,
-    collect_work_division_constraints,
-    conv_spatial_blocked_vars,
-    coordinate_mask_blocked_vars,
-    direct_read_source_stick_split_domains,
-    indirect_access_split_domains,
-    keep_by_index_k_split_constraint,
-    keep_by_index_pinned_search_space_vars,
-    overlapping_coordinate_extents,
-    overlapping_window_split_domains,
-    padded_conv_spatial_blocked_vars,
-    padded_pool_spatial_blocked_vars,
-    qfp8wt_matmul_k_split_domains,
-    qfp8wt_split_domains,
-    reduction_window_blocked_vars,
-    restickify_padding_blocked_vars,
-    topk_split_domains,
-)
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
     build_tiling_space,
@@ -178,10 +187,6 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 # for its capabilities. Answers the joint minimum -- it chooses core divisions
 # and nothing else.
 class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
@@ -202,7 +207,7 @@ class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
-    def plan_layout_and_core_divisions(self, cost_expr=None):
+    def plan_layout_and_core_divisions(self):
         raise AssertionError("this solver is never built")
 
 
@@ -290,8 +295,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ncores_reasons={},
             division_is_fixed=False,
             buf_user_deps={},
-            planned_lx_buffers=frozenset(),
-            lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
             served_reads=1,
@@ -350,8 +353,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
-                planned_lx_buffers=frozenset(),
-                lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
                 served_reads=1,
@@ -539,7 +540,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             with self.subTest(reader=cls.__name__):
                 graph.operations[1] = MagicMock(spec=cls)
                 self.assertTrue(
-                    allocator_module._collective_accesses_buffer(graph, [0, 1])
+                    boundary_clones_module._collective_accesses_buffer(graph, [0, 1])
                 )
         with ExitStack() as stack:
             stack.enter_context(
@@ -725,7 +726,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     happened to leave on the op, not any division the joint solver could
     actually pick. On the joint path (``division_is_fixed=False``) that
     committed division may disagree with a perfectly compatible candidate the
-    solver's own ``cd_parent_matches``/``constrain_residency`` gate would
+    solver's own ``division_pairs``/``constrain_residency`` gate would
     later select, permanently barring a buffer the solver would otherwise
     place. The fixed-division (placement) path has no such downstream gate,
     so it must still apply the barrier up front.
@@ -1006,6 +1007,18 @@ class TestServedReadsGate(unittest.TestCase):
         )
 
 
+@dataclasses.dataclass(kw_only=True)
+class _OpFrame(DivisionFrame):
+    """A frame with the op it judges, which the tests pass around together."""
+
+    op: Any
+
+
+def _constraints(ctx):
+    """Every rule of ``ctx.op``'s class in ``ctx``, merged."""
+    return constraints_for_op(ctx.op, ctx)
+
+
 def _make_context(
     op,
     output_td,
@@ -1017,7 +1030,7 @@ def _make_context(
     committed_splits=None,
 ):
     it_space = it_space or {}
-    return WorkDivConstraintContext(
+    return _OpFrame(
         op=op,
         it_space=it_space,
         it_space_adjusted=it_space_adjusted
@@ -1039,9 +1052,7 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
         for kind in ("sum", "max", "min", "mean", "prod", "exx2"):
             with self.subTest(kind=kind):
                 op = _computed_buffer((128,), name="plain_reduce", reduction_type=kind)
-                result = collect_work_division_constraints(
-                    _make_context(op, output, reduction_vars=(k,))
-                )
+                result = _constraints(_make_context(op, output, reduction_vars=(k,)))
                 self.assertNotIn(k, result.allowed_splits)
 
     def test_structured_reductions_keep_their_own_combine_rules(self):
@@ -1052,8 +1063,10 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 op = _computed_buffer(
                     (128,), name="structured_reduce", reduction_type=kind
                 )
-                result = work_division_constraints.plain_reduction_k_split_domains(
-                    _make_context(op, output, reduction_vars=(k,))
+                self.assertNotIsInstance(rules_module.node_for_op(op), ReductionNode)
+                result = _rule_result(
+                    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+                    _make_context(op, output, reduction_vars=(k, _isym("r"))),
                 )
                 self.assertEqual(result.allowed_splits, {})
 
@@ -1065,7 +1078,7 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
             with self.subTest(kind=kind):
                 op = _computed_buffer((128,), name="plain_reduce", reduction_type=kind)
                 context = _make_context(op, output, reduction_vars=(k, r))
-                result = collect_work_division_constraints(context)
+                result = _constraints(context)
                 self.assertEqual(
                     result.allowed_splits,
                     {k: frozenset({1}), r: frozenset({1})},
@@ -1074,7 +1087,20 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 # silently re-enable an unsafe partial reduction.
                 context.committed_splits = {k: 2}
                 with self.assertRaisesRegex(Unsupported, "memory-span"):
-                    collect_work_division_constraints(context)
+                    _constraints(context)
+
+    def test_ring_reduction_splits_only_its_shard_dim(self):
+        m, k, r = (_isym(name) for name in ("m", "k", "r"))
+        op = _computed_buffer((128,), name="ring_reduce", reduction_type="sum")
+        op.shard_ring_reduction = True
+        op.shard_pinned_splits = {k: 4}
+        result = _rule_result(
+            Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+            _make_context(
+                op, _tensor_dep("ring_reduce", (128,), (m,)), reduction_vars=(k, r)
+            ),
+        )
+        self.assertEqual(result.allowed_splits, {r: frozenset({1})})
 
 
 class TestAlignedOwnershipSplitDomains(unittest.TestCase):
@@ -1103,13 +1129,20 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
             (2, 64),
             lambda d0, d1: 64 * ModularIndexing(d0, 1, 2) + ModularIndexing(d1, 1, 64),
         )
-        result = aligned_ownership_split_domains(ctx)
+        result = _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx)
         self.assertEqual(result.allowed_splits[rows], frozenset({1, 3, 6}))
         self.assertFalse(result.blocked)
 
+    def test_every_kernel_and_a_pinned_restickify_carry_the_rule(self):
+        """The old function judged every op the pass divides."""
+        flag = Restriction.ALIGNED_OWNERSHIP
+        for kind in (ComputeNode, *COMPUTE_KINDS, Restickify):
+            self.assertIn(flag, kind.RESTRICTIONS)
+        self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
+
     def test_affine_read_leaves_rows_unconstrained(self):
         ctx, rows = self._context((6, 128), lambda d0, d1: 128 * d0 + d1)
-        result = aligned_ownership_split_domains(ctx)
+        result = _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx)
         self.assertNotIn(rows, result.allowed_splits)
 
     def test_reduced_loop_splits_one_aligned_segment_at_most(self):
@@ -1132,7 +1165,7 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
             reduction_vars=[r],
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[r],
             frozenset({1, 2, 4}),
         )
         # A loop the output ranges over is no reduction dim: every split that
@@ -1141,7 +1174,7 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
         ctx.output_td = _tensor_dep("pointwise", (16, 128), (r, cols))
         ctx.reduction_vars = []
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[r],
             frozenset({1, 2, 4, 8, 16}),
         )
 
@@ -1217,7 +1250,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
 
     def test_unfold_read_domains(self):
         ctx, k = self._unfold_sum_context()
-        result = overlapping_window_split_domains(ctx)
+        result = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx)
         self.assertEqual(result.allowed_splits, {k: frozenset({2, 4})})
         self.assertFalse(result.blocked)
 
@@ -1228,7 +1261,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             for coord in ctx.input_tds[0].device_coords
         ]
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
 
@@ -1236,28 +1269,41 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
         ctx, k = self._unfold_sum_context()
         ctx.op.data.reduction_type = next(iter(TOPK_OPS))
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
+
+    def test_pool_and_conv_windows_carry_no_overlap_rule(self):
+        """SuperDSC reads their windows through its own fields."""
+        ctx, _ = self._unfold_sum_context()
+        for reduction_type in (*POOL_OPS, CONV2D_FWD_OP, DEPTHWISE_CONV2D_OP):
+            ctx.op.data.reduction_type = reduction_type
+            self.assertIsInstance(
+                rules_module.node_for_op(ctx.op), WindowedReductionNode
+            )
+            self.assertEqual(
+                _rule_result(Restriction.OVERLAPPING_WINDOW, ctx), ConstraintResult()
+            )
+        self.assertIn(Restriction.OVERLAPPING_WINDOW, Restickify.RESTRICTIONS)
 
     def test_symbolic_inner_window_is_rejected(self):
         ctx, k = self._unfold_sum_context()
         ctx.it_space[k] = sympy.Symbol("window_size", integer=True, positive=True)
         with self.assertRaisesRegex(Unsupported, "symbolic overlapping read"):
-            overlapping_window_split_domains(ctx)
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx)
 
     def test_symbolic_outer_window_keeps_concrete_inner_constraint(self):
         ctx, k = self._unfold_sum_context()
         w = next(v for v in ctx.it_space if str(v) == "w")
         ctx.it_space[w] = sympy.Symbol("num_windows", integer=True, positive=True)
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
 
     def test_collected_with_the_other_constraints(self):
         ctx, k = self._unfold_sum_context()
-        result = collect_work_division_constraints(ctx)
+        result = _constraints(ctx)
         self.assertEqual(result.allowed_splits[k], frozenset({2, 4}))
 
     def test_reduced_window_pins_the_outer_window_index(self):
@@ -1277,7 +1323,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             it_space={b: 8, w: 7, j: 6, k: 4},
             reduction_vars=[k],
         )
-        domains = overlapping_window_split_domains(ctx).allowed_splits
+        domains = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits
         self.assertEqual(domains[k], frozenset({1, 2, 4}))
         self.assertEqual(domains[w], frozenset({7}))
         # The physical layout places b after the row axis in device_coords,
@@ -1287,7 +1333,9 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
 
         # The same larger-stride role may be folded into the row coordinate.
         source.device_coords = [16 * b + 2 * w + k, sympy.S.Zero, sympy.S.Zero, j]
-        folded_domains = overlapping_window_split_domains(ctx).allowed_splits
+        folded_domains = _rule_result(
+            Restriction.OVERLAPPING_WINDOW, ctx
+        ).allowed_splits
         self.assertEqual(folded_domains[b], frozenset({8}))
 
     def test_reduced_equal_stride_window_does_not_pin_reduction_var(self):
@@ -1307,12 +1355,12 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             it_space={w: 8, j: 6, k: 3},
             reduction_vars=[k],
         )
-        domains = overlapping_window_split_domains(ctx).allowed_splits
+        domains = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits
         self.assertEqual(domains[k], frozenset({1, 3}))
         self.assertEqual(domains[w], frozenset({8}))
         # Single-axis K-splits are now supported for plain reductions, so
         # both the whole-window and split-K choices remain legal.
-        collected = collect_work_division_constraints(ctx).allowed_splits
+        collected = _constraints(ctx).allowed_splits
         self.assertEqual(collected[k], frozenset({1, 3}))
         self.assertEqual(collected[w], frozenset({8}))
 
@@ -1322,7 +1370,9 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
         output_td = _tensor_dep("buf0", (6, 128), (rows, cols))
         source = _tensor_dep("x", (6, 128), (rows, cols))
         ctx = _make_context(op, output_td, [source], it_space={rows: 6, cols: 128})
-        self.assertEqual(overlapping_window_split_domains(ctx), ConstraintResult())
+        self.assertEqual(
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx), ConstraintResult()
+        )
 
 
 class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
@@ -1355,11 +1405,10 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
                     it_space={head: 2, feature: feature_extent, key: 64},
                 )
                 with patch(
-                    "torch_spyre._inductor.work_division_constraints."
-                    "_direct_read_source_dep",
+                    "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
                     return_value=(source_dep, source_layout),
                 ):
-                    result = direct_read_source_stick_split_domains(ctx)
+                    result = _rule_result(Restriction.DIRECT_READ_SOURCE_STICKS, ctx)
 
                 self.assertEqual(result.allowed_splits, {feature: expected})
 
@@ -1385,12 +1434,35 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
             it_space={head: 2, feature: 128, key: 64},
         )
         with patch(
-            "torch_spyre._inductor.work_division_constraints._direct_read_source_dep",
+            "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
             return_value=(source_dep, source_layout),
-        ):
-            result = direct_read_source_stick_split_domains(ctx)
+        ) as recover:
+            result = _rule_result(Restriction.DIRECT_READ_SOURCE_STICKS, ctx)
+
+        # The record is looked up only once the trip count passes.
+        recover.assert_not_called()
 
         self.assertEqual(result, ConstraintResult())
+
+    def test_a_restickify_gets_its_direct_read_from_the_ir(self):
+        """insert_restickify can give a restickify a read-copy record, so the
+        step carries the rule and the factory sets its ``direct_read``."""
+        self.assertIn(Restriction.DIRECT_READ_SOURCE_STICKS, Restickify.RESTRICTIONS)
+        op = _computed_buffer((64,), name="restickify_copy")
+        op.loop_member = LoopMember(
+            loop_group_id=(0,), loop_count=[sympy.Integer(4)], loop_tiled_dims=[[]]
+        )
+        found = (MagicMock(), MagicMock())
+        with (
+            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch(
+                "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
+                return_value=found,
+            ),
+        ):
+            step = OpFactory(SPYRE_V1).make(op)
+        self.assertIsInstance(step, Restickify)
+        self.assertIs(step.direct_read, found)
 
 
 class TestMultiDimIterationSpaceSplit(unittest.TestCase):
@@ -1883,7 +1955,7 @@ class TestWorkDivisionContextPadding(unittest.TestCase):
                 ("collect_tensor_deps", ([x], out)),
                 ("op_read_writes", rw),
                 ("get_mem_deps_from_rw", []),
-                ("collect_work_division_constraints", ConstraintResult()),
+                ("constraints_for_op", ConstraintResult()),
             ]:
                 stack.enter_context(
                     patch(
@@ -1966,7 +2038,7 @@ class TestMatMulCostModelUsesPadding(unittest.TestCase):
                 ("op_read_writes", rw),
                 ("get_mem_deps_from_rw", []),
                 ("_apply_input_layout_overrides", []),
-                ("collect_work_division_constraints", ConstraintResult()),
+                ("constraints_for_op", ConstraintResult()),
                 ("work_division_transport_indexes", None),
             ]:
                 stack.enter_context(
@@ -2021,7 +2093,7 @@ class TestWorkDivisionCandidates(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({1, 2, 4})}),
             ),
         ):
@@ -2054,7 +2126,7 @@ class TestWorkDivisionCandidates(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({1, 2})}),
             ),
         ):
@@ -2068,7 +2140,7 @@ class _Probe(NamedTuple):
     ``committed`` is :func:`work_division_splits_are_legal` -- the op's own
     constraints plus its span floors, asked of a split that is
     already committed. ``proposed`` is :meth:`WorkDivisionContext.is_legal`,
-    which adds the case's core budget and the ``MAX_SPAN_BYTES`` cap. They
+    which adds the case's core budget and the span limit cap. They
     differ exactly where those two extra rules bite.
     """
 
@@ -2144,7 +2216,7 @@ class _CandidateCase:
                 {"return_value": (self.it_space_adjusted, self.stick_vars)},
             ),
             (
-                "collect_work_division_constraints",
+                "constraints_for_op",
                 {"return_value": self.constraints},
             ),
             ("must_split_vars", {"return_value": self.span_floors}),
@@ -2295,7 +2367,7 @@ def _candidate_cases():
             output_td=stick_out,
             max_cores=32,
             axes=(x, y),
-            # y unsplit would leave a per-core span over MAX_SPAN_BYTES, so
+            # y unsplit would leave a per-core span over the span limit, so
             # every candidate splits it at least twice.
             candidates=[
                 {x: 1, y: 2},
@@ -2478,7 +2550,7 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             reduction_vars=[k],
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # Matching physical row order must not ban a one-core matmul.
@@ -2487,14 +2559,14 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             _fixed_tiled_layout((2, 4, 64)),
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         ctx.output_td = output
         # Non-matmuls retain the same contiguous-ownership split domain.
         ctx.op = _computed_buffer((8, 64))
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # One row segment remains unrestricted, including a one-core matmul.
@@ -2505,7 +2577,9 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             (rows, k),
             element_arrangement=ElementArrangement.FP32_TO_DL16,
         )
-        self.assertNotIn(rows, aligned_ownership_split_domains(ctx).allowed_splits)
+        self.assertNotIn(
+            rows, _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits
+        )
 
 
 class TestWorkDivisionSplitLegality(unittest.TestCase):
@@ -2540,7 +2614,7 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({2})}),
             ),
         ):
@@ -2573,7 +2647,7 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
                 return_value=({o: 8, r0: 8, r1: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(),
             ),
         ):
@@ -2629,6 +2703,9 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
 
 
 class TestKeepByIndexConstraints(unittest.TestCase):
+    # A keep_by_index node's ``write_index_syms`` is derived where it is made.
+    _RW_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
+
     def test_k_is_minimally_split_and_search_axis_is_unsplit(self):
         batch, search, k = (_isym(name) for name in ("batch", "search", "k"))
         op = _computed_buffer(
@@ -2647,15 +2724,46 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         )
         rw = MagicMock(writes=[output_td.dep])
 
-        with patch(
-            "torch_spyre._inductor.work_division_constraints.op_read_writes",
-            return_value=rw,
-        ):
-            k_result = keep_by_index_k_split_constraint(ctx)
-            search_result = keep_by_index_pinned_search_space_vars(ctx)
+        with patch(self._RW_TARGET, return_value=rw):
+            self.assertIs(type(rules_module.node_for_op(op)), KeepByIndexNode)
+            k_result = _rule_result(Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
+            search_result = _rule_result(Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx)
 
         self.assertEqual(k_result.allowed_splits, {k: frozenset({2})})
         self.assertEqual(search_result.allowed_splits, {search: frozenset({1})})
+
+    def test_k_with_no_legal_split_raises_as_before(self):
+        search, k = _isym("search"), _isym("k")
+        op = _computed_buffer((64,), name="keep_by_index", reduction_type="keepbyindex")
+        output_td = _tensor_dep("keep_by_index", (64,), (search,))
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=[
+                _tensor_dep("values", (64,), (search,)),
+                _tensor_dep("indices", (37,), (k,)),
+            ],
+            it_space={search: 64, k: 37},
+            reduction_vars=(k,),
+        )
+        with (
+            patch(self._RW_TARGET, return_value=MagicMock(writes=[output_td.dep])),
+            self.assertRaisesRegex(
+                Unsupported, r"keep_by_index\(k=37\): no divisor within"
+            ),
+        ):
+            _rule_result(Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
+
+    def test_an_op_that_writes_nothing_has_no_k_rule(self):
+        node = KeepByIndexNode(name="keep_by_index", size=0, uses=[])
+        ctx = _make_context(
+            _computed_buffer((64,), name="keep_by_index", reduction_type="keepbyindex"),
+            _tensor_dep("keep_by_index", (64,), (_isym("search"),)),
+        )
+        result = rules_module.splits_while_stuck(
+            node, Restriction.KEEP_BY_INDEX_K_SPLIT, ctx
+        )[1]
+        self.assertEqual(result.allowed_splits, {})
 
     def test_only_one_search_axis_is_pinned_when_indices_broadcast_batch(self):
         batch, search, k = (_isym(name) for name in ("batch", "search", "k"))
@@ -2675,13 +2783,64 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         )
         rw = MagicMock(writes=[output_td.dep])
 
-        with patch(
-            "torch_spyre._inductor.work_division_constraints.op_read_writes",
-            return_value=rw,
-        ):
-            result = keep_by_index_pinned_search_space_vars(ctx)
+        with patch(self._RW_TARGET, return_value=rw):
+            result = _rule_result(Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx)
 
         self.assertEqual(result.allowed_splits, {batch: frozenset({1})})
+
+
+class TestKeepByIndexSearchAdjacentUnsplit(unittest.TestCase):
+    """A multi-stick search axis blocks the output dim laid out just outside it."""
+
+    def _blocked(self, search_extent, stick_vars):
+        batch, search, k = (_isym(name) for name in ("batch", "search", "k"))
+        op = _computed_buffer(
+            (8, search_extent), name="keep_adjacent", reduction_type="keepbyindex"
+        )
+        output_td = _tensor_dep("keep_adjacent", (8, search_extent), (batch, search))
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=[
+                _tensor_dep("values", (8, search_extent), (batch, search)),
+                _tensor_dep("indices", (8, 8), (batch, k)),
+            ],
+            it_space={batch: 8, search: search_extent, k: 8},
+            stick_vars={search: v for v in stick_vars},
+            reduction_vars=(k,),
+        )
+        rw = MagicMock(writes=[output_td.dep])
+        with patch(TestKeepByIndexConstraints._RW_TARGET, return_value=rw):
+            result = _rule_result(Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT, ctx)
+        return batch, result.blocked
+
+    def test_the_dim_enclosing_a_multi_stick_search_axis_is_blocked(self):
+        batch, blocked = self._blocked(256, [64])
+        self.assertEqual(blocked, {batch})
+
+    def test_a_single_stick_search_axis_blocks_nothing(self):
+        _, blocked = self._blocked(64, [64])
+        self.assertEqual(blocked, set())
+
+    def test_a_search_axis_that_is_no_stick_dim_blocks_conservatively(self):
+        batch, blocked = self._blocked(256, [])
+        self.assertEqual(blocked, {batch})
+
+    def test_a_plain_reduction_does_not_carry_the_rule(self):
+        m, k = _isym("m"), _isym("k")
+        op = _computed_buffer((8,), name="plain", reduction_type="sum")
+        ctx = _make_context(
+            op,
+            _tensor_dep("plain", (8,), (m,)),
+            input_tds=[
+                _tensor_dep("a", (8, 256), (m, k)),
+                _tensor_dep("b", (8, 8), (m, k)),
+            ],
+            it_space={m: 8, k: 256},
+            reduction_vars=(k,),
+        )
+        result = _rule_result(Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT, ctx)
+        self.assertEqual(result.blocked, set())
 
 
 class TestCostModelConstraints(unittest.TestCase):
@@ -2940,57 +3099,81 @@ class TestCostModelConstraints(unittest.TestCase):
         self.assertAlmostEqual(separate_bytes_total, 105_332_736, delta=1.0)
 
 
+def _rule_result(flag, ctx):
+    """What rule ``flag`` answers for ``ctx.op``'s graph object in ``ctx``."""
+    return rules_module.splits_while_stuck(rules_module.node_for_op(ctx.op), flag, ctx)[
+        1
+    ]
+
+
 class TestCoordinateMaskBlockedVars(unittest.TestCase):
-    """coordinate_mask_blocked_vars only reads reduction_vars/stick_vars/it_space,
+    """PADDED_REDUCTION_UNSPLIT only reads reduction_vars/stick_vars/it_space,
     so output_td/op are irrelevant here and stand in with a placeholder."""
 
     _PLACEHOLDER_OP = _computed_buffer((128,), name="placeholder_buf")
     _PLACEHOLDER_TD = _tensor_dep("placeholder_buf", (128,), (_isym("_placeholder"),))
 
-    def test_padded_stick_aligned_reduction_dim_is_blocked(self):
-        r0 = _isym("r0")
+    def _blocked(self, it_space, stick_vars, reduction_vars):
         ctx = _make_context(
             self._PLACEHOLDER_OP,
             self._PLACEHOLDER_TD,
-            it_space={r0: 10},
-            stick_vars={r0: 64},
-            reduction_vars=[r0],
+            it_space=it_space,
+            stick_vars=stick_vars,
+            reduction_vars=reduction_vars,
         )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, {r0})
+        return _rule_result(Restriction.PADDED_REDUCTION_UNSPLIT, ctx).blocked
+
+    def test_padded_stick_aligned_reduction_dim_is_blocked(self):
+        r0 = _isym("r0")
+        self.assertEqual(self._blocked({r0: 10}, {r0: 64}, [r0]), {r0})
 
     def test_stick_aligned_reduction_dim_is_not_blocked(self):
         r0 = _isym("r0")
-        ctx = _make_context(
-            self._PLACEHOLDER_OP,
-            self._PLACEHOLDER_TD,
-            it_space={r0: 128},
-            stick_vars={r0: 64},
-            reduction_vars=[r0],
-        )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, set())
+        self.assertEqual(self._blocked({r0: 128}, {r0: 64}, [r0]), set())
 
     def test_non_stick_var_is_not_blocked(self):
+        r0 = _isym("r0")
+        self.assertEqual(self._blocked({r0: 10}, {}, [r0]), set())
+
+    def test_every_kernel_class_carries_the_rule(self):
+        """The old function judged every op the pass divides, a pre-inserted
+        restickify included; an op with no kernel carries no rule."""
+        flag = Restriction.PADDED_REDUCTION_UNSPLIT
+        factory = OpFactory(SPYRE_V1)
+        node = factory.make(self._PLACEHOLDER_OP)
+        self.assertIs(type(node), PointwiseNode)
+        for flag in (flag, Restriction.QFP8WT_UNSPLIT):
+            self.assertIn(flag, ComputeNode.RESTRICTIONS)
+            self.assertIn(flag, Restickify.RESTRICTIONS)
+            self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
+
+    def test_conflict_names_the_rule_as_before(self):
+        """The error a conflict raises names the rule as the old function did."""
         r0 = _isym("r0")
         ctx = _make_context(
             self._PLACEHOLDER_OP,
             self._PLACEHOLDER_TD,
             it_space={r0: 10},
-            stick_vars={},
+            stick_vars={r0: 64},
             reduction_vars=[r0],
+            committed_splits={r0: 2},
         )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, set())
+        with self.assertRaisesRegex(
+            Unsupported, r"blocked dim.*\(coordinate_mask_blocked_vars\)"
+        ):
+            _constraints(ctx)
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    # A windowed node's strided spatial vars are derived where it is made.
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
 
     def _context(self, stride):
         mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
-        op = _computed_buffer((2, 3, 8, 16), name="strided_conv")
+        op = _computed_buffer(
+            (2, 3, 8, 16), name="strided_conv", reduction_type=CONV2D_FWD_OP
+        )
         op.data.op_info = {
             "conv_params": {"stride_i": stride[0], "stride_j": stride[1]}
         }
@@ -3010,7 +3193,7 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         # Inductor stores ranges in OrderedSet, which does not support slices.
         rw.writes = [MagicMock(ranges=(_isym("mb"), _isym("out"), i, j))]
         with patch(self._PATCH_TARGET, return_value=rw):
-            return conv_spatial_blocked_vars(ctx).blocked
+            return _rule_result(Restriction.STRIDED_SPATIAL_UNSPLIT, ctx).blocked
 
     def test_blocks_spatial_dims_for_strided_conv(self):
         ctx, i, j = self._context((2, 1))
@@ -3023,6 +3206,17 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         ctx, i, j = self._context((1, 1))
         self.assertEqual(self._blocked(ctx, i, j), set())
 
+    def test_split_allowed_by_config_reads_no_write(self):
+        # With spatial splits allowed the rule returns before it reads the
+        # write, so a write it could not read raises nothing, as before.
+        ctx, _, _ = self._context((2, 1))
+        with (
+            patch(self._PATCH_TARGET, side_effect=AssertionError("read")),
+            patch.object(rules_module.config, "disable_conv2d_spatial_split", False),
+        ):
+            result = _rule_result(Restriction.STRIDED_SPATIAL_UNSPLIT, ctx)
+        self.assertEqual(result.blocked, set())
+
     def test_span_commit_conflicting_with_spatial_block_raises_unsupported(self):
         ctx, i, j = self._context((2, 1))
         ctx.committed_splits = {i: 2}
@@ -3032,7 +3226,7 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
             patch(self._PATCH_TARGET, return_value=rw),
             self.assertRaisesRegex(Unsupported, "blocked dim"),
         ):
-            collect_work_division_constraints(ctx)
+            _constraints(ctx)
 
     def test_blocked_spatial_dims_are_not_distributed(self):
         mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
@@ -3125,7 +3319,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     """padded_pool_spatial_blocked_vars keeps padded output spatial dims whole,
     and fails closed when it cannot tell which write vars those are."""
 
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("pool_placeholder", (128,), (_isym("_pool"),))
 
     def _run(self, shape, pads, write_vars=None, writes=None):
@@ -3150,7 +3344,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
             op, self._PLACEHOLDER_TD, it_space={mb: shape[0], out: shape[1]}
         )
         with patch(self._PATCH_TARGET, return_value=rw):
-            return padded_pool_spatial_blocked_vars(ctx), i, j
+            return _rule_result(Restriction.PADDED_POOL_SPATIAL, ctx), i, j
 
     def test_blocks_only_padded_axes(self):
         result, i, j = self._run((2, 64, 8, 8), (1, 0))
@@ -3161,6 +3355,12 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     def test_unpadded_pool_is_unconstrained(self):
         result, _, _ = self._run((2, 64, 8, 8), (0, 0))
         self.assertEqual(result.blocked, set())
+
+    def test_backend_split_support_keeps_more_outputs_than_the_pad(self):
+        with patch.object(rules_module.config, "pool_padded_spatial_split", True):
+            result, i, _ = self._run((2, 64, 8, 8), (2, 0))
+        self.assertEqual(result.blocked, set())
+        self.assertEqual(result.allowed_splits, {i: frozenset({1, 2})})
 
     def test_size_one_padded_axis_has_nothing_to_block(self):
         # H_out == 1 squeezes its var out; only W is blocked.
@@ -3178,7 +3378,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     def test_symbolic_size_fails_closed(self):
         with (
             patch(
-                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                "torch_spyre._inductor.optimizer.nodes.concretize_expr",
                 side_effect=TypeError("dynamic"),
             ),
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
@@ -3191,7 +3391,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
     and padded spatial dims whole, and fails closed when it cannot tell which
     write vars those are."""
 
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
     _NAMES = ("mb", "out", "i", "j")
 
@@ -3214,7 +3414,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
         rw.writes = writes
         ctx = _make_context(conv, self._PLACEHOLDER_TD, it_space={})
         with patch(self._PATCH_TARGET, return_value=rw):
-            return padded_conv_spatial_blocked_vars(ctx), syms
+            return _rule_result(Restriction.PADDED_CONV_SPATIAL, ctx), syms
 
     def test_conv2d_blocks_channel_and_padded_axes(self):
         result, s = self._run((2, 128, 8, 8), (1, 1))
@@ -3250,7 +3450,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
     def test_symbolic_size_fails_closed(self):
         with (
             patch(
-                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                "torch_spyre._inductor.optimizer.nodes.concretize_expr",
                 side_effect=TypeError("dynamic"),
             ),
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
@@ -3269,12 +3469,14 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_type=AVGPOOL2D_OP,
             reduction_ranges=(3, 3),
         )
-        result = reduction_window_blocked_vars(
+        self.assertIs(type(rules_module.node_for_op(op)), WindowedReductionNode)
+        result = _rule_result(
+            Restriction.REDUCTION_WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[ki, kj],
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {ki, kj})
@@ -3288,12 +3490,13 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_ranges=(64, 3, 1),
         )
         op.data.op_info = {"conv_params": {"kernel_h": 3, "kernel_w": 1}}
-        result = reduction_window_blocked_vars(
+        result = _rule_result(
+            Restriction.REDUCTION_WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[channel, ki],
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {ki})
@@ -3326,7 +3529,7 @@ class TestFinalMappingConstraints(unittest.TestCase):
         rw.writes = [MagicMock(ranges=(mb, out, i, j))]
 
         with patch(TestConvSpatialBlockedVars._PATCH_TARGET, return_value=rw):
-            result = collect_work_division_constraints(ctx)
+            result = _constraints(ctx)
 
         self.assertEqual(result.blocked, {i, j, ki})
 
@@ -3346,7 +3549,7 @@ class TestFinalMappingConstraints(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(Unsupported, "reduction_window_blocked_vars"):
-            collect_work_division_constraints(ctx)
+            _constraints(ctx)
 
     def test_unaligned_restickify_stick_dim_is_unsplit(self):
         old_stick, new_stick = (_isym(name) for name in ("old_stick", "new_stick"))
@@ -3361,17 +3564,28 @@ class TestFinalMappingConstraints(unittest.TestCase):
             sympy.floor(new_stick / 64),
             sympy.Mod(new_stick, 64),
         ]
-        result = restickify_padding_blocked_vars(
+        self.assertIs(type(rules_module.node_for_op(op)), PointwiseNode)
+        result = _rule_result(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT,
             _make_context(
                 op,
                 output_td,
                 input_tds=[input_td],
                 it_space={old_stick: 96, new_stick: 128},
                 stick_vars={old_stick: 64, new_stick: 64},
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {old_stick})
+
+    def test_a_pinned_restickify_and_no_reduction_carry_the_padding_rule(self):
+        """The old function judged every ir.Pointwise op, which a pre-inserted
+        restickify is; a reduction or a scan never reached it."""
+        flag = Restriction.RESTICKIFY_PADDING_UNSPLIT
+        self.assertIn(flag, Restickify.RESTRICTIONS)
+        self.assertIn(flag, PointwiseNode.RESTRICTIONS)
+        for kind in (ScanNode, ReductionNode, MatmulNode, WindowedReductionNode):
+            self.assertNotIn(flag, kind.RESTRICTIONS)
 
 
 class TestDepthwiseConvWindowBlocked(unittest.TestCase):
@@ -3414,45 +3628,46 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         )
         return x, w, x_dev, w_dev
 
-    def _compile_depthwise(self):
-        """Compile and run the depthwise conv, recording each (ctx, result) of
-        reduction_window_blocked_vars on it. Returns the device output, the
-        CPU reference, and the recorded pairs."""
-        captured = []
-        real_window = work_division_constraints.reduction_window_blocked_vars
+    _WINDOW = Restriction.REDUCTION_WINDOW_UNSPLIT
 
-        def window(ctx):
-            result = real_window(ctx)
-            if getattr(ctx.op.data, "reduction_type", None) == DEPTHWISE_CONV2D_OP:
-                captured.append((ctx, result))
+    def _compile_depthwise(self):
+        """Compile and run the depthwise conv, recording each (ctx, result,
+        kernel window) of the kernel-window rule on it. Returns the device
+        output, the CPU reference, and the records."""
+        captured = []
+        real_window = rules_module.SPLIT_RULES[self._WINDOW]
+
+        def window(node, ctx):
+            result = real_window(node, ctx)
+            if node.reduction_type == DEPTHWISE_CONV2D_OP:
+                captured.append((ctx, result, self._kernel_window(node, ctx)))
             return result
 
         x, w, x_dev, w_dev = self._inputs()
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints, "reduction_window_blocked_vars", window
-            ),
+            patch.dict(rules_module.SPLIT_RULES, {self._WINDOW: window}),
         ):
             out = torch.compile(self._conv)(x_dev, w_dev).cpu()
         self.assertTrue(captured, "depthwise conv never reached work division")
         return out, self._conv(x, w), captured
 
     @staticmethod
-    def _kernel_window(ctx):
-        """The vars only the weight read indexes: the kernel window."""
-        write_vars = op_read_writes(ctx.op).writes
+    def _kernel_window(node, ctx):
+        """The vars only the weight read indexes: the kernel window, read off
+        the op of ``node`` in the graph being compiled."""
+        op = V.graph.get_buffer(node.name)
+        write_vars = op_read_writes(op).writes
         write_syms = set().union(*(d.index.free_symbols for d in write_vars))
         read_syms = set().union(
-            *(d.index.free_symbols for d in op_read_writes(ctx.op).reads)
+            *(d.index.free_symbols for d in op_read_writes(op).reads)
         )
         return {v for v in read_syms - write_syms if v in ctx.it_space}
 
     def test_blocks_exactly_the_kernel_window(self):
         out, ref, captured = self._compile_depthwise()
-        for ctx, result in captured:
-            window = self._kernel_window(ctx)
+        for ctx, result, window in captured:
             self.assertEqual(sorted(int(ctx.it_space[v]) for v in window), [3, 3])
             self.assertEqual(result.blocked, window)
             # The channel stick dim sits first in reduction_vars (the output
@@ -3471,12 +3686,12 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         from torch._inductor.exc import InductorError
 
         forced = {}
-        real_window = work_division_constraints.reduction_window_blocked_vars
+        real_window = rules_module.SPLIT_RULES[self._WINDOW]
 
-        def force_kh_split(ctx):
-            if getattr(ctx.op.data, "reduction_type", None) != DEPTHWISE_CONV2D_OP:
-                return real_window(ctx)
-            kh = min(self._kernel_window(ctx), key=str)
+        def force_kh_split(node, ctx):
+            if node.reduction_type != DEPTHWISE_CONV2D_OP:
+                return real_window(node, ctx)
+            kh = min(self._kernel_window(node, ctx), key=str)
             forced["kh"] = kh
             return ConstraintResult(allowed_splits={kh: frozenset({3})})
 
@@ -3484,11 +3699,7 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints,
-                "reduction_window_blocked_vars",
-                force_kh_split,
-            ),
+            patch.dict(rules_module.SPLIT_RULES, {self._WINDOW: force_kh_split}),
             pytest.raises(
                 InductorError,
                 match="cannot be represented by the scheduler's "
@@ -3636,7 +3847,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         restricted_vars = set(output_td.device_coords[-2].free_symbols)
         self.assertTrue(restricted_vars)
         for v in restricted_vars:
@@ -3652,7 +3863,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 2, h: 12, k: 128, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         # A QFP8WT tensor with batch dims is not split along any dim.
         self.assertEqual(
             result.allowed_splits,
@@ -3664,7 +3875,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
         op = _computed_buffer((4, 8, 128), name="std_out")
         output_td = _tensor_dep("std_out", (4, 8, 128), (b, m, n))
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
 
     def test_matmul_k_restricted_for_batchmatmulfp8_with_qfp8wt_kernel(self):
@@ -3694,7 +3905,8 @@ class TestQfp8wtConstraints(unittest.TestCase):
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        self.assertIsInstance(rules_module.node_for_op(op), MatmulNode)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {k: frozenset({1})})
 
     def test_matmul_k_unrestricted_for_plain_batchmatmul(self):
@@ -3718,12 +3930,36 @@ class TestQfp8wtConstraints(unittest.TestCase):
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
+        self.assertEqual(result.allowed_splits, {})
+
+    def test_matmul_k_unrestricted_for_a_non_matmul_with_a_qfp8wt_port(self):
+        """Only the matmul class carries the rule: a reduction of another kind
+        keeps its K splittable with a QFP8WT operand, as before."""
+        b, m, k = _isym("b"), _isym("m"), _isym("k")
+        op = _computed_buffer(
+            (4, 8), name="sum_out", reduction_type="sum", reduction_ranges=(64,)
+        )
+        ctx = _make_context(
+            op,
+            _tensor_dep("sum_out", (4, 8), (b, m)),
+            input_tds=[
+                _tensor_dep(
+                    "qin",
+                    (4, 8, 64),
+                    (b, m, k),
+                    element_arrangement=ElementArrangement.QFP8WT,
+                )
+            ],
+            it_space={b: 4, m: 8, k: 64},
+            reduction_vars=[k],
+        )
+        self.assertIs(type(rules_module.node_for_op(op)), ReductionNode)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
 
 
-class TestCollectWorkDivisionConstraints(unittest.TestCase):
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints"
+class TestConstraintsForOp(unittest.TestCase):
     _PLACEHOLDER_OP = _computed_buffer((128,), name="constraint_placeholder_buf")
     _PLACEHOLDER_TD = _tensor_dep(
         "constraint_placeholder_buf", (128,), (_isym("_placeholder"),)
@@ -3731,21 +3967,25 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
 
     def _collect(self, results, **context_kwargs):
         rules = (
-            "coordinate_mask_blocked_vars",
-            "conv_spatial_blocked_vars",
-            "qfp8wt_split_domains",
-            "qfp8wt_matmul_k_split_domains",
-            "indirect_access_split_domains",
+            Restriction.PADDED_REDUCTION_UNSPLIT,
+            Restriction.STRIDED_SPATIAL_UNSPLIT,
+            Restriction.QFP8WT_UNSPLIT,
+            Restriction.ENCODED_K_UNSPLIT,
+            Restriction.INDIRECT_ACCESS,
         )
         with ExitStack() as stack:
+            # The placeholder is a pointwise op: let its class carry the rules
+            # this test stands in for, and no other.
+            every = functools.reduce(operator.or_, rules)
+            stack.enter_context(patch.object(PointwiseNode, "RESTRICTIONS", every))
             for rule, result in zip(rules, results):
                 stack.enter_context(
-                    patch(
-                        f"{self._PATCH_TARGET}.{rule}",
-                        lambda _ctx, result=result: result,
+                    patch.dict(
+                        rules_module.SPLIT_RULES,
+                        {rule: lambda _node, _frame, result=result: result},
                     )
                 )
-            return collect_work_division_constraints(
+            return _constraints(
                 _make_context(
                     self._PLACEHOLDER_OP, self._PLACEHOLDER_TD, **context_kwargs
                 )
@@ -3865,7 +4105,7 @@ class TestSpanFloors(unittest.TestCase):
                 f"{self._PATCH_TARGET}.must_split_vars", return_value=floors
             ) as must_split,
             patch(
-                f"{self._PATCH_TARGET}.collect_work_division_constraints",
+                f"{self._PATCH_TARGET}.constraints_for_op",
                 return_value=constraints,
             ) as collect,
         ):
@@ -3895,7 +4135,7 @@ class TestSpanFloors(unittest.TestCase):
             op, {x: 8}, output_td, ConstraintResult(), floors={x: 2}
         ) as (_, collect):
             self.assertEqual(span_floors(op), {x: 2})
-        committed = [call.args[0].committed_splits for call in collect.call_args_list]
+        committed = [call.args[1].committed_splits for call in collect.call_args_list]
         self.assertEqual(committed, [{}, {x: 2}])
 
     def test_floors_on_two_reduction_dims_raise(self):
@@ -4111,7 +4351,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 {"side_effect": lambda op: op.get_name() == "matmul"},
             ),
         ]:
-            for module in (allocator_module, work_division_module):
+            for module in (
+                allocator_module,
+                boundary_clones_module,
+                work_division_module,
+            ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
@@ -4197,7 +4441,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             edge = allocator._loop_carry_update_edge(
                 self.consumer_op,
-                self.op_by_name,
+                self.op_by_name.get,
                 {},
             )
             self.assertIsNotNone(edge)
@@ -4238,7 +4482,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             carry_edges = {
                 "update": allocator._loop_carry_update_edge(
-                    update_op, self.op_by_name, {}
+                    update_op, self.op_by_name.get, {}
                 )
             }
             edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
@@ -4287,6 +4531,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         graph.graph_outputs = list(outputs)
         graph.get_output_names.return_value = [op.get_name() for op in outputs]
         graph.get_buffer.side_effect = op_by_name.get
+        graph.try_get_buffer.side_effect = op_by_name.get
         # The drain's FX clone reads the storage's own FX node.
         graph.graph = torch.fx.Graph()
         storage_op.origins = OrderedSet([graph.graph.placeholder("plain")])
@@ -4321,17 +4566,28 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
+                ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
-                ("allocator.materialize_lx_relayouts", {}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
+                )
+            stack.enter_context(
+                patch.object(apply_plan_module, "materialize_lx_relayouts")
+            )
+            # The builder reads them through its own imports.
+            for target, kwargs in (
+                ("clone_at_graph_boundaries", {"return_value": True}),
+                ("mem_usage_by_buf", {"return_value": mem_usage}),
+            ):
+                stack.enter_context(
+                    patch(f"torch_spyre._inductor.optimizer.builder.{target}", **kwargs)
                 )
             # The program reads each op's accesses through its own import.
             stack.enter_context(
@@ -4352,9 +4608,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            stack.enter_context(patch.object(allocator, "_set_one_allocation"))
+            stack.enter_context(patch.object(apply_plan_module, "_set_one_allocation"))
             editor_cls = stack.enter_context(
-                patch.object(allocator_module, "GraphEditor")
+                patch.object(apply_plan_module, "GraphEditor")
+            )
+            stack.enter_context(
+                patch.object(allocator_module, "GraphEditor", editor_cls)
             )
             # The validator asks the real editor which accesses it rewrites.
             editor_cls.collective_operand_name.side_effect = (
@@ -4365,23 +4624,24 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
 
             program = LoopProgram(graph)
-            plans = allocator_module.validated_drain_plans(
+            plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
-            built = allocator._build_cd_bound_buffers(
+            built = Builder(SPYRE_V1).build_pass(
                 graph,
-                {},
-                allocator_module._DivisionMap(divisions, set()),
                 program=program,
+                planner=allocator,
+                in_place={},
+                division_map=allocator_module._DivisionMap(divisions, set()),
             )
-            solver = allocator.layout_planning(built, allocator.size)
+            solver = allocator.layout_planning(built)
             solved = {b.name: b for b in solver.plan_layout()}
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            allocator._push_allocation(graph, list(solved.values()), [])
-        return plans, {b.name: b for b in built}, solved, editor_cls
+            apply_plan_module._push_allocation(built, graph, [])
+        return plans, {b.name: b for b in built.boxes}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
         """A drained carry under the carry-read gate: resident only if readers agree.
@@ -4458,8 +4718,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.change_graph_output.assert_called_once_with(storage_op, drain)
             # Why: the reader's edge on the storage admits the identical
             # slicings, and the solver committed one of them.
-            matches = built["consumer"].cd_parent_matches.get("plain")
-            self.assertEqual(matches, [(0, 0), (1, 1)])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ((0, 0), (1, 1)))
             self.assertIn(
                 (storage.chosen_division, solved["consumer"].chosen_division), matches
             )
@@ -4474,7 +4738,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.push_allocation_with_clone.assert_not_called()
             editor.change_graph_output.assert_not_called()
             # Why: the reader's edge on the storage exists but admits no pair.
-            self.assertEqual(built["consumer"].cd_parent_matches.get("plain"), [])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ())
 
     def test_post_loop_all_reduce_reads_a_drain_of_the_resident_carry(self):
         """A carry reduced in place after its loop stays in LX.
@@ -4550,9 +4819,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions.update(tail=divisions["tail"], out=divisions["out"])
 
         def run(with_plan):
-            real_plans = allocator_module.validated_drain_plans
+            real_plans = boundary_clones_module.validated_drain_plans
             plans_fn = real_plans if with_plan else (lambda *a, **k: {})
-            with patch.object(allocator_module, "validated_drain_plans", plans_fn):
+            with patch.object(
+                boundary_clones_module, "validated_drain_plans", plans_fn
+            ):
                 return self._plan_solve_push(graph, divisions, mem_usage, residency)
 
         with self.subTest("the collective and its followers are drained"):
@@ -4563,7 +4834,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             self.assertEqual(plan.post_loop_accesses, (all_reduce, wait, tail_op))
             self.assertIsNotNone(solved["plain"].address)
             for name in ("all_reduce", "wait", "tail"):
-                self.assertNotIn("plain", built[name].parents)
+                read = [edge.parent.name for edge in built[name].parents()]
+                self.assertNotIn("plain", read)
             # Live to its last access (tail), not to the graph exit.
             self.assertEqual(built["plain"].end_time, ops.index(tail_op) + 1)
             self.assertLess(built["plain"].end_time, len(ops))
@@ -4585,8 +4857,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self.subTest("without a plan the all_reduce edge keeps it in HBM"):
             _plans, built, solved, editor_cls = run(with_plan=False)
             self.assertIsNone(solved["plain"].address)
-            self.assertIn("plain", built["all_reduce"].parents)
-            self.assertNotIn("plain", built["all_reduce"].cd_parent_matches)
+            pairs = {
+                edge.parent.name: edge.division_pairs
+                for edge in built["all_reduce"].parents()
+            }
+            self.assertIn("plain", pairs)
+            self.assertIsNone(pairs["plain"])
             editor_cls.return_value.replace_post_loop_accesses.assert_not_called()
 
     def test_a_returned_carry_reduced_in_place_drains_with_its_collective(self):
@@ -4621,10 +4897,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             with (
                 self._patches(),
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    boundary_clones_module,
+                    "clone_at_graph_boundaries",
+                    return_value=True,
                 ),
             ):
-                return allocator_module.validated_drain_plans(
+                return boundary_clones_module.validated_drain_plans(
                     graph,
                     division_is_fixed=False,
                     program=LoopProgram(graph),
@@ -4808,18 +5086,27 @@ class TestCarryWriterEdges(unittest.TestCase):
         return op
 
     def _carry_edges(self):
-        """The carry edges ``_build_cd_bound_buffers`` would build."""
+        """The carry edges ``Builder.build`` would build."""
         apply_loop_carries(self.graph)
         op_by_name = {op.get_name(): op for op in self.graph.operations}
         update_edge = self.allocator._loop_carry_update_edge(
-            op_by_name["upd"], op_by_name, {}, graph=self.graph
+            op_by_name["upd"], op_by_name.get, {}, graph=self.graph
         )
         edges = {"upd": update_edge}
-        writers = self.allocator._add_carry_writer_edges(
+        self.writers = self.allocator._add_carry_writer_edges(
             self.graph, op_by_name, {}, self.residency, edges
         )
-        self.assertIs(writers, self.allocator._carry_writers)
         return edges
+
+    def _storage_box(self):
+        """The storage's box as the builder makes it: carrying the writers
+        the carry edges kept."""
+        return box(
+            "storage",
+            2048,
+            [0, 1],
+            carry_writers=tuple(self.writers.get("storage", ())),
+        )
 
     def _divisions(self):
         rows, sticks = sorted(
@@ -4859,17 +5146,15 @@ class TestCarryWriterEdges(unittest.TestCase):
         self._copy_back("copy_back")
         self._copy_back("copy_back_2")
         self._carry_edges()
-        self.assertEqual(
-            self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
-        )
-        storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
-        with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            self.allocator._warn_spilled_carries([storage])
+        self.assertEqual(self.writers, {"storage": ["copy_back", "copy_back_2"]})
+        storage = self._storage_box()
+        with self.assertLogs(apply_plan_module.logger, "WARNING") as logs:
+            apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
         self.assertEqual(len(logs.output), 1)
         self.assertIn("copy_back, copy_back_2", logs.output[0])
         storage.address = 0
-        with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries([storage])
+        with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
+            apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
 
     def test_writer_without_an_edge_keeps_the_storage_in_hbm_and_warns_once(self):
         """A ``Loops`` body records no write, so the second copy-back has no
@@ -4885,9 +5170,9 @@ class TestCarryWriterEdges(unittest.TestCase):
         self.assertEqual(
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
-        with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries(
-                [LifetimeBoundBuffer("storage", 2048, [0, 1])]
+        with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
+            apply_plan_module._warn_spilled_carries(
+                graph_of([self._storage_box()], 4096)
             )
 
     def _relayout_sources_asked(self):
@@ -4895,7 +5180,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         for a reader of the carry after the loop."""
         reader = self._op("reader", ["storage"])
         self._carry_edges()
-        carry_writers = self.allocator._carry_writers
+        carry_writers = self.writers
         asked = []
         with (
             patch.object(self.allocator, "_decides_lx_relayouts", True),
@@ -4934,7 +5219,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
         self.assertEqual(self._relayout_sources_asked(), [])
-        self.assertEqual(self.allocator._carry_writers, {"storage": ["copy_back"]})
+        self.assertEqual(self.writers, {"storage": ["copy_back"]})
 
 
 class TestCloneDivisionMatching(unittest.TestCase):
@@ -4943,7 +5228,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
     here and the broadcast check in ``_clone_divisions_and_matches`` is the
-    only thing standing between a broadcast read and a plan ``_post_solve`` can
+    only thing standing between a broadcast read and a plan ``apply_plan`` can
     only reject.
     """
 
@@ -5107,13 +5392,15 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             op.iteration_space_ownership = MagicMock()
             with (
                 patch.object(
-                    allocator_module,
+                    apply_plan_module,
                     "planned_splits",
                     return_value=({op.name: splits}, []),
                 ),
                 self.assertRaises(Unsupported) as caught,
             ):
-                allocator_module.commit_divisions(MagicMock(operations=[op]), [])
+                apply_plan_module.commit_divisions(
+                    graph_of([], 0), MagicMock(operations=[op])
+                )
             message = str(caught.exception)
             self.assertIn("chosen split {i0: 4, i1: 1} violates hard domain", message)
             self.assertIn("fails scheduler coefficient-keyed transport", message)
@@ -5172,7 +5459,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         op.iteration_space_ownership = MagicMock()
         allocation = [
-            CoreDivisionBuffer(
+            box(
                 name=op.name,
                 size=128,
                 uses=[0],
@@ -5193,7 +5480,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.commit_divisions(graph, allocation)
+            apply_plan_module.commit_divisions(graph_of(allocation, 0), graph)
         message = str(caught.exception)
         self.assertIn("chosen split {batch: 4} violates hard domain", message)
         self.assertIn("fails span floors {batch: 8}", message)
@@ -5258,7 +5545,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(
                 work_division_module,
-                "collect_work_division_constraints",
+                "constraints_for_op",
                 return_value=ConstraintResult(),
             ),
             patch.object(work_division_module, "_compute_span_floors", return_value={}),
@@ -5280,11 +5567,13 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         violation = "buf0: the division d0:4 splits a dim its tile no longer iterates"
         with (
             patch.object(
-                allocator_module, "planned_splits", return_value=({}, [violation])
+                apply_plan_module, "planned_splits", return_value=({}, [violation])
             ),
             self.assertRaisesRegex(Unsupported, violation),
         ):
-            allocator_module.commit_divisions(MagicMock(operations=[]), [])
+            apply_plan_module.commit_divisions(
+                graph_of([], 0), MagicMock(operations=[])
+            )
 
     def test_no_enumerable_candidates_keeps_legal_fixed_division(self):
         op = MagicMock(spec=ComputedBuffer)
@@ -5380,17 +5669,17 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="buf0",
             size=1024,
             uses=[0, 1],
             first_use_is_read=False,
-            in_place_parents=[],
             residency_reason=None,
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             chosen_division=0,
         )
-        graph = SimpleNamespace(
+        graph = graph_of([buf], 0)
+        lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(
                 layout=SimpleNamespace(device_layout=object())
             )
@@ -5399,18 +5688,18 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         # footprint fits the interval.
         for applied in (256, 128):
             with patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=applied
+                apply_plan_module, "get_device_size_in_bytes", return_value=applied
             ):
-                allocator_module.check_priced_footprints(graph, [buf])
+                apply_plan_module.check_priced_footprints(graph, lowering)
         # The graph kept the full extent: the address is spaced for a quarter of
         # what will be written there.
         with (
             patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=1024
+                apply_plan_module, "get_device_size_in_bytes", return_value=1024
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.check_priced_footprints(graph, [buf])
+            apply_plan_module.check_priced_footprints(graph, lowering)
         self.assertIn("buf0", str(caught.exception))
 
 
@@ -5421,7 +5710,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
         """The predicate holds exactly where ``select_allocator`` builds a
         ``CoOptimizingAllocator`` that chooses every split itself, and never
         when LX planning is off or the config is refused."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
         # present case runs only where ortools is installed.
@@ -5659,9 +5948,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             op.operation_name = op.name
             op.iteration_space_ownership = None
             before = list(iteration_space_from_op(op))
-            graph = MagicMock(operations=[op])
+            graph = MagicMock(operations=[op], get_buffer={op.name: op}.__getitem__)
             allocation = [
-                CoreDivisionBuffer(
+                box(
                     name=op.name,
                     size=2 * math.prod(sizes),
                     uses=[0],
@@ -5679,7 +5968,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             with (
                 patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)),
                 patch.object(
-                    allocator_module, "commit_iteration_space_ownership"
+                    apply_plan_module, "commit_iteration_space_ownership"
                 ) as commit,
             ):
                 coarse_tiling.apply_chosen_tilings(graph, allocation)
@@ -5695,7 +5984,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
         return {int(extents[sym]): factor for sym, factor in splits.items()}
 
     def _committed(self, applied):
-        allocator_module.commit_divisions(applied.graph, applied.allocation)
+        apply_plan_module.commit_divisions(
+            graph_of(applied.allocation, 0), applied.graph
+        )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
             for c in applied.commit.call_args_list
@@ -5996,17 +6287,42 @@ class TestTopKConstraints(unittest.TestCase):
         )
         input_td = _tensor_dep("input", (16,), (search,))
         output_td = _tensor_dep("output", (8,), (k,))
-        result = topk_split_domains(
-            _make_context(
-                op,
-                output_td,
-                input_tds=[input_td],
-                it_space={k: 8, search: 16},
-                reduction_vars=[search],
-            )
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=[input_td],
+            it_space={k: 8, search: 16},
+            reduction_vars=[search],
         )
+        self.assertIs(type(rules_module.node_for_op(op)), TopKNode)
+        result = _rule_result(Restriction.TOPK_SPLITS, ctx)
         self.assertEqual(result.allowed_splits[search], frozenset({1}))
         self.assertEqual(result.allowed_splits[k], frozenset({2, 4, 8}))
+
+    def test_topk_with_no_legal_k_split_raises_as_before(self):
+        k, search = _isym("k"), _isym("search")
+        op = _computed_buffer(
+            (37, 16),
+            reduction_type="topkindex",
+            reduction_ranges=(search,),
+        )
+        ctx = _make_context(
+            op,
+            _tensor_dep("output", (37,), (k,)),
+            input_tds=[_tensor_dep("input", (16,), (search,))],
+            it_space={k: 37, search: 16},
+            reduction_vars=[search],
+        )
+        with self.assertRaisesRegex(Unsupported, r"topk\(k=37\): no divisor within"):
+            _rule_result(Restriction.TOPK_SPLITS, ctx)
+
+    def test_other_reductions_carry_no_topk_rule(self):
+        search = _isym("search")
+        op = _computed_buffer((8, 16), reduction_type="sum", reduction_ranges=(search,))
+        node = rules_module.node_for_op(op)
+        self.assertIs(type(node), ReductionNode)
+        self.assertNotIn(Restriction.TOPK_SPLITS, type(node).RESTRICTIONS)
+        self.assertIn(Restriction.TOPK_SPLITS, TopKNode.RESTRICTIONS)
 
     def test_default_planner_uses_largest_allowed_k_split(self):
         k, search = _isym("k"), _isym("search")
@@ -6021,9 +6337,56 @@ class TestTopKConstraints(unittest.TestCase):
         self.assertEqual(splits[search], 1)
 
 
+class TestScanAxisUnsplit(unittest.TestCase):
+    """SCAN_AXIS_UNSPLIT keeps the dim a scan runs along on one core."""
+
+    def _split(self, scan_var, it_space):
+        node = ScanNode(name="scan_out", size=0, uses=[], scan_var=scan_var)
+        ctx = _make_context(
+            _computed_buffer((4, 8), name="scan_out"),
+            _tensor_dep("scan_out", (4, 8), tuple(it_space)),
+            it_space=it_space,
+        )
+        return rules_module.splits_while_stuck(
+            node, Restriction.SCAN_AXIS_UNSPLIT, ctx
+        )[1]
+
+    def test_a_scan_op_makes_a_scan_node_naming_its_dim(self):
+        scanned = _isym("scanned")
+        op = _computed_buffer((4, 8), name="scan_out")
+        op.data = MagicMock(spec=Scan)
+        with patch(
+            "torch_spyre._inductor.optimizer.nodes.find_scan_var",
+            return_value=scanned,
+        ):
+            node = rules_module.node_for_op(op)
+        self.assertIs(type(node), ScanNode)
+        self.assertEqual(node.scan_var, scanned)
+
+    def test_the_scanned_dim_is_pinned_to_one(self):
+        rows, scanned = _isym("rows"), _isym("scanned")
+        result = self._split(scanned, {rows: 4, scanned: 8})
+        self.assertEqual(result.allowed_splits, {scanned: frozenset({1})})
+
+    def test_a_scan_symbol_outside_the_iteration_space_is_unsupported(self):
+        rows = _isym("rows")
+        with self.assertRaisesRegex(
+            Unsupported,
+            r": scan_out \(scan\): scan symbol scanned is not in the iteration space",
+        ):
+            self._split(_isym("scanned"), {rows: 4})
+
+    def test_a_scan_that_could_not_name_its_dim_raises_when_the_rule_runs(self):
+        error = Unsupported("scan_out: scan with 2 scan dims")
+        with self.assertRaises(Unsupported) as raised:
+            self._split(error, {_isym("rows"): 4})
+        self.assertIs(raised.exception, error)
+
+
 class TestIndirectAccessSplitDomains(unittest.TestCase):
+    # A compute node's ``indirect_unsplit`` is derived where the node is made.
     _PATCH_TARGET = (
-        "torch_spyre._inductor.work_division_constraints.indirect_forbidden_split_syms"
+        "torch_spyre._inductor.optimizer.nodes.indirect_forbidden_split_syms"
     )
 
     _PLACEHOLDER_OP = _computed_buffer((128,), name="indirect_placeholder_buf")
@@ -6039,16 +6402,33 @@ class TestIndirectAccessSplitDomains(unittest.TestCase):
             it_space_adjusted={data_dim: 4, partial_entry: 8, _isym("entry"): 16},
         )
         with patch(self._PATCH_TARGET, return_value={data_dim, partial_entry}):
-            result = indirect_access_split_domains(ctx)
+            result = _rule_result(Restriction.INDIRECT_ACCESS, ctx)
         self.assertEqual(
             result.allowed_splits,
             {data_dim: frozenset({1}), partial_entry: frozenset({1})},
         )
 
+    def test_rule_raises_what_deriving_the_field_raised(self):
+        """Making the node never raises; the rule raises in its slot, as the old
+        function did when it asked the op."""
+        ctx = _make_context(self._PLACEHOLDER_OP, self._PLACEHOLDER_TD)
+        error = Unsupported("no index layout")
+        with patch(self._PATCH_TARGET, side_effect=error):
+            node = rules_module.node_for_op(ctx.op)
+        self.assertIs(node.indirect_unsplit, error)
+        with self.assertRaises(Unsupported) as raised:
+            rules_module.splits_while_stuck(node, Restriction.INDIRECT_ACCESS, ctx)
+        self.assertIs(raised.exception, error)
+
+    def test_restickify_carries_no_indirect_rule(self):
+        """A restickify is a plain copy: it never reads through an index."""
+        self.assertIn(Restriction.INDIRECT_ACCESS, ComputeNode.RESTRICTIONS)
+        self.assertNotIn(Restriction.INDIRECT_ACCESS, Restickify.RESTRICTIONS)
+
     def test_non_indirect_op_yields_no_domains(self):
         ctx = _make_context(self._PLACEHOLDER_OP, self._PLACEHOLDER_TD)
         with patch(self._PATCH_TARGET, return_value=set()):
-            result = indirect_access_split_domains(ctx)
+            result = _rule_result(Restriction.INDIRECT_ACCESS, ctx)
         self.assertEqual(result.allowed_splits, {})
 
 
@@ -6318,7 +6698,7 @@ _SPEC_ON_DIM_1 = TileSpec((TileAxis(host_dim=1, count=2),))
 
 class TestOpSplitSpacePerTileFrame(unittest.TestCase):
     """A tiled division is judged in its per-tile frame. #4768's end-to-end
-    shape: fp16 ``(1, 8195, 256, 64)`` on 4 cores overflows ``MAX_SPAN_BYTES``
+    shape: fp16 ``(1, 8195, 256, 64)`` on 4 cores overflows the span limit
     at every untiled split -- the span is measured on dim 1, and no factor of
     8195 = 5 * 11 * 149 fits 4 cores -- while dim 1 tiled 5 ways fits."""
 
@@ -6743,8 +7123,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         the SA co-optimizer's residency gate prices a disagreement as a buffer
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-            SaCoOptimizingSolver,
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
+            SAModel,
         )
 
         tiled = TileSpec((TileAxis(host_dim=0, count=2),))
@@ -6761,23 +7141,22 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             ({self.x: 2}, {self.r: 4}, False),
         ]
         with self._geometry():
-            parent = CoreDivisionBuffer(
+            parent = box(
                 name="p",
                 size=1024,
                 uses=[0, 1],
                 core_divisions=[CoreDivisionAndTiling()],
             )
             parent.division_space = parent_space
-            consumer = CoreDivisionBuffer(
+            consumer = box(
                 name="cons",
                 size=1024,
                 uses=[1, 2],
                 core_divisions=[CoreDivisionAndTiling()],
-                parents=["p"],
             )
+            edge(parent, consumer, residency=self._edge())
             consumer.division_space = self._tiled_consumer_space({0: [2]})
-            consumer.residency_edges = {"p": self._edge()}
-            solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
+            solver = SAModel(graph_of([parent, consumer], 1 << 30))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:
@@ -6963,7 +7342,7 @@ class TestMultiReadEdgeInversion(unittest.TestCase):
 
 
 class TestJointTilingAndDivisionExemption(unittest.TestCase):
-    """``coarse_tile_local_dim_split_domains`` pins a coarse-tile-local dim's
+    """The coarse-tile-local rule pins a coarse-tile-local dim's
     core split to 1 because ``work_distribution`` divides each op
     independently. A solver that chose the tiling and the division together
     is not in that position -- the same ground the user-hint exemption stands on
@@ -6985,13 +7364,19 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
         setattr(op, JOINT_TILING_AND_DIVISION_ATTR, marked)
         return op
 
-    def _pins(self, op):
+    def _pins(self, op, node=None):
         ctx = _make_context(
             op,
             output_td=MagicMock(),
             it_space={sympy_index_symbol("d0"): sympy.Integer(8)},
         )
-        return coarse_tile_local_dim_split_domains(ctx).allowed_splits
+        if node is None:
+            node = ComputeNode(
+                name="buf0", size=0, uses=[], coarse_tile_local=coarse_tile_local_of(op)
+            )
+        return rules_module.splits_while_stuck(
+            node, Restriction.COARSE_TILE_LOCAL_UNSPLIT, ctx
+        )[1].allowed_splits
 
     def test_an_unmarked_tiled_op_is_pinned_to_one(self):
         pins = self._pins(self._tiled_op(marked=False))
@@ -6999,6 +7384,35 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
 
     def test_a_jointly_chosen_op_is_exempt(self):
         self.assertEqual(self._pins(self._tiled_op(marked=True)), {})
+
+    def test_every_kernel_and_a_restickify_carry_the_rule(self):
+        for cls in (ComputeNode, *COMPUTE_KINDS, Restickify):
+            with self.subTest(cls=cls.__name__):
+                self.assertIn(Restriction.COARSE_TILE_LOCAL_UNSPLIT, cls.RESTRICTIONS)
+
+    def test_a_hinted_dim_is_left_to_the_hint(self):
+        d0 = sympy_index_symbol("d0")
+        local = CoarseTileLocal(
+            tiled=((d0, sympy.Integer(8)),),
+            hinted_dims=("rows",),
+            loop_var_dims={d0: ["rows"]},
+        )
+        node = Restickify(name="buf0", size=0, uses=[], coarse_tile_local=local)
+        self.assertEqual(self._pins(MagicMock(), node), {})
+
+    def test_a_restickify_gets_its_tiled_dims_from_the_ir(self):
+        op = _computed_buffer((64,), name="restickify_copy")
+        found = CoarseTileLocal(tiled=(), hinted_dims=(), loop_var_dims={})
+        with (
+            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch(
+                "torch_spyre._inductor.optimizer.nodes.coarse_tile_local_of",
+                return_value=found,
+            ),
+        ):
+            step = OpFactory(SPYRE_V1).make(op)
+        self.assertIsInstance(step, Restickify)
+        self.assertIs(step.coarse_tile_local, found)
 
     def test_the_marker_survives_an_op_rebuild(self):
         rebuilt = SimpleNamespace()
@@ -7253,7 +7667,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
                 work_division_module.get_per_core_span(intact, {d0: split}, it_space),
                 sweep,
             )
-        self.assertGreater(sweep, work_division_module.MAX_SPAN_BYTES)
+        self.assertGreater(sweep, SPYRE_V1.span_limit)
 
     def test_overflowing_sweep_raises(self):
         rows = 2**21 + 2048
@@ -7268,6 +7682,18 @@ class TestRestickifySweepSpan(unittest.TestCase):
         work_division_module.raise_if_per_core_overflow(
             [intact, elided], it_space, {d0: 32}, "buf_r"
         )
+
+    def test_the_limit_is_the_target_cards(self):
+        """The same division is refused on a card with a lower span limit."""
+        intact, elided, it_space, d0 = self._restickify_tds(2**21)
+        card = dataclasses.replace(SPYRE_V1, span_limit=SPYRE_V1.span_limit // 2)
+        with (
+            patch.object(hardware_module, "target_hardware", lambda: card),
+            self.assertRaisesRegex(Unsupported, "hardware limit of 128.00 MB"),
+        ):
+            work_division_module.raise_if_per_core_overflow(
+                [intact, elided], it_space, {d0: 32}, "buf_r"
+            )
 
     def test_unfixable_sweep_commits_no_split(self):
         # Every split leaves the sweep at its full size, so no split helps and
@@ -7294,7 +7720,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
         span = work_division_module.get_per_core_span
         self.assertEqual(span(intact, {d0: 1}, it_space), whole)
         self.assertEqual(span(intact, {d0: 32}, it_space), whole // 32)
-        self.assertLessEqual(whole // 32, work_division_module.MAX_SPAN_BYTES)
+        self.assertLessEqual(whole // 32, SPYRE_V1.span_limit)
 
     def test_size64_dim_holding_data_is_not_a_sweep_dim(self):
         # The gap dim holds no data (stride map 0). An outermost size-64 dim with

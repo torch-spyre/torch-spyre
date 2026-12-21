@@ -102,6 +102,7 @@ from .ir import FixedTiledLayout
 from . import config
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
+from .optimizer.hardware import span_limit
 from .pass_utils import (
     compute_size1_restickify_target,
     concretize_expr,
@@ -115,7 +116,6 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .propagate_layouts import PropArg
-from .work_division import MAX_SPAN_BYTES
 
 # Helpers shared with enforce_indirect_access_layout.
 # enforce_indirect_access_layout does NOT import nonstick_dim_order, so this
@@ -619,11 +619,11 @@ def _retile_entry_per_stick(
     # splitting its data dims. raise_if_per_core_overflow skips indirectly
     # accessed tensors, so this is the only check.
     retiled_bytes = get_device_size_in_bytes(retiled_stl)
-    if retiled_bytes > MAX_SPAN_BYTES:
+    if retiled_bytes > span_limit():
         raise Unsupported(
             f"cannot re-tile {dep.name}: one entry per stick would take "
             f"{retiled_bytes / (1024 * 1024):.2f} MB, over the "
-            f"{MAX_SPAN_BYTES / (1024 * 1024):.2f} MB per-core limit. "
+            f"{span_limit() / (1024 * 1024):.2f} MB per-core limit. "
             f"Give the tensor a trailing dimension so its entries already sit "
             f"on separate sticks."
         )

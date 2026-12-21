@@ -38,8 +38,9 @@ import torch
 
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -67,9 +68,9 @@ def _no_matches(self, edges, *args, **kwargs):
     """No division pair matches on any edge, for every engine: an empty pair
     table, which is what CP-SAT reads, and no per-candidate residency edges,
     which is what the annealer reads instead where both ends generate their
-    divisions (``SaCoOptimizingSolver._edge_relation``) -- without them it
+    divisions (``SAModel._edge_relation``) -- without them it
     falls back to the empty table. ``edges`` is the very dict the allocator
-    then hands the buffer as ``residency_edges``."""
+    then puts on the buffer's reads as their ``residency``."""
     matches = {parent: [] for parent in edges}
     edges.clear()
     return matches
@@ -115,7 +116,7 @@ class _Observed:
         self.consumer_reads: dict[str, set[str]] = {}
         # The plans whose source is the storage of a counted-loop carry.
         self.carry_plans: list = []
-        real_materialize = alloc_mod.materialize_lx_relayouts
+        real_materialize = apply_plan_mod.materialize_lx_relayouts
 
         def spy_materialize(graph, plans):
             from torch_spyre._inductor.pass_utils import op_read_writes
@@ -188,7 +189,7 @@ class _Observed:
                 self.emitted_ops.append(_check(args))
             return result
 
-        monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_materialize)
+        monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_materialize)
         monkeypatch.setattr(sched_mod, "demote_lx_relayout_group", spy_demote)
         monkeypatch.setattr(sdsc_mod, "is_lx_relayout_identity", spy_identity_codegen)
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
@@ -335,7 +336,7 @@ def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
     co-optimizing solve is exactly what it was before this feature."""
     observed = _arm_forced(monkeypatch)
     monkeypatch.setattr(
-        CpSatLayoutSolver, "decides_lx_relayouts", classmethod(lambda cls: False)
+        OrToolsFamily, "decides_lx_relayouts", classmethod(lambda cls: False)
     )
 
     def fn(t):
@@ -923,7 +924,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
         alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
     )
 
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def spy_mat(graph, plans):
         for plan in plans:
@@ -933,7 +934,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 )
         return real_materialize(graph, plans)
 
-    monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_mat)
+    monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_mat)
 
     torch._inductor.codecache.FxGraphCache.clear()
     torch._dynamo.reset()
@@ -1129,18 +1130,18 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
     numbers, fires the relayout, and scores with the real cost expression."""
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
     from torch_spyre._inductor import spyre_hint
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_mod
+    from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa_mod
 
     observed = _Observed(monkeypatch, force=False)
     score_fns: list = []
-    real_build = sa_mod.SaCoOptimizingSolver._build_score_fn
+    real_build = sa_mod.SAModel._build_score_fn
 
     def spy_build(self, cost_expr):
         fn = real_build(self, cost_expr)
         score_fns.append((cost_expr, fn))
         return fn
 
-    monkeypatch.setattr(sa_mod.SaCoOptimizingSolver, "_build_score_fn", spy_build)
+    monkeypatch.setattr(sa_mod.SAModel, "_build_score_fn", spy_build)
 
     def fn(t):
         with spyre_hint(work_div={"B": 4, "M": 2}):
@@ -1407,7 +1408,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
 
     observed = _Observed(monkeypatch, force=False)
     restickify_inputs = {}
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def capture_restickify_inputs(graph, plans):
         for plan in plans:
@@ -1435,7 +1436,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
         return real_materialize(graph, plans)
 
     monkeypatch.setattr(
-        alloc_mod, "materialize_lx_relayouts", capture_restickify_inputs
+        apply_plan_mod, "materialize_lx_relayouts", capture_restickify_inputs
     )
 
     def fn(scores, values, weight):
@@ -2138,18 +2139,19 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
+    real_solve = alloc_mod.CoOptimizingAllocator._solve
 
-    def post_solve(allocator, graph, allocation, plans):
+    def solve(allocator, *args, **kwargs):
+        allocation = real_solve(allocator, *args, **kwargs)
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )
-        return real_post_solve(allocator, graph, allocation, plans)
+        return allocation
 
     monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
+    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_solve", solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":

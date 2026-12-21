@@ -224,8 +224,8 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
-# first-fit fallback after a failed solve, which plans no LX relayouts: no
-# placement-only solver supports paired buffers. For measuring what a relayout is
+# first-fit fallback after a failed solve, which plans no LX relayouts: the
+# placement-only flow decides none. For measuring what a relayout is
 # worth (the cost-model sweep's `relayout` op) and for tests that need the spill
 # side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
@@ -509,10 +509,10 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #  "bestfit":      BestFitLayoutSolver,
 #  "firstfit":     FirstFitLayoutSolver,
 #  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
-#              ``co_optimizing_lx_planning`` is set -- SaCoOptimizingSolver, the
+#              ``co_optimizing_lx_planning`` is set -- SAFamily, the
 #              joint work-division + LX-placement annealer. Two different
 #              solvers sharing one config value, not one solver in two modes.
-#  "cpsat":    CpSatLayoutSolver (OR-Tools CP-SAT joint core-division +
+#  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
@@ -533,10 +533,10 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
 # The co-optimizing allocator normally passes a cost expression, which is
-# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# minimized in a single solve (OrToolsFamily._minimize_cost_expr). Automatic
 # coarse-tiling discovery can omit it when the solver chooses tilings using a
 # linear cost. Without an expression, or when the table lowering refuses it
-# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# and cpsat_table_lowering_fallback is on, OrToolsFamily.solve solves a
 # lexicographic ladder instead, in stages named as the time-limit warning names
 # them: residency, cut tiebreak, parallelism, division shape, tile count. Each
 # stage that runs gets the full budget, so a graph that times out in every
@@ -550,7 +550,7 @@ cpsat_time_limit_seconds: float = float(
 )
 
 # The largest table, in entries, the CP-SAT cost objective's table lowering
-# (``scratchpad/cpsat_table_lowering.py``) makes.
+# (``optimizer/solver/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
 
 # What a CP-SAT solve does when the table lowering refuses its cost objective: a

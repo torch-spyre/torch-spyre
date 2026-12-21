@@ -238,9 +238,9 @@ def _direct_read_advance_refusal(
 
 def _direct_read_span_limit() -> int:
     """The per-core span limit work division holds every operand to."""
-    from .work_division import MAX_SPAN_BYTES
+    from .optimizer.hardware import span_limit
 
-    return MAX_SPAN_BYTES
+    return span_limit()
 
 
 def _direct_read_span(dep: MemoryDep, layout, splits, op: ComputedBuffer) -> int:

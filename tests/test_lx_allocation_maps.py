@@ -57,7 +57,7 @@ def _record(graph_name: str = "../../outside") -> dict:
     ]
     return {
         "schema": "spyre-lx-allocation-graph-trace-v2",
-        "solver": "CpSatLayoutSolver",
+        "solver": "OrToolsFamily",
         "aot_graph_name": graph_name,
         "allocation_time_unit": "solver_slot",
         "operation_count": 1,
@@ -94,7 +94,7 @@ import inspect
 from pathlib import Path
 import torch
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
@@ -104,11 +104,8 @@ wrapped_solve = inspect.signature(CoOptimizingAllocator._solve)
 assert tuple(original_solve.parameters)[:3] == tuple(wrapped_solve.parameters)[:3]
 assert any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in wrapped_solve.parameters.values())
 assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in wrapped_solve.parameters.values())
-assert tuple(inspect.signature(hook._ORIGINAL_POST_SOLVE).parameters) == tuple(
-    inspect.signature(CoOptimizingAllocator._post_solve).parameters
-)
 assert tuple(inspect.signature(hook._ORIGINAL_EXTRACT).parameters) == tuple(
-    inspect.signature(CpSatLayoutSolver._extract).parameters
+    inspect.signature(OrToolsFamily._extract).parameters
 )
 """
     run = subprocess.run(
@@ -187,19 +184,21 @@ import torch
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType, CoreDivisionBuffer,
+from torch_spyre._inductor.optimizer.graph import (
+    BufferType, SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.nodes import ComputeNode
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
 import sitecustomize
 import _spyre_allocation_capture as hook
-buffer = CoreDivisionBuffer(
+buffer = ComputeNode(
     name="cut_tile", size=8192, uses=[0, 2],
     core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
     op_position=0, boundary=BufferType.Output,
 )
-solver = CpSatLayoutSolver([buffer], 8192)
+solver = OrToolsFamily(SpyreOptimizationGraph([buffer], 8192, SPYRE_V1))
 allocation = solver.plan_layout_and_core_divisions()
 op = SimpleNamespace(
     name="cut_tile", origins=(), data=None,
@@ -212,7 +211,7 @@ graph = SimpleNamespace(
 )
 allocator = SimpleNamespace(
     _capture_slot_spans=solver._capture_slot_spans,
-    size=8192, layout_planning=CpSatLayoutSolver,
+    size=8192, layout_planning=OrToolsFamily,
 )
 hook._capture_pre_commit(allocator, graph, allocation, [])
 print(buffer.end_time)

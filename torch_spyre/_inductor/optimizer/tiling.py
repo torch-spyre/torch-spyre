@@ -75,7 +75,7 @@ class TileSpec:
         """Product of the split factors over output (non-reduction) axes only.
 
         This is the factor by which a tiled op's own per-tile scratch shrinks,
-        and so the factor :attr:`CoreDivisionBuffer.min_footprint` divides by. A
+        and so the factor :attr:`Box.min_footprint` divides by. A
         reduction-tiled level does *not* shrink that buffer -- the op's own
         output is the accumulator, which keeps the full output extent -- so
         reduction axes are excluded here even though they count in

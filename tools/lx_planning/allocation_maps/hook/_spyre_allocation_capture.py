@@ -47,14 +47,14 @@ from torch._functorch._aot_autograd.logging_utils import (
     get_aot_graph_name,
 )
 
+from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
 _ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
-_ORIGINAL_EXTRACT = CpSatLayoutSolver._extract
+_ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
 def _capture_extract(self, solver, bufs):
@@ -62,11 +62,11 @@ def _capture_extract(self, solver, bufs):
     # The model places boxes in slots (2*i is operation i's write, 2*i+1
     # its optional copy), not in the original buffer's operation indices.
     self._capture_slot_spans = {
-        name: tuple(
+        sb.name: tuple(
             bound if isinstance(bound, int) else solver.Value(bound)
             for bound in sb.slot_span
         )
-        for name, sb in bufs.items()
+        for sb in bufs.values()
         if sb.slot_span is not None
     }
     return result
@@ -78,13 +78,30 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
     self._capture_slot_spans = (
         getattr(solver, "_capture_slot_spans", {} if not allocation else None)
-        if isinstance(solver, CpSatLayoutSolver)
+        if isinstance(solver, OrToolsFamily)
         else None
     )
+    # Capture the solve's own result: apply_plan, which runs next, commits it
+    # to the graph.
+    try:
+        _capture_pre_commit(self, graph, allocation, fired_relayout_plans(solver.graph))
+    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
+        # Inspection is best effort, but an omitted record must be visible.
+        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "event": "capture_failed",
+                        "pid": os.getpid(),
+                        "traceback": traceback.format_exc(),
+                    }
+                )
+                + "\n"
+            )
     return allocation
 
 
-CpSatLayoutSolver._extract = _capture_extract
+OrToolsFamily._extract = _capture_extract
 allocator_module.CoOptimizingAllocator._solve = _capture_solve
 
 
@@ -532,25 +549,3 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     with _LOCK, path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, default=str) + "\n")
         stream.flush()
-
-
-def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
-    try:
-        _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
-    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
-        # Inspection is best effort, but an omitted record must be visible.
-        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(
-                    {
-                        "event": "capture_failed",
-                        "pid": os.getpid(),
-                        "traceback": traceback.format_exc(),
-                    }
-                )
-                + "\n"
-            )
-    return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
-
-
-allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve

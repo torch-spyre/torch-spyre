@@ -38,6 +38,7 @@ report charts: that list lives in ``tools/frontend_timing/nightly``, which is no
 in this repository, so a copy of it here would drift with nothing to catch it.
 """
 
+import contextlib
 from unittest import mock
 
 from torch.testing._internal.common_utils import (
@@ -204,9 +205,9 @@ class TestCpSatSolveStage(TestCase):
         self.addCleanup(RECORDER._reset)
 
     def test_the_solve_region_carries_the_model_size_and_the_status(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
+        solver_cls = ilp.OrToolsFamily
         proto = mock.Mock(variables=[0] * 1200, constraints=[0] * 900)
         model = mock.Mock(proto=proto)
         solver = mock.Mock()
@@ -239,9 +240,9 @@ class TestCpSatSolveStage(TestCase):
         self.assertIs(meta["objective"], True)
 
     def test_the_solve_region_defaults_the_objective_flag_to_false(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
+        solver_cls = ilp.OrToolsFamily
         model = mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4))
         solver = mock.Mock()
         solver.StatusName.return_value = "FEASIBLE"
@@ -258,6 +259,58 @@ class TestCpSatSolveStage(TestCase):
         self.assertEqual(meta["variables"], 3)
         # A measured zero, not a gap -- the summarizer keeps it.
         self.assertEqual(meta["buffers"], 0)
+
+
+class TestApplyPlanStages(TestCase):
+    """``apply_plan`` times its own steps under the regions the allocator hooks
+    it replaced recorded, so the nightly series keeps its names."""
+
+    def setUp(self):
+        super().setUp()
+        RECORDER._reset()
+        self.addCleanup(RECORDER._reset)
+
+    def test_each_step_records_its_region_in_order(self):
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+
+        steps = (
+            "fired_relayout_plans",
+            "apply_chosen_tilings",
+            "check_priced_footprints",
+            "commit_divisions",
+            "divide_deferred_ops",
+            "check_completed_reduction_plans",
+            "commit_lx_views",
+            "_stage_collective_outputs",
+            "log_solver_decisions",
+            "_warn_spilled_carries",
+            "_push_allocation",
+            "_log_lx_pinning",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(config.patch({"timing": True}))
+            for step in steps:
+                stack.enter_context(mock.patch.object(apply_plan_module, step))
+            stack.enter_context(
+                mock.patch.object(apply_plan_module, "_spill_reasons", return_value={})
+            )
+            # A joint solve, so the post-solve region runs every step.
+            stack.enter_context(
+                mock.patch.object(
+                    apply_plan_module, "_chose_divisions", return_value=True
+                )
+            )
+            apply_plan_module.apply_plan(mock.Mock(), mock.Mock())
+        self.assertEqual(
+            regions(RECORDER.events),
+            [
+                "stage:Scratchpad:finalize_relayout",
+                "stage:Scratchpad:post_solve",
+                "stage:Scratchpad:spill_reasons",
+                "stage:Scratchpad:push_allocation",
+                "stage:Scratchpad:log_pinning",
+            ],
+        )
 
 
 if __name__ == "__main__":

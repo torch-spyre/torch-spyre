@@ -240,8 +240,8 @@ solver adds the cut copies' traffic, which the expression cannot see. The
 model is flat in the tile count where every input follows the tiled dim, so
 tilings that differ only in their count tie. The allocator adds a tie-break term
 to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
-first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
-fewest tiles. A second, smaller term (`_planner_tiling_tiebreak`) sends the ties
+first (`optimizer/cost.py` `extra_tile_tiebreak`), so the tie goes to the
+fewest tiles. A second, smaller term (`planner_tiling_tiebreak`) sends the ties
 left after that to the tiling first on the menu: the planner's, unless the solve
 refused it. Like the idle-core term (see
 [co_optimizer.md](co_optimizer.md)), both are too small to outweigh a difference
@@ -252,7 +252,7 @@ loop would read a partial result. The lowering adds an accumulator the size of
 the output, a fill op that writes the reduction's identity into it once before
 the loop, and a combine op in the loop that adds each trip's partial result to
 it. The solver prices that traffic per trip
-(`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
+(`OrToolsFamily._k_tile_traffic_terms`). After the solve, the combine takes
 the split of the op it drains, as a copy op does (`planned_splits`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
@@ -364,7 +364,7 @@ Scratchpad planning has three layers with separate concerns:
 :align: center
 
 `ScratchpadAllocator` runs pre-passes (clone insertion), gathers
-`LifetimeBoundBuffer`s, hands them to a pluggable solver, then writes the
+`Box`es (`optimizer/graph.py`), hands them to a pluggable solver, then writes the
 chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
 extends this flow with a split-search step before the solver runs.
 :::
@@ -374,16 +374,21 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | File | Responsibility |
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
-| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
-| `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
-| `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
-| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
-| `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
+
+The solvers live in `torch_spyre/_inductor/optimizer/solver/`:
+
+| File | Responsibility |
+|---|---|
+| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`) |
+| `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
+| `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
+| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
+| `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 
 ### Entry point
 
@@ -400,7 +405,7 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
 2. **Buffer analysis.** `_generate_buffers` produces one
-   `LifetimeBoundBuffer` per buffer, *including* the ones that may not
+   `Box` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
    (in `allocator.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
@@ -408,11 +413,15 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 3. **Layout planning.** The solver partitions off every barred buffer
    (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
-4. **Push allocation.** Successful placements are written to
-   `layout.allocation["lx"] = addr` on each buffer's `FixedTiledLayout`.
+4. **Apply the plan.** `apply_plan` (in `optimizer/apply_plan.py`) first
+   commits what the solve chose: the relayouts it fired, the tilings, the core
+   divisions and each resident buffer's LX view. A placement-only solve chose
+   none of these, so those steps find nothing to do. It then writes each
+   successful placement to `layout.allocation["lx"] = addr` on the buffer's
+   `FixedTiledLayout`.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
    re-ordering. Output-boundary cloning already runs as part of push
-   allocation: `_push_allocation` calls
+   allocation: `apply_plan` calls
    `graph_editor.push_allocation_with_clone(..., input=False)` and
    `change_graph_output` to promote a producer to LX and clone the value
    back to a graph output.
@@ -451,7 +460,7 @@ checks this boundary.
 
 The ordinary pre-solve verdict is computed in `ScratchpadAllocator._residency_reasons`
 in `allocator.py`, and carried
-to the solver as a single field, `LifetimeBoundBuffer.residency_reason`:
+to the solver as a single field, `Box.residency_reason`:
 `None` means the buffer may be pinned, any string is the reason it may not.
 
 **No buffer is ever dropped.** A barred buffer is still handed to the
@@ -459,15 +468,15 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (first-fit, best-fit,
+`SpyreOptimizationGraph.excluded`, and every solver (first-fit, best-fit,
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
 `_residency_reasons` as a reason string. Depends on the solver's free variables ⇒
 it stays a constraint in the solver: today that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
-Capacity is the exception that belongs to neither allocator: it is solver
-state, so it lives on `MemoryPlanSolver.excluded` alongside the tag.
+Capacity is the exception that belongs to neither allocator: it is the
+graph's, so it lives on `SpyreOptimizationGraph.excluded` alongside the tag.
 
 The checks, in evaluation order (the first failure is the reason reported):
 
@@ -677,7 +686,7 @@ The two solvers differ only in the gap-selection policy:
 Both naturally avoid the "buffer at address 0 blocks everything else"
 failure mode of a single-pass, no-lookahead allocator.
 
-### CpSatLayoutSolver
+### OrToolsFamily
 
 `config.layout_solver = "cpsat"` selects an OR-Tools CP-SAT solver that
 models placement as a global 2D no-overlap (each resident buffer is an
@@ -699,7 +708,7 @@ requested.
 Those two modes minimize two different objectives:
 
 - **Placement-only** (no `co_optimizing_lx_planning`): a lexicographic
-  ladder in `_run`, each level pinning the previous level's optimum as a
+  ladder in `solve`, each level pinning the previous level's optimum as a
   constraint before optimizing the next -- (1) minimize total HBM transfer
   traffic, (2) fewest coarse-tiling loop-group cuts, (3) maximize total
   core usage, (4) prefer a balanced division (minimize the summed squared
@@ -719,10 +728,10 @@ Those two modes minimize two different objectives:
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
-  `_minimize_cost_expr` (`scratchpad/ilp_solver_ortools.py`) maps each
+  `_minimize_cost_expr` (`optimizer/solver/ilp_solver_ortools.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
   whole expression into the constraint model via `lower_cost_with_tables`
-  (`scratchpad/cpsat_table_lowering.py`): every cost value is computed in
+  (`optimizer/solver/cpsat_table_lowering.py`): every cost value is computed in
   floating point before the solve, and CP-SAT works out which entry of a
   table applies. With span-overflow menus (see
   [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
@@ -753,7 +762,7 @@ single-pass solvers. See
 algorithm and the tunable schedule parameters.
 
 Note this is placement-only. With `co_optimizing_lx_planning` the same config
-value instead selects `SaCoOptimizingSolver`, a *different* class that anneals
+value instead selects `SAFamily`, a *different* class that anneals
 the core divisions and the placement jointly. See
 [Joint core-division + LX placement](sa_co_optimization.md).
 
@@ -787,9 +796,9 @@ op0 (write r -> LX)  ...  FallbackKernel (opaque)  ...  op1 (read r <- LX)
 ```
 
 An earlier fix (PR3683) closed this by refusing LX residency outright to any buffer live
-across such a call (`_extern_kernel_in_live_range` in `allocator.py`), correct, but every
-access to that buffer then pays a full HBM round trip, not just the one crossing: cost scales
-as `(1 + read_count)·size/BW`, growing with reuse.
+across such a call (`_extern_kernel_in_live_range` in `boundary_clones.py`), correct, but
+every access to that buffer then pays a full HBM round trip, not just the one crossing: cost
+scales as `(1 + read_count)·size/BW`, growing with reuse.
 
 `LxContextSwitchingPass`
 (`torch_spyre/_inductor/scratchpad/lx_context_switching.py`) protects the residency directly
@@ -959,8 +968,8 @@ boundaries.
 Three suites cover the planner:
 
 - `tests/inductor/test_scratchpad_solver.py`: solver-level unit tests.
-  Buffers are constructed directly as `LifetimeBoundBuffer` lists and
-  fed to each solver.
+  Boxes are built directly (`box()` in `tests/inductor/sog_boxes.py`)
+  and fed to each solver.
 - `tests/inductor/test_scratchpad_use.py`: end-to-end op-level checks
   that LX is actually used for representative graphs.
 - `tests/inductor/test_scratchpad_patterns.py`: the `@expectedFailure`

@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     explain,
     predict_ops,
 )
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 ELEMS = 4096
 TRIPS = 8
@@ -292,7 +293,7 @@ def test_burst_price_agrees_before_and_after_replication_is_chosen(broadcast):
 
 def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
@@ -339,21 +340,17 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     divisions, and the objective equals the concrete price for every
     division and residency."""
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf1",
         ELEMS,
         [0, 1],
@@ -361,11 +358,9 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
-    wrapper = _CoreDivisionBufferWithCpVars(
-        buffer=buffer, model=model, capacity_units=ELEMS
-    )
-    split = buffer.sym_core_divs
+    encoded = OrToolsFamily(graph_of([buffer], ELEMS, alignment=1)).encode()
+    model, wrapper = encoded.cp, encoded.vars[buffer]
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_buf0", integer=True, nonnegative=True)
     p = CostParams()
     op = dataclasses.replace(
@@ -737,37 +732,35 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     from itertools import product
 
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     p = CostParams()
-    model = cp_model.CpModel()
     d0 = sympy.Symbol("d0")
     residents = sympy.symbols(
         "is_lx_reader0 is_lx_reader1", integer=True, nonnegative=True
     )
-    sym_map = {r.name: model.new_bool_var(r.name) for r in residents}
-    buffer_map, wrappers, splits = {}, [], []
-    for i in range(2):
-        buffer = CoreDivisionBuffer(
+    buffers = [
+        box(
             f"reader{i}",
             ELEMS,
             [0, 1],
             core_divisions=[CoreDivisionAndTiling(splits={d0: n}) for n in (8, 16)],
         )
-        wrapper = _CoreDivisionBufferWithCpVars(
-            buffer=buffer, model=model, capacity_units=ELEMS
-        )
-        split = buffer.sym_core_divs[d0]
+        for i in range(2)
+    ]
+    encoded = OrToolsFamily(graph_of(buffers, 2 * ELEMS, alignment=1)).encode()
+    model = encoded.cp
+    sym_map = {r.name: model.new_bool_var(r.name) for r in residents}
+    buffer_map, wrappers, splits = {}, [], []
+    for buffer in buffers:
+        wrapper = encoded.vars[buffer]
+        split = Sym.core_divs(buffer)[d0]
         sym_map[split.name] = wrapper.cp_core_divs[d0]
         buffer_map[split.name] = (wrapper, wrapper.cp_core_divs_raw[d0])
         wrappers.append(wrapper)
@@ -838,21 +831,17 @@ def test_the_stream_price_subtracts_the_burst_excess_it_overlaps():
 def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
     from torch_spyre._inductor.cost_model import _reused_operand_stream_excess_ns
-    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    from torch_spyre._inductor.optimizer.solver.cpsat_table_lowering import (
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-        _CoreDivisionBufferWithCpVars,
-    )
-    from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionBuffer,
-    )
+    from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
+    from sog_boxes import box, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf42",
         ELEMS,
         [0, 1],
@@ -860,11 +849,9 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
-    wrapper = _CoreDivisionBufferWithCpVars(
-        buffer=buffer, model=model, capacity_units=ELEMS
-    )
-    split = buffer.sym_core_divs
+    encoded = OrToolsFamily(graph_of([buffer], ELEMS, alignment=1)).encode()
+    model, wrapper = encoded.cp, encoded.vars[buffer]
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_arg10_1", integer=True, nonnegative=True)
     p = CostParams()
     op = _decode_pv(split[d0] * split[d1], split[d0])

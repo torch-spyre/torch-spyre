@@ -47,29 +47,74 @@
 
 import math
 import copy
-from typing import Literal, Optional, Sequence, TypeAlias
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from typing import Literal, Optional, TypeAlias
 import random as rnd
 
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     CoolingSchedule,
     SelfCalibratingReheatingSchedule,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solver.plan_solver import (
     MemoryPlanSolver,
 )
 from torch_spyre._C import NativePermutationLayoutSolver
+
+
+@dataclass(eq=False)
+class PackerRecord:
+    """One buffer as :class:`NativePermutationLayoutSolver` reads it: its
+    footprint, its lifetime and its in-place parents (by name), and the
+    ``address`` its ``finalize`` writes back.
+
+    Plain values, no graph object: the annealers build these from their boxes
+    (the co-optimizer at the per-core sizes it chooses), so a packer never
+    holds a box.
+    """
+
+    name: str
+    size: int
+    uses: list[int]
+    first_use_is_read: bool
+    start_time: int
+    end_time: int
+    in_place_parents: list[str]
+    address: Optional[int] = None
+
+    @classmethod
+    def of(
+        cls,
+        box: Box,
+        *,
+        size: Optional[int] = None,
+        in_place_parents: Optional[Iterable[str]] = None,
+    ) -> "PackerRecord":
+        """``box``'s record, at ``size`` (default ``box.size``) and with
+        ``in_place_parents`` (default: every parent of ``box.in_place``)."""
+        if in_place_parents is None:
+            in_place_parents = (edge.parent.name for edge in box.in_place)
+        return cls(
+            box.name,
+            box.size if size is None else size,
+            box.uses,
+            box.first_use_is_read,
+            box.start_time,
+            box.end_time,
+            list(in_place_parents),
+        )
 
 
 class SolverToPermutation:
     def __init__(self, solver: MemoryPlanSolver):
         self.solver = solver
 
-    def permutation(self, buffers: list[LifetimeBoundBuffer]) -> list[int]:
+    def permutation(self, buffers: list[Box]) -> list[int]:
         """Lay out ``self.solver``'s own buffers, then sort ``buffers`` by the
         resulting addresses (looked up by name). Any non-allocated buffers come
         after all allocated buffers. Return this ordering as a list of indices;
@@ -110,10 +155,6 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
     """
 
     @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
 
@@ -135,16 +176,14 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
     def __init__(
         self,
-        buffers: Sequence[LifetimeBoundBuffer],
-        size: int,
-        alignment: int = 128,
+        graph: SpyreOptimizationGraph,
         *,
         initial: SolverInitialOption = "first_fit",
         schedule: SolverScheduleOption = "auto",
         random: Optional[rnd.Random] = None,
     ):
-        super().__init__(buffers, size, alignment)
-        self.size = size
+        super().__init__(graph)
+        self.size = graph.capacity
 
         # Barred buffers keep address=None and stay out of the permutation
         # entirely, so no annealing move can ever place one. The full buffer
@@ -168,19 +207,22 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         else:
             if initial == "first_fit":
                 initial = FirstFitLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
+                    replace(graph, boxes=copy.deepcopy(self.buffers))
                 )
             elif initial == "best_fit":
                 initial = BestFitLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
+                    replace(graph, boxes=copy.deepcopy(self.buffers))
                 )
 
             assert isinstance(initial, MemoryPlanSolver)
             convertor = SolverToPermutation(initial)
             self.initial = convertor.permutation(self.buffers)
 
+        # The packer lays out records of the boxes; finalize copies the
+        # addresses back.
+        self._records = [PackerRecord.of(b) for b in self.buffers]
         self.plan = NativePermutationLayoutSolver(
-            self.buffers, self.initial, size, alignment
+            self._records, self.initial, self.size, self.alignment
         )
         self.quality_logs: list[list[float]] = []
         self.temperature_logs: list[list[float]] = []
@@ -209,7 +251,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
             # an explicit Random to vary the search (e.g. in benchmarks/tests).
             self.random = rnd.Random(0)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         if not self._skip_solve:
             self.solve()
             self.finalize()
@@ -219,6 +261,8 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
     def finalize(self) -> None:
         self.plan.finalize()
+        for box, record in zip(self.buffers, self._records):
+            box.address = record.address
 
     def _is_optimal(self) -> bool:
         """True once every buffer is fully allocated below capacity.
@@ -241,7 +285,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         # whatever state annealing happened to end in.
         if self.plan.permutation != self.best_permutation:
             self.plan = NativePermutationLayoutSolver(
-                self.buffers, list(self.best_permutation), self.size, self.alignment
+                self._records, list(self.best_permutation), self.size, self.alignment
             )
 
     def anneal(self) -> None:

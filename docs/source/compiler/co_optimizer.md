@@ -116,7 +116,7 @@ instead.
 Two solver backends implement the joint search at scale, differing in paradigm but sharing
 the same inputs and the same cost model:
 
-- **`CpSatLayoutSolver`** (`config.layout_solver = "cpsat"`, the default) models the problem as
+- **`OrToolsFamily`** (`config.layout_solver = "cpsat"`, the default) models the problem as
   one global constraint-satisfaction model via Google OR-Tools CP-SAT. Core-division candidates
   (and, where landed, tiling candidates) are decision variables, placement is a 2D no-overlap
   packing — each resident buffer an optional `[lifetime] × [address, address+size)` rectangle —
@@ -124,8 +124,8 @@ the same inputs and the same cost model:
   searches exactly, minimizing the symbolic `cost_expr` below — predicted runtime, not HBM
   traffic alone — and falls back to a lexicographic traffic-first ladder when no usable
   expression reaches it (see
-  [CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for both objectives).
-- **`SaCoOptimizingSolver`** (`config.layout_solver = "simulated_annealing"` with
+  [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for both objectives).
+- **`SAFamily`** (`config.layout_solver = "simulated_annealing"` with
   `co_optimizing_lx_planning`) anneals a single joint state heuristically. The state is the pair
   `(pi, W)`: the LX layout permutation `pi` (held in a composed `PermutationBasedLayoutSolver`)
   and the division vector `W`, one candidate-menu index per buffer. It seeds every buffer at
@@ -133,7 +133,7 @@ the same inputs and the same cost model:
   steps per buffer, using three move types — **reorder** (re-place a buffer in `pi`,
   weight 0.5), **flip** (change one buffer's division, or move a coarse-tiling boundary, weight
   0.3), and **recolor** (flood a coordinated division change across a connected region via the
-  `cd_parent_matches` compatibility relation, weight 0.2) — and returns the best state seen, so
+  edges' `division_pairs` compatibility relation, weight 0.2) — and returns the best state seen, so
   the result is never worse than the seed. See [Joint core-division + LX placement](sa_co_optimization.md) for the
   full mechanics.
 
@@ -161,19 +161,19 @@ exactly that split, unperturbed.
 
 Both production solvers are driven by a *single* cost expression (`cost_expr`), built once, up
 front, by `predict_by_bundle(graph.operations, op_features, ...)`. It's a sympy expression over
-two kinds of symbol, one pair per buffer: `sym_is_lx` (1 if the buffer ends up LX-resident, 0 if
-it spills to HBM) and `sym_core_divs` (which division was chosen). Simulated annealing, choosing
-coarse tilings, adds a third, `sym_tile_counts`: one tile count per axis the buffer's op may
+two kinds of symbol, one pair per buffer: `Sym.is_lx` (1 if the buffer ends up LX-resident, 0 if
+it spills to HBM) and `Sym.core_divs` (which division was chosen). Simulated annealing, choosing
+coarse tilings, adds a third, `Sym.tile_counts`: one tile count per axis the buffer's op may
 tile (see [b) LX placement, work division, and coarse
 tiling](#b-lx-placement-work-division-and-coarse-tiling)). An output axis a candidate may tile with
-a count that does not divide it also carries `sym_paddings`: how far past the device extent the op
+a count that does not divide it also carries `Sym.paddings`: how far past the device extent the op
 then runs along that dim, `count * ceil(extent / count)` less the device extent, since its last tile
 runs into padding (#741). The symbol is the excess rather than the padded extent because it stays
 below the count, which keeps CP-SAT's products over it within the solver's integer bound. The cost
 model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
 factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
 scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
-(`CoreDivisionBuffer.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+(`Box.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
 as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
 `predict_ops`'s real model has many more terms (turnaround,
 replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a
@@ -185,8 +185,8 @@ to the shape that matters for co-optimization:
 cost_expr = 0
 for op in ops:
     for buf in op.reads_and_writes:
-        cost_expr += (1 - sym_is_lx(buf)) * size(buf, sym_core_divs(buf)) / bandwidth
-    cost_expr += compute_cost(op, sym_core_divs) if op_is_matmul(op) else 0
+        cost_expr += (1 - Sym.is_lx(buf)) * size(buf, Sym.core_divs(buf)) / bandwidth
+    cost_expr += compute_cost(op, Sym.core_divs) if op_is_matmul(op) else 0
 
 # Search: each candidate binds every buffer's symbols at once, then
 # evaluates the SAME cost_expr under that one joint guess.
@@ -197,16 +197,16 @@ for candidate in candidates:  # CP-SAT's own solver vars, or SA's (chosen, place
         best_cost, winner = real_cost, candidate
 ```
 
-During the build phase, the inner sum is a buffer's own HBM term, linear in `sym_is_lx` and
+During the build phase, the inner sum is a buffer's own HBM term, linear in `Sym.is_lx` and
 zero once it's pinned. `compute_cost` is zero for every op except a matmul, which adds its
-roofline term keyed off the same `sym_core_divs`. The whole graph's `cost_expr` is just this
+roofline term keyed off the same `Sym.core_divs`. The whole graph's `cost_expr` is just this
 double sum, built once as pure symbols before any decision is made.
 
 The search phase never changes that expression; it instead scores each candidate by
 substituting its guess into `cost_expr` and evaluating — CP-SAT's own decision variables, or
 SA's `(chosen, placement)` state, are a *different* representation of the same decisions. Once
 a winner is picked, only its guess is ever written back onto the buffers (as `.address` and
-`.chosen_division`), which is what finally pins down what `sym_is_lx` and `sym_core_divs`
+`.chosen_division`), which is what finally pins down what `Sym.is_lx` and `Sym.core_divs`
 turned out to mean for that buffer.
 
 When no cost expression is usable (symbolic shapes, serialized captures, or a construction
@@ -215,7 +215,7 @@ traffic, where a resident buffer costs zero and only spills are summed — the c
 term drops out entirely. This fallback is weaker — on a graph where everything already fits,
 every division scores identically and the search has nothing left to optimize on. On the CP-SAT
 side that traffic term is the first level of the lexicographic ladder in
-[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver), whose later levels break the
+[OrToolsFamily](scratchpad_planning.md#ortoolsfamily), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
 that ladder whenever `auto_coarse_tiling` is on, since it then ranks tilings by the ladder and
 the allocator builds it no expression (the model ranks tilings unlike the ladder, unmeasured
@@ -244,19 +244,19 @@ into the memory-only fallback for the whole graph; see the warning under [The
 objective](sa_co_optimization.md#the-objective) for the paths that still read it.
 :::
 
-The allocator adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`CoOptimizingAllocator._idle_core_tiebreak`).
+The allocator adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`idle_core_tiebreak` in `optimizer/cost.py`).
 Most of the model does not depend on an op's core count, so plans that differ only in how many cores an op uses are priced equally, and without the term the solver returns any of them, 1 core as readily as 32 (issues `#6330` and `#6753`).
 The term charges `CostParams.idle_core_tiebreak_ns` (1/32 ns) for every core an op leaves idle, at most 1 ns per op on 32 cores, so it orders ties toward more cores and cannot outweigh a difference the model does price.
 It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it apart from the bundles as `core_tiebreak`.
 CP-SAT resolves it exactly when it proves its plan optimal.
 Simulated annealing scores the same term, but its coldest temperature is still far above it, so the cool alone leaves a tied op on whatever core count the walk passed through.
-Its final greedy descent (`SaCoOptimizingSolver._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
+Its final greedy descent (`SAModel._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
 
-A second tie-break term orders the tilings of the span-overflow menus (`CoOptimizingAllocator._extra_tile_tiebreak`).
+A second tie-break term orders the tilings of the span-overflow menus (`extra_tile_tiebreak`).
 The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
 The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
 It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
-A third term breaks the ties it leaves, between tilings with as many tiles, such as the same count on two dims (`CoOptimizingAllocator._planner_tiling_tiebreak`).
+A third term breaks the ties it leaves, between tilings with as many tiles, such as the same count on two dims (`planner_tiling_tiebreak`).
 It charges `CostParams.planner_tiling_tiebreak_ns` (1/256 ns) for an op that takes a tiling other than the first on its menu, so the tie goes to that tiling; one trip still outweighs it.
 The first on the menu is the planner's tiling, the one the pass would apply, unless the solve refused it (`_tiling_refusal`); then it is the first of the other tilings, and the plan stays deterministic.
 Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists the two together as `tile_tiebreak`.
@@ -380,14 +380,14 @@ hardware.
 solvers differ in what "substitute and evaluate" compiles down to:
 
 - **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
-  (`scratchpad/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
-  decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
-  `sym_core_divs`), then hands the whole expression to the constraint model
+  (`optimizer/solver/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
+  decision variable (`sym_map[Sym.is_lx(t.buffer.name).name] = t.in_buffer`, and similarly for
+  `Sym.core_divs`), then hands the whole expression to the constraint model
   as the objective to minimize via `lower_cost_with_tables(...)`
-  (`scratchpad/cpsat_table_lowering.py`), which computes the expression's values at the
+  (`optimizer/solver/cpsat_table_lowering.py`), which computes the expression's values at the
   decisions' candidates before the solve and hands CP-SAT exact tables of them.
 - **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
-  (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
+  (`optimizer/solver/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every
   candidate state the annealer visits — each move gets a real number back, not a symbolic
   rewrite.
@@ -401,7 +401,7 @@ Two useful flags:
   examples — it applies unchanged here, since the co-optimizer calls the same `explain()`. A
   human-readable report, meant for reading at the terminal rather than parsing.
 - `SPYRE_DUMP_COST_EXPR_FILE=<path>`: a companion machine-readable dump, one JSON line per
-  solve (`cost_expr_record` in `scratchpad/plan_solver.py`), recording the objective's
+  solve (`cost_expr_record` in `optimizer/solver/plan_solver.py`), recording the objective's
   per-bundle terms as lossless `sympy.srepr` strings, the symbol bindings the solver actually
   chose, every term evaluated under those bindings, the terms the solver adds outside the
   expression and the total it minimized, and the alternative divisions each buffer could have

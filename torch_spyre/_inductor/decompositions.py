@@ -72,7 +72,7 @@ from .sliding_window_plan import (
     query_blocking,
     rejection_reason,
 )
-from .work_division_constraints import legal_topk_k_splits
+from .optimizer.rules import legal_topk_k_splits
 from . import config
 from .logging_utils import get_inductor_logger
 from .propagate_hints import spyre_hint
