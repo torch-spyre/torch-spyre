@@ -1506,7 +1506,8 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
     The layout counts one stick per K row but a stick holds two, so a K step is
     halved; 128-column group steps are already right. Loops that run once are
     left as they are. Refused: a step inside a 128-column group, past the last
-    group, or of groups and rows at once.
+    group, or of groups and rows at once, and a loop whose last trip starts past
+    the last group or past one strip's K rows.
     """
     expr = arg.device_tile_advance_expr
     if expr is None:
@@ -1525,6 +1526,9 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
     stick, k_extent = sizes[-1], sizes[-2]
     groups = math.prod(sizes[:-2])
     result = expr.subs({sym: 0 for sym in symbols})
+    start = int(result) if result.is_Integer else 0
+    start_group = start // (stick * k_extent)
+    start_k_sticks = start // stick % k_extent // _QFP8WT_ROWS_PER_STICK
     for sym in symbols:
         coeff = int(coeff_through_floor(expr, sym))
         if sym not in moving:
@@ -1549,6 +1553,20 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
                 "at once over a QFP8WT weight; step one of them per loop"
             )
         k_sticks = _qfp8wt_k_sticks(k_rows, "a loop step")
+        trips = op_spec.tiled_symbol_trip_counts.get(sym)
+        # A symbolic trip count is not bounded here.
+        if isinstance(trips, (int, Integer)):
+            last = int(trips) - 1
+            if start_group + group_step * last >= groups:
+                raise Unsupported(
+                    f"a loop of {trips} trips of {group_step} 128-column groups "
+                    f"runs past the {groups} groups of a QFP8WT weight"
+                )
+            if start_k_sticks + k_sticks * last >= k_extent // _QFP8WT_ROWS_PER_STICK:
+                raise Unsupported(
+                    f"a loop of {trips} trips of {k_rows} rows runs past the "
+                    f"{k_extent} rows of a QFP8WT weight"
+                )
         result += (group_step * k_extent + k_sticks) * stick * sym
     return result
 

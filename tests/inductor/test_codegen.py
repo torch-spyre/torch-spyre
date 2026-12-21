@@ -705,6 +705,18 @@ class TestQfp8wtLoopAdvance(InductorTestCase):
         self._assert_rejected(spec, "4 128-column groups over a QFP8WT weight of 4")
 
     @expects_raise
+    def test_loop_past_the_last_group_is_rejected(self):
+        """Steps of 2 groups: the 4th trip starts at group 6 of 4."""
+        spec = self._spec([4, 1024, 128], 2 * 131072 * self.step)
+        self._assert_rejected(spec, "runs past the 4 groups")
+
+    @expects_raise
+    def test_loop_past_the_k_rows_is_rejected(self):
+        """Steps of 512 rows: the 4th trip starts at row 1536 of 1024."""
+        spec = self._spec([4, 1024, 128], 512 * 128 * self.step)
+        self._assert_rejected(spec, "runs past the 1024 rows")
+
+    @expects_raise
     def test_group_and_k_step_at_once_is_rejected(self):
         spec = self._spec([4, 1024, 128], (131072 + 16384) * self.step)
         self._assert_rejected(spec, "128-column groups and 128 rows at once")
