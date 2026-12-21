@@ -134,6 +134,9 @@ class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
         mutation = MagicMock(spec=ComputedBuffer)
         mutation.get_name.return_value = "buf_scatter"
         mutation.layout = _FakeMutationLayout(written_view)
+        # GraphLowering sets ``operations`` in __init__, so the spec lacks it.
+        graph = MagicMock(spec=GraphLowering)
+        graph.operations = []
         module = nonstick_dim_order
         with (
             patch.object(module, "MutationLayoutSHOULDREMOVE", _FakeMutationLayout),
@@ -150,9 +153,7 @@ class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
             patch.object(module, "move_after"),
             patch.object(module, "join_consumer_loops"),
         ):
-            module._insert_mutation_relayout_copy(
-                MagicMock(spec=GraphLowering), mutation, layout.device_layout
-            )
+            module._insert_mutation_relayout_copy(graph, mutation, layout.device_layout)
         return target, copy_in
 
     def test_copy_in_is_marked_and_records_no_override(self):
