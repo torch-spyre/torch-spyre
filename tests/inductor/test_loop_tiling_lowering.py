@@ -33,6 +33,7 @@ from torch_spyre._inductor import config, passes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_node import flat_view, top_level
 from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     LoopTilingGroup,
     LoopTilingPlan,
@@ -85,7 +86,7 @@ def _before_tile_groups(before):
     original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
-        before(graph.operations, groups, group_idx_offset)
+        before(flat_view(graph.operations), groups, group_idx_offset)
         return original(graph, groups, group_idx_offset)
 
     with (
@@ -418,7 +419,7 @@ def test_no_for_each_tile_op_has_strict_loop_vars():
     def spy(graph):
         kinds.extend(
             {loop_member_view(op).strict_loop_vars for op in all_ops(node.body)}
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         )
         return original(graph)
 
@@ -907,8 +908,9 @@ def test_two_reductions_in_one_group_declare_two_carries_and_are_right():
         return LoopTilingPlan((merged,))
 
     x = _shaped((64, 8192), 1)
-    # The carries come from the planner's tiling of the reduction dim, so every
-    # group stays with the pass: the solve takes no tile of a reduction dim.
+    # The carries come from the planner's tiling of the reduction dim. The solve
+    # may tile another dim, which has no carry, so the pass applies the
+    # planner's tilings.
     with _with_plan(merge):
         compiled, carries = _compile_seeing_carries(
             lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024, in_solve=False

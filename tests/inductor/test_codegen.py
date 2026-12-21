@@ -44,13 +44,13 @@ from torch_spyre._inductor.codegen.superdsc import (
     parse_op_spec,
 )
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
-from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import OpSpec, TensorArg
-from utils_inductor import mock_backend_compiler, total_core_split
-from torch_spyre._inductor.spyre_kernel import (
-    _check_staggered_reduction_reads_live_elements,
-    simplify_op_spec,
+from torch_spyre._inductor.op_spec_validation import (
+    OpSpecValidationError,
+    check_staggered_stick_reduction,
 )
+from utils_inductor import mock_backend_compiler, total_core_split
+from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 
 
 class TestSpyreConfig(InductorTestCase):
@@ -949,11 +949,12 @@ class TestMatmulReuseDims(InductorTestCase):
 
 
 class TestMatmulCoordinateMask(InductorTestCase):
-    """A matmul masks the pure-padding lanes of one padded dim with 0.
+    """A matmul masks the pure-padding lanes of its padded dims with 0.
 
-    The masked dim is K (iterated by both inputs but not the output) or,
-    failing that, N (iterated by the output and the kernel but not the
-    activation). The mask covers the lanes past the dim's logical extent.
+    Two dims can be masked, and both are when both are padded: K (iterated by
+    both inputs but not the output) and N (iterated by the output and the
+    kernel but not the activation). The mask covers the lanes past the dim's
+    logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -991,13 +992,16 @@ class TestMatmulCoordinateMask(InductorTestCase):
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
             self._assert_masks(spec, "out", 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_k(self):
-        # The backend masks one dim at a time; K wins over N, since K padding
-        # reaches valid outputs and N padding only the output's padding.
+    def test_batched_unaligned_n_and_k_masks_both(self):
+        # N masks the kernel's and output's padding columns, K the
+        # activation's padding lanes, which against the kernel's zero-padded
+        # K rows would give NaN when they hold inf.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
         w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks(spec, "in", 100, 128)
+            masks = {str(dim): m for dim, m in spec.coordinate_masking.items()}
+            self.assertEqual(masks, {"out": [[90, 38]], "in": [[100, 28]]})
+            self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left
@@ -1066,11 +1070,16 @@ class TestStaggeredReductionGuard(InductorTestCase):
     """
 
     @staticmethod
+    def _validate(spec):
+        check_staggered_stick_reduction(spec, stage="before_simplification")
+
+    @staticmethod
     def _sum_spec(ea, extent):
         row, lane = sympy.symbols("c0 c1")
-        # The stick coordinate of the input is the reduced var; the output keeps row.
+        # The stick coordinate of the input is the reduced var; the output keeps row
+        # and holds one element of its stick.
         in_coords = [sympy.Integer(0), row, lane]
-        out_coords = [sympy.Integer(0), row]
+        out_coords = [sympy.Integer(0), row, sympy.Integer(0)]
         iteration_space = {row: (sympy.Integer(2), 1), lane: (sympy.Integer(extent), 1)}
         # A DL16_TO_FP32 operand is fp32 with 32 elements per stick. A FP32_TO_DL16
         # operand is fp16-backed with 64 per stick; both write groups hold 64.
@@ -1096,7 +1105,7 @@ class TestStaggeredReductionGuard(InductorTestCase):
                     is_input=False,
                     arg_index=1,
                     device_dtype=DataFormats.IEEE_FP32,
-                    device_size=[1, 2],
+                    device_size=[1, 2, 32],
                     device_coordinates=out_coords,
                     allocation={"hbm": 0x100000},
                 ),
@@ -1114,15 +1123,15 @@ class TestStaggeredReductionGuard(InductorTestCase):
                     spec = self._sum_spec(ea, extent)
                     if extent in rejected:
                         with self.assertRaisesRegex(
-                            Unsupported, "which holds them in groups of 64"
+                            OpSpecValidationError, "which holds them in groups of 64"
                         ):
-                            _check_staggered_reduction_reads_live_elements(spec)
+                            self._validate(spec)
                     else:
-                        _check_staggered_reduction_reads_live_elements(spec)
+                        self._validate(spec)
 
     def test_standard_input_is_not_checked(self):
         spec = self._sum_spec(ElementArrangement.STANDARD, 100)
-        _check_staggered_reduction_reads_live_elements(spec)
+        self._validate(spec)
 
     def test_reduction_off_the_stick_is_not_checked(self):
         # The stick var is kept by the output, so the stick dim is not reduced.
@@ -1132,4 +1141,4 @@ class TestStaggeredReductionGuard(InductorTestCase):
             sympy.Symbol("c0"),
             sympy.Symbol("c1"),
         ]
-        _check_staggered_reduction_reads_live_elements(spec)
+        self._validate(spec)

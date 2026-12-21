@@ -39,15 +39,23 @@ from .constants import MATMUL_REDUCTION_OPS
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .errors import Unsupported
-from .loop_facts import enclosing_loops, read_advance, strict_loop_vars
+from .loop_facts import (
+    LoopVariablePairingError,
+    enclosing_loops,
+    loop_variables,
+    read_advance,
+    strict_loop_vars,
+)
 from .pass_utils import copy_op_metadata
-from .loop_node import inherit_loop_membership, remove_op
+from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
+from .views import tile_advance_refusal
 from .pass_utils import (
     _per_core_view_on_buf,
     commit_iteration_space_ownership,
     device_coordinates,
     find_matmul_generated_var,
     finite_upper_or_none,
+    max_trip_count,
     identify_matmul_inputs,
     per_core_views_equal,
     replace_computed_buffer_body,
@@ -125,9 +133,16 @@ def _trip_count_bound(trip_expr) -> int | None:
     return finite_upper_or_none(sympy.sympify(trip_expr))
 
 
-def _affine_bounds(dep: MemoryDep) -> tuple[int, int] | None:
-    """Inclusive min/max source indexes for one invocation, in elements."""
-    expr = sympy.expand(dep.index)
+def _affine_bounds(
+    dep: MemoryDep, loop_vars: frozenset[sympy.Symbol] = frozenset()
+) -> tuple[int, int] | None:
+    """Inclusive min/max source indexes for one invocation, in elements.
+
+    ``loop_vars`` are the enclosing loops' variables: their terms are the read's
+    advance across trips, which :func:`_loop_advance_bound` bounds, so one
+    invocation is measured at trip 0 of every level.
+    """
+    expr = sympy.expand(dep.index).xreplace({v: sympy.Integer(0) for v in loop_vars})
     zero_subs = {var: sympy.Integer(0) for var in dep.var_names}
     constant = sympy.expand(expr.xreplace(zero_subs))
     lo = _static_int(constant)
@@ -170,16 +185,72 @@ def _loop_advance_bound(op: ComputedBuffer, dep: MemoryDep) -> tuple[int, int] |
     lo = 0
     hi = 0
     for level_idx, level in enumerate(enclosing_loops(op)):
-        trip_count = _trip_count_bound(level.trip_count)
-        if trip_count is None or trip_count < 1:
-            return None
         step = _static_int(steps[level_idx]) if level_idx < len(steps) else 0
         if step is None:
+            return None
+        if step == 0:
+            # The read does not move at this level, so its trip count, which may
+            # be read from the device (an active_count inner loop), adds nothing.
+            continue
+        trip_count = _trip_count_bound(level.trip_count)
+        if trip_count is None or trip_count < 1:
             return None
         delta = step * (trip_count - 1)
         lo += min(0, delta)
         hi += max(0, delta)
     return lo, hi
+
+
+def _direct_read_advance_refusal(
+    op: ComputedBuffer, dep: MemoryDep, device_layout
+) -> str | None:
+    """Why codegen cannot advance the looped read ``dep`` of ``op``, or ``None``.
+
+    The question codegen asks of every looped read
+    (``spyre_kernel._check_tile_advance_is_expressible``), from the same predicate,
+    :func:`views.tile_advance_refusal`, for each level's step (the loop variable's
+    coefficient in the index, ``loop_facts.read_advance``) and trip count. A staged
+    copy lays each trip's slice out where a whole-block advance reaches it; a
+    direct read of the source keeps the source's layout, where the same advance can
+    land inside a stick (a ``[T, E]`` route read one expert per trip) or carry out
+    of its device dim (a batch merged with the rows it is tiled by). Either way
+    codegen refuses the kernel, so the copy stays.
+    """
+    try:
+        steps = read_advance(op, dep)
+    except (Unsupported, LoopVariablePairingError) as exc:
+        return f"the loop advance cannot be read from the index: {exc}"
+    loops = enclosing_loops(op)
+    for level, step in enumerate(steps):
+        if step == 0 or level >= len(loops):
+            continue
+        refusal = tile_advance_refusal(
+            device_layout.device_size,
+            device_layout.stride_map,
+            sympy.sympify(step),
+            max_trip_count(loops[level].trip_count),
+            dep.name,
+        )
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _direct_read_span_limit() -> int:
+    """The per-core span limit work division holds every operand to."""
+    from .work_division import MAX_SPAN_BYTES
+
+    return MAX_SPAN_BYTES
+
+
+def _direct_read_span(dep: MemoryDep, layout, splits, op: ComputedBuffer) -> int:
+    """Per-core span, in bytes, of ``dep`` read through ``layout`` under ``splits``."""
+    from .pass_utils import iteration_space_from_op
+    from .work_division import TensorDep, get_per_core_span
+
+    return get_per_core_span(
+        TensorDep(dep, layout), splits, iteration_space_from_op(op)
+    )
 
 
 def _copy_readers(operations: list[Operation], copy_name: str) -> list[Operation]:
@@ -381,7 +452,39 @@ def _prove_matmul_direct_read(
         if generated_var not in source_stick.free_symbols:
             return None, "source stick dimension is not the matmul output dimension"
 
-    local_bounds = _affine_bounds(source_dep)
+    # Work division checked the per-core span limit against the staged copy. The
+    # direct read addresses the source instead, whose layout can make one core's
+    # slice sweep much further: a tile index inside each row, for instance, strides
+    # every row by the whole tensor. Hold the direct read to the same limit, per
+    # invocation (a loop term is the advance across trips, bounded separately).
+    loop_vars = frozenset(loop_variables(direct_op))
+    trip0_dep = MemoryDep(
+        source_dep.name,
+        sympy.expand(source_dep.index).xreplace(
+            {v: sympy.Integer(0) for v in loop_vars}
+        ),
+        source_dep.var_names,
+        source_dep.size,
+    )
+    ownership = getattr(consumer, "iteration_space_ownership", None)
+    splits = dict(getattr(ownership, "work_slices", None) or {})
+    try:
+        span = _direct_read_span(trip0_dep, source_layout, splits, direct_op)
+    except Exception as exc:
+        return None, f"direct-source per-core span is not computable: {exc}"
+    if span > _direct_read_span_limit():
+        return None, (
+            f"direct-source per-core span {span} bytes exceeds the "
+            f"{_direct_read_span_limit()}-byte limit the staged copy respected"
+        )
+
+    refusal = _direct_read_advance_refusal(
+        direct_op, source_dep, source_layout.device_layout
+    )
+    if refusal is not None:
+        return None, f"codegen cannot advance the direct source: {refusal}"
+
+    local_bounds = _affine_bounds(source_dep, loop_vars)
     advance_bounds = _loop_advance_bound(direct_op, source_dep)
     # A non-contiguous graph-input view can address a larger backing span than
     # its logical numel (for example, an active KV-cache prefix whose head
@@ -451,7 +554,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    operations = list(graph.operations)
+    operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
         return operations
     graph_output_names = set(graph.get_output_names())
@@ -504,7 +607,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
     if not config.read_copy_elision:
         return
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     graph_output_names = set(graph.get_output_names())
     for consumer in list(operations):
         record = getattr(consumer, "_read_copy_elision_record", None)

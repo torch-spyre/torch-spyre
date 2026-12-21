@@ -256,7 +256,10 @@ A second tie-break term orders the tilings of the span-overflow menus (`CoOptimi
 The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
 The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
 It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
-Like the idle-core term, it is never part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it as `tile_tiebreak`.
+A third term breaks the ties it leaves, between tilings with as many tiles, such as the same count on two dims (`CoOptimizingAllocator._planner_tiling_tiebreak`).
+It charges `CostParams.planner_tiling_tiebreak_ns` (1/256 ns) for an op that takes a tiling other than the first on its menu, so the tie goes to that tiling; one trip still outweighs it.
+The first on the menu is the planner's tiling, the one the pass would apply, unless the solve refused it (`_tiling_refusal`); then it is the first of the other tilings, and the plan stays deterministic.
+Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists the two together as `tile_tiebreak`.
 
 ## What gets co-optimized today
 
@@ -315,7 +318,7 @@ the residency the tiling makes possible. Either way there is one solve: once it 
 the graph is physically rewritten to apply it, the divisions the solve chose are committed onto
 the tiled graph's ops, and the placement stands.
 
-**Status: landed for both solvers, off by default.** `CoreDivision.tiling`
+**Status: landed for both solvers, off by default.** `CoreDivisionAndTiling.tiling`
 / `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
@@ -324,7 +327,10 @@ the tiled graph's ops, and the placement stands.
   output-axis tilings, each with its own division menu; a producer/consumer pair is only
   compatible if they agree on which slice of the shared buffer each tile and core owns.
   Consecutive ops sharing a loop nest form a loop group, and every producer/consumer edge
-  inside one must be compatible. The solve ranks plans with the lexicographic ladder described
+  inside one must be compatible. As in `derive_tiling_groups`, a group also ends before an
+  op that does not read some earlier op on the same nest tile by tile
+  (`coarse_tiling.TileReads`), so such an op starts a group of its own. The solve ranks
+  plans with the lexicographic ladder described
   above, not `cost_expr`. It places the graph its tilings produce: a *cut* (a tiled op whose
   value must leave its nest) gets a copy op that drains each tile into a full-sized HBM
   buffer, and the first ladder stage charges that copy's traffic. The tile itself stays an LX
@@ -349,9 +355,9 @@ the tiled graph's ops, and the placement stands.
 
 - **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
-  tiling offers, less those the solve cannot take, and the solve picks one with the split.
-  `cost_expr` stays the objective, with the cut copies' HBM traffic added and the extra-tile
-  tie-break below. See
+  tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
+  with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
+  traffic added, and the two tiling tie-breaks below. See
   [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
@@ -584,8 +590,8 @@ Open items from drafting this page that are worth resolving before calling it do
   against it: `test_solver_auto_coarse_tiling.py`'s MLP stays untiled under simulated annealing
   (`sa_may_stay_untiled`). How closely the tile-count symbols track the device is not covered
   by the sweep plan (see the sweep-coverage item above).
-- The existing docs use "tiling" for two different things — `CoreDivision.tiling` (coarse
-  tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
+- The existing docs use "tiling" for two different things —
+  `CoreDivisionAndTiling.tiling` (coarse tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
   core-division splits for matmuls "the matmuls' tilings." The code no longer does:
   `sa_cooptimizer.py`'s `_flood_region`, whose division-menu index parameter was named `tiling`,
   now takes a `DivisionConfig`. Worth a terminology pass across the documents, so

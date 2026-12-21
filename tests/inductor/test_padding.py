@@ -31,6 +31,7 @@ import sympy
 import torch
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
+from torch._inductor.exc import InductorError
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
@@ -60,12 +61,15 @@ from torch_spyre._inductor.padding import (
     _compute_digits,
     _is_dense_flattened_coordinate,
     _is_nonoverlapping_aligned_stick_coordinate,
+    _is_one_dense_run,
+    _new_stick_device_dims,
     _restickify_input_required_extent,
 )
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
+    expects_raise,
     try_reinterpret_host_shape,
     total_core_split,
     cached_randn,
@@ -73,6 +77,66 @@ from utils_inductor import (
 
 
 Ts = TypeVarTuple("Ts")
+
+
+class TestRestickifyInputLoop(unittest.TestCase):
+    @expects_raise
+    def test_padded_input_clone_rejects_flattened_unaligned_sequence(self) -> None:
+        """Flattened batch/sequence needs a re-base copy for each stick window."""
+        score = (torch.arange(4 * 8 * 8 * 64).reshape(32, 8, 64) % 13).to(
+            torch.float16
+        ) / 64
+        # This view keeps batch and sequence flattened in one physical axis.
+        source = score.to("spyre").reshape(4, 8, 8, 64).permute(0, 2, 1, 3)
+
+        query = torch.zeros((4, 8, 1, 64), dtype=torch.float16).to("spyre")
+
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4760
+        with self.assertRaisesRegex(
+            InductorError, "new-stick extent 8 .* requires a re-base copy"
+        ):
+            torch.nn.functional.scaled_dot_product_attention(query, source, source)
+
+    def test_padded_input_clone_in_dynamic_gather_loop(self) -> None:
+        def selected_columns(score, ids, count):
+            def body(carry, tiles):
+                index, weights = tiles
+                return carry + weights.index_select(1, index.squeeze(0)), None
+
+            return for_each_tile(
+                body,
+                (ids, score),
+                dims=(0, None),
+                tile_size=1,
+                init=torch.zeros(
+                    (score.shape[0], 32), device=score.device, dtype=score.dtype
+                ),
+                active_count=count.abs(),
+            )[0]
+
+        ids = torch.tensor([2, 4, 65, 127], dtype=torch.int64)
+        for batch in (1, 8, 32):
+            with self.subTest(batch=batch):
+                torch.compiler.reset()
+                # Binary fractions keep every addition exact in DF16.
+                score = (torch.arange(batch * 128).reshape(batch, 128) % 13).to(
+                    torch.float16
+                ) / 64
+                score_device = score.to("spyre")
+                ids_device = ids[:, None].expand(-1, 32).contiguous().to("spyre")
+                compiled = torch.compile(
+                    selected_columns, fullgraph=True, dynamic=False
+                )
+                for trips in (3, 1, 4):
+                    count = torch.full((1, 32), float(trips)).to("spyre")
+                    actual = compiled(score_device, ids_device, count).cpu()
+                    expected = (
+                        score.float()
+                        .index_select(1, ids[:trips])
+                        .sum(1, keepdim=True)
+                        .expand(batch, 32)
+                    )
+                    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
 
 
 class TestRestickifyInputCoordinate(unittest.TestCase):
@@ -176,6 +240,40 @@ class TestRestickifyInputCoordinate(unittest.TestCase):
             ),
             128,
         )
+
+
+class TestSlicedRestickifyNewStick(unittest.TestCase):
+    """The check that a restickify into a cat slice reads its new stick as one
+    dense run before it is split into a fresh buffer (#6163)."""
+
+    def test_new_stick_device_dims(self) -> None:
+        d0, d1 = sympy.symbols("d0 d1", integer=True)
+        in_coords = [d1, sympy.floor(d0 / 4), sympy.Mod(d0, 4)]
+
+        self.assertEqual(_new_stick_device_dims(in_coords, [d1, d0]), (d0, [1, 2]))
+        # An elided output stick (no variable) has no new stick dims.
+        self.assertIsNone(_new_stick_device_dims(in_coords, [d1, sympy.Integer(0)]))
+
+    def test_adjacent_dims_innermost_digit_last_are_one_run(self) -> None:
+        # A cat on the stick dim of a reshape and a plain tensor.
+        d0, d1 = sympy.symbols("d0 d1", integer=True)
+        in_coords = [d1, sympy.floor(d0 / 4), sympy.Mod(d0, 4)]
+
+        self.assertTrue(_is_one_dense_run(in_coords, d0, [1, 2]))
+        self.assertTrue(_is_one_dense_run([d1, d0], d0, [1]))
+
+    def test_non_adjacent_dims_are_not_one_run(self) -> None:
+        # A cat off the stick dim of a sparse reshape and a plain tensor.
+        d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True)
+        in_coords = [sympy.Mod(d1, 7), d0, d2, sympy.floor(d1 / 7), sympy.Integer(0)]
+
+        self.assertFalse(_is_one_dense_run(in_coords, d1, [0, 3]))
+
+    def test_innermost_digit_outermost_is_not_one_run(self) -> None:
+        d0, d1 = sympy.symbols("d0 d1", integer=True)
+        in_coords = [d1, sympy.Mod(d0, 4), sympy.floor(d0 / 4)]
+
+        self.assertFalse(_is_one_dense_run(in_coords, d0, [1, 2]))
 
 
 # ---------------------------------------------------------------------------
@@ -978,6 +1076,46 @@ class TestInsertPaddingIR(unittest.TestCase):
         expected = torch.einsum("emk,enk->emn", x_cpu.float(), w_cpu.float())
         torch.testing.assert_close(expected, result.cpu().float(), atol=0.1, rtol=0.1)
 
+    def test_matmul_transposed_tile_view_restickify_pads_for_each_tile(
+        self,
+    ) -> None:
+        """A matmul on a transposed, batch-collapsed view of a for_each_tile tile.
+
+        ``t.reshape(...).transpose(1, 2)`` makes one matmul operand a restickify
+        whose own input resolves to a plain graph-input read (no producer
+        ComputedBuffer), so insert_restickify_padding clones it to pad the read
+        window.  That clone's value never varies by trip, but it was being placed
+        next to its loop-local consumer -- inside the loop body -- with no loop
+        membership recorded, and LoopSchedulerNode._check_members correctly
+        refused to compile it (#6484).
+        """
+        dtype = torch.float16
+        tiles, tile_size, H, S, D = 2, 4, 32, 11, 256
+
+        x_cpu = torch.randn(tiles * tile_size, H, S * D, dtype=dtype)
+
+        def body(t: torch.Tensor) -> torch.Tensor:
+            q = t.reshape(tile_size, H, S, D).transpose(1, 2)
+            return torch.matmul(q, q.transpose(-1, -2))
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            def tile_body(_, ops):
+                return None, body(ops[0])
+
+            return for_each_tile(
+                tile_body, (x,), dims=(0,), tile_size=tile_size, out_dim=0
+            )[1]
+
+        _, result = self.compile_and_run(fn, (x_cpu.to("spyre"),))
+        ref = torch.cat(
+            [
+                body(x_cpu[i : i + tile_size])
+                for i in range(0, tiles * tile_size, tile_size)
+            ],
+            dim=0,
+        )
+        torch.testing.assert_close(ref, result.cpu(), atol=0.1, rtol=0.1)
+
     def test_padded_read_step_shared_by_two_dims_is_rejected(self) -> None:
         """A per-trip step that two non-trivial dims of y could own is an error.
 
@@ -1553,8 +1691,7 @@ MATMUL_NAN_PAD_CASES = {
     "2d": ((64, 128), (128, 100)),
     "decode_m1": ((1, 256), (256, 438)),  # 7 sticks of N, split over cores
     "n_below_stick": ((33, 64), (64, 10)),
-    # K and N both padded: K is masked, N is not, so the output padding is not 0.
-    "k_unaligned": ((64, 100), (100, 130)),
+    "k_unaligned": ((64, 100), (100, 130)),  # K and N both masked
     "3d": ((3, 64, 128), (3, 128, 100)),
     "3d_shared_weight": ((3, 64, 128), (128, 100)),
     "4d": ((2, 3, 64, 128), (2, 3, 128, 100)),
@@ -1562,6 +1699,15 @@ MATMUL_NAN_PAD_CASES = {
     "broadcast_activation_batch": ((1, 64, 128), (4, 128, 100)),
     "broadcast_weight_batch": ((4, 64, 128), (1, 128, 100)),
     "broadcast_heads": ((2, 1, 64, 128), (2, 3, 128, 100)),
+}
+
+# (activation shape, kernel shape) with both K and N not a multiple of the
+# stick, so the activation carries K padding and the kernel N padding.
+MATMUL_K_AND_N_NAN_PAD_CASES = {
+    "2d": ((64, 100), (100, 130)),
+    "one_lane_each": ((64, 63), (63, 62)),
+    "3d": ((3, 64, 100), (3, 100, 100)),
+    "3d_shared_weight": ((3, 64, 100), (100, 130)),
 }
 
 MATMUL_NAN_PAD_CORES = [1, 4, 32]
@@ -1607,9 +1753,8 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
     output padding is NaN, though, and a consumer that reads it, such as a
     matmul taking the output as its activation (N becomes its K), returns NaN
     unless it masks its own K. The activation's K padding reaches every valid
-    output. The backend masks one dim at a time, so when K and N are both
-    padded ``_get_matmul_coordinate_mask`` masks K and leaves the output
-    padding unzeroed.
+    output, so ``_get_matmul_coordinate_mask`` masks K and N, both when both
+    are padded.
     """
 
     def setUp(self) -> None:
@@ -1702,10 +1847,7 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
                 f"a matmul kernel or output was placed in LX: {placements}",
             )
         self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
-        if a_shape[-1] % get_elem_in_stick(dtype) == 0:
-            # With K also padded, K is masked instead of N, so the output
-            # padding keeps the kernel's NaN.
-            self._assert_padding_is_zero(result)
+        self._assert_padding_is_zero(result)
 
     @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
     @parametrize("cores", MATMUL_NAN_PAD_CORES)
@@ -1753,6 +1895,28 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
         self._assert_close_to_cpu(
             result, fn(a_cpu.float(), w_cpu.float(), y_cpu.float())
         )
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("case", list(MATMUL_K_AND_N_NAN_PAD_CASES))
+    def test_padded_activation_and_kernel(self, case, cores, dtype) -> None:
+        """NaN in the activation's K padding and the kernel's N padding.
+
+        Both K and N are padded, so the matmul masks both: the activation's
+        padding lanes would otherwise meet the kernel's zero-padded K rows as
+        NaN * 0 and turn every valid output NaN.
+        """
+        a_shape, w_shape = MATMUL_K_AND_N_NAN_PAD_CASES[case]
+        a_spyre, a_cpu = _nan_padded_kernel(a_shape, dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+
+        def fn(x, w):
+            return x @ w
+
+        with ts_inductor_config.patch({"sencores": cores}):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(a_spyre, w_spyre)
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
+        self._assert_padding_is_zero(result)
 
     @parametrize("dtype", [torch.float16, torch.bfloat16])
     @parametrize("cores", MATMUL_NAN_PAD_CORES)
@@ -1879,6 +2043,16 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         return run_and_get_code(torch.compile(f, dynamic=False), x)
 
     @staticmethod
+    def _quarters(*shape: int, seed: int = 0) -> torch.Tensor:
+        """Multiples of 1/4 in [-30, 30], with at most 7 significant bits.
+
+        They are exact in dl16, and so are small multiples and sums of a few of
+        them, so a test on them can compare with CPU at ``atol=rtol=0``.
+        """
+        gen = torch.Generator().manual_seed(seed)
+        return (torch.randint(-120, 121, shape, generator=gen) / 4).half()
+
+    @staticmethod
     def _padded_rows_input(
         rows: int, padded_rows: int, x_cpu: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
@@ -1942,10 +2116,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
-            gen = torch.Generator().manual_seed(0)
-            k = torch.randint(-120, 121, (rows, 64), generator=gen)
-            x_cpu = (k / 4).half()
-            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
 
             def f(t):
                 return 2 * t + 1
@@ -1988,10 +2161,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
-            gen = torch.Generator().manual_seed(0)
-            k = torch.randint(-120, 121, (rows, 64), generator=gen)
-            x_cpu = (k / 4).half()
-            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
 
             def f(t):
                 y = 2 * t
@@ -2030,9 +2202,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         The input values are multiples of 1/4 that stay exact in dl16 through
         ``3 * t``, so the comparison with CPU uses ``atol=rtol=0``.
         """
-        gen = torch.Generator().manual_seed(0)
-        x_cpu = (torch.randint(-120, 121, (rows, 64), generator=gen) / 4).half()
-        x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+        x_cpu, x_spyre, ds = self._padded_rows_input(
+            rows, padded_rows, self._quarters(rows, 64)
+        )
 
         _RecordLayouts.drain()
         with (
@@ -2072,6 +2244,159 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
             self.assertEqual(out.device_tensor_layout().device_size, ds)
             self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_broadcast_operand_output_keeps_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t + b``, ``b`` one row of 64 broadcast over ``t``'s padded rows.
+
+        ``b`` is not laid out like the output, so the output's layout is built
+        from its host size. It still takes ``t``'s padded rows, which ``b``,
+        not reading the rows, does not constrain, and the add splits them as
+        ``2 * t`` does (#741 stage 1 item 1).
+        """
+        with ts_inductor_config.patch("sencores", sencores):
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            out, source_codes = run_and_get_code(
+                torch.compile(torch.add, dynamic=False), x_spyre, b_cpu.to("spyre")
+            )
+
+            torch.testing.assert_close(out.cpu(), x_cpu + b_cpu, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, ds)
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_reduction_over_another_dim_keeps_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t.sum(1)`` on ``[rows, 3, 64]`` with the rows padded.
+
+        The sum builds its output layout from its host size, ``[rows, 64]``.
+        The rows survive the reduction, so the output takes their padding and
+        the sum splits the padded rows, reducing only the 3 (#741 stage 1 item
+        1; stage 3's reductions over a non-padded dim).
+
+        Each output is a sum of three multiples of 1/4 no larger than 30 in
+        magnitude, exact in dl16, so the comparison uses ``atol=rtol=0``.
+        """
+        x_cpu = self._quarters(rows, 3, 64)
+        base = SpyreTensorLayout([rows, 3, 64], torch.float16)
+        ds = list(base.device_size)
+        self.assertEqual(ds, [3, 1, rows, 64])  # [k, sticks, rows, 64]
+        ds[2] = padded_rows
+        stl = SpyreTensorLayout(
+            ds, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x_spyre = x_cpu.to(device="spyre", device_layout=stl)
+        with ts_inductor_config.patch("sencores", sencores):
+            out, source_codes = self._compile_and_run(x_spyre, lambda t: t.sum(1))
+
+            torch.testing.assert_close(
+                out.cpu(), x_cpu.float().sum(1).half(), atol=0.0, rtol=0.0
+            )
+            out_stl = out.device_tensor_layout()
+            self.assertEqual(out_stl.device_size, [1, padded_rows, 64])
+            self.assertEqual(out_stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_two_padded_operands_keep_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t + u``, both with their rows padded to the same extent: the output
+        takes the padding they agree on and the add splits the padded rows."""
+        with ts_inductor_config.patch("sencores", sencores):
+            t_cpu, t_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            u_cpu, u_spyre, _ = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64, seed=1)
+            )
+            out, source_codes = run_and_get_code(
+                torch.compile(torch.add, dynamic=False), t_spyre, u_spyre
+            )
+
+            torch.testing.assert_close(out.cpu(), t_cpu + u_cpu, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, ds)
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    def test_reduction_over_a_carried_padded_dim_skips_the_padding(self) -> None:
+        """A reduction over the rows of an output that took ``t``'s padding.
+
+        ``y = t + b`` takes ``t``'s padded rows and computes them, so ``y``'s
+        padding holds values, unlike a graph input's. ``(y * 0 + 1).sum(0)``
+        counts the rows it reduces: it must count the 61 real ones, not the 64
+        device rows.
+        """
+
+        def f(t, b):
+            y = t + b
+            return y, (y * 0 + 1).sum(0)
+
+        rows, padded_rows = 61, 64
+        with ts_inductor_config.patch("sencores", 4):
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            (y, count), _ = run_and_get_code(
+                torch.compile(f, dynamic=False), x_spyre, b_cpu.to("spyre")
+            )
+
+            # The setup holds only if y took the padding.
+            self.assertEqual(y.device_tensor_layout().device_size, ds)
+            torch.testing.assert_close(y.cpu(), x_cpu + b_cpu, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(
+                count.cpu(), torch.full((64,), float(rows)).half(), atol=0.0, rtol=0.0
+            )
+
+    def test_loop_carry_init_keeps_the_host_extent(self) -> None:
+        """A loop carry whose init, ``t + b``, would take ``t``'s padding.
+
+        The loop body updates the carry in place, inside the loop, where
+        ``pad_iteration_space`` does not grow it. So the init, which is the
+        carry's storage, keeps the host extent rather than holding padding rows
+        that no trip writes.
+
+        ``t + b`` and four rows of ``w`` added to it are multiples of 1/4 no
+        larger than 180 in magnitude, exact in dl16, so the comparison uses
+        ``atol=rtol=0``.
+        """
+
+        def f(t, b, w):
+            def body(carry, tiles):
+                (w_row,) = tiles
+                return carry + w_row, None
+
+            return for_each_tile(body, (w,), dims=0, tile_size=1, init=t + b)[0]
+
+        rows, padded_rows = 61, 64
+        with ts_inductor_config.patch("sencores", 4):
+            x_cpu, x_spyre, _ = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            w_cpu = self._quarters(4, 64, seed=2)
+            out, _ = run_and_get_code(
+                torch.compile(f, dynamic=False, fullgraph=True),
+                x_spyre,
+                b_cpu.to("spyre"),
+                w_cpu.to("spyre"),
+            )
+
+            expected = x_cpu + b_cpu + w_cpu.float().sum(0).half()
+            torch.testing.assert_close(out.cpu(), expected, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, [1, rows, 64])
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
 
 
 if __name__ == "__main__":

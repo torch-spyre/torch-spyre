@@ -335,6 +335,11 @@ count directly. Two loops of 128 experts, each expert a `[64, 128]` output with 
 Both cost 128 experts of work on both models. A reduction-tiled loop makes one pass per
 K slice; a loop that tiles an output dimension walks its output once and makes one pass.
 
+The two also price a loop-invariant matmul operand differently. The allocator
+(`loop_reread_scale = 0`) leaves its repeated passes in `R` at the peak rate. The report
+takes them out of `R` and charges them once through the fitted `loop_reread_scale` term
+(see the [appendix](#appendix-the-re-fetch-column)).
+
 ### Delivering the operand a loop walks
 
 The single-pass delivery estimate applies only when every op in the bundle is
@@ -379,6 +384,24 @@ replication-aware model needs a measured multicast rate. Coarse loops are exclud
 from this delivery estimate because their delivery was not measured and they have
 separate re-read pricing.
 
+### Ownership of single-pass reused-operand delivery
+
+For a reused matmul input, the stream estimate overlaps the existing sharing and
+short-burst charges. Every reader keeps its short-burst charge, which the burst
+term sums over the readers of an input. Each reader's remaining excess over
+bytes/peak is `max(sharing, stream - burst)`, and ownership aggregates that: a
+shared boundary input pays the maximum among its readers once; internal reads add.
+The stream correction then subtracts the sharing total already charged for those
+reads. Readers without a stream estimate still participate in their boundary
+input's maximum with their sharing charge. Unrelated reads are unchanged.
+
+For example, two `64x768 @ 768x768` matmuls sharing a weight use eight-way and
+sixteen-way M splits. Both complete delivery excesses are 13.217 us, although the
+sixteen-way reader already pays 5.362 us in sharing. The shared load pays 13.217 us.
+Taking separate maxima of sharing and stream remainder would incorrectly charge
+18.579 us. With short runs, each reader also pays its own burst charge, whether or
+not another reader of the input is priced by the stream estimate.
+
 ### DMA requests of a loop matmul's operand reads
 
 A core reads its slice of an operand as contiguous runs, and each run is one DMA request.
@@ -422,9 +445,9 @@ Where it does not apply:
   ops with proven geometry use that term too, in any bundle, looped or not; the
   general read-burst term then declines them to avoid a second request charge.
   This arithmetic extension uses the per-trip footprint and the rate at the largest
-  calibrated core count at or below the choice. At an uncalibrated count this adds
-  pricing where the general burst term charged zero. A matmul never enters the
-  transport term.
+  calibrated core count at or below the choice. The general burst term prices its
+  reads by the same law and the same rate rule, so an uncalibrated count is priced
+  there too. A matmul never enters the transport term.
 
 The report has no menu, so the delivery estimate is absent there and the report charges
 the whole request excess. Two things are assumptions, not measurements: the rate at core
@@ -590,9 +613,9 @@ BENCH_OP=matmul_row_tiling BENCH_ROWS=4096 BENCH_COLS=2048 BENCH_N=1024 \
 
 ```text
       kernel   predicted us  ops
-           0          423.1  1
-                      423.1    loop 0, runs 8 times
-                      423.1      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
+           0          410.3  1
+                      410.3    loop 0, runs 8 times
+                      410.3      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
 ```
 
 The three tensors total 29.4 MB — A is 16.8, the output 8.4, B only 4.2 — yet the loop

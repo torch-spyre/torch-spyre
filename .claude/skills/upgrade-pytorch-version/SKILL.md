@@ -676,6 +676,25 @@ After upgrading, watch for:
    wrapper reads `args[2]`). `tests/inductor/test_torch_phases.py` fails on
    a renamed phase or on metadata that is no longer read, but only on a
    runner that has the new torch.
+5c. **Profiler spans for compile timing** — `TORCH_SPYRE_TIMING_TRACE` in
+   `torch_spyre/_inductor/timing_recorder.py` uses two private names:
+   `torch.autograd.profiler._is_profiler_enabled` and
+   `torch._C._profiler._RecordFunctionFast(name, (), args)`. Both fail soft, so a
+   rename or signature change drops the spans without an error;
+   `TestProfilerSpans` in `tests/inductor/test_timing_recorder.py` runs a real
+   profiler and is what fails. Also re-check what the sanitizer in `_span_arg`
+   works around: an int outside int64 raising when the span opens, and string
+   args written to the exported trace without escaping.
+5d. **dbo-opt runs on exported traces** — `SPYRE_BACKEND_PASS_TIMING` in
+   `torch_spyre/profiler/_dbo_opt_trace.py` uses two private names: it replaces
+   `torch.profiler.profiler._KinetoProfile.export_chrome_trace` (which
+   `tensorboard_trace_handler` also calls), and reads
+   `prof.profiler.kineto_results.trace_start_ns()`, which must stay nanoseconds
+   since the epoch. Both fail soft, so a move, a signature change or another
+   clock drops the runs from traces without an error;
+   `test_exported_trace_gets_the_runs` and `test_trace_start_is_on_the_epoch_clock`
+   in `tests/profiler/test_dbo_opt_trace.py` run a real profiler and are what
+   fail.
 6. **Skipped-version accumulation** — If skipping versions, multiple breaking
    changes may compound. Consider reading PyTorch release notes for each
    skipped version to anticipate issues.

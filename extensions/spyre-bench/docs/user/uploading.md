@@ -40,6 +40,64 @@ everyone else uses `--upload` or the dashboard.
 Exit codes: 0 ingested or duplicate, 1 failed (retry), 2 rejected, 3 incomplete. Re-sealing the same raw results
 creates a new bundle (it carries a timestamp); retry the same bundle file instead.
 
+## Results from a vLLM run the engine never orchestrated
+
+A `vllm bench` run measured outside spyre-bench still uploads, without renaming a field by hand:
+
+```bash
+spyre-bench convert-vllm bench_allseq_c5.json --arch s390x --out results/
+python -m spyre_clickhouse_ingest results --offline --benchmarks-dir results/ \
+    --component spyre-inference --trigger-type bench --arch s390x \
+    --artifact-id <build uuid> --out bundle.tgz
+spyre-bench upload bundle.tgz --apply
+```
+
+`convert-vllm` emits the generic `benchmarks` shape, which keys a benchmark over every prop it
+carries — so the model stays part of its identity. Uploading the raw file as `kind: vllm` instead
+keys it on the filename alone, and two models uploaded under one filename merge into one series.
+Pass `--tensor-parallel`, `--max-model-len`, `--max-num-seqs`, `--input-len` and `--output-len` for
+the launch parameters the benchmark client never reports; see
+[`../../QUICKSTART.md`](../../QUICKSTART.md). Say where the prompts came from with `--dataset`, and
+name the hardware with `--machine-config` — both key the benchmark, so one model on two datasets is
+two series. `--machine` and `--machine-notes` record the host and free notes as run context without
+splitting a series. Any dataset name is accepted; `spyre-bench catalogs --datasets` lists the ones
+this package ships, and the dashboard's upload page offers the same defaults plus an Other field.
+
+### What a converted run is trusted for
+
+Nothing orchestrated these results: there is no placement probe behind them, no environment
+fingerprint, and no validity policy judged them. So every converted row is stamped
+`run.validity=external` and `run.purpose=upload`, and that has two deliberate consequences:
+
+- **It builds no baseline.** Baselines are built only from the purposes in
+  `benchmark_baseline_purposes` (`nightly`, `weekly`, `merge`), so a converted run never becomes the
+  median later runs are judged against. This is the part that matters: an *absent* purpose counts as
+  eligible, which is why the converter states one rather than leaving it off.
+- **It supports no regression on its own.** `external` ranks below `unqualified_env`, so a
+  `regressed` on a converted run is capped at `suspected` with reason `validity_external`.
+
+`--purpose nightly|weekly|merge` overrides the first of those, for a run you really did orchestrate as
+one of those — the validity stays `external` either way. There is no `--validity` or `--trust` flag:
+`run.trust` is assigned by the receiving channel and a results file carrying one is refused, and a
+producer asserting its own trustworthiness is what these caps exist to prevent.
+
+### The same run measured more than once
+
+`--repeats` folds inputs that convert to the same benchmark into one row — metrics meaned,
+`iterations` summed, the count recorded as `run_props["run.repeat_count"]`:
+
+```bash
+spyre-bench convert-vllm run1/bench.json run2/bench.json run3/bench.json \
+    --repeats --tensor-parallel 4 --arch s390x --out results/
+```
+
+Repeats are recognised by that identity, not by filename, so the usual case — one script writing
+one filename three times — works. `--repeat-metrics samples` keeps each repeat's value rather than
+meaning them; the store means a multi-sample metric for display either way. Without the flag, two
+inputs converging on one benchmark are refused, because writing them as two rows lets the store
+merge them silently. On the dashboard's **Convert vLLM JSON** tab the same thing is the
+*Average repeats of one run* checkbox.
+
 ## Air-gapped sites
 
 A site with no connection collects results, seals them into a bundle, verifies it offline, transfers it, and a

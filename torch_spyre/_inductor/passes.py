@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
 import inspect
 import logging
 import time
-from collections.abc import Iterator, Iterable
+from collections.abc import Iterable
 from typing import Optional, Any, Callable
 
 import torch
@@ -107,14 +106,16 @@ from .scheduler import (
 )
 from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
-from .loop_carries import apply_loop_carries
+from .bool_formats import unify_bool_formats
+from .loop_carries import apply_loop_carries, elide_loop_carry_self_copies
 from .loop_checker import check_loops
 from .loop_node import (
-    OpsView,
+    GuardedOperations,
     all_ops,
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
+    top_level,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
@@ -129,6 +130,7 @@ from .dump_cost_model import dump_cost_model
 # ``from .cost_model_pass import LAST_REPORT`` would bind one thread's value forever.
 from . import cost_model_pass as cost_model_pass_module
 from .cost_model_pass import CostReport, cost_model_pass
+from .package_key import torch_spyre_key
 from .split_multi_ops import split_multi_ops
 from .element_arrangement import (
     insert_ea_shuffle,
@@ -180,26 +182,33 @@ def _nodes_have_spyre_device(nodes: list[BaseSchedulerNode]) -> bool:
     )
 
 
-def _operations_have_spyre_device(operations: list[Operation]) -> bool:
+def _operations_have_spyre_device(operations: Iterable[Operation]) -> bool:
     return any(
         op.get_device() is not None and op.get_device().type == DEVICE_NAME
         for op in operations
     )
 
 
-def _count_ops(operations) -> int:
-    """Leaf op count; the splice leaves LoopNodes in the real list it returns."""
-    return sum(1 for _ in all_ops(operations))
+def _count_ops(operations: Iterable[Any]) -> int:
+    """How many ops ``operations`` yields (pass ``all_ops`` for the leaf count)."""
+    return sum(1 for _ in operations)
 
 
 def _uuid(passes: list[Callable]) -> Optional[Any]:
-    # A pass is hashed by its own source file, unless it is a wrapper that
-    # declares the real passes it runs via @_runs — then we hash those.
+    # The key covers the whole installed torch_spyre package
+    # (torch_spyre_key, #5149), so an edit to a lowering, the codegen, or _C
+    # invalidates the Inductor caches, not just an edit to a pass.
+    #
+    # A pass is still hashed by its own source file on top of that, unless it
+    # is a wrapper that declares the real passes it runs via @_runs — then we
+    # hash those. The package hash already covers every in-package file; the
+    # per-pass hash remains for a @_runs entry that lives outside the package.
     files = [
         inspect.getfile(fn) for p in passes for fn in getattr(p, "_pass_sources", (p,))
     ]
     # Use dict.fromkeys instead of set for deterministic order.
-    return get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    pass_files = get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    return f"{torch_spyre_key()}:{pass_files}"
 
 
 class _SpyreGraphPassPipeline(CustomGraphPass):
@@ -217,8 +226,11 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
         pipeline = type(self).__name__
         # len(graph.nodes) walks the node list, so only count when recording, and
         # count outside the region being described so the walk is not attributed
-        # to it.
-        counting = timing_recorder.is_enabled()
+        # to it. A profiler trace takes what a region starts with (pass names and
+        # input_nodes become span args); what it ends with is kept only by the
+        # JSON record, so the output counts are only taken for that.
+        recording = timing_recorder.is_enabled()
+        counting = recording or timing_recorder.is_trace_enabled()
         # FX-graph passes are already observed by upstream Inductor's
         # GraphTransformObserver (populates node.meta["from_node"]); no Spyre
         # observer is wrapped here.
@@ -239,10 +251,10 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
                     input_nodes=len(graph.nodes) if counting else 0,
                 ) as event:
                     p(graph)
-                if counting:
+                if recording:
                     event.meta["output_nodes"] = len(graph.nodes)
                     event.meta.update(COUNTERS.since(pass_counts))
-        if counting:
+        if recording:
             pipeline_event.meta["output_nodes"] = len(graph.nodes)
             pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
@@ -454,42 +466,25 @@ def _maybe_scratchpad_planning(graph: GraphLowering) -> None:
 
 
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
-    """The per-pass IR dump (``SPYRE_LOG_PASSES``), of the real nested list.
+    """The per-pass IR dump (``SPYRE_LOG_PASSES``), of the nested structure.
 
-    Called once the pass has returned and ``graph.operations`` is the real list
-    again, so a ``LoopNode`` prints its body indented under it.
+    Called once the pass has returned, so a ``LoopNode`` prints its body indented
+    under it.
     """
     if logger.isEnabledFor(logging.DEBUG) and _should_log_pass(pass_name):
-        logger.debug("AFTER %s\n%s", pass_name, format_operations(graph.operations))
-
-
-@contextlib.contextmanager
-def _flat_operations(graph: GraphLowering, pass_name: str) -> Iterator[None]:
-    """For one pre-scheduling pass: if the graph holds LoopNodes, show the pass
-    (and the observer, timing and logging around it) a flat view of them.
-
-    While the pass runs, ``graph.operations`` is a ``loop_node.OpsView`` over
-    the real nested list: it iterates the leaf ops in program order and refuses
-    edits (a pass edits with the ``loop_node`` helpers, which find the owning
-    list). The real list is put back afterwards. A pass that rebinds ``graph.operations``
-    to a new list would silently drop the nodes, so that raises.
-    """
-    real = graph.operations
-    if not has_loop_nodes(real):
-        yield
-        return
-    view = OpsView(real)
-    graph.operations = view
-    try:
-        yield
-    finally:
-        rebound = graph.operations
-        graph.operations = real
-    if rebound is not view:
-        raise RuntimeError(
-            f"pre-scheduling pass {pass_name} rebound graph.operations while "
-            "LoopNodes were present; edit it in place"
+        logger.debug(
+            "AFTER %s\n%s", pass_name, format_operations(top_level(graph.operations))
         )
+
+
+def _restore_real_list(graph: GraphLowering, guard: GuardedOperations) -> None:
+    """Put the list the guard holds back as ``graph.operations``.
+
+    Unconditionally: a pass that rebound ``graph.operations`` is named by
+    :meth:`_run_pass_loop`'s error, and what it bound is dropped, so the error
+    handlers and the expand on the error path see the graph's own list.
+    """
+    graph.operations = guard.real
 
 
 def _hand_off_loop_nodes(graph: GraphLowering) -> None:
@@ -616,6 +611,10 @@ class CustomPreSchedulingPasses:
             # that exercises every one with a carry: add a pass here only
             # after checking it the same way.
             apply_loop_carries,
+            elide_loop_carry_self_copies,
+            # Bools are stored as fp16 or fp32; give each op's operands one format.
+            # Needs the in-place carries above, to widen a carry's storage.
+            unify_bool_formats,
             propagate_spyre_tensor_layouts,
             validate_ops,
             optimize_restickify_locations,
@@ -655,7 +654,9 @@ class CustomPreSchedulingPasses:
             # Invariant: this must run before any pass that could insert a
             # consumer of a sharded buffer (its rejection loops only see the
             # graph as of this point); compute_ops' all-sharded check is the
-            # second net. Every division computes the op's span floors itself.
+            # second net. LX planning tiles only span-overflow groups that touch
+            # no sharded storage (span_overflow_tilings), so it adds no such
+            # consumer. Every division computes the op's span floors itself.
             plan_sharded_hbm,
             _distribute_work,
             #
@@ -670,15 +671,29 @@ class CustomPreSchedulingPasses:
         ]
 
     def __call__(self, graph: GraphLowering) -> None:
-        if not _operations_have_spyre_device(graph.operations):
+        if not _operations_have_spyre_device(all_ops(graph.operations)):
             return
 
+        # From here until the Scheduler, graph.operations refuses plain
+        # iteration and indexing: a pass names its read (flat_view, walk_ops,
+        # all_ops, top_level from loop_node), so a read that would miss a
+        # loop's body cannot be written by accident. Installed for loop-free
+        # graphs too, so a plain read fails on every graph, not only on the
+        # ones that happen to hold a loop. The finally hands the real list on.
+        guard = GuardedOperations(graph.operations)
+        graph.operations = guard
+        try:
+            self._run_guarded(graph, guard)
+        finally:
+            _restore_real_list(graph, guard)
+
+    def _run_guarded(self, graph: GraphLowering, guard: GuardedOperations) -> None:
         # This pipeline is a per-compile entry point for the observed passes,
         # so clear the dedup here so each compile warns afresh.
         reset_provenance_warnings()
         # Same "each compile starts from a clean slate" reason:
         # splice_while_loops (this pipeline's first pass, below) populates
-        # for_each_tile_lowering._MARKER_MAPS, keyed by id(graph.operations).
+        # for_each_tile_lowering._MARKER_MAPS, keyed by storage_id(graph.operations).
         # CPython can reuse a freed list's id across compiles, so a stale
         # entry left behind by an earlier compile risks colliding with (and
         # being silently mistaken for) this compile's own -- see
@@ -697,7 +712,8 @@ class CustomPreSchedulingPasses:
             if logger.isEnabledFor(logging.INFO):
                 with timing_recorder.stage(f"stage:{pipeline}:log_before"):
                     logger.info(
-                        "BEFORE PRE-SCHEDULING\n%s", format_operations(graph.operations)
+                        "BEFORE PRE-SCHEDULING\n%s",
+                        format_operations(top_level(graph.operations)),
                     )
 
             with timing_recorder.stage(f"stage:{pipeline}:pass_loop"):
@@ -705,7 +721,8 @@ class CustomPreSchedulingPasses:
                     self._run_pass_loop(graph)
                 except BaseException:
                     # An error in a pass must not leave nodes behind for an
-                    # error handler (or a fallback) to trip over.
+                    # error handler (or a fallback) to trip over, nor the guard.
+                    _restore_real_list(graph, guard)
                     expand(graph)
                     raise
                 _hand_off_loop_nodes(graph)
@@ -718,21 +735,26 @@ class CustomPreSchedulingPasses:
                 try:
                     check_final_operation_order(all_ops(graph.operations), pipeline)
                 except BaseException:
+                    _restore_real_list(graph, guard)
                     expand(graph)
                     raise
 
             if logger.isEnabledFor(logging.INFO):
                 with timing_recorder.stage(f"stage:{pipeline}:log_after"):
                     logger.info(
-                        "AFTER PRE-SCHEDULING\n%s", format_operations(graph.operations)
+                        "AFTER PRE-SCHEDULING\n%s",
+                        format_operations(top_level(graph.operations)),
                     )
 
             # Predicted runtime for this graph, or None when config.cost_model is off.
-            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so hashing it
-            # into the Inductor cache key (see _uuid) would invalidate caches for a
-            # report that cannot change the compiled result. The pass stores the report
-            # per-thread, readable as `last_cost_report`, so another pass or an external
-            # tool can compare two plans by total_us without compiling or running it.
+            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so it is not a
+            # graph transform and does not belong in the pass list. Its file is in the
+            # cache key anyway -- _uuid hashes the whole torch_spyre package
+            # (torch_spyre_key), and over-invalidating after an edit is the accepted
+            # trade-off, the one upstream's torch_key() makes too. The pass stores the
+            # report per-thread, readable as `last_cost_report`, so another pass or an
+            # external tool can compare two plans by total_us without compiling or
+            # running it.
             #
             # BEFORE the per-op dump on purpose: the report is the answer -- one number
             # and a per-kernel breakdown -- while the dump is the evidence behind it,
@@ -741,31 +763,40 @@ class CustomPreSchedulingPasses:
             with timing_recorder.stage(f"stage:{pipeline}:cost_model"):
                 cost_model_pass(graph)
             with timing_recorder.stage(f"stage:{pipeline}:cost_dump"):
-                dump_cost_model(graph.operations)
+                dump_cost_model(top_level(graph.operations))
             # Keep rich symbol-keyed ownership through every pre-Scheduler reader;
             # legacy coefficient transport exists only for Scheduler/codegen.
             with timing_recorder.stage(f"stage:{pipeline}:finalize_work_division"):
                 finalize_work_division_for_scheduler(graph)
 
         # Leaf ops, as the per-pass counts are: the list may now hold LoopNodes.
-        pipeline_event.meta["output_operations"] = _count_ops(graph.operations)
+        pipeline_event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
         pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
     def _run_pass_loop(self, graph: GraphLowering) -> None:
         """Run the pass list. Split out so it gets its own timed region."""
         pipeline = type(self).__name__
+        # The container __call__ installed: each pass must leave it in place.
+        # (It stays alive in __call__, so its id cannot be reused.)
+        installed = id(graph.operations)
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
-            with _flat_operations(graph, pass_name):
-                self._run_one_pass(graph, pipeline, pass_fn, pass_name)
+            self._run_one_pass(graph, pipeline, pass_fn, pass_name)
+            # A pass that rebinds graph.operations to a new list would drop the
+            # guard (and, on a graph with loops, the nodes), so that raises.
+            if id(graph.operations) != installed:
+                raise RuntimeError(
+                    f"pre-scheduling pass {pass_name} rebound graph.operations; "
+                    "edit it in place"
+                )
             # Loops a pass lowered (span-overflow tiling) become nodes here, once
-            # the view is back and the pass has stopped iterating the list.
+            # the pass has stopped iterating the list.
             build_pending_loop_nodes(graph)
             # The nested list, so a loop's body prints indented under its node.
             # Before the checker, so a violation still comes with the dump.
             _log_after_pass(graph, pass_name)
-            # After the view is put back: the checker reads the real tree, and a
-            # violation then names the pass that left it.
+            # The checker reads the tree, and a violation then names the pass
+            # that left it.
             check_loops(graph, where=pass_name)
 
     def _run_one_pass(
@@ -789,7 +820,7 @@ class CustomPreSchedulingPasses:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.
-            event.meta["output_operations"] = _count_ops(graph.operations)
+            event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the

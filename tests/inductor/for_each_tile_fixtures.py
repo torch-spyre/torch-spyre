@@ -386,6 +386,84 @@ def nested_split_m_then_k_reference(X: torch.Tensor, Y: torch.Tensor) -> torch.T
     return torch.cat(rows, dim=0)
 
 
+EXPERT_TOKEN_TILE = 256
+
+
+def nested_expert_weight_tile_fn(
+    x: torch.Tensor, w: torch.Tensor, acc: torch.Tensor
+) -> torch.Tensor:
+    """Nested map over experts, carry over token tiles: ``acc += x_t @ w[e]``.
+
+    The outer loop hands each expert's ``[K, N]`` slice of the graph input ``w``
+    to the inner loop as an operand, so lowering keeps it as a per-trip tile
+    copy; the inner matmul reads that copy every token trip. This is the copy
+    read-copy elision may remove (the RFC48 sparse-MoE expert weights).
+    """
+
+    def expert_body(partial, tiles):
+        (w_e,) = tiles
+        w_e = w_e.squeeze(0)
+
+        def token_body(carry, token_tiles):
+            x_t, w_tile = token_tiles
+            return carry + x_t.squeeze(0) @ w_tile, None
+
+        out, _ = for_each_tile(
+            token_body,
+            (x.reshape(-1, EXPERT_TOKEN_TILE, x.shape[-1]), w_e),
+            dims=(0, None),
+            tile_size=1,
+            init=partial,
+        )
+        return out, None
+
+    out, _ = for_each_tile(expert_body, (w,), dims=(0,), tile_size=1, init=acc)
+    return out
+
+
+def nested_expert_weight_tile_reference(
+    x: torch.Tensor, w: torch.Tensor, acc: torch.Tensor, round_fn=lambda t: t
+) -> torch.Tensor:
+    """The same accumulation in eager Python; ``round_fn`` rounds the carry after
+    every add, as the device stores it between trips."""
+    out = acc.clone()
+    for e in range(w.shape[0]):
+        for t in range(0, x.shape[0], EXPERT_TOKEN_TILE):
+            out = round_fn(out + x[t : t + EXPERT_TOKEN_TILE] @ w[e])
+    return out
+
+
+def routed_expert_scale_fn(x: torch.Tensor, route: torch.Tensor) -> torch.Tensor:
+    """Map over experts: ``acc += x * route[:, e]``, from a 2-D ``[T, E]`` route.
+
+    The expert-major copy of ``route`` (the dense MoE prefill's relayout) puts
+    each token's weight at the start of its own stick; a direct read of ``route``
+    instead advances one element along its stick dim per expert, which the
+    codegen cannot apply (#7339).
+    """
+    per_expert = route[..., None].permute(1, 0, 2).contiguous()
+
+    def expert_body(acc, tiles):
+        (weight,) = tiles
+        return acc + x * weight.squeeze(0), None
+
+    out, _ = for_each_tile(
+        expert_body, (per_expert,), dims=(0,), tile_size=1, init=torch.zeros_like(x)
+    )
+    return out
+
+
+def routed_expert_scale_reference(
+    x: torch.Tensor, route: torch.Tensor, round_fn=lambda t: t
+) -> torch.Tensor:
+    """The same accumulation in eager Python; ``round_fn`` rounds the carry after
+    every add, as the device stores it between trips."""
+    out = torch.zeros_like(x)
+    for e in range(route.shape[1]):
+        out = round_fn(out + round_fn(x * route[:, e, None]))
+    return out
+
+
 B = 2
 
 
@@ -1154,6 +1232,46 @@ def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tens
     return (A.float() + B).half()
 
 
+def upcast_add_chain_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, plus fp32
+    pointwise ops between the loop's stacked fp32 output and the final
+    ``.half()``.
+
+    The ``* 2 + 3`` readers sit two ops away from the stacked output, so they
+    check that the output's staggered element arrangement reaches ops beyond
+    the first reader after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return (out * 2.0 + 3.0).half()
+
+
+def upcast_add_chain_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return ((A.float() + 1.0) * 2.0 + 3.0).half()
+
+
+def upcast_add_fp32_out_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, keeping the
+    fp32 output: the loop's staggered stacked output is read back to the host
+    directly, one fp32 pointwise op after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out * 2.0
+
+
+def upcast_add_fp32_out_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return (A.float() + 1.0) * 2.0
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1712,6 +1830,28 @@ def scatter_carry_fn(values, indices, output, *, transpose_source=False):
         dims=(0, 0),
         tile_size=1,
         init=(torch.zeros_like(values[0]), output),
+    )
+    return result
+
+
+def scatter_add_zero_init_fn(values, indices, *, rows):
+    """An in-graph zero accumulator that every step ``index_add``s into.
+
+    The functional ``index_add`` clones its destination and scatters into the
+    clone; once ``apply_loop_carries`` binds that clone to the accumulator, it
+    is a full-buffer identity copy of the storage into itself on every trip,
+    which ``loop_carries.elide_loop_carry_self_copies`` removes. This is the
+    routed-MoE accumulate shape the pass exists for.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(dst, tiles):
+        value, ids = tiles
+        return dst.index_add(0, ids[0], value[0]), None
+
+    init = torch.zeros(rows, values.shape[-1], dtype=values.dtype, device=values.device)
+    result, _ = for_each_tile(
+        body, (values, indices), dims=(0, 0), tile_size=1, init=init
     )
     return result
 

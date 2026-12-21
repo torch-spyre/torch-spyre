@@ -39,7 +39,6 @@ from torch._inductor.exc import InductorError
 from inductor.utils_inductor import (  # type: ignore[attr-defined]
     cached_randn,
     compare_with_cpu,
-    expects_raise,
 )
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
@@ -839,7 +838,6 @@ _ISSUE_6497_CASES = {
 
 _ISSUE_6487_XFAIL = _loop_structure_xfail(6487)
 _ISSUE_6487_CASES = {
-    "a8_mean_r2_d0_bf16",
     "d1_prod_r4_d1_3_kd_false_fp32",
 }
 
@@ -847,18 +845,6 @@ _ISSUE_6898_XFAIL = _mismatch_xfail(6898)
 _ISSUE_6898_CASES = {
     "d1_mean_r2_d1_kd_false_fp16",
 }
-
-# TODO(#6750): fp16 cumsum lowering is missing on Spyre (raises "store value of
-# unexpected type Constant"). Once #6750 lands, convert this assertion into a
-# positive test.
-CUMSUM_FP16_REJECTED = {
-    "c2_cumsum_r2_d0_fp16",
-    "c2_cumsum_r2_d1_fp16",
-}
-CUMSUM_FP16_MISSING = (
-    InductorError,
-    r"Unsupported.*store value of unexpected type .*Constant",
-)
 
 
 def _dynamic_batch_params():
@@ -877,7 +863,6 @@ def _dynamic_batch_params():
             ],
         )
         for c in CASES
-        if c.name not in CUMSUM_FP16_REJECTED
     ]
 
 
@@ -959,25 +944,6 @@ def test_dynamic_batch_one_compile_matches_cpu(case: Case):
     assert counters["stats"]["unique_graphs"] == 1, (
         f"{case.name}: a runtime size caused a recompile"
     )
-
-
-@expects_raise
-@pytest.mark.parametrize("name", sorted(CUMSUM_FP16_REJECTED))
-def test_cumsum_fp16_is_rejected(name: str):
-    """fp16 cumsum over a declared dim is rejected at compile.
-
-    TODO(#6750): fp16 cumsum lowering is missing on Spyre.
-    """
-    (case,) = [c for c in CASES if c.name == name]
-    dyn_cpu, static_cpu = make_inputs(case, case.hi)
-    spec = {"min": case.lo, "max": case.hi, "granularity": case.tile}
-    dyn = [t.to(DEVICE_NAME, dynamic={0: spec}) for t in dyn_cpu]
-    static = [t.to(DEVICE_NAME) for t in static_cpu]
-    compiled = torch.compile(build_traced(case), backend="inductor", fullgraph=True)
-
-    error_type, message = CUMSUM_FP16_MISSING
-    with pytest.raises(error_type, match=message):
-        compiled(*dyn, *static)
 
 
 def test_resize_outside_the_declared_range_is_refused():
