@@ -188,16 +188,14 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
 
     from torch_spyre._inductor.loop_queries import LoopProgram
     from torch_spyre._inductor.optimizer import builder
+    from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
     family = SimpleNamespace(
         __name__="Family",
         generates_divisions=lambda: ranks_by_cost,
     )
-    planner = SimpleNamespace(
-        layout_planning=family, _pricing_operations=lambda lowering, boxes: []
-    )
     graph = graph_of([], 0)
-    lowering = SimpleNamespace(operations=[])
+    lowering = SimpleNamespace(operations=[], get_output_names=lambda: [])
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
         mock.patch.object(builder, "mem_usage_by_buf", return_value={}) as mem_usage,
@@ -206,7 +204,7 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
             graph,
             lowering,
             program=LoopProgram([], input_names=()),
-            planner=planner,
+            solver=SolverType(family=family),
         )
     assert graph.hardware.cost(graph) == (0 if built else None)
     assert mem_usage.called == built
