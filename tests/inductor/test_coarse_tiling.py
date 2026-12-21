@@ -113,6 +113,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from torch_spyre._inductor.optimizer.graph import ceil_div
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -9117,7 +9118,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
             build = builder_module.BuildPass(
-                builder_module.SPYRE_V1,
+                SPYRE_V1,
                 graph,
                 LoopProgram(graph.operations, input_names=()),
                 allocator,
@@ -9154,7 +9155,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
-            Builder().build_pass(
+            Builder(SPYRE_V1).build_pass(
                 graph,
                 program=program,
                 planner=allocator,

@@ -37,7 +37,7 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
     connect,
 )
-from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
+from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
 from torch_spyre._inductor.optimizer.pins import (
     build_optimization_graph,
@@ -490,7 +490,7 @@ class Builder:
     solver is one that generates -- its op's split space.
     """
 
-    def __init__(self, hardware: Hardware = SPYRE_V1) -> None:
+    def __init__(self, hardware: Hardware) -> None:
         self.hardware = hardware
 
     def build(

@@ -806,7 +806,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
     Integration check for the real ``_tiling_candidates`` wiring (config gates ->
     ``enumerate_tile_options`` -> the read-distance filter): under
     ``auto_coarse_tiling`` an unpinned op whose untiled read overflows
-    ``MAX_SPAN_BYTES`` loses the untiled option -- it must be tiled to fit --
+    the span limit loses the untiled option -- it must be tiled to fit --
     while a fitting op keeps it, and an op that cannot be tiled to fit raises
     ``Unsupported``, matching the span-overflow planner's own gate. No device or
     solve is needed: ``_tiling_candidates`` is a pure function of the op and

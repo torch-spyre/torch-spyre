@@ -96,6 +96,7 @@ from .optimizer.division_frame import (
     has_qfp8wt_tensor,
 )
 from .optimizer.graph import Box, SpyreOptimizationGraph
+from .optimizer.hardware import span_limit
 from .optimizer.nodes import MatmulNode
 from .optimizer.rules import constraints_for_op
 from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
@@ -104,9 +105,6 @@ if TYPE_CHECKING:
     from .wsr.enumerate_tilings import TilingSpace
 
 logger = get_inductor_logger("work_division")
-
-# Maximum memory-access span per core: 256MB hardware limit
-MAX_SPAN_BYTES = 256 * 1024 * 1024
 
 
 @dataclasses.dataclass
@@ -175,7 +173,7 @@ def _has_span_floors(op: Operation) -> bool:
 
 def span_floors(op: Operation) -> dict[Symbol, int]:
     """The hard minimum split per axis that keeps every tensor of ``op``
-    within ``MAX_SPAN_BYTES`` per core, computed from ``op`` as it is now.
+    within the span limit per core, computed from ``op`` as it is now.
 
     Every division of ``op`` must meet these floors. Empty for an op that is
     not divided (see :func:`_has_span_floors`) or that fits on one core.
@@ -675,7 +673,7 @@ def _coordinate_span(
         for v in coord.free_symbols:
             term = coord.xreplace(dict.fromkeys(coord.free_symbols - {v}, Integer(0)))
             # Per-core span is a hardware-bound quantity that must be checked
-            # against MAX_SPAN_BYTES.
+            # against the span limit.
             R = _effective_size(v, it_space_orig)
             if v in td.whole_stick_vars and coord == v:
                 R = max(R, int(device_size[d]))
@@ -695,12 +693,12 @@ def raise_if_per_core_overflow(
     splits: dict[Symbol, int],
     op_name: str,
 ) -> None:
-    """Raise Unsupported if any tensor's per-core memory span exceeds MAX_SPAN_BYTES."""
+    """Raise Unsupported if any tensor's per-core memory span exceeds the span limit."""
     for td in tensor_deps:
         if _is_indirectly_accessed(td):
             continue
         per_core_span = get_per_core_span(td, splits, it_space_orig)
-        if per_core_span > MAX_SPAN_BYTES:
+        if per_core_span > span_limit():
             dl = td.layout.device_layout
             gap_note = (
                 f", including the sweep over gap dim {td.sweep_dim}, which no split "
@@ -713,7 +711,7 @@ def raise_if_per_core_overflow(
                 f"{per_core_span / (1024 * 1024):.3f} MB "
                 f"(shape={list(td.layout.size)}, dtype={td.layout.dtype}, "
                 f"device_size={list(dl.device_size)}, splits={splits}{gap_note}) "
-                f"exceeds hardware limit of {MAX_SPAN_BYTES / (1024 * 1024):.2f} MB"
+                f"exceeds hardware limit of {span_limit() / (1024 * 1024):.2f} MB"
             )
 
 
@@ -751,13 +749,13 @@ def must_split_vars(
     blocked: set[Symbol] | None = None,
 ) -> dict[Symbol, int]:
     """Return the minimum splits per iteration variable to keep each tensor's
-    memory span within MAX_SPAN_BYTES.
+    memory span within the span limit.
 
     Processes tensors one at a time, carrying accumulated_splits forward so
     splits committed for one tensor reduce the search space for subsequent ones.
     For each violating tensor, iterates device dimensions outer to inner and
     searches for the joint split combination (Cartesian product over contributing
-    variables) that brings the span closest to (but not exceeding) MAX_SPAN_BYTES.
+    variables) that brings the span closest to (but not exceeding) the span limit.
     If no combo satisfies the limit, picks the one that minimizes the span.
     Gives up on a dimension when the committed splits still leave it evaluating
     to > 1, meaning inner dimensions cannot reduce the span further.
@@ -777,7 +775,7 @@ def must_split_vars(
     blocked = blocked or set()
 
     for td in tensor_deps:
-        if get_per_core_span(td, accumulated_splits, it_space_orig) <= MAX_SPAN_BYTES:
+        if get_per_core_span(td, accumulated_splits, it_space_orig) <= span_limit():
             continue
 
         for coord in td.device_coords[:-1]:
@@ -836,7 +834,7 @@ def must_split_vars(
 
                 span = get_per_core_span(td, trial, it_space_orig)
 
-                if span <= MAX_SPAN_BYTES:
+                if span <= span_limit():
                     if best_within is None or (math.prod(combo), -span) < (
                         math.prod(best_within[1]),
                         -best_within[0],
@@ -861,7 +859,7 @@ def must_split_vars(
             for v, s in zip(split_vars, best_combo):
                 accumulated_splits[v] = s
 
-            if best_span <= MAX_SPAN_BYTES:
+            if best_span <= span_limit():
                 break
 
             # Still above the limit. If this coord still evaluates to > 1 under
@@ -887,7 +885,7 @@ def must_split_vars(
                     f"Cannot satisfy span limit for tensor {td.dep.name}: "
                     f"coord={coord} still evaluates to {per_core_coord_size} after splits. "
                     f"Inner dimensions cannot reduce span further. "
-                    f"Best span={best_span}, limit={MAX_SPAN_BYTES}."
+                    f"Best span={best_span}, limit={span_limit()}."
                 )
                 break
 
@@ -1240,7 +1238,7 @@ class WorkDivisionContext:
 
     def obeys_op_constraints(self, splits: dict[Symbol, int]) -> bool:
         """The subset of :meth:`is_legal` intrinsic to the op, dropping the
-        core budget, the ``MAX_SPAN_BYTES`` cap, the span floors and
+        core budget, the span limit, the span floors and
         the divisibility check -- so a split committed under one core budget
         stays legal under another.
 
@@ -1278,7 +1276,7 @@ class WorkDivisionContext:
 
     def _spans_within_cap(self, splits: dict[Symbol, int]) -> bool:
         return all(
-            get_per_core_span(td, splits, self.it_space) <= MAX_SPAN_BYTES
+            get_per_core_span(td, splits, self.it_space) <= span_limit()
             for td in self.tensor_deps
         )
 
@@ -1523,7 +1521,7 @@ class OpSplitSpace:
     is judged in its own per-tile frame (:func:`work_division_context_for_op`
     with that tiling), as the CP-SAT menu is. A tile level cuts its axis's
     extent, so the core splits that still divide it exactly are narrower; it
-    cuts the per-core span too, so ``MAX_SPAN_BYTES`` may admit a split map the
+    cuts the per-core span too, so the span limit may admit a split map the
     untiled op cannot take.
 
     So the per-axis domains are not nested. Each frame computes its own span
@@ -2276,7 +2274,7 @@ def _compute_span_floors(
     frame: DivisionFrame,
     constraints: ConstraintResult,
 ) -> dict[Symbol, int]:
-    """Hard minimum splits for MAX_SPAN_BYTES of ``op`` in ``frame``.
+    """Hard minimum splits for the span limit of ``op`` in ``frame``.
 
     ``constraints`` is ``op``'s constraint result in ``frame``, with nothing
     committed.
@@ -2318,7 +2316,7 @@ def _compute_span_floors(
     if len(reduction_vars_to_split) > 1:
         raise Unsupported(
             f"Cannot satisfy hardware memory span limit "
-            f"({MAX_SPAN_BYTES / (1024**2):.3f}MB) without splitting "
+            f"({span_limit() / (1024**2):.3f}MB) without splitting "
             f"{len(reduction_vars_to_split)} reduction dimension(s) "
             f"({reduction_vars_to_split}), but the backend supports at most 1."
         )

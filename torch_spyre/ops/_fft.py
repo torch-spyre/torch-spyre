@@ -187,7 +187,7 @@ def _device_dft_matrix(n: int, inverse: bool, device: str) -> torch.Tensor:
 # Largest single-transform length run as one direct (2n, 2n) matmul. The
 # direct weight is 8*n^2 bytes in HBM; measured on device it is correct and
 # fastest up to n=32768, above which it exceeds either the 256 MiB per-core
-# access span (MAX_SPAN_BYTES, at low batch) or HBM capacity (at high batch),
+# access span (Hardware.span_limit, at low batch) or HBM capacity (at high batch),
 # and fp16 accumulation error nears the usable limit. Longer transforms fall
 # back to the four-step factorization -- slower (a serial chain of sub-DFTs)
 # but it fits and is more accurate. Override with TORCH_SPYRE_FFT_DIRECT_MAX.

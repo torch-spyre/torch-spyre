@@ -45,7 +45,7 @@ from torch_spyre._inductor.optimizer.division_frame import (
     port_facts,
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
+from torch_spyre._inductor.optimizer.hardware import OpFactory, target_hardware
 from torch_spyre._inductor.optimizer.nodes import (
     CoarseTileLocal,
     ComputeNode,
@@ -960,7 +960,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
 
 def node_for_op(op: ComputedBuffer) -> OpNode | Restickify:
     """The graph object that carries ``op``'s rules, for a caller with no graph."""
-    return OpFactory(SPYRE_V1).make(op)
+    return OpFactory(target_hardware()).make(op)
 
 
 def splits_while_stuck(

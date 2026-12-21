@@ -35,7 +35,7 @@ from torch_spyre._inductor.optimizer.graph import (
     PinSource,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.hardware import target_hardware
 
 if TYPE_CHECKING:
     import sympy
@@ -136,7 +136,7 @@ def pin_restickify(
 def _graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
     graph = built_graph(lowering)
     if graph is None:
-        graph = SpyreOptimizationGraph([], 0, SPYRE_V1)
+        graph = SpyreOptimizationGraph([], 0, target_hardware())
         setattr(lowering, _GRAPH_ATTR, graph)
     return graph
 

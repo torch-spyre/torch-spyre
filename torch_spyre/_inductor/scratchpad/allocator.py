@@ -77,7 +77,11 @@ from torch_spyre._inductor.optimizer.builder import (
     Builder,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
-from torch_spyre._inductor.optimizer.hardware import Hardware, SPYRE_V1
+from torch_spyre._inductor.optimizer.hardware import (
+    Hardware,
+    span_limit,
+    target_hardware,
+)
 from torch_spyre._inductor.optimizer.pins import (
     built_graph,
     decide_division,
@@ -942,7 +946,7 @@ def _spec_within_read_distance(
     op: ComputedBuffer, spec: TileSpec, max_cores: int
 ) -> bool:
     """True when tiling ``op`` by ``spec`` keeps every per-core read span within
-    ``MAX_SPAN_BYTES`` (the MVLOC read-distance limit).
+    the span limit (the MVLOC read-distance limit).
 
     Reuses ``_remaining_span_candidates_after_tile`` -- the post-tile span
     validator the span-overflow planner uses -- so a candidate is admitted only
@@ -1005,7 +1009,7 @@ def _drop_read_distance_violations(
 
     The CP-SAT discovery path (``auto_coarse_tiling``) enumerates tilings with no
     span term in its cost model, so a chosen ``TileSpec`` is never otherwise
-    checked against ``MAX_SPAN_BYTES``. This applies the span-overflow planner's
+    checked against the span limit. This applies the span-overflow planner's
     own gate to the discovered option set: a coarse tiling only shrinks a
     per-core span, so an op under no pressure loses nothing, but the untiled
     option (and any tiling that fails to bring an overflowing read back under the
@@ -1024,12 +1028,10 @@ def _drop_read_distance_violations(
         spec for spec in options if _spec_within_read_distance(op, spec, max_cores)
     ]
     if not surviving:
-        from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
-
         raise Unsupported(
             f"Cannot tile {op.get_name()}: no discovered coarse tiling keeps the "
             "per-core read span within the read-distance limit of "
-            f"{MAX_SPAN_BYTES / (1024**2):.3f} MB; the untiled read and every "
+            f"{span_limit() / (1024**2):.3f} MB; the untiled read and every "
             "candidate tiling overflow it."
         )
     return surviving
@@ -1275,7 +1277,7 @@ class ScratchpadAllocator:
                 "LX relayout is not supported by %s; continuing without relayout",
                 _planner_name(self),
             )
-        return Builder(SPYRE_V1).build(
+        return Builder(target_hardware()).build(
             graph, program=program, planner=self, menus=span_overflow_menus
         )
 
@@ -2064,7 +2066,7 @@ class ScratchpadAllocator:
         only option is the untiled ``TileSpec``, so enumeration and every
         downstream plan stay bit-identical to today. When it does, the op is offered the
         output-axis tilings it could take, minus any whose per-core read span
-        would still exceed the read-distance limit (``MAX_SPAN_BYTES``); the
+        would still exceed the read-distance limit (``span_limit``); the
         untiled option is dropped too when the op's own full-size read
         overflows, and an op with no fitting tiling raises ``Unsupported`` (see
         :func:`_drop_read_distance_violations`).
@@ -2125,7 +2127,7 @@ class ScratchpadAllocator:
         # Discovery offers the op tilings the solve is free to pick, but
         # the CP-SAT cost model carries no span term, so a discovered TileSpec is
         # never otherwise checked against the hardware read-distance limit
-        # (MAX_SPAN_BYTES) the span-overflow planner enforces. Drop any candidate
+        # (span_limit) the span-overflow planner enforces. Drop any candidate
         # whose per-core read span would still overflow that limit -- including
         # the untiled option when the op's own full-size read overflows -- so the
         # solve can never choose a tiling that reintroduces the very span
@@ -3206,7 +3208,7 @@ def solve_decides_work_division() -> bool:
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
     try:
-        return family_for(config.layout_solver, SPYRE_V1) is not None
+        return family_for(config.layout_solver, target_hardware()) is not None
     except ValueError:
         # An unknown solver is plan_allocation's error to raise, not this one's.
         return False
@@ -3248,7 +3250,7 @@ def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
     try:
-        allocator = allocator_for(family_for(config.layout_solver, SPYRE_V1))
+        allocator = allocator_for(family_for(config.layout_solver, target_hardware()))
     except ValueError:
         # A solver config allocator_for refuses; plan_allocation raises it.
         return False
@@ -3296,7 +3298,8 @@ def plan_allocation(lowering: GraphLowering) -> None:
     if not config.lx_planning:
         return
     anchor_lx_relayout_ownership(lowering)
-    _plan_with(lowering, allocator_for(family_for(config.layout_solver, SPYRE_V1)))
+    family = family_for(config.layout_solver, target_hardware())
+    _plan_with(lowering, allocator_for(family))
 
 
 def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:

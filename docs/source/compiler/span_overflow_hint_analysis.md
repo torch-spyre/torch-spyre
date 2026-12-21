@@ -3,7 +3,7 @@
 ## Background
 
 Spyre kernels must keep each core's memory-address span within the hardware
-limit (`MAX_SPAN_BYTES`, (256 MB)).  Normal `work_division` splits work
+limit (`span_limit` of the card, `optimizer/hardware.py`: 256 MB).  Normal `work_division` splits work
 across cores, but some physical layouts still expose a span that is too large
 for one core.  When that happens, backend compilation can fail with Work
 Division warnings, deeptools mutable-address failures, or immediate/EAR boundary
@@ -31,7 +31,7 @@ The planner answers this question for one op:
 
 > If Work Division gives this op no useful span reduction, can output-range
 > coarse tiling make every relevant output/input span fit under
-> `MAX_SPAN_BYTES`?
+> `span_limit`?
 
 The important design choice is conservative validation: automatic tiles must be
 safe even if Work Division later chooses a different split dimension or cannot
@@ -42,7 +42,7 @@ parallelism, but correctness must not depend on it.
 
 This section gives examples for the main cases the pass handles.  Shapes are
 representative; exact split counts can vary with Spyre physical layout, dtype,
-`SENCORES`, and `MAX_SPAN_BYTES`.
+`SENCORES`, and `span_limit`.
 
 ### 1. Pointwise Output Span Overflow
 
@@ -393,7 +393,7 @@ Code flow:
 _input_span_candidates
   -> _supports_reduction_range_tiling(op) == True
   -> _bmm_k_span_infos  (name retained; now covers sum/prod/max/min too)
-       -> reduction-only coordinate span > MAX_SPAN_BYTES
+       -> reduction-only coordinate span > span_limit
        -> SpanOverflowCandidate(is_reduction=True)
   -> _search_min_cost_tile_plan
        -> _split_candidates_for_axis -> _bmm_k_split_candidates (exact divisors)
@@ -423,7 +423,7 @@ for example a device dimension whose coordinate is a sum of independent terms
 in `h` and `l`.  Earlier this was skipped outright because coordinate
 discovery only accepted a coordinate driven by exactly one output symbol; that
 silently dropped the coordinate from span analysis entirely, so its span was
-never checked against `MAX_SPAN_BYTES` even after tiling other dims.
+never checked against `span_limit` even after tiling other dims.
 
 `_coordinate_span_elems` computes a conservative span bound by summing each
 free symbol's independent contribution, so a coordinate mixing two or more
@@ -578,7 +578,7 @@ physical address-coordinate analysis:
 3. compute physical device coordinates for the output layout;
 4. walk non-stick device coordinates;
 5. create one `SpanOverflowCandidate` per output symbol that controls a
-   coordinate whose span exceeds `MAX_SPAN_BYTES` -- a coordinate jointly
+   coordinate whose span exceeds `span_limit` -- a coordinate jointly
    controlled by several output symbols contributes one candidate per
    contributing dim (see [Coordinate Jointly Controlled by Two Output
    Symbols](#9-coordinate-jointly-controlled-by-two-output-symbols)).
@@ -798,7 +798,7 @@ Then `_remaining_span_candidates_after_tile` checks:
   shrunk to the hypothetical per-tile domain;
 - reduction/BMM input spans using the candidate split map.
 
-Only if no output or relevant input spans remain above `MAX_SPAN_BYTES` does the
+Only if no output or relevant input spans remain above `span_limit` does the
 planner return a `SpanOverflowTilePlan`.
 
 This is the key safety property: the accepted tile combination is validated

@@ -418,7 +418,7 @@ The optimization graph lives in `torch_spyre/_inductor/optimizer/`:
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve, their candidates and menus; `price_nodes` |
 | `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
 | `apply_plan.py` | `apply_plan`, which writes a decided graph into the lowering |
-| `cost.py`, `hardware.py` | `spyre_v1_cost` and its tie-break terms; `Hardware`, `SPYRE_V1` |
+| `cost.py`, `hardware.py` | `spyre_v1_cost` and its tie-break terms; `Hardware` (cost, address alignment, `span_limit`), `SPYRE_V1`, `target_hardware` |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
 | `steps.py`, `symbols.py`, `flags.py`, `nodes.py` | `Restickify` and `Relayout` steps, `Sym`, `Restriction`, node types |
 
@@ -450,7 +450,7 @@ plan_allocation(graph)
 ```
 
 `plan_allocation` anchors relayout ownership (`anchor_lx_relayout_ownership`),
-asks `family_for(config.layout_solver, SPYRE_V1)` for the family that solves,
+asks `family_for(config.layout_solver, target_hardware())` for the family that solves,
 and builds the allocator over it (`allocator_for`):
 
 - `cpsat` gives `OrToolsFamily`, or no family when OR-Tools is not
