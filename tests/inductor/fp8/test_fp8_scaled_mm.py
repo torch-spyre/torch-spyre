@@ -727,6 +727,96 @@ class TestFP8UnalignedShapes:
             out.float(), w.to(E4M3).float(), atol=2**-6, rtol=2**-3
         )
 
+    def test_unaligned_k_computed_rhs(self):
+        """The FP8 matmul RHS is computed in the graph, qfp8wt(relu(w)), with K off
+        a stick: it is padded at its producer like a weight (#2831). Small integer
+        inputs are exact in fp16 and E4M3, and every partial sum stays below 2048,
+        so the result must equal the CPU reference."""
+        M, K, N = 8, 130, 128
+        g = torch.Generator().manual_seed(7)
+        a = torch.randint(-1, 2, (M, K), generator=g).to(FP16)
+        w = torch.randint(-8, 9, (K, N), generator=g).to(FP16)
+
+        def fn(a, w, s):
+            rhs = torch.ops.spyre.qfp8wt(torch.relu(w))
+            return torch.ops.aten._scaled_mm(
+                torch.ops.spyre.quantize_fp8_with_scale(a, s),
+                rhs,
+                scale_a=None,
+                scale_b=None,
+                bias=None,
+                out_dtype=FP16,
+            )
+
+        out = _compile(fn)(a.to(DEVICE), w.to(DEVICE), _st16(1.0, DEVICE)).cpu()
+        ref = a.to(E4M3).float() @ torch.relu(w).to(E4M3).float()
+        torch.testing.assert_close(out.float(), ref, atol=0, rtol=0)
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=InductorError,
+        reason="https://github.com/torch-spyre/torch-spyre/issues/7422: a "
+        "rank-4 FP8 matmul RHS with K=80 is not padded at its producer; the generic "
+        "padding leaves the matmul without a QFP8WT input, and work division raises "
+        "StopIteration",
+    )
+    def test_unaligned_k_rank4_kt_view(self):
+        """Attention QK^T as in test_fp8_scaled_bmm_kt_view, with head dim D=80: the
+        RHS is qfp8wt of k transposed, [B, H, D, S], so K=D is off a stick."""
+        q, k = (torch.rand(1, 32, 128, 80, dtype=FP16) for _ in range(2))
+        sa, sb = _st16(2.0), _st16(3.0)
+
+        def fn(q, k, sa, sb):
+            w = torch.ops.spyre.quantize_weight_fp8_with_scale(k.transpose(-1, -2), sb)
+            return torch.ops.spyre.scaled_bmm(
+                torch.ops.spyre.quantize_fp8_with_scale(q, sa),
+                w,
+                scale_a=sa,
+                scale_b=sb,
+                out_dtype=FP16,
+            )
+
+        out = _compile(fn)(*(t.to(DEVICE) for t in (q, k, sa, sb))).cpu()
+        ref = _pipeline_ref(q, k.transpose(-1, -2), 2.0, 3.0)
+        torch.testing.assert_close(out, ref, atol=0.1, rtol=0.05)
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=InductorError,
+        reason="https://github.com/torch-spyre/torch-spyre/issues/7423: an FP8 "
+        "matmul RHS with a declared dynamic K is not padded at its producer; the "
+        "generic padding pads from the declared maximum and its access starts at an "
+        "offset computed from the declared size, which layout propagation refuses "
+        "(Unsupported)",
+    )
+    def test_unaligned_k_symbolic(self):
+        """K is declared dynamic on both inputs (tensor.to(..., dynamic=...)) and is
+        130 at the call, off a stick. A declaration cannot reserve the stick dim, so
+        the activation is passed as [K, M] and transposed in the graph."""
+        M, K, N = 8, 130, 128
+        spec = {"min": K, "max": 2 * K, "granularity": K}
+        a, w = _make_rand_inputs(M, 2 * K, N)
+        a_d = a.t().contiguous().to(DEVICE, dynamic={0: spec})
+        w_d = w.to(DEVICE, dynamic={0: spec})
+        a_d.resize_((K, M))
+        w_d.resize_((K, N))
+        one = _st16(1.0, DEVICE)
+
+        def fn(a_t, w, s):
+            return torch.ops.aten._scaled_mm(
+                torch.ops.spyre.quantize_fp8_with_scale(a_t.t(), s),
+                torch.ops.spyre.quantize_weight_fp8_with_scale(w, s),
+                scale_a=None,
+                scale_b=None,
+                bias=None,
+                out_dtype=FP16,
+            )
+
+        out = _compile(fn)(a_d, w_d, one).cpu()
+        # The reference reads the inputs back at the size the call sees.
+        ref = _pipeline_ref(a_d.cpu().t(), w_d.cpu(), 1.0, 1.0)
+        torch.testing.assert_close(out, ref, atol=0.1, rtol=0.05)
+
     def test_unaligned_k_weight_also_returned(self):
         """A weight both returned and used by the matmul: the matmul reads a padded
         copy, and the returned weight keeps its [K, N] shape and values (#2831)."""
@@ -846,7 +936,7 @@ class TestFP8UnalignedShapes:
         a, w = _make_rand_inputs(M, K, N, seed=92, device=DEVICE)
 
         fn_c = _compile(_pipeline_fn)
-        with pytest.raises(InductorError, match="FP8 weight with N=2880"):
+        with pytest.raises(InductorError, match="FP8 matmul RHS with N=2880"):
             fn_c(a, w, sa, sw)
 
     @pytest.mark.slow
