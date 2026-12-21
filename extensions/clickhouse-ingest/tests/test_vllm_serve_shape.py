@@ -26,8 +26,8 @@ SHAPE = {
     "tp": 4,
     "device_count": 4,
     "max_model_len": 8192,
-    "precision": "auto",
-    "kv_cache_dtype": "auto",
+    "precision_flag": "auto",
+    "kv_cache_dtype_flag": "auto",
     "prefix_caching": "true",
     "speculative_decoding": "none",
     "dataset": "custom",
@@ -96,6 +96,22 @@ def test_unknown_shape_keys_are_dropped(tmp_path):
     assert "hostname" not in props
 
 
+def test_only_short_scalars_survive_through_the_bundle_path(tmp_path):
+    from spyre_clickhouse_ingest import bundle
+
+    results = tmp_path / "results"
+    results.mkdir()
+    shape = {"tp": 4, "dataset": "x" * 10_000, "max_model_len": {"a": 1}, "precision_flag": ["f16"],
+             "prefix_caching": True, "kv_cache_dtype_flag": ""}  # fmt: skip
+    (results / f"{TEST}.json").write_text(json.dumps(_record(serve_shape=shape)))
+    rows = bundle.vllm_rows(tmp_path, {"arch": "x86_64"})
+    props = _run_props(vllm.bench_entries(rows))
+    assert props["dataset"] == "x" * vllm.SHAPE_VALUE_MAX
+    assert props["prefix_caching"] == "true" and props["tp"] == "4"
+    assert not {"max_model_len", "precision_flag", "kv_cache_dtype_flag"} & set(props)
+    assert all(len(v) <= vllm.SHAPE_VALUE_MAX for v in props.values())
+
+
 def test_latency_record_carries_no_shape(tmp_path):
     (tmp_path / "latency_m_tp1_in8_out8.json").write_text(
         json.dumps({"avg_latency": 1.0, "num_prompts": 5, "serve_shape": SHAPE})
@@ -158,8 +174,27 @@ def test_shape_reaches_benchmark_runs_and_not_benchmarks_on_chdb(tmp_path):
     (bench_props,) = db.rows("SELECT props FROM benchmarks")
     assert run_props["props"]["tp"] == "4"
     assert run_props["props"]["input_tokens"] == "250.0"
-    assert run_props["props"]["precision"] == "auto"
+    assert run_props["props"]["precision_flag"] == "auto"
     assert (
         "input_tokens" not in bench_props["props"]
-        and "precision" not in bench_props["props"]
+        and "precision_flag" not in bench_props["props"]
     )
+
+
+def test_a_bundles_own_dataset_wins_over_the_runners_on_chdb(tmp_path):
+    from bench_chdb import ChdbClient, Db
+    from spyre_clickhouse_ingest import insert_benchmarks
+
+    class Client(ChdbClient):
+        def insert(self, table, rows, column_names=None, database=None, **kw):
+            super().insert(table, rows, column_names)
+
+    db = Db()
+    entries = _entries(tmp_path, _record(serve_shape=SHAPE))
+    insert_benchmarks(
+        Client(db), "default", vllm.BENCH_COMPONENT, RUN, entries,
+        report_kind="vllm", row_props=vllm.case_props({"dataset": "trace-synthetic"}),
+    )  # fmt: skip
+    (row,) = db.rows("SELECT props FROM benchmark_runs")
+    assert row["props"]["dataset"] == "trace-synthetic"
+    assert row["props"]["tp"] == "4"

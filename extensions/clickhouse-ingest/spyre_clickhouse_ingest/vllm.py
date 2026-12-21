@@ -71,33 +71,47 @@ def case_props(props) -> dict:
 
 # Serving shape, recorded as run props only: never hash inputs, so no benchmark is re-keyed.
 # The runner writes SHAPE_CONFIG_KEYS under `serve_shape`; the rest is read off vLLM's own record.
+# A bundle's own `dataset` (case_props) is applied after these and wins over the runner's.
+# Readers take COALESCE(run.props[k], benchmark.props[k]); every value is a string.
 SHAPE_CONFIG_KEYS = (
     "tp",
     "device_count",
     "max_model_len",
-    "precision",
-    "kv_cache_dtype",
+    "precision_flag",
+    "kv_cache_dtype_flag",
     "prefix_caching",
     "speculative_decoding",
     "dataset",
 )
 
 
+SHAPE_VALUE_MAX = 64
+
+
+def _scalar(value: Any) -> str | None:
+    """A config value as a short string; None for anything but a plain scalar."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (str, int, float)) and str(value) != "":
+        return str(value)[:SHAPE_VALUE_MAX]
+    return None
+
+
 def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def serve_shape(record: dict[str, Any]) -> dict[str, str]:
+def shape_props(record: dict[str, Any]) -> dict[str, str]:
     """The serving shape of one native serve record, {} for any other record: the runner's
-    `serve_shape` plus num_prompts, concurrency (the client cap, absent when unbounded) and
+    `serve_shape` block plus num_prompts, concurrency (the client cap, absent when unbounded) and
     the mean input/output tokens per completed request."""
     if "request_throughput" not in record and "output_throughput" not in record:
         return {}
     given = record.get("serve_shape")
     shape = {
-        k: str(v)
+        k: text
         for k, v in (given if isinstance(given, dict) else {}).items()
-        if k in SHAPE_CONFIG_KEYS and v not in (None, "")
+        if k in SHAPE_CONFIG_KEYS and (text := _scalar(v)) is not None
     }
     for key, field in (
         ("num_prompts", "num_prompts"),
@@ -457,7 +471,7 @@ def extract_rows(
             # each repeat is its own measurement, so one must not dedup away against another.
             covered = pytorch_metrics.setdefault((effective_test_name, repeat), set())
             n = 0 if (is_pytorch or is_host_resource) else sample_count(record)
-            if not (is_pytorch or is_host_resource) and (shape := serve_shape(record)):
+            if not (is_pytorch or is_host_resource) and (shape := shape_props(record)):
                 shape_by_test[(effective_test_name, repeat)] = shape
             if n:
                 samples_by_test.setdefault((effective_test_name, repeat), n)
