@@ -19,8 +19,10 @@ the lowering. A pin replaces the one before it.
 
 The optimizer (:func:`~.optimizer.optimize`) builds one
 (:func:`build_optimization_graph`) and hands it from step to step. The layout
-passes share another for their layout pins, kept on the lowering
-(:func:`synced_graph`), which the optimizer drops first.
+passes share another for their layout pins, which the pre-scheduling pipeline
+(``passes.CustomPreSchedulingPasses``) makes for each run and hands to each of
+them. Whoever makes a graph passes it on as an argument: none is kept on the
+lowering.
 """
 
 from __future__ import annotations
@@ -46,8 +48,6 @@ if TYPE_CHECKING:
     from torch_spyre._C import SpyreTensorLayout
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.optimizer.steps import Restickify
-
-_GRAPH_ATTR = "_spyre_optimization_graph"
 
 
 def build_optimization_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
@@ -110,11 +110,11 @@ def _join(node: Box, reads: list[tuple[Box, "Dep"]]) -> None:
 
 
 def pinned_layout(
-    lowering: "GraphLowering", op: object
+    graph: SpyreOptimizationGraph, op: object
 ) -> Optional["SpyreTensorLayout"]:
     """The device layout pinned for ``op``'s output (an op, or a graph input's
     ``TensorBox``), ``None`` while there is none."""
-    node = _graph(lowering).find(op)
+    node = graph.find(op)
     pin = None if node is None else node.pins.layout
     return None if pin is None else pin.value
 
@@ -138,40 +138,6 @@ def pin_restickify(
     step.pins.layout = Pin(target.device_layout, source)
     read.steps.append(step)
     return step
-
-
-def _graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
-    graph = built_graph(lowering)
-    if graph is None:
-        graph = SpyreOptimizationGraph([], 0, target_hardware())
-        setattr(lowering, _GRAPH_ATTR, graph)
-    return graph
-
-
-def synced_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
-    """The graph the layout passes share on ``lowering``, up to date with its
-    ops."""
-    graph = _graph(lowering)
-    sync_graph(graph, lowering)
-    return graph
-
-
-def node_of(lowering: "GraphLowering", op: object) -> Box:
-    """``op``'s node (an op, or a graph input's ``TensorBox``), made on first use."""
-    return _graph(lowering).node(op)
-
-
-def built_graph(lowering: object) -> Optional[SpyreOptimizationGraph]:
-    """The graph the layout passes share on ``lowering``, or ``None`` when none
-    was made."""
-    graph = getattr(lowering, _GRAPH_ATTR, None)
-    return graph if isinstance(graph, SpyreOptimizationGraph) else None
-
-
-def drop_optimization_graph(lowering: "GraphLowering") -> None:
-    """Forget the graph the layout passes shared on ``lowering``, if any."""
-    if built_graph(lowering) is not None:
-        delattr(lowering, _GRAPH_ATTR)
 
 
 def divide_later(graph: SpyreOptimizationGraph, nodes: Iterable[Box]) -> None:

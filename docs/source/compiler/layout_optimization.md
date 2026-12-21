@@ -287,29 +287,32 @@ write.  These need to be handled separately because `insert_restickify` pass run
 
 ## Full pass sequence
 
+`sog` is the optimization graph the layout passes share for their pins. The
+pre-scheduling pipeline makes one for each run.
+
 ```
-propagate_spyre_tensor_layouts(graph)
+propagate_spyre_tensor_layouts(graph, sog)
     → op.layouts + op.restick_cost_fn for every op
 
-optimize_restickify_locations(graph)
+optimize_restickify_locations(graph, sog)
     → a pinned STL on every op's node
 
-reorder_nonstick_dims(graph)
+reorder_nonstick_dims(graph, sog)
     → moves pinned STLs for non-stick dimensions
     → records deferred work in graph.nonstick_deferred
 
-finalize_layouts(graph)
+finalize_layouts(graph, sog)
     → op.layout = FixedTiledLayout(pinned STL) for every op
     → a Restickify step pinned on each read that needs one
 
-insert_restickify(graph)
+insert_restickify(graph, sog)
     → splices restickify ComputedBuffers before affected consumer ops
     → patches consumer inner_fn via NameSwapHandler
 
-reorder_nonstick_dims_mutation(graph)
+reorder_nonstick_dims_mutation(graph, sog)
     → executes graph.nonstick_deferred entries (copy nodes or producer rewrites)
 
-insert_post_mutation_restickify(graph)
+insert_post_mutation_restickify(graph, sog)
     → inserts pre/post ops for offset-mutation edge cases
 ```
 

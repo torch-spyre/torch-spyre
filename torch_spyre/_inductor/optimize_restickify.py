@@ -38,8 +38,7 @@ from .constants import (
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
 )
 from .loop_node import all_ops
-from .optimizer.graph import Box, Pin, PinSource
-from .optimizer.pins import node_of
+from .optimizer.graph import Box, Pin, PinSource, SpyreOptimizationGraph
 from .pass_utils import (
     compute_restickify_needed,
     compute_size1_restickify_target,
@@ -742,7 +741,7 @@ def _compute_last_use(operations: list, step_of: "dict[str, int]") -> "dict[str,
     return last_use
 
 
-def beam_global_min_cost(operations: list) -> None:
+def beam_global_min_cost(sog: SpyreOptimizationGraph, operations: list) -> None:
     """Global beam search layout selection.
 
     Processes ops in topological order. For each op with a restick_cost_fn,
@@ -788,7 +787,7 @@ def beam_global_min_cost(operations: list) -> None:
             and hasattr(tb, "layouts")
         ):
             stl = next(iter(tb.layouts))
-            node = node_of(V.graph, tb)
+            node = sog.node(tb)
             node.pins.layout = Pin(stl, PinSource.BEAM_SEARCH)
             frontier.add_buf(node)
             total_inp_future += future_min_cost.get(name, {}).get(stl, 0.0)
@@ -817,7 +816,7 @@ def beam_global_min_cost(operations: list) -> None:
             continue
 
         current_step = step_of[op.get_name()]
-        frontier.add_buf(node_of(V.graph, op))
+        frontier.add_buf(sog.node(op))
 
         assert hasattr(op, "restick_cost_fn"), (
             f"op {op.get_name()} has layouts but no restick_cost_fn"
@@ -906,7 +905,9 @@ def beam_global_min_cost(operations: list) -> None:
         node.pins.layout = Pin(stl, PinSource.BEAM_SEARCH)
 
 
-def optimize_restickify_locations(graph: GraphLowering) -> None:
+def optimize_restickify_locations(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Select restickify locations for all ops, minimizing total restickify cost."""
     logger.info("optimizer: beam (global)")
-    beam_global_min_cost(list(all_ops(graph.operations)))
+    beam_global_min_cost(sog, list(all_ops(graph.operations)))

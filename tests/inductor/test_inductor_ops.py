@@ -15718,8 +15718,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             counts = []
             insert_restickify = _passes.insert_restickify
 
-            def capturing(graph):
-                insert_restickify(graph)
+            def capturing(graph, sog):
+                insert_restickify(graph, sog)
                 counts.append(
                     sum(
                         isinstance(op, ComputedBuffer)

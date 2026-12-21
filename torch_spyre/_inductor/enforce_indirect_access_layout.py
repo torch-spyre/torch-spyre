@@ -57,8 +57,8 @@ from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
-from .optimizer.graph import PinSource
-from .optimizer.pins import pin_restickify, synced_graph
+from .optimizer.graph import PinSource, SpyreOptimizationGraph
+from .optimizer.pins import pin_restickify, sync_graph
 from .pass_utils import (
     AlignmentAccess,
     _fixed_read_layout,
@@ -88,6 +88,7 @@ def _real_layout(buf) -> FixedTiledLayout:
 
 
 def _insert_relayout_copy(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     consumer_op: ComputedBuffer,
     value_buf,
@@ -104,7 +105,8 @@ def _insert_relayout_copy(
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
     before = {o.get_name() for o in operations}
-    reads = synced_graph(graph).node(consumer_op).reads()
+    sync_graph(sog, graph)
+    reads = sog.node(consumer_op).reads()
     read = next(read for read in reads if read.dep and read.dep.name == arg_name)
     step = pin_restickify(read, required_layout, PinSource.INDIRECT_ACCESS)
     insert_restickify_on_node_inputs(consumer_op, [(read, step)], operations)
@@ -206,6 +208,7 @@ def _scatter_alignment_inputs(
 
 
 def _materialize_unaligned_scatter_source(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     op: ComputedBuffer,
     index_names: AbstractSet[str],
@@ -315,6 +318,7 @@ def _materialize_unaligned_scatter_source(
             source_buf.layout = _fixed_tiled(source_layout, dense_stl)
             return op
         return _insert_relayout_copy(
+            sog,
             graph,
             op,
             source_buf,
@@ -432,7 +436,7 @@ def _index_made_each_trip(index_buf, op: ComputedBuffer, dep: MemoryDep) -> bool
 
 
 def _spread_small_gather_index(
-    graph: GraphLowering, op: ComputedBuffer
+    sog: SpyreOptimizationGraph, graph: GraphLowering, op: ComputedBuffer
 ) -> ComputedBuffer:
     """Lay a short 1-D int32 gather index out one entry per stick.
 
@@ -498,11 +502,13 @@ def _spread_small_gather_index(
             name,
             op.get_name(),
         )
-        op = _insert_relayout_copy(graph, op, graph.get_buffer(name), spread)
+        op = _insert_relayout_copy(sog, graph, op, graph.get_buffer(name), spread)
     return op
 
 
-def enforce_indirect_access_layout(graph: GraphLowering) -> None:
+def enforce_indirect_access_layout(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Post-insert_restickify fixups for indirect-access ops.
 
     Handles IA-specific fixups that require committed FixedTiledLayout:
@@ -525,9 +531,9 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
 
         op = original_op
         if not is_scatter:
-            op = _spread_small_gather_index(graph, op)
+            op = _spread_small_gather_index(sog, graph, op)
         if is_scatter:
-            op = _materialize_unaligned_scatter_source(graph, op, dep_names)
+            op = _materialize_unaligned_scatter_source(sog, graph, op, dep_names)
             if op is not original_op:
                 # Check only: the materialized source must still carry the
                 # indirect-access requirement.

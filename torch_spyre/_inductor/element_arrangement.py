@@ -67,8 +67,8 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .nonstick_dim_order import redirect_deferred_reorders
-from .optimizer.graph import Box
-from .optimizer.pins import synced_graph
+from .optimizer.graph import Box, SpyreOptimizationGraph
+from .optimizer.pins import sync_graph
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -587,7 +587,7 @@ def _without_constants(
 
 
 def _mark_mismatched_ea(
-    graph: GraphLowering,
+    sog: SpyreOptimizationGraph, graph: GraphLowering
 ) -> list[tuple[Box, dict[str, ElementArrangement]]]:
     """Mark the nodes with operands whose EA must be shuffled to the output EA,
     walking the optimization graph: each operand's layout is its parent's.
@@ -597,7 +597,8 @@ def _mark_mismatched_ea(
     from .padding import is_restickify_op
 
     marked = []
-    for node in synced_graph(graph).nodes:
+    sync_graph(sog, graph)
+    for node in sog.nodes:
         op = node.op
         if not (
             isinstance(op, ComputedBuffer)
@@ -770,14 +771,14 @@ def _loop_info_for_shuffle(op, src: str, shuffle_buf: ComputedBuffer):
     )
 
 
-def insert_ea_shuffle(graph: GraphLowering) -> None:
+def insert_ea_shuffle(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Insert a shuffle before every op marked by ``_mark_mismatched_ea``.
 
     A (buffer, EA) pair is shuffled once and the shuffle is shared by all the
     ops that read it. A consumer inside a loop gets its own shuffle, which joins
     the consumer's loops (see ``_loop_info_for_shuffle``).
     """
-    marked = _mark_mismatched_ea(graph)
+    marked = _mark_mismatched_ea(sog, graph)
     shuffles: dict[tuple, str] = {}
     for node, targets in marked:
         op = node.op
@@ -785,7 +786,8 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
         name_map: dict[str, str] = {}
         moved_terms: dict = {}
         # A shuffle inserted for an earlier node may have rebuilt an operand.
-        operands = _operands(synced_graph(graph).node(op))
+        sync_graph(sog, graph)
+        operands = _operands(sog.node(op))
         for src, ea in targets.items():
             key = (src, ea, op.get_name() if looped else None)
             if key not in shuffles:
@@ -803,6 +805,8 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
         )
+        # The rebuilt op still makes the relocated write.
+        sog.node(new_op).pins.relocated_write = node.pins.relocated_write
         redirect_deferred_reorders(
             graph,
             op,

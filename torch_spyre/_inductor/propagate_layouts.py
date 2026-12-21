@@ -136,8 +136,12 @@ from .pass_utils import (
     sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
-from .optimizer.graph import Pin, PinSource, RelocatedWrite
-from .optimizer.pins import node_of
+from .optimizer.graph import (
+    Pin,
+    PinSource,
+    RelocatedWrite,
+    SpyreOptimizationGraph,
+)
 from .split_multi_ops import lone_cast_target
 from .views import compute_coordinates, matching_dim
 
@@ -4360,6 +4364,7 @@ def _handle_empty_fallback_mutation(
 
 def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
+    sog: SpyreOptimizationGraph,
 ) -> None:
     operations = flat_view(graph.operations)
     # Convert InputBuffers from FixedLayout to SpyreTensorLayouts
@@ -4636,7 +4641,7 @@ def propagate_spyre_tensor_layouts(
                         _align_single_source_producer(
                             target_buf, alt_stl, mutation_consumer_counts
                         )
-                    node_of(V.graph, op).pins.relocated_write = Pin(
+                    sog.node(op).pins.relocated_write = Pin(
                         RelocatedWrite(target_name, target_stl, alt_stl),
                         PinSource.LAYOUT_PROPAGATION,
                     )

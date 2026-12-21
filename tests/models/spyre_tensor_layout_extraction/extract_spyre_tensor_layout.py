@@ -24,6 +24,8 @@ from torch._inductor.virtualized import V
 from torch._inductor import ir
 from torch._inductor.ir import FixedLayout
 
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import target_hardware
 from torch_spyre._inductor.propagate_layouts import propagate_spyre_tensor_layouts
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -247,8 +249,9 @@ def _stub_input_buffers(graph, operations):
 
 
 def _propagate_layouts(graph, operations):
+    sog = SpyreOptimizationGraph([], 0, target_hardware())
     try:
-        propagate_spyre_tensor_layouts(graph)
+        propagate_spyre_tensor_layouts(graph, sog)
     except Exception as exc:
         log.warning(
             "_propagate_layouts: propagate_spyre_tensor_layouts stopped early — "

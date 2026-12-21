@@ -36,7 +36,7 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import flat_view
-from torch_spyre._inductor.optimizer.pins import synced_graph
+from torch_spyre._inductor.optimizer.pins import sync_graph
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -61,12 +61,13 @@ def _compute_cost(restickifies):
     return sum(math.prod(int(s) for s in target.size) for _, target in restickifies)
 
 
-def _pinned_restickifies():
+def _pinned_restickifies(graph, sog):
     """``(source name, target layout)`` of each restickify finalize_layouts pinned
-    on the graph being compiled."""
+    on ``sog``, the optimization graph of ``graph``."""
+    sync_graph(sog, graph)
     return [
         (read.dep.name, step.target)
-        for node in synced_graph(V.graph).nodes
+        for node in sog.nodes
         for read in node.reads()
         for step in read.steps
     ]
@@ -78,9 +79,9 @@ def _compile_and_run_plan_capture(fn, *args):
     captured = {}
     finalize_layouts = _passes.finalize_layouts
 
-    def capturing_finalize_layouts(graph):
-        finalize_layouts(graph)
-        captured["plan"] = _pinned_restickifies()
+    def capturing_finalize_layouts(graph, sog):
+        finalize_layouts(graph, sog)
+        captured["plan"] = _pinned_restickifies(graph, sog)
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
@@ -94,9 +95,9 @@ def _compile_and_run_nonstick_capture(fn, *args):
     captured = {}
     finalize_layouts = _passes.finalize_layouts
 
-    def capturing_finalize_layouts(graph):
-        finalize_layouts(graph)
-        captured["plan"] = _pinned_restickifies()
+    def capturing_finalize_layouts(graph, sog):
+        finalize_layouts(graph, sog)
+        captured["plan"] = _pinned_restickifies(graph, sog)
         captured["nonstick_log"] = dict(getattr(V.graph, "nonstick_reorder_log", {}))
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
@@ -1864,8 +1865,8 @@ def _restickify_readers_by_source(fn, *args):
     insert_restickify = _passes.insert_restickify
     by_source: dict[str, list[str]] = {}
 
-    def capturing_insert_restickify(graph):
-        insert_restickify(graph)
+    def capturing_insert_restickify(graph, sog):
+        insert_restickify(graph, sog)
         for op in flat_view(graph.operations):
             if not _is_restickify_op(op):
                 continue
@@ -2072,12 +2073,12 @@ def _stale_read_writes_memos(run, prefill_before=()):
     checked: dict[str, int] = {}
     stale: list[str] = []
 
-    def checking_run_one_pass(self, graph, pipeline, pass_fn, pass_name):
+    def checking_run_one_pass(self, graph, layout_graph, pipeline, pass_fn, pass_name):
         if pass_name in prefill_before:
             for op in all_ops(graph.operations):
                 if isinstance(op, ComputedBuffer):
                     op_read_writes(op)
-        run_one_pass(self, graph, pipeline, pass_fn, pass_name)
+        run_one_pass(self, graph, layout_graph, pipeline, pass_fn, pass_name)
         for op in all_ops(graph.operations):
             cached = op.__dict__.get("_ts_cached_read_writes")
             if cached is None or not isinstance(op, ComputedBuffer):
@@ -3733,8 +3734,8 @@ def _restickify_output_sizes(fn, *args):
     sizes = []
     run_one_pass = CustomPreSchedulingPasses._run_one_pass
 
-    def capturing_run_one_pass(self, graph, pipeline, pass_fn, pass_name):
-        run_one_pass(self, graph, pipeline, pass_fn, pass_name)
+    def capturing_run_one_pass(self, graph, layout_graph, pipeline, pass_fn, pass_name):
+        run_one_pass(self, graph, layout_graph, pipeline, pass_fn, pass_name)
         if pass_fn is not _padding.insert_restickify_padding:
             return
         for op in flat_view(graph.operations):
@@ -4437,3 +4438,32 @@ def test_add_of_a_slice_of_the_first_plane_and_the_transpose_of_another(
         x3,
         y3,
     )
+
+
+def test_layout_passes_share_a_graph_that_is_not_kept_on_the_lowering():
+    """The pipeline hands every layout pass the same optimization graph, so a pin
+    one makes is there for the next, and leaves no graph on the lowering."""
+    from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+    from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+
+    run_pass = CustomPreSchedulingPasses.run_pass
+    ran, graphs, kept = set(), [], []
+
+    def recording_run_pass(self, graph, layout_graph, pass_fn):
+        run_pass(self, graph, layout_graph, pass_fn)
+        if pass_fn in self.layout_passes:
+            ran.add(pass_fn.__name__)
+            graphs.append(layout_graph)
+        kept.extend(
+            (pass_fn.__name__, name)
+            for name, value in vars(graph).items()
+            if isinstance(value, SpyreOptimizationGraph)
+        )
+
+    x = _arange(S, S)
+    with patch.object(CustomPreSchedulingPasses, "run_pass", recording_run_pass):
+        _compile_and_run(lambda a, b: a + b.t(), (x, x), DEVICE)
+
+    assert {"finalize_layouts", "insert_restickify"} <= ran
+    assert all(graph is graphs[0] for graph in graphs)
+    assert kept == []

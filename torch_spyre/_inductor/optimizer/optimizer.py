@@ -48,7 +48,6 @@ from torch_spyre._inductor.optimizer.hardware import Hardware, target_hardware
 from torch_spyre._inductor.optimizer.pins import (
     build_optimization_graph,
     divide_later,
-    drop_optimization_graph,
 )
 from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
@@ -129,8 +128,6 @@ def optimize_for(
     now, and every later step takes it as an argument: nothing outside this
     call holds it.
     """
-    # The layout passes' own graph: they are done with it.
-    drop_optimization_graph(lowering)
     graph = Generate().run(lowering, solver)
 
     if solver is None:

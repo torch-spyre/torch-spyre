@@ -190,7 +190,9 @@ helpers are in `optimizer/pins.py`), layout decisions and restickify steps
 tagged with the pass that decided them (`PinSource`). The optimizer builds its
 own graph from the ops as the layout passes left them (`generate`), and each
 later step takes it as an argument. The layout passes before it share an earlier
-graph for their own pins.
+graph for their own pins: `CustomPreSchedulingPasses` (`passes.py`) makes it for
+each run and hands it to each of them (`layout_passes`) after the lowering.
+Neither graph is kept on the `GraphLowering`.
 
 On that earlier graph, layout propagation pins a slice write it moves onto its
 target's alternate layout, the restickify beam search and
@@ -430,7 +432,7 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 | `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
 | `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
-| `pins.py` | `build_optimization_graph`, `drop_optimization_graph`, `sync_graph`, `synced_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
+| `pins.py` | `build_optimization_graph`, `sync_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
 | `builder.py` | `Builder`, `BuildPass`: the boxes of one solve and the facts of their reads; `price_nodes` |
 | `divisions.py` | `DivisionCandidates`: the core divisions and tilings each op may take |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
@@ -494,8 +496,7 @@ def optimize(lowering):
 - `switches_context` follows `config.enable_lx_context_switching`, except that
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
-`optimize_for` drops the graph the layout passes shared and calls the steps below
-in order. `generate` returns the optimization graph, and each later step takes it
+`optimize_for` calls the steps below in order. `generate` returns the optimization graph, and each later step takes it
 as an argument after the lowering. Each step is a `TimedStep` subclass
 that does its work in `_run_impl`. `TimedStep.run` times it as
 `stage:optimize:<step>` (see [Environment

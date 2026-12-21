@@ -82,6 +82,8 @@ from .insert_restickify import (
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
+from .optimizer.graph import SpyreOptimizationGraph
+from .optimizer.hardware import target_hardware
 from .optimizer.optimizer import optimize
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .fusion import sink_collective_waits, spyre_fuse_nodes
@@ -423,10 +425,16 @@ class CustomPreSchedulingPasses:
     ``graph.operations`` directly.
 
     ``self.passes`` is the single ordered pipeline, the same for every
-    configuration: every entry is a uniform ``Callable[[GraphLowering], None]``
-    that reads its own config. :meth:`__call__` just runs them in order, and the
-    inherited :meth:`uuid` keys the cache on their sources.
+    configuration: every entry is a ``Callable[[GraphLowering], None]`` that
+    reads its own config, except the layout passes (``self.layout_passes``),
+    which also take the optimization graph they share their pins on.
+    :meth:`__call__` just runs them in order, and the inherited :meth:`uuid` keys
+    the cache on their sources.
     """
+
+    #: The entries of ``passes`` called with the run's layout graph too. Empty on
+    #: an instance built without ``__init__`` that sets its own ``passes``.
+    layout_passes: frozenset[Callable] = frozenset()
 
     @property
     def last_cost_report(self) -> CostReport | None:
@@ -554,6 +562,20 @@ class CustomPreSchedulingPasses:
             # runs after all the layout passes.
             optimize,
         ]
+        # These pin layouts for each other, on one graph of their own.
+        self.layout_passes = frozenset(
+            {
+                propagate_spyre_tensor_layouts,
+                optimize_restickify_locations,
+                reorder_nonstick_dims,
+                finalize_layouts,
+                insert_restickify,
+                insert_ea_shuffle,
+                enforce_indirect_access_layout,
+                reorder_nonstick_dims_mutation,
+                insert_post_mutation_restickify,
+            }
+        )
 
     def __call__(self, graph: GraphLowering) -> None:
         if not _operations_have_spyre_device(all_ops(graph.operations)):
@@ -664,9 +686,12 @@ class CustomPreSchedulingPasses:
         # The container __call__ installed: each pass must leave it in place.
         # (It stays alive in __call__, so its id cannot be reused.)
         installed = id(graph.operations)
+        # The layout passes' graph lives for this run only: this instance is
+        # reused across compiles, so it is not kept on self.
+        layout_graph = SpyreOptimizationGraph([], 0, target_hardware())
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
-            self._run_one_pass(graph, pipeline, pass_fn, pass_name)
+            self._run_one_pass(graph, layout_graph, pipeline, pass_fn, pass_name)
             # A pass that rebinds graph.operations to a new list would drop the
             # guard (and, on a graph with loops, the nodes), so that raises.
             if id(graph.operations) != installed:
@@ -684,9 +709,22 @@ class CustomPreSchedulingPasses:
             # that left it.
             check_loops(graph, where=pass_name)
 
+    def run_pass(
+        self,
+        graph: GraphLowering,
+        layout_graph: SpyreOptimizationGraph,
+        pass_fn: Callable,
+    ) -> None:
+        """Call ``pass_fn``, with the layout passes' graph if it is one of them."""
+        if pass_fn in self.layout_passes:
+            pass_fn(graph, layout_graph)
+        else:
+            pass_fn(graph)
+
     def _run_one_pass(
         self,
         graph: GraphLowering,
+        layout_graph: SpyreOptimizationGraph,
         pipeline: str,
         pass_fn: Callable,
         pass_name: str,
@@ -701,7 +739,7 @@ class CustomPreSchedulingPasses:
                 input_operations=len(graph.operations),
             ) as event:
                 t0 = time.perf_counter()
-                pass_fn(graph)
+                self.run_pass(graph, layout_graph, pass_fn)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.

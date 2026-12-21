@@ -213,17 +213,6 @@ def copy_op_metadata(
     for attr in attrs:
         if hasattr(src, attr):
             setattr(dst, attr, getattr(src, attr))
-    # The stick pins of src's node go with them: a relocated write always, the
-    # pinned layout with the layout state.
-    from .optimizer.pins import built_graph
-
-    sog = built_graph(V.graph)
-    node = None if sog is None else sog.find(src)
-    if sog is not None and node is not None:
-        if node.pins.relocated_write is not None:
-            sog.node(dst).pins.relocated_write = node.pins.relocated_write
-        if layout_state and node.pins.layout is not None:
-            sog.node(dst).pins.layout = node.pins.layout
     if getattr(src, "_loop_chain", ()):
         # ``src`` is a member of built loop nodes (they, not an attribute, hold
         # that). ``dst`` is a copy of it: when a loop_node helper places ``dst``

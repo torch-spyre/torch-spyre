@@ -28,8 +28,8 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
-from .optimizer.graph import DataEdge, PinSource
-from .optimizer.pins import pin_restickify, pinned_layout, synced_graph
+from .optimizer.graph import DataEdge, PinSource, SpyreOptimizationGraph
+from .optimizer.pins import pin_restickify, pinned_layout, sync_graph
 from .optimizer.steps import Restickify
 from .loop_node import OpsView, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
@@ -582,14 +582,15 @@ def insert_restickify_on_node_inputs(
         )
 
 
-def insert_restickify(graph: GraphLowering) -> None:
+def insert_restickify(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Insert the restickifies finalize_layouts pinned on the reads of each op.
 
     Splices the necessary ComputedBuffer nodes into the operations list in-place.
     No scheduler state is touched.
     """
     operations = flat_view(graph.operations)
-    for node in synced_graph(graph).nodes:
+    sync_graph(sog, graph)
+    for node in sog.nodes:
         steps = [
             (read, step)
             for read in node.reads()
@@ -600,7 +601,7 @@ def insert_restickify(graph: GraphLowering) -> None:
             insert_restickify_on_node_inputs(node.op, steps, operations)
 
 
-def finalize_layouts(graph: GraphLowering) -> None:
+def finalize_layouts(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Commit the pinned STLs (set by the optimizer) as FixedTiledLayouts and pin
     the restickifies insert_restickify inserts.
 
@@ -610,7 +611,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
     - Schedule restickifies: for each input edge where the committed input STL is
       incompatible with what the op requires, pin a restickify step on the read.
     """
-    sog = synced_graph(graph)
+    sync_graph(sog, graph)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -620,7 +621,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
             and hasattr(tensor_box, "layouts")
         ):
             input_buf = tensor_box.data.data
-            stl = pinned_layout(graph, tensor_box)
+            stl = pinned_layout(sog, tensor_box)
             assert stl is not None, (
                 f"graph input {name} has no committed_stl — optimizer did not run"
             )
@@ -633,7 +634,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
         cost_fn = getattr(op, "restick_cost_fn", None)
         op_layouts = getattr(op, "layouts", None)
         # Committed below, so the pin goes (main deleted committed_stl here).
-        committed = pinned_layout(graph, op)
+        committed = pinned_layout(sog, op)
         node.pins.layout = None
         for attr in ("layouts", "restick_cost_fn"):
             if hasattr(op, attr):
@@ -898,7 +899,9 @@ def _bracket_mutation(operations, mutation_op, buf_tmp, buf_copyback) -> None:
     move_after(operations, mutation_op, buf_copyback)
 
 
-def insert_post_mutation_restickify(graph: GraphLowering) -> None:
+def insert_post_mutation_restickify(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """
     Move a slice mutation onto an alternate layout when the original layout
     cannot express the required stick offset.
@@ -939,9 +942,10 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
     operations = flat_view(graph.operations)
+    sync_graph(sog, graph)
     tagged = [
         (node, node.pins.relocated_write)
-        for node in synced_graph(graph).nodes
+        for node in sog.nodes
         if node.pins.relocated_write
     ]
     for node, pin in tagged:

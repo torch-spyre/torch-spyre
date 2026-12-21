@@ -24,7 +24,7 @@ from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
 from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
-from .optimizer.pins import synced_graph
+from .optimizer.pins import build_optimization_graph
 from .provenance import merge_provenance
 
 logger = get_inductor_logger("dedup_constants")
@@ -203,7 +203,7 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
         # ``duplicate_names`` is empty and the sync (which reads each op's
         # dependencies) is skipped -- but Step 2 still iterates so
         # ``_drop_constant`` runs for those output-name duplicates.
-        sog = synced_graph(graph) if duplicate_names else None
+        sog = build_optimization_graph(graph) if duplicate_names else None
         for key, group in groups.items():
             if len(group) <= 1:
                 continue

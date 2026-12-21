@@ -116,7 +116,7 @@ from .loop_node import (
 )
 from .op_spec import IndirectAccess
 from .optimizer.graph import Box
-from .optimizer.pins import synced_graph
+from .optimizer.pins import build_optimization_graph, sync_graph
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -1965,13 +1965,14 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     is first split into a restickify into a fresh buffer, padded here, and a
     plain copy into the slice (``_split_sliced_restickify``).
     """
-    for node in synced_graph(graph).nodes:
+    sog = build_optimization_graph(graph)
+    for node in sog.nodes:
         if _split_sliced_restickify(node, graph):
-            synced_graph(graph)  # the split op's write moved
+            sync_graph(sog, graph)  # the split op's write moved
         if is_restickify_op(node.op, graph):
             _pad_restickify_output(node)
             _pad_restickify_input(node, graph)
-            synced_graph(graph)  # a clone of a padded input may replace reads
+            sync_graph(sog, graph)  # a clone of a padded input may replace reads
 
 
 # --------------------------------------------------------------------------- #
@@ -2250,7 +2251,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for node in synced_graph(graph).nodes:
+    for node in build_optimization_graph(graph).nodes:
         op = node.op
         if not isinstance(op, ComputedBuffer):
             continue
