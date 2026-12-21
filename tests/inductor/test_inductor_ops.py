@@ -3719,7 +3719,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 # (64x256); chunks without a tail (128x2048, 8x262144) and with
                 # one (64x32000, 8x128256); a single chunk (8x1536) and a tail of
                 # one element (1025 columns, and 2049 in float16), where a topk
-                # scans a size-1 dim; rows that do not fill whole sticks (5344x768).
+                # scans a size-1 dim; rows that do not fill whole sticks (5344x768);
+                # rows too many to rank in LX at once, ranked in a loop of two row
+                # tiles (32x262144).
                 # bfloat16 shares float16's device format, so it takes fewer.
                 **{
                     f"{_dtype_name(dtype)}_{rows}x{v}": (
@@ -3738,6 +3740,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                                 (64, 32000),
                                 (8, 128256),
                                 (8, 262144),
+                                (32, 262144),
                                 (8, 1025),
                                 (8, 1536),
                                 (5344, 768),
