@@ -140,6 +140,7 @@ from .op_spec import (
     is_lx_relayout_identity,
     walk_loop_specs,
 )
+from .indirect_access import mark_split_indirect_max_dims
 from .op_spec_validation import check_staggered_stick_reduction, validate_op_specs
 from .provenance import build_debug_handle
 from .padding import pad_iteration_space
@@ -2256,12 +2257,37 @@ class SpyreKernel(Kernel[CSEVariable]):
                 raise Unsupported(f"invalid {value.op} arguments {value.arguments}")
             x = value.arguments[0]
             y = value.arguments[1]
+            # A gather fused into the matmul (patches.spyre_has_large_inner_fn):
+            # the index tensor follows x and y, keeping x first, the output last
+            # and the inputs together, as the matmul codegen assumes. Its name is
+            # passed on so the operand it indexes gets an IndirectAccess.
             args = [
                 self.create_tensor_arg(True, x.name, x),
                 self.create_tensor_arg(True, y.name, y),
-                self.create_tensor_arg(False, real_dst_name, dst),
             ]
-            self.op_specs.append(self.create_op_spec(value.op, True, args, op_info))
+            matmul_indirect_names = None
+            if self.indirect_vars:
+                for sym in sorted(
+                    _indirect_syms_used(value, self.indirect_vars), key=str
+                ):
+                    idx_tensor = self.indirect_vars[sym]
+                    idx_arg = self.create_tensor_arg(
+                        True,
+                        idx_tensor.name,
+                        idx_tensor,
+                        opspec_name=idx_tensor.name,
+                    )
+                    self._check_indirect_index_step(idx_arg)
+                    args.append(idx_arg)
+                    matmul_indirect_names = frozenset(
+                        (matmul_indirect_names or frozenset()) | {idx_tensor.name}
+                    )
+            args.append(self.create_tensor_arg(False, real_dst_name, dst))
+            self.op_specs.append(
+                self.create_op_spec(
+                    value.op, True, args, op_info, matmul_indirect_names
+                )
+            )
         elif value.op in DEPTHWISE_CONV_REDUCTION_OPS:
             if (
                 len(value.arguments) < 2
@@ -2822,6 +2848,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
                                 )
+                            if arg.indirect_max_dim_sizes:
+                                buf.writeline(
+                                    "indirect_max_dim_sizes="
+                                    f"{arg.indirect_max_dim_sizes!r},"
+                                )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(
                                     "device_tile_advance_expr="
@@ -3270,6 +3301,9 @@ def simplify_op_spec(
             arg.device_coordinates = [
                 c.xreplace(indirect_access_subs) for c in arg.device_coordinates
             ]
+
+    if indirect_access_subs:
+        mark_split_indirect_max_dims(op_spec, work_division_remap)
 
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)

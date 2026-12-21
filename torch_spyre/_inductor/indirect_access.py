@@ -151,6 +151,39 @@ def _get_index_active_dims_for_value(
     return active
 
 
+def mark_split_indirect_max_dims(op_spec: OpSpec, work_division_remap: dict) -> None:
+    """Set the max dim size of indirect value dims that are pieces of one split.
+
+    ``work_division_remap`` (from align_tensors) maps each split var to its
+    pieces. When an index tensor's coordinates use two or more pieces of one
+    split, those pieces are a single physical dim of the index's entries, and
+    each indirect value dim on those pieces is paged one row per trip (max 1),
+    as the unfused single-dim gather is.
+    """
+    groups = [
+        {piece for piece, _ in pieces}
+        for pieces in work_division_remap.values()
+        if len(pieces) > 1
+    ]
+    if not groups:
+        return
+    for arg in op_spec.args:
+        if not is_indirect_value_tensor(arg):
+            continue
+        index_arg = get_index_tensor_for_value(op_spec, arg)
+        if index_arg is None:
+            continue
+        index_syms: set = set()
+        for coord in index_arg.device_coordinates:
+            if hasattr(coord, "free_symbols"):
+                index_syms |= coord.free_symbols
+        value_dims = set(get_indirect_dim_symbols(arg, index_arg, {}))
+        for group in groups:
+            if len(index_syms & group) > 1:
+                for dim in value_dims & group:
+                    arg.indirect_max_dim_sizes[str(dim)] = 1
+
+
 def compute_indirect_max_dim_sizes(
     tensor_idx: int,
     dim: Symbol,
@@ -168,10 +201,10 @@ def compute_indirect_max_dim_sizes(
     Value tensor:
       - stick dim → -1 (always dynamic)
       - dimension not in index tensor → -1 (data dimension, full range)
-      - dimension on the index tensor's stick dim → 1 (one row per index,
-        however many index sticks a row spans)
       - dimension in index tensor, multi-dim index, not the last active dim →
         idx_size (bounded by the index tensor's size along that axis)
+      - dimension on the index tensor's stick dim → 1 (one row per index,
+        however many index sticks a row spans)
       - dimension in index tensor, last (or only) active dim → 1 (indirect)
 
     Index tensor:
@@ -183,6 +216,10 @@ def compute_indirect_max_dim_sizes(
     arg = op_spec.args[tensor_idx]
 
     if is_indirect_value_tensor(arg):
+        for name, max_size in arg.indirect_max_dim_sizes.items():
+            sym = Symbol(name)
+            if str(symbol_mapping.get(sym, sym)) == str(dim):
+                return max_size
         if dim == stick_dim:
             return -1
         index_arg = get_index_tensor_for_value(op_spec, arg)
