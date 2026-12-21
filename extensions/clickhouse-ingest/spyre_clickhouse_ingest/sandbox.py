@@ -150,6 +150,9 @@ class Sandbox:
         ("chat_turns", "ts >= now() - INTERVAL {days} DAY", "(turn_id, ts)"),
         ("chat_turn_retention", "ts >= now() - INTERVAL {days} DAY", "(actor, ts)"),
         ("model_priority_events", "ts >= now() - INTERVAL {days} DAY", "(event_id)"),
+        ("curated_fact_events", "1", "(fact_id)"),
+        ("curated_fact_decisions", "1", "(decision_id)"),
+        ("curated_fact_kinds", "1", "(kind, ts)"),
         (
             "dispatch_targets",
             "published_at >= now() - INTERVAL {days} DAY",
