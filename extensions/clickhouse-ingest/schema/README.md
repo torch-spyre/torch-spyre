@@ -51,7 +51,7 @@ Applying them in filename order works from an empty database.
 | `88-bench-anchored-verdicts.sql` | `v_benchmark_series_runs`, `v_benchmark_anchor`, `v_benchmark_anchored_verdicts` (a fixed accepted baseline per series beside the rolling verdict; changes no existing view) | 20, 30, 49, 50, 60, 62, 83, 85, 86 |
 | `89-bench-invalidation-preview.sql` | `v_bench_repeat_scope`, `v_bench_invalidation_impact`, `v_bench_invalidation_summary`, `v_bench_scope_hits` (parameterized) | 60, 82, 83 |
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
-| `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly` (PR facts of the tracked component repos, written by `gh_prs`) | — |
+| `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
 
 ### GitHub pull requests (92)
 
@@ -74,13 +74,17 @@ Applying them in filename order works from an empty database.
   `props['closing_refs_truncated']` and `props['closing_refs_unresolved']` flag a cut or an unreadable reference.
 - Readers take the newest version per PR with `argMax` over `(updated_at, fetched_at)` and a `GROUP BY`; none
   uses `FINAL`.
-- Status and recovery: a `partial` (failure after the probe, or `write_failed` insert) or `error` row with
-  `needs_reconcile = 1` keeps the poll window open at its `window_from` until a later `ok` run started at or
-  before it. `catchup_capped` means a gap older than the catch-up cap was left unread; its `window_from` is the
-  gap start, and only a reconcile or backfill reaching back that far closes it. `truncated` means a single second
-  held more PRs than search can list: that second is skipped and recorded in `props['truncated_seconds']`, the
-  PRs in it are not collected, and later polls move on (the row is the record; it re-appears only while the
-  second is inside the poll overlap).
+- Status and recovery: the next poll starts at the newest `window_to` of an earlier poll that ended `ok` or
+  `truncated`, minus the overlap. `partial`, `error`, `unreadable` and skipped rows, and every reconcile or
+  backfill row, never move it, so whatever a failed run missed is read again however many fail in a row. The
+  `--max-catchup-days` cap applies only to the first run on an empty table. The status rows are ordered by their
+  own `window_to`, not by `fetched_at`, so a clock step or two runs in one second cannot hide a clean run.
+- Truncated seconds: a single second holding more PRs than search can list is skipped and recorded in
+  `props['truncated_seconds']`; the run ends `truncated` (exit 2) once, the watermark moves past it, and later
+  polls cut the remembered second out of their windows. Those PRs are not collected.
+  `needs_reconcile = 1` is a property of that one row; `v_gh_pr_open_truncations` lists the seconds still open,
+  meaning no reconcile or backfill that covers the second has since finished `ok` (one that meets the second again
+  records it again). A PR missed because it was updated while its window was being paged is read by the next poll.
 - No append-only event table (draft, ready, reopen transitions) is included: no metric in the views needs
   history, and timeline ingest would widen the GraphQL cost. Revisit when defects trends are scoped
   (a `gh_pr_events` table keyed the same way).

@@ -57,14 +57,10 @@ class Store:
             pass
 
         r = R()
-        if "max(updated_at)" in sql:
+        if "max(window_to)" in sql:
             r.result_rows = [(self.mark or EPOCH,)]
-        elif "argMax(window_from" in sql:
-            r.result_rows = [self.status[:2]]
-        elif "min(window_from)" in sql:
-            bad_at, _, ok_at, ok_from = self.status
-            after = ok_at > bad_at
-            r.result_rows = [(ok_from if after and ok_from else EPOCH,)]
+        elif "truncated_seconds" in sql:
+            r.result_rows = []
         else:
             r.result_rows = [(self.stored,)]
         return r
@@ -490,34 +486,6 @@ def _status_of(inserted, repo):
     return [x for x in inserted["gh_fetch_status"] if x["repo"] == repo][-1]
 
 
-def test_a_count_mismatch_keeps_the_watermark_at_the_failed_window(inserted):
-    failed_from = datetime(2026, 2, 10, tzinfo=UTC)
-    bad_at = datetime(2026, 2, 27, tzinfo=UTC)
-    mark = datetime(2026, 2, 26, tzinfo=UTC)
-    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
-    # a failed run at bad_at that started at failed_from, never covered since
-    unresolved = (bad_at, failed_from, EPOCH, None)
-    _run(fake, Store(mark=mark, status=unresolved))
-    assert (
-        fake.searches[0][1] == "2026-02-10T00:00:00Z"
-    )  # the failed window's own start, no second overlap
-    # a later clean run that started at or before the failed window resolves it
-    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
-    covered = (bad_at, failed_from, bad_at + timedelta(days=1), failed_from)
-    _run(fake, Store(mark=mark, status=covered))
-    assert fake.searches[0][1] == "2026-02-25T00:00:00Z"
-    # a later clean run that started after it does not
-    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
-    late = (
-        bad_at,
-        failed_from,
-        bad_at + timedelta(days=1),
-        failed_from + timedelta(days=5),
-    )
-    _run(fake, Store(mark=mark, status=late))
-    assert fake.searches[0][1] == "2026-02-10T00:00:00Z"
-
-
 def test_a_partial_run_writes_what_it_read_and_flags_the_window(inserted):
     class Dies(FakeGitHub):
         def query(self, text, variables):
@@ -871,22 +839,6 @@ def test_a_403_that_is_not_a_rate_limit_is_auth():
     with pytest.raises(GraphQLError) as err:
         w.query("q", {})
     assert (err.value.error_class, w.calls) == ("auth", 1)
-
-
-def test_a_failed_window_older_than_the_catchup_cap_is_an_error_not_a_creep(inserted):
-    old_from = datetime(2026, 1, 1, tzinfo=UTC)
-    status = (datetime(2026, 2, 27, tzinfo=UTC), old_from, EPOCH, None)
-    fake = FakeGitHub({"org/a": [_node(1, _ts(26))]})
-    rc = _run(fake, Store(mark=old_from, status=status), max_catchup_days=35)
-    st = _status_of(inserted, "org/a")
-    assert fake.searches[0][1] == "2026-01-25T12:00:00Z"
-    assert rc == gh_prs.EXIT_UNREADABLE
-    assert (st["state"], st["error_class"], st["needs_reconcile"]) == (
-        "error",
-        "catchup_capped",
-        1,
-    )
-    assert st["rows_written"] == 1
 
 
 def test_an_idle_repo_with_an_old_watermark_is_not_capped(inserted):

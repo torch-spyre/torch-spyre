@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     is_cross_repo   UInt8 DEFAULT 0,
     review_count    UInt32 DEFAULT 0,                        -- all reviews, any reviewer or state
     human_review_count UInt32 DEFAULT 0,                     -- the reviews first_review_at is drawn from
-    closing_issue_refs Array(String),                        -- owner/name#number
+    closing_issue_refs Array(String),                        -- '<repo node id>#<number>'
     updated_at      DateTime64(3, 'UTC'),                    -- the PR's own updatedAt: the version and the watermark
     fetched_at      DateTime64(3, 'UTC'),
     rules_version   LowCardinality(String),
@@ -59,13 +59,15 @@ ORDER BY (host, repo_id, number);
 
 -- One row per repo, entity (pr | issue) and collector run. state: ok | unreadable (the readability probe failed) |
 -- partial (a failure after the probe, or a failed insert (error_class write_failed): the rows written are real, the
--- window is not complete) | error (count_mismatch, or catchup_capped: an older gap was left unread) | truncated (one
--- second GitHub search cannot list; skipped, listed in props.truncated_seconds, and not re-attempted by later polls) |
--- skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there means "not confirmed this
--- run"). issue_count is GitHub's own count and is NULL when none was obtained: an unreadable or failed repo is a
--- missing figure, never a zero (GitHub search answers 0 for a repo the token cannot see). For partial and error,
--- needs_reconcile=1 keeps the poll watermark at window_from until a later ok run starts at or before it; for
--- catchup_capped window_from is the start of the unread gap, though the run read from the cap.
+-- window is not complete) | error (count_mismatch) | truncated (one or more seconds GitHub search cannot list: skipped,
+-- listed in props.truncated_seconds as '<ISO second>:<PR count>', and cut out of later polls' windows) |
+-- skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there means "not confirmed
+-- this run"). issue_count is GitHub's own count and is NULL when none was obtained: an unreadable or failed repo is a
+-- missing figure, never a zero (GitHub search answers 0 for a repo the token cannot see).
+-- The next poll starts at max(window_to) of this repo's poll rows in state ok or truncated, minus the overlap;
+-- partial, error, unreadable and skipped rows, and any reconcile or backfill row, never move it.
+-- needs_reconcile=1 marks a row that left something unread; it is a property of that row only, so read
+-- v_gh_pr_open_truncations for what is still open.
 CREATE TABLE IF NOT EXISTS gh_fetch_status
 (
     host            LowCardinality(String),
@@ -81,7 +83,7 @@ CREATE TABLE IF NOT EXISTS gh_fetch_status
     rows_written    UInt32 DEFAULT 0,
     window_from     Nullable(DateTime64(3, 'UTC')),          -- updatedAt window the run covered
     window_to       Nullable(DateTime64(3, 'UTC')),
-    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated | catchup_capped
+    error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated
     needs_reconcile UInt8 DEFAULT 0,
     props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift, truncated_seconds, write_error
     audit_uuid      UUID DEFAULT generateUUIDv7(),
@@ -93,7 +95,7 @@ CREATE TABLE IF NOT EXISTS gh_fetch_status
     CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
     CONSTRAINT chk_state     CHECK state IN ('ok', 'unreadable', 'partial', 'error', 'truncated', 'skipped_rate_stop'),
     CONSTRAINT chk_readable  CHECK readable IN (0, 1) AND needs_reconcile IN (0, 1),
-    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'client', 'count_mismatch', 'truncated', 'catchup_capped', 'write_failed'),
+    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'client', 'count_mismatch', 'truncated', 'write_failed'),
     CONSTRAINT chk_ok        CHECK state != 'ok' OR (readable = 1 AND error_class = '' AND issue_count IS NOT NULL AND needs_reconcile = 0),
     CONSTRAINT chk_unreadable CHECK state NOT IN ('unreadable', 'skipped_rate_stop')
                                   OR (readable = 0 AND issue_count IS NULL AND rows_written = 0 AND error_class != ''),
@@ -196,3 +198,35 @@ FROM
     WHERE state = 'merged'
 )
 GROUP BY host, month;
+
+
+-- Seconds a run could not list (truncated) that no later reconcile or backfill covering them has finished ok.
+-- A covering run that meets the second again records it again, so it stays open. Order is by the server's
+-- audit_timestamp, not the collector's clock (fetched_at), which may step back or repeat.
+CREATE VIEW IF NOT EXISTS v_gh_pr_open_truncations AS
+SELECT
+    t.host                                   AS host,
+    t.repo_id                                AS repo_id,
+    argMax(t.repo, t.recorded_at)            AS repo,
+    t.sec                                    AS sec,
+    max(t.pr_count)                          AS pr_count,
+    min(t.recorded_at)                       AS first_recorded_at
+FROM
+(
+    SELECT host, repo_id, repo, audit_timestamp AS recorded_at,
+           parseDateTimeBestEffort(substring(item, 1, 20), 'UTC') AS sec,
+           toUInt32OrZero(substring(item, 22))                    AS pr_count
+    FROM gh_fetch_status
+    ARRAY JOIN splitByChar(',', props['truncated_seconds']) AS item
+    WHERE entity = 'pr' AND state = 'truncated' AND item != ''
+) AS t
+LEFT JOIN
+(
+    SELECT host, repo_id,
+           groupArray((ifNull(window_from, toDateTime64(0, 3, 'UTC')), ifNull(window_to, toDateTime64(0, 3, 'UTC')), audit_timestamp)) AS covers
+    FROM gh_fetch_status
+    WHERE entity = 'pr' AND state = 'ok' AND mode IN ('reconcile', 'backfill')
+    GROUP BY host, repo_id
+) AS c USING (host, repo_id)
+WHERE NOT arrayExists(x -> x.3 >= t.recorded_at AND x.1 <= t.sec AND x.2 >= t.sec, c.covers)
+GROUP BY t.host, t.repo_id, t.sec;
