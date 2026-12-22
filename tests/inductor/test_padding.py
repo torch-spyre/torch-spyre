@@ -151,6 +151,33 @@ class TestRestickifyInputLoop(unittest.TestCase):
                     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
 
 
+class TestRestickifyInputCatOutput(unittest.TestCase):
+    """A restickify reading a ``cat`` output pads that output in place.
+
+    The rows stacked by the ``cat`` fill part of a stick, so the restickify of
+    the stacked buffer reads a whole-stick window past its last row.
+    """
+
+    def test_cat_of_column_chunks_stacked_as_rows(self) -> None:
+        # (input shape, chunks): 8 and 16 stacked rows fill part of a float32
+        # stick; 32 fill it whole, which needs no padding.
+        for shape, chunks in (((4, 8192), 2), ((1, 65536), 16), ((8, 16384), 4)):
+            with self.subTest(shape=shape, chunks=chunks):
+                width = shape[1] // chunks
+
+                def fn(x):
+                    stacked = torch.cat(
+                        [x[:, i * width : (i + 1) * width] for i in range(chunks)], 0
+                    )
+                    return torch.topk(stacked, 64, dim=1).values
+
+                torch.compiler.reset()
+                # Distinct integers below 2**24 are exact in float32.
+                x = torch.randperm(math.prod(shape)).float().reshape(shape)
+                out = torch.compile(fn, dynamic=False)(x.to("spyre")).cpu()
+                torch.testing.assert_close(out, fn(x), atol=0.0, rtol=0.0)
+
+
 class TestRestickifyInputCoordinate(unittest.TestCase):
     def test_dense_flattened_coordinate(self) -> None:
         head, feature = sympy.symbols("head feature", integer=True)
