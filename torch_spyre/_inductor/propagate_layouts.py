@@ -3523,7 +3523,6 @@ def _scan_mutation_layout_inputs(
         # meaningless and _find_alt_target_stl would fail on it (#4929).
         if op.is_no_op():
             continue
-
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
         name = _mutation_target_name(op)
