@@ -73,8 +73,12 @@ class FakeGitHub:
             repo = f"{variables['owner']}/{variables['name']}"
             if repo not in self.readable:
                 raise GraphQLError("not_found", 200)
+            old = {new: o for o, new in self.renamed.items()}.get(repo, repo)
             return {
-                "repository": {"id": "R", "nameWithOwner": self.renamed.get(repo, repo)}
+                "repository": {
+                    "id": f"R_{old}",
+                    "nameWithOwner": self.renamed.get(repo, repo),
+                }
             }
         m = re.match(
             r"repo:(\S+) is:pr updated:(\S+)\.\.(\S+) sort:updated-asc$", variables["q"]

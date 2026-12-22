@@ -153,12 +153,12 @@ class Sandbox:
         (
             "gh_pull_requests",
             "updated_at >= now() - INTERVAL {days} DAY",
-            "(host, repo, number)",
+            "(host, repo_id, number)",
         ),
         (
-            "gh_pr_fetch_status",
+            "gh_fetch_status",
             "fetched_at >= now() - INTERVAL {days} DAY",
-            "(host, repo, fetched_at)",
+            "(host, repo_id, entity, fetched_at)",
         ),
         (
             "dispatch_targets",

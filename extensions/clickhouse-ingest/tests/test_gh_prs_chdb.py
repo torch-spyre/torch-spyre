@@ -136,7 +136,7 @@ def test_a_poll_into_an_empty_table_then_the_views(store):
     got = store.rows(
         "SELECT number, author_kind, state, toString(created_at) AS c, merged_at IS NULL AS no_merge, "
         "length(author_key) AS k, review_count, toString(first_review_at) AS fr "
-        "FROM gh_pull_requests FINAL ORDER BY number"
+        "FROM gh_pull_requests ORDER BY number"
     )
     assert [(r["number"], r["author_kind"], r["state"]) for r in got] == [
         (1, "human", "merged"), (2, "human", "merged"), (3, "human", "merged"),
@@ -148,7 +148,7 @@ def test_a_poll_into_an_empty_table_then_the_views(store):
     )
     assert [r["k"] for r in got] == [32, 32, 32, 32, 0, 32]
     status = store.rows(
-        "SELECT state, readable, issue_count, rows_written, needs_reconcile, props FROM gh_pr_fetch_status"
+        "SELECT state, readable, issue_count, rows_written, needs_reconcile, props FROM gh_fetch_status"
     )
     assert status == [
         {
@@ -175,7 +175,7 @@ def test_a_poll_into_an_empty_table_then_the_views(store):
 def test_the_watermark_comes_back_tz_aware_and_the_second_poll_starts_from_it(store):
     fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
     _run(store, fake, max_catchup_days=60)
-    assert gh_prs.watermark(store, None, "h1", "org/a") == (
+    assert gh_prs.watermark(store, None, "h1", "R_org/a") == (
         datetime(2026, 2, 20, 8, 30, tzinfo=UTC),
         False,
     )
@@ -189,20 +189,20 @@ def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
     prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
     _run(store, FakeGitHub({"org/a": prs[:2]}), max_catchup_days=60)
     lo = NOW - timedelta(days=30)
-    assert gh_prs.stored_in_window(store, None, "h1", "org/a", lo) == 2
+    assert gh_prs.stored_in_window(store, None, "h1", "R_org/a", lo) == 2
     assert (
         gh_prs.stored_in_window(
-            store, None, "h1", "org/a", datetime(2026, 2, 11, 0, 0, 1, tzinfo=UTC)
+            store, None, "h1", "R_org/a", datetime(2026, 2, 11, 0, 0, 1, tzinfo=UTC)
         )
         == 1
     )
     _run(store, FakeGitHub({"org/a": prs}), "reconcile")
     last = store.rows(
-        "SELECT props, mode FROM gh_pr_fetch_status ORDER BY fetched_at DESC, mode LIMIT 1"
+        "SELECT props, mode FROM gh_fetch_status ORDER BY fetched_at DESC, mode LIMIT 1"
     )
     assert any(
         r["props"].get("stored_drift") == "1"
-        for r in store.rows("SELECT props FROM gh_pr_fetch_status")
+        for r in store.rows("SELECT props FROM gh_fetch_status")
     )
     assert last
 
@@ -234,9 +234,9 @@ def test_an_older_view_of_a_pr_never_replaces_a_newer_one(store):
         "backfill",
         since=datetime(2026, 2, 1, tzinfo=UTC),
     )
-    assert store.rows("SELECT state FROM gh_pull_requests FINAL") == [
-        {"state": "merged"}
-    ]
+    assert store.rows(
+        "SELECT argMax(state, (updated_at, fetched_at)) AS state FROM gh_pull_requests GROUP BY number"
+    ) == [{"state": "merged"}]
 
 
 def test_an_unreadable_repo_leaves_no_rows_and_no_zero_in_the_views(store):
@@ -256,7 +256,7 @@ def test_an_unreadable_repo_leaves_no_rows_and_no_zero_in_the_views(store):
         {"repo": "org/a"}
     ]
     bad = store.rows(
-        "SELECT state, readable, issue_count, rows_written FROM gh_pr_fetch_status WHERE repo = 'org/hidden'"
+        "SELECT state, readable, issue_count, rows_written FROM gh_fetch_status WHERE repo = 'org/hidden'"
     )
     assert bad == [
         {"state": "unreadable", "readable": 0, "issue_count": None, "rows_written": 0}
@@ -268,7 +268,7 @@ def test_a_count_mismatch_keeps_the_poll_window_open_in_the_real_tables(store):
     first = FakeGitHub({"org/a": prs}, lie=1)
     assert _run(store, first, max_catchup_days=60) == gh_prs.EXIT_UNREADABLE
     st = store.rows(
-        "SELECT state, needs_reconcile, toString(window_from) AS wf FROM gh_pr_fetch_status"
+        "SELECT state, needs_reconcile, toString(window_from) AS wf FROM gh_fetch_status"
     )[0]
     assert (st["state"], st["needs_reconcile"], st["wf"]) == (
         "error",
@@ -293,18 +293,15 @@ def test_a_persistently_failing_repo_does_not_creep_back_a_day_per_run(store):
         _run(store, fake, now=NOW + timedelta(hours=hour), max_catchup_days=60)
         starts.append(fake.searches[0][1])
     assert starts[1:] == [starts[0]] * 3
-    rows = store.rows(
-        "SELECT DISTINCT toString(window_from) AS w FROM gh_pr_fetch_status"
-    )
+    rows = store.rows("SELECT DISTINCT toString(window_from) AS w FROM gh_fetch_status")
     assert len(rows) == 1
 
 
 def test_a_renamed_repo_counts_each_pr_once_in_both_views(store):
-    # Old rows were re-pointed at the current name once (canonical_repo), as the schema comment says.
     store.s.query(
-        "INSERT INTO gh_pull_requests (host, repo, canonical_repo, number, author_kind, state, base_ref, "
+        "INSERT INTO gh_pull_requests (host, repo_id, repo, number, author_kind, state, base_ref, "
         "head_ref_kind, created_at, merged_at, closed_at, updated_at, fetched_at, rules_version) VALUES "
-        "('h1','org/old','org/new',1,'human','merged','main','feature','2026-02-02 00:00:00','2026-02-02 05:00:00',"
+        "('h1','R_org/old','org/old',1,'human','merged','main','feature','2026-02-02 00:00:00','2026-02-02 05:00:00',"
         "'2026-02-02 05:00:00','2026-02-10 00:00:00','2026-02-11 00:00:00','t1')"
     )
     node = _pr(1, "2026-02-12T00:00:00Z")
@@ -322,3 +319,12 @@ def test_a_renamed_repo_counts_each_pr_once_in_both_views(store):
         "SELECT merged, merged_human, ttm_h_median_human FROM v_gh_pr_velocity_monthly"
     )
     assert got == [{"merged": 2, "merged_human": 2, "ttm_h_median_human": 5.0}]
+    assert (
+        _run(store, fake, mode="reconcile", cfg=_cfg([("h1", "org/old")]), days=60) == 0
+    )
+    assert (
+        store.rows(
+            "SELECT props FROM gh_fetch_status ORDER BY fetched_at DESC LIMIT 1"
+        )[0]["props"]["stored_drift"]
+        == "0"
+    )

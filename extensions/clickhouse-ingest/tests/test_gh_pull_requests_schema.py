@@ -51,7 +51,7 @@ def _pr(number, hours, created="2026-01-10 00:00:00", repo="org/r1", host="h1", 
     start = datetime.fromisoformat(created)
     merged = (start + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     row = {
-        "host": host, "repo": repo, "number": number, "author_kind": "human",
+        "host": host, "repo_id": f"id_{repo}", "repo": repo, "number": number, "author_kind": "human",
         "state": "merged", "base_ref": "main", "head_ref_kind": "feature",
         "created_at": created, "merged_at": merged, "closed_at": merged,
         "updated_at": merged, "fetched_at": "2026-02-01 00:00:00",
@@ -62,7 +62,7 @@ def _pr(number, hours, created="2026-01-10 00:00:00", repo="org/r1", host="h1", 
 
 def _status(**over):
     row = {
-        "host": "h1", "repo": "org/r1", "fetched_at": "2026-02-01 00:00:00",
+        "host": "h1", "repo_id": "id_org/r1", "repo": "org/r1", "fetched_at": "2026-02-01 00:00:00",
         "state": "ok", "readable": 1, "issue_count": 3, "rows_written": 3,
     }  # fmt: skip
     return {**row, **over}
@@ -114,7 +114,7 @@ def test_a_status_row_states_are_validated(s):
         {"mode": "weekly"},
     ):  # fmt: skip
         with pytest.raises(Exception, match=VIOLATED):
-            _insert(s, "gh_pr_fetch_status", _status(**bad))
+            _insert(s, "gh_fetch_status", _status(**bad))
     good = [
         unreadable,
         partial,
@@ -125,13 +125,21 @@ def test_a_status_row_states_are_validated(s):
         {},
     ]  # fmt: skip
     for i, row in enumerate(good):
-        _insert(s, "gh_pr_fetch_status", _status(repo=f"org/r{i}", **row))
+        _insert(s, "gh_fetch_status", _status(repo=f"org/r{i}", **row))
     got = _rows(
-        s, "SELECT state, readable, issue_count FROM gh_pr_fetch_status ORDER BY repo"
+        s, "SELECT state, readable, issue_count FROM gh_fetch_status ORDER BY repo"
     )
     assert got[0] == {"state": "unreadable", "readable": 0, "issue_count": None}
     assert got[1] == {"state": "partial", "readable": 1, "issue_count": None}
     assert got[-1] == {"state": "ok", "readable": 1, "issue_count": 3}
+
+
+_LATEST = """SELECT {cols} FROM
+(SELECT host, repo_id, number,
+        argMax(state, (updated_at, fetched_at)) AS state,
+        argMax(rules_version, (updated_at, fetched_at)) AS rules_version,
+        argMax(head_ref_kind, (updated_at, fetched_at)) AS head_ref_kind
+ FROM gh_pull_requests GROUP BY host, repo_id, number)"""
 
 
 def test_the_newest_updated_at_wins_and_a_stale_resend_never_replaces_it(s):
@@ -141,7 +149,7 @@ def test_the_newest_updated_at_wins_and_a_stale_resend_never_replaces_it(s):
         updated_at="2026-01-09 00:00:00",
     )  # fmt: skip
     _insert(s, "gh_pull_requests", stale)
-    got = _rows(s, "SELECT state, updated_at FROM gh_pull_requests FINAL")
+    got = _rows(s, _LATEST.format(cols="state"))
     assert [r["state"] for r in got] == ["merged"]
     assert _rows(s, "SELECT merged FROM v_gh_pr_merged_monthly") == [{"merged": 1}]
 
@@ -149,9 +157,11 @@ def test_the_newest_updated_at_wins_and_a_stale_resend_never_replaces_it(s):
 def test_a_resend_with_the_same_updated_at_is_the_later_insert(s):
     _insert(s, "gh_pull_requests", _pr(1, 5, rules_version="v1"))
     _insert(
-        s, "gh_pull_requests", _pr(1, 5, rules_version="v2", head_ref_kind="backport")
-    )
-    got = _rows(s, "SELECT rules_version, head_ref_kind FROM gh_pull_requests FINAL")
+        s,
+        "gh_pull_requests",
+        _pr(1, 5, rules_version="v2", head_ref_kind="backport", fetched_at="2026-02-02 00:00:00"),
+    )  # fmt: skip
+    got = _rows(s, _LATEST.format(cols="rules_version, head_ref_kind"))
     assert got == [{"rules_version": "v2", "head_ref_kind": "backport"}]
 
 
@@ -247,7 +257,7 @@ def test_an_unreadable_repo_adds_a_status_row_and_never_a_zero_row(s):
     _synthetic_month(s)
     _insert(
         s,
-        "gh_pr_fetch_status",
+        "gh_fetch_status",
         _status(
             repo="org/hidden", state="unreadable", readable=0, issue_count=None,
             rows_written=0, error_class="not_found", http_status=404,
@@ -262,7 +272,7 @@ def test_an_unreadable_repo_adds_a_status_row_and_never_a_zero_row(s):
     ) == [{"n": 0}]
     got = _rows(
         s,
-        "SELECT readable, issue_count FROM gh_pr_fetch_status WHERE repo = 'org/hidden'",
+        "SELECT readable, issue_count FROM gh_fetch_status WHERE repo = 'org/hidden'",
     )
     assert got == [{"readable": 0, "issue_count": None}]
 
@@ -304,3 +314,33 @@ def test_a_rules_version_change_flows_to_the_views(s):
         s, "SELECT merged_human, merged_bot, rules_versions FROM v_gh_pr_merged_monthly"
     )
     assert got == [{"merged_human": 0, "merged_bot": 1, "rules_versions": ["v2"]}]
+
+
+def test_a_rename_keeps_one_history_under_the_repo_id_and_shows_the_newest_name(s):
+    _insert(s, "gh_pull_requests", _pr(1, 5, repo="org/old", repo_id="id_x",
+                                       fetched_at="2026-02-01 00:00:00"))  # fmt: skip
+    _insert(s, "gh_pull_requests", _pr(1, 5, repo="org/new", repo_id="id_x",
+                                       updated_at="2026-02-05 00:00:00",
+                                       fetched_at="2026-02-06 00:00:00"))  # fmt: skip
+    _insert(s, "gh_pull_requests", _pr(2, 7, repo="org/old", repo_id="id_x",
+                                       fetched_at="2026-02-01 00:00:00"))  # fmt: skip
+    assert _rows(s, "SELECT repo, repo_id, merged FROM v_gh_pr_merged_monthly") == [
+        {"repo": "org/new", "repo_id": "id_x", "merged": 2}
+    ]
+    assert _rows(s, "SELECT merged FROM v_gh_pr_velocity_monthly") == [{"merged": 2}]
+
+
+def test_the_status_entity_and_repo_id_are_validated(s):
+    for bad in ({"entity": "commit"}, {"repo_id": ""}):
+        with pytest.raises(Exception, match=VIOLATED):
+            _insert(s, "gh_fetch_status", _status(**bad))
+    _insert(s, "gh_fetch_status", _status(entity="issue"))
+    _insert(
+        s, "gh_fetch_status",
+        _status(repo_id="", state="unreadable", readable=0, issue_count=None, rows_written=0,
+                error_class="not_found"),
+    )  # fmt: skip
+    assert _rows(s, "SELECT entity FROM gh_fetch_status ORDER BY entity") == [
+        {"entity": "issue"},
+        {"entity": "pr"},
+    ]

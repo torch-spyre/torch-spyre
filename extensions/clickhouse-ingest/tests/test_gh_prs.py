@@ -67,8 +67,8 @@ class Store:
 
 @pytest.fixture
 def inserted(monkeypatch):
-    got = {"gh_pull_requests": [], "gh_pr_fetch_status": []}
-    for cls in (gh_prs.GhPullRequests, gh_prs.GhPrFetchStatus):
+    got = {"gh_pull_requests": [], "gh_fetch_status": []}
+    for cls in (gh_prs.GhPullRequests, gh_prs.GhFetchStatus):
         monkeypatch.setattr(
             cls,
             "insert",
@@ -137,7 +137,7 @@ def test_the_example_config_loads():
 
 
 def test_a_row_carries_no_title_and_no_login():
-    row = gh_prs.build_row(_node(1, _ts(5)), "h1", "org/a", _rules(), "s", NOW)
+    row = gh_prs.build_row(_node(1, _ts(5)), "h1", "R1", "org/a", _rules(), "s", NOW)
     blob = json.dumps(row, default=str)
     assert "Secret title" not in blob and "person1" not in blob
     assert row["author_key"] and row["author_key"] != "person1"
@@ -155,12 +155,12 @@ def test_a_row_carries_no_title_and_no_login():
 
 def test_row_states_and_times():
     r = _rules()
-    merged = gh_prs.build_row(_node(1, _ts(5)), "h1", "o/a", r, "s", NOW)
+    merged = gh_prs.build_row(_node(1, _ts(5)), "h1", "R1", "o/a", r, "s", NOW)
     assert merged["state"] == "merged" and merged["merged_at"].tzinfo is not None
     assert merged["first_review_at"] == datetime(2026, 2, 3, tzinfo=UTC)
     assert merged["review_count"] == 2 and merged["is_draft"] == 0
     closed = gh_prs.build_row(
-        _node(2, _ts(5), state="CLOSED", mergedAt=None), "h1", "o/a", r, "s", NOW
+        _node(2, _ts(5), state="CLOSED", mergedAt=None), "h1", "R1", "o/a", r, "s", NOW
     )
     assert (
         closed["state"] == "closed"
@@ -169,7 +169,7 @@ def test_row_states_and_times():
     )
     opened = gh_prs.build_row(
         _node(3, _ts(5), state="OPEN", mergedAt=None, closedAt=None, isDraft=True, reviews={"totalCount": 0, "nodes": []}, author=None),
-        "h1", "o/a", r, "s", NOW,
+        "h1", "R1", "o/a", r, "s", NOW,
     )  # fmt: skip
     assert (
         opened["state"],
@@ -225,7 +225,7 @@ def test_poll_uses_the_watermark_minus_the_overlap_and_writes_rows_then_status(
     assert status == 0
     assert fake.searches[0][1:] == ("2026-02-19T08:00:00Z", "2026-03-01T12:00:00Z")
     assert [r["number"] for r in inserted["gh_pull_requests"]] == [1]
-    (st,) = inserted["gh_pr_fetch_status"]
+    (st,) = inserted["gh_fetch_status"]
     assert (
         st["readable"],
         st["issue_count"],
@@ -263,7 +263,7 @@ def test_an_unreadable_repo_writes_a_status_row_and_no_prs_or_zero(inserted, cap
     status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
     assert status == gh_prs.EXIT_UNREADABLE
     assert {r["repo"] for r in inserted["gh_pull_requests"]} == {"org/a"}
-    bad = [s for s in inserted["gh_pr_fetch_status"] if s["repo"] == "org/hidden"]
+    bad = [s for s in inserted["gh_fetch_status"] if s["repo"] == "org/hidden"]
     assert len(bad) == 1
     assert bad[0]["state"] == "unreadable" and bad[0]["needs_reconcile"] == 0
     assert (
@@ -272,7 +272,7 @@ def test_an_unreadable_repo_writes_a_status_row_and_no_prs_or_zero(inserted, cap
         bad[0]["rows_written"],
         bad[0]["error_class"],
     ) == (0, None, 0, "not_found")
-    assert "org/a" in {s["repo"] for s in inserted["gh_pr_fetch_status"]}
+    assert "org/a" in {s["repo"] for s in inserted["gh_fetch_status"]}
 
 
 def test_a_failing_search_is_unreadable_not_empty(inserted):
@@ -285,7 +285,7 @@ def test_a_failing_search_is_unreadable_not_empty(inserted):
     status = _run(
         Flaky({"org/a": [_node(1, _ts(25))]}), Store(mark=NOW - timedelta(days=2))
     )
-    (st,) = inserted["gh_pr_fetch_status"]
+    (st,) = inserted["gh_fetch_status"]
     assert status == gh_prs.EXIT_UNREADABLE and inserted["gh_pull_requests"] == []
     assert (
         st["state"],
@@ -301,7 +301,7 @@ def test_reconcile_reports_drift_and_passes_when_counts_agree(inserted):
     prs = [_node(n, _ts(20 + n)) for n in range(1, 6)]
     fake = FakeGitHub({"org/a": prs})
     assert _run(fake, Store(stored=3), "reconcile", days=30) == 0
-    (st,) = inserted["gh_pr_fetch_status"]
+    (st,) = inserted["gh_fetch_status"]
     assert (st["mode"], st["issue_count"], st["rows_written"]) == ("reconcile", 5, 5)
     assert st["props"] == {"stored_drift": "2"}
     assert st["window_from"] == NOW - timedelta(days=30)
@@ -311,7 +311,7 @@ def test_reconcile_reports_drift_and_passes_when_counts_agree(inserted):
 def test_reconcile_flags_a_count_mismatch(inserted):
     fake = FakeGitHub({"org/a": [_node(n, _ts(20 + n)) for n in range(1, 4)]}, lie=2)
     assert _run(fake, Store(stored=3), "reconcile") == gh_prs.EXIT_UNREADABLE
-    (st,) = inserted["gh_pr_fetch_status"]
+    (st,) = inserted["gh_fetch_status"]
     assert (
         st["state"],
         st["readable"],
@@ -348,8 +348,8 @@ def test_dry_run_prints_rows_and_status_and_needs_no_store(inserted):
         _cfg(), {"h1": fake}, None, None, "poll", NOW, "s", dry_run=True, out=out
     )
     lines = [json.loads(line) for line in out.getvalue().splitlines()]
-    assert [x["table"] for x in lines] == ["gh_pull_requests", "gh_pr_fetch_status"]
-    assert inserted == {"gh_pull_requests": [], "gh_pr_fetch_status": []}
+    assert [x["table"] for x in lines] == ["gh_pull_requests", "gh_fetch_status"]
+    assert inserted == {"gh_pull_requests": [], "gh_fetch_status": []}
     assert "Secret title" not in out.getvalue() and "person1" not in out.getvalue()
 
 
@@ -482,7 +482,7 @@ def test_main_names_a_missing_token_variable_and_never_prints_a_token(
 
 
 def _status_of(inserted, repo):
-    return [x for x in inserted["gh_pr_fetch_status"] if x["repo"] == repo][-1]
+    return [x for x in inserted["gh_fetch_status"] if x["repo"] == repo][-1]
 
 
 def test_a_count_mismatch_keeps_the_watermark_at_the_failed_window(inserted):
@@ -653,7 +653,9 @@ def test_a_second_over_the_cap_is_truncated(monkeypatch, inserted):
     )
 
 
-def test_a_rename_is_written_under_the_current_name_and_recorded(inserted, capsys):
+def test_a_rename_is_written_under_the_current_name_with_the_same_repo_id(
+    inserted, capsys
+):
     fake = FakeGitHub(
         {"org/new": [_node(1, _ts(25))]},
         renamed={"org/old": "org/new"},
@@ -663,17 +665,10 @@ def test_a_rename_is_written_under_the_current_name_and_recorded(inserted, capsy
     _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
     st = _status_of(inserted, "org/new")
     assert {r["repo"] for r in inserted["gh_pull_requests"]} == {"org/new"}
-    assert st["props"]["renamed_from"] == "org/old"
+    assert {r["repo_id"] for r in inserted["gh_pull_requests"]} == {"R_org/old"}
+    assert st["repo_id"] == "R_org/old" and st["entity"] == "pr"
+    assert "renamed_from" not in st["props"]
     assert "[rename] h1/org/old -> org/new" in capsys.readouterr().err
-
-
-def test_a_configured_alias_is_normalised_before_the_search(inserted):
-    cfg = _cfg([("h1", "org/old")])
-    cfg.aliases = {"org/old": "org/new"}
-    fake = FakeGitHub({"org/new": [_node(1, _ts(25))]})
-    _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
-    assert {s[0] for s in fake.searches} == {"org/new"}
-    assert _status_of(inserted, "org/new")["props"]["renamed_from"] == "org/old"
 
 
 def test_first_review_is_the_earliest_submitted_review_by_another_non_bot():
@@ -696,9 +691,13 @@ def test_first_review_is_the_earliest_submitted_review_by_another_non_bot():
         rev("CHANGES_REQUESTED", "2026-02-04T00:00:00Z", login="rev2"),
         rev("APPROVED", "2026-02-03T00:00:00Z", login="rev"),
     ]})  # fmt: skip
-    row = gh_prs.build_row(node, "h1", "org/a", rules, "s", NOW)
+    row = gh_prs.build_row(node, "h1", "R1", "org/a", rules, "s", NOW)
     assert row["first_review_at"] == datetime(2026, 2, 3, tzinfo=UTC)
-    assert row["review_count"] == 7
+    assert row["review_count"] == 7 and row["human_review_count"] == 2
+    assert "reviews_truncated" not in row["props"]
+    many = {**node, "reviews": {**node["reviews"], "totalCount": 25}}
+    big = gh_prs.build_row(many, "h1", "R1", "org/a", rules, "s", NOW)
+    assert big["props"]["reviews_truncated"] == "1"
     only_bad = _node(
         2,
         _ts(5),
@@ -708,7 +707,9 @@ def test_first_review_is_the_earliest_submitted_review_by_another_non_bot():
         },
     )
     assert (
-        gh_prs.build_row(only_bad, "h1", "org/a", rules, "s", NOW)["first_review_at"]
+        gh_prs.build_row(only_bad, "h1", "R1", "org/a", rules, "s", NOW)[
+            "first_review_at"
+        ]
         is None
     )
 
@@ -722,7 +723,7 @@ def test_a_graphql_bot_has_no_suffix_and_is_caught_by_its_type():
     )
     ghost = _node(4, _ts(5), author=None)
     kinds = [
-        gh_prs.build_row(n, "h1", "o/a", rules, "s", NOW)["author_kind"]
+        gh_prs.build_row(n, "h1", "R1", "o/a", rules, "s", NOW)["author_kind"]
         for n in (bot, agent, mannequin, ghost)
     ]
     assert kinds == ["bot", "agent", "human", "ghost"]
@@ -762,7 +763,7 @@ def test_a_rate_stop_writes_a_partial_row_and_skips_the_repos_not_run(inserted):
     )
     status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
     assert status == gh_prs.EXIT_BUDGET
-    states = {s["repo"]: s for s in inserted["gh_pr_fetch_status"]}
+    states = {s["repo"]: s for s in inserted["gh_fetch_status"]}
     assert states["org/a"]["state"] == "ok"
     assert (states["org/b"]["state"], states["org/b"]["needs_reconcile"]) == (
         "partial",
@@ -785,7 +786,7 @@ def test_a_rate_stop_at_the_probe_skips_that_repo_too(inserted):
     cfg = _cfg([("h1", "org/a"), ("h1", "org/b")])
     status = _run(AtProbe({"org/a": [], "org/b": []}), Store(), cfg=cfg)
     assert status == gh_prs.EXIT_BUDGET
-    assert [s["state"] for s in inserted["gh_pr_fetch_status"]] == [
+    assert [s["state"] for s in inserted["gh_fetch_status"]] == [
         "skipped_rate_stop"
     ] * 2
     assert inserted["gh_pull_requests"] == []
@@ -924,7 +925,8 @@ def test_non_human_actor_types_come_from_the_config():
     node = _node(1, _ts(5), reviews={"totalCount": 1, "nodes": [
         {"state": "APPROVED", "submittedAt": "2026-02-02T00:00:00Z", "author": {"__typename": "Organization", "login": "acme"}}]})  # fmt: skip
     assert (
-        gh_prs.build_row(node, "h1", "o/a", rules, "s", NOW)["first_review_at"] is None
+        gh_prs.build_row(node, "h1", "R1", "o/a", rules, "s", NOW)["first_review_at"]
+        is None
     )
 
 
@@ -955,10 +957,6 @@ repos:
         (BASE.replace(", repo: org/a", ""), "repos[0] is missing 'repo'"),
         (BASE.replace("host: h1", "host: nope"), "unknown host nope"),
         (BASE + "  - {host: h1, repo: ORG/A}\n", "org/A".replace("org/A", "ORG/A")),
-        (
-            BASE + "  - {host: h1, repo: org/old}\nrepo_aliases: {org/old: org/a}\n",
-            "org/old",
-        ),
         (BASE.split("repos:")[0], "no repos"),
         (BASE.replace("rules_version: t", ""), "rules_version"),
     ],
@@ -993,6 +991,37 @@ def test_a_rate_stop_is_scoped_to_its_host(inserted):
         "s",
         out=io.StringIO(),
     )
-    states = {x["repo"]: x["state"] for x in inserted["gh_pr_fetch_status"]}
+    states = {x["repo"]: x["state"] for x in inserted["gh_fetch_status"]}
     assert states == {"org/a": "partial", "org/b": "skipped_rate_stop", "org/c": "ok"}
     assert status == gh_prs.EXIT_BUDGET
+
+
+def test_a_full_review_page_is_not_flagged_and_closing_refs_are_collected():
+    node = _node(
+        1,
+        _ts(5),
+        reviews={"totalCount": 0, "nodes": []},
+        closingIssuesReferences={
+            "totalCount": 12,
+            "nodes": [
+                {"number": 9, "repository": {"nameWithOwner": "org/b"}},
+                {"number": 3, "repository": {"nameWithOwner": "org/a"}},
+            ],
+        },
+    )
+    row = gh_prs.build_row(node, "h1", "R1", "org/a", _rules(), "s", NOW)
+    assert row["closing_issue_refs"] == ["org/a#3", "org/b#9"]
+    assert row["props"] == {"closing_refs_truncated": "1"}
+    assert row["human_review_count"] == 0
+    plain = gh_prs.build_row(_node(2, _ts(5)), "h1", "R1", "org/a", _rules(), "s", NOW)
+    assert plain["closing_issue_refs"] == [] and plain["props"] == {}
+    assert plain["repo_id"] == "R1" and "canonical_repo" not in plain
+
+
+def test_the_status_row_names_the_entity_and_repo_id(inserted):
+    _run(
+        FakeGitHub({"org/a": [_node(1, _ts(25))]}),
+        Store(mark=datetime(2026, 2, 1, tzinfo=UTC)),
+    )
+    (st,) = inserted["gh_fetch_status"]
+    assert (st["entity"], st["repo_id"]) == ("pr", "R_org/a")

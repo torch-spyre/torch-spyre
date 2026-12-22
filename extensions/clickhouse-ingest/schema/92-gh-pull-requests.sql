@@ -2,15 +2,20 @@
 -- Privacy: no title and no login is stored; author_key is a salted hash, only good for telling authors apart.
 -- Classification (author_kind, head_ref_kind, is_revert) is done at ingest by the collector's config rules and
 -- stamped with rules_version, so a rule change is auditable and re-derivable by re-fetching.
--- ReplacingMergeTree(updated_at): an older view of a PR never replaces a newer one; on a tie the later insert wins.
--- A rename leaves rows under the old name; the views count a PR once per (host, canonical_repo, number), newest
--- updated_at wins ('' canonical_repo reads as repo). After a rename, point the old rows at the new name once:
--- ALTER TABLE gh_pull_requests UPDATE canonical_repo = '<new>' WHERE host = '<host>' AND repo = '<old>'.
+-- A PR is identified by (host, repo_id, number); repo_id is the repository's immutable GraphQL node id, so a rename
+-- or transfer changes only the `repo` attribute and never splits a repo's history.
+-- ReplacingMergeTree(updated_at) keeps merges cheap, but readers never rely on it: the views take the newest version
+-- per PR with argMax over (updated_at, fetched_at), so an older view of a PR never wins and, on a tie, the later fetch does.
+-- Reviews: review_count is GitHub's total over all reviewers. human_review_count and first_review_at count only
+-- reviews by another, non-bot account in APPROVED / CHANGES_REQUESTED / COMMENTED, among the first 20 reviews fetched;
+-- both are lower bounds / approximate when props['reviews_truncated'] = '1'.
+-- closing_issue_refs lists the first 10 issues the PR closes as 'owner/name#number'; props['closing_refs_truncated'] = '1'
+-- when there were more.
 CREATE TABLE IF NOT EXISTS gh_pull_requests
 (
     host            LowCardinality(String),                  -- github.com | a GitHub Enterprise host
-    repo            String,                                  -- owner/name as read
-    canonical_repo  String DEFAULT '',                       -- the repo's current name; a rename's old rows are re-pointed to it
+    repo_id         String,                                  -- immutable GraphQL node id of the repository
+    repo            String,                                  -- owner/name when read; an attribute, not part of the key
     number          UInt32,
     author_kind     LowCardinality(String),                  -- human | bot | agent | ghost (deleted account)
     author_key      String DEFAULT '',                       -- host-scoped HMAC of the login; '' for a ghost
@@ -26,7 +31,9 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     deletions       Nullable(UInt32),
     is_revert       UInt8 DEFAULT 0,
     is_cross_repo   UInt8 DEFAULT 0,
-    review_count    UInt32 DEFAULT 0,
+    review_count    UInt32 DEFAULT 0,                        -- all reviews, any reviewer or state
+    human_review_count UInt32 DEFAULT 0,                     -- the reviews first_review_at is drawn from
+    closing_issue_refs Array(String),                        -- owner/name#number
     updated_at      DateTime64(3, 'UTC'),                    -- the PR's own updatedAt: the version and the watermark
     fetched_at      DateTime64(3, 'UTC'),
     rules_version   LowCardinality(String),
@@ -34,7 +41,7 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
-    CONSTRAINT chk_host          CHECK host != '' AND repo != '' AND number != 0,
+    CONSTRAINT chk_host          CHECK host != '' AND repo_id != '' AND repo != '' AND number != 0,
     CONSTRAINT chk_author_kind   CHECK author_kind IN ('human', 'bot', 'agent', 'ghost'),
     CONSTRAINT chk_state         CHECK state IN ('open', 'closed', 'merged'),
     CONSTRAINT chk_head_ref_kind CHECK head_ref_kind IN ('promotion', 'backport', 'feature', 'other'),
@@ -43,19 +50,21 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     CONSTRAINT chk_rules_version CHECK rules_version != ''
 )
 ENGINE = ReplacingMergeTree(updated_at)
-ORDER BY (host, repo, number);
+ORDER BY (host, repo_id, number);
 
 
--- One row per repo per collector run. state: ok | unreadable (the readability probe failed) | partial (a failure
+-- One row per repo, entity (pr | issue) and collector run. state: ok | unreadable (the readability probe failed) | partial (a failure
 -- after the probe: the rows written are real, the window is not complete) | error (count_mismatch) | truncated (a
 -- window GitHub caps) | skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there
 -- means "not confirmed this run"). issue_count is GitHub's own count and is NULL when none was obtained: an
 -- unreadable or failed repo is a missing figure, never a zero (GitHub search answers 0 for a repo the token cannot
 -- see). needs_reconcile=1 keeps the poll watermark at window_from, so the next poll re-covers the window.
-CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
+CREATE TABLE IF NOT EXISTS gh_fetch_status
 (
     host            LowCardinality(String),
-    repo            String,                                  -- the current name after a rename
+    repo_id         String DEFAULT '',                       -- '' only when no id was obtained (unreadable, skipped_rate_stop)
+    repo            String,                                  -- owner/name as read
+    entity          LowCardinality(String) DEFAULT 'pr',     -- pr | issue
     fetched_at      DateTime64(3, 'UTC'),
     mode            LowCardinality(String) DEFAULT 'poll',   -- poll | reconcile | backfill
     state           LowCardinality(String) DEFAULT 'ok',
@@ -67,11 +76,13 @@ CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
     window_to       Nullable(DateTime64(3, 'UTC')),
     error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated | catchup_capped
     needs_reconcile UInt8 DEFAULT 0,
-    props           Map(LowCardinality(String), String),     -- renamed_from, dup_prs, stored_drift
+    props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
     CONSTRAINT chk_host      CHECK host != '' AND repo != '',
+    CONSTRAINT chk_entity    CHECK entity IN ('pr', 'issue'),
+    CONSTRAINT chk_repo_id   CHECK repo_id != '' OR state IN ('unreadable', 'skipped_rate_stop'),
     CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
     CONSTRAINT chk_state     CHECK state IN ('ok', 'unreadable', 'partial', 'error', 'truncated', 'skipped_rate_stop'),
     CONSTRAINT chk_readable  CHECK readable IN (0, 1) AND needs_reconcile IN (0, 1),
@@ -83,7 +94,7 @@ CREATE TABLE IF NOT EXISTS gh_pr_fetch_status
     CONSTRAINT chk_failed    CHECK state NOT IN ('error', 'truncated') OR (readable = 1 AND error_class != '' AND needs_reconcile = 1)
 )
 ENGINE = MergeTree()
-ORDER BY (host, repo, fetched_at);
+ORDER BY (host, repo_id, entity, fetched_at);
 
 
 -- Merged PRs per repo and month. The rules (exclude bots, exclude promotions) are the reader's: each is a column, and
@@ -91,7 +102,8 @@ ORDER BY (host, repo, fetched_at);
 CREATE VIEW IF NOT EXISTS v_gh_pr_merged_monthly AS
 SELECT
     host,
-    canon                                              AS repo,
+    repo_id,
+    argMax(pr_repo, row_fetched)                       AS repo,
     toStartOfMonth(assumeNotNull(merged_at), 'UTC')    AS month,
     count()                                            AS merged,
     countIf(author_kind = 'human')                     AS merged_human,
@@ -106,18 +118,20 @@ SELECT
     groupUniqArray(rules_version)                      AS rules_versions
 FROM
 (
-    SELECT host, if(canonical_repo = '', repo, canonical_repo) AS canon, number,
+    SELECT host, repo_id, number,
+           argMax(repo, (updated_at, fetched_at))          AS pr_repo,
+           max(fetched_at)                                 AS row_fetched,
            argMax(state, (updated_at, fetched_at))         AS state,
            argMax(merged_at, (updated_at, fetched_at))     AS merged_at,
            argMax(author_kind, (updated_at, fetched_at))   AS author_kind,
            argMax(head_ref_kind, (updated_at, fetched_at)) AS head_ref_kind,
            argMax(is_revert, (updated_at, fetched_at))     AS is_revert,
            argMax(rules_version, (updated_at, fetched_at)) AS rules_version
-    FROM gh_pull_requests FINAL
-    GROUP BY host, canon, number
+    FROM gh_pull_requests
+    GROUP BY host, repo_id, number
 )
 WHERE state = 'merged'
-GROUP BY host, repo, month;
+GROUP BY host, repo_id, month;
 
 
 -- Merged PRs and hours from creation to merge per host and month. A per-host median cannot be built from per-repo
@@ -158,7 +172,7 @@ FROM
            rules_version, dateDiff('second', created_at, assumeNotNull(merged_at)) / 3600. AS h
     FROM
     (
-        SELECT host, if(canonical_repo = '', repo, canonical_repo) AS canon, number,
+        SELECT host, repo_id, number,
                argMax(state, (updated_at, fetched_at))         AS state,
                argMax(created_at, (updated_at, fetched_at))    AS created_at,
                argMax(merged_at, (updated_at, fetched_at))     AS merged_at,
@@ -166,8 +180,8 @@ FROM
                argMax(head_ref_kind, (updated_at, fetched_at)) AS head_ref_kind,
                argMax(is_revert, (updated_at, fetched_at))     AS is_revert,
                argMax(rules_version, (updated_at, fetched_at)) AS rules_version
-        FROM gh_pull_requests FINAL
-        GROUP BY host, canon, number
+        FROM gh_pull_requests
+        GROUP BY host, repo_id, number
     )
     WHERE state = 'merged'
 )

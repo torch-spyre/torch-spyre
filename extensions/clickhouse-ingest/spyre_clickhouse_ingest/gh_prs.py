@@ -33,16 +33,18 @@ reconcile  the last --days days re-read whole; every PR GitHub counts must be de
 backfill   every PR updated since --from, in month windows.
 
 A window GitHub would truncate (search lists at most 1000) is split in halves until it fits; one
-second that still exceeds it is state truncated. Rows replace by (host, repo, number) with the
-newest updatedAt. The readability probe runs first, because GitHub search answers 0 for a repo the
+second that still exceeds it is state truncated. Rows are keyed by (host, repo_id, number), repo_id
+being the repository's immutable node id, and read as the newest updatedAt per PR. The readability probe runs first, because GitHub search answers 0 for a repo the
 token cannot see: a failed probe is state unreadable, a failure after it is state partial (rate
 limit, 5xx, network), and neither writes a count. A repo renamed on the host (probe's nameWithOwner
-differs, or a config repo_aliases entry) is written under its current name, with props.renamed_from.
+differs from the config) is written under its current name and logged; its history stays under its repo_id.
 
 Authors: a PR with no author (deleted account) is `ghost`, never `human`. author_key is an
 HMAC-SHA256 keyed by the salt over host and login, so it is host-scoped (the same login on two hosts
 differs) and rotating the salt breaks author continuity. first_review_at is the earliest submitted
-APPROVED, CHANGES_REQUESTED or COMMENTED review by another, non-bot account among the first 20.
+APPROVED, CHANGES_REQUESTED or COMMENTED review by another, non-bot account among the first 20 (approximate:
+props.reviews_truncated=1 when there were more). human_review_count counts those same reviews; review_count is
+GitHub's total. closing_issue_refs holds the first 10 issues the PR closes (props.closing_refs_truncated=1 beyond).
 
 Rate limits: HTTP 429, 403 with Retry-After or "rate limit" in the message, and a 200 with a
 RATE_LIMITED error are retried after the Retry-After or reset time; a wait longer than --max-wait
@@ -78,17 +80,20 @@ SEARCH_CAP = 1000
 PAGE = 100
 RETRIES = 5
 INSERT_ROWS = 500
+REVIEWS_FETCHED = 20
+CLOSING_FETCHED = 10
 REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
 RUN_STATES = "('ok', 'partial', 'error', 'truncated')"
 DEFAULT_FEATURE_HEAD = (
     r"^(feat|feature|fix|chore|docs|refactor|test|ci|perf|build|style)[/-]"
 )
 
-_FIELDS = """
+_FIELDS = f"""
 number title state isDraft baseRefName headRefName createdAt mergedAt closedAt updatedAt
 additions deletions isCrossRepository
-author { __typename login }
-reviews(first: 20) { totalCount nodes { state submittedAt author { __typename login } } }
+author {{ __typename login }}
+reviews(first: {REVIEWS_FETCHED}) {{ totalCount nodes {{ state submittedAt author {{ __typename login }} }} }}
+closingIssuesReferences(first: {CLOSING_FETCHED}) {{ totalCount nodes {{ number repository {{ nameWithOwner }} }} }}
 """
 SEARCH_QUERY = f"""
 query($q: String!, $after: String) {{
@@ -109,14 +114,14 @@ query($owner: String!, $name: String!) {
 
 
 class GhPullRequests(Table):
-    """One PR per (host, repo, number); the newest updated_at wins. Written by gh_prs."""
+    """One PR per (host, repo_id, number); readers take the newest updated_at. Written by gh_prs."""
 
     idempotent = True
     name = "gh_pull_requests"
     columns = (
         "host",
+        "repo_id",
         "repo",
-        "canonical_repo",
         "number",
         "author_kind",
         "author_key",
@@ -133,12 +138,14 @@ class GhPullRequests(Table):
         "is_revert",
         "is_cross_repo",
         "review_count",
+        "human_review_count",
+        "closing_issue_refs",
         "updated_at",
         "fetched_at",
         "rules_version",
         "props",
     )
-    required = ("host", "repo", "number", "rules_version")
+    required = ("host", "repo_id", "repo", "number", "rules_version")
     enums = (
         ("author_kind", frozenset({"human", "bot", "agent", "ghost"})),
         ("state", frozenset({"open", "closed", "merged"})),
@@ -149,13 +156,15 @@ class GhPullRequests(Table):
     )
 
 
-class GhPrFetchStatus(Table):
-    """What one collector run saw of one repo; an unreadable or failed repo has no count, never a zero."""
+class GhFetchStatus(Table):
+    """What one collector run saw of one repo and entity; an unreadable or failed repo has no count, never a zero."""
 
-    name = "gh_pr_fetch_status"
+    name = "gh_fetch_status"
     columns = (
         "host",
+        "repo_id",
         "repo",
+        "entity",
         "fetched_at",
         "mode",
         "state",
@@ -171,6 +180,7 @@ class GhPrFetchStatus(Table):
     )
     required = ("host", "repo")
     enums = (
+        ("entity", frozenset({"pr", "issue"})),
         ("mode", frozenset({"poll", "reconcile", "backfill"})),
         (
             "state",
@@ -193,7 +203,7 @@ class ConfigError(ValueError):
 
 
 class GraphQLError(Exception):
-    """A request that did not yield data; error_class is a gh_pr_fetch_status.error_class value."""
+    """A request that did not yield data; error_class is a gh_fetch_status.error_class value."""
 
     def __init__(self, error_class: str, status: int = 0, detail: str = ""):
         super().__init__(f"{error_class} (http {status}) {detail}".strip())
@@ -462,7 +472,6 @@ class Config:
     hosts: dict[str, Host]
     repos: list  # (host, owner/name)
     salt_env: str
-    aliases: dict = field(default_factory=dict)  # old owner/name -> current owner/name
 
     @classmethod
     def load(cls, path: str) -> "Config":
@@ -476,7 +485,6 @@ class Config:
                 if not isinstance(h, dict) or not h.get(key):
                     raise ConfigError(f"config: host {name} is missing '{key}'")
             hosts[name] = Host(name, h["api"], h["token_env"])
-        aliases = dict(raw.get("repo_aliases") or {})
         repos, seen = [], set()
         for i, r in enumerate(raw.get("repos") or []):
             for key in ("host", "repo"):
@@ -486,11 +494,10 @@ class Config:
                 raise ConfigError(
                     f"config: repo {r['repo']} names unknown host {r['host']}"
                 )
-            effective = (r["host"], aliases.get(r["repo"], r["repo"]).lower())
+            effective = (r["host"], r["repo"].lower())
             if effective in seen:
                 raise ConfigError(
-                    f"config: repo {r['repo']} on {r['host']} is listed twice "
-                    "(possibly through a repo_aliases entry)"
+                    f"config: repo {r['repo']} on {r['host']} is listed twice"
                 )
             seen.add(effective)
             repos.append((r["host"], r["repo"]))
@@ -501,7 +508,6 @@ class Config:
             hosts,
             repos,
             str(raw.get("author_salt_env") or ""),
-            aliases,
         )
 
 
@@ -513,10 +519,10 @@ def author_key(salt: str, host: str, login: str) -> str:
     return hmac.new(salt.encode(), msg, hashlib.sha256).hexdigest()[:32]
 
 
-def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
-    """Earliest submitted review of another, non-bot account among those fetched."""
+def human_reviews(node: dict[str, Any], rules: Rules) -> list[datetime | None]:
+    """submittedAt of each fetched review by another, non-bot account in a REVIEW_STATES state."""
     own = ((node.get("author") or {}).get("login") or "").lower()
-    best = None
+    out = []
     for rev in (node.get("reviews") or {}).get("nodes") or []:
         who = rev.get("author") or {}
         login = who.get("login") or ""
@@ -528,15 +534,28 @@ def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
             or rules._hit(rules.bot_logins, login)
         ):
             continue
-        when = _ts(rev.get("submittedAt"))
-        if when and (best is None or when < best):
-            best = when
-    return best
+        out.append(_ts(rev.get("submittedAt")))
+    return out
+
+
+def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
+    """Earliest of the human reviews fetched; approximate when the reviews were truncated."""
+    return min((t for t in human_reviews(node, rules) if t), default=None)
+
+
+def closing_refs(node: dict[str, Any]) -> list[str]:
+    refs = (node.get("closingIssuesReferences") or {}).get("nodes") or []
+    return sorted(
+        f"{(r.get('repository') or {}).get('nameWithOwner') or ''}#{r['number']}"
+        for r in refs
+        if r
+    )
 
 
 def build_row(
     node: dict[str, Any],
     host: str,
+    repo_id: str,
     repo: str,
     rules: Rules,
     salt: str,
@@ -548,10 +567,16 @@ def build_row(
     merged, closed = _ts(node.get("mergedAt")), _ts(node.get("closedAt"))
     state = "merged" if merged else "open" if node["state"] == "OPEN" else "closed"
     reviews = node.get("reviews") or {}
+    refs = node.get("closingIssuesReferences") or {}
+    props = {}
+    if int(reviews.get("totalCount") or 0) > REVIEWS_FETCHED:
+        props["reviews_truncated"] = "1"
+    if int(refs.get("totalCount") or 0) > CLOSING_FETCHED:
+        props["closing_refs_truncated"] = "1"
     return {
         "host": host,
+        "repo_id": repo_id,
         "repo": repo,
-        "canonical_repo": repo,
         "number": int(node["number"]),
         "author_kind": rules.author_kind(author.get("__typename") or "", login),
         "author_key": author_key(salt, host, login),
@@ -572,21 +597,25 @@ def build_row(
         ),
         "is_cross_repo": int(bool(node.get("isCrossRepository"))),
         "review_count": int(reviews.get("totalCount") or 0),
+        "human_review_count": len(human_reviews(node, rules)),
+        "closing_issue_refs": closing_refs(node),
         "updated_at": _ts(node["updatedAt"]),
         "fetched_at": fetched,
         "rules_version": rules.version,
-        "props": {},
+        "props": props,
     }
 
 
-def probe(client: Client, repo: str) -> str:
-    """The repo's current name, or GraphQLError(not_found) when the token cannot read it."""
+def probe(client: Client, repo: str) -> tuple[str, str]:
+    """(node id, current name) of the repo, or GraphQLError(not_found) when the token cannot read it."""
     owner, _, name = repo.partition("/")
     data = client.query(PROBE_QUERY, {"owner": owner, "name": name})
     found = data.get("repository")
     if not found:
         raise GraphQLError("not_found", 200)
-    return found.get("nameWithOwner") or repo
+    if not found.get("id"):
+        raise GraphQLError("server", 200, "repository without an id")
+    return found["id"], found.get("nameWithOwner") or repo
 
 
 def search(
@@ -625,6 +654,8 @@ class Outcome:
     host: str
     repo: str
     mode: str
+    repo_id: str = ""
+    entity: str = "pr"
     state: str = "ok"
     rows: list = field(default_factory=list)
     http_status: int = 0
@@ -640,7 +671,9 @@ class Outcome:
         counted = self.state in ("ok", "error", "truncated")
         return {
             "host": self.host,
+            "repo_id": self.repo_id,
             "repo": self.repo,
+            "entity": self.entity,
             "fetched_at": fetched,
             "mode": self.mode,
             "state": self.state,
@@ -666,11 +699,10 @@ def collect(
     salt: str,
     fetched: datetime,
 ) -> Outcome:
-    """Probe, then read every window of one repo. plan(current name) -> (windows, stored count, capped)."""
-    wanted = cfg.aliases.get(configured, configured)
-    out = Outcome(host, wanted, mode)
+    """Probe, then read every window of one repo. plan(repo_id) -> (windows, stored count, capped)."""
+    out = Outcome(host, configured, mode)
     try:
-        current = probe(client, wanted)
+        repo_id, current = probe(client, configured)
     except GraphQLError as err:
         out.state, out.error_class, out.http_status = (
             "unreadable",
@@ -685,10 +717,8 @@ def collect(
             True,
         )
         return out
-    out.repo = current
-    if current.lower() != configured.lower():
-        out.props["renamed_from"] = configured
-    windows, stored, capped = plan(current)
+    out.repo, out.repo_id = current, repo_id
+    windows, stored, capped = plan(repo_id)
     out.window_from, out.window_to = windows[0][0], windows[-1][1]
     seen: dict[int, dict[str, Any]] = {}
     total = read = 0
@@ -698,7 +728,9 @@ def collect(
                 total += count
                 read += len(nodes)
                 for node in nodes:
-                    row = build_row(node, host, current, cfg.rules, salt, fetched)
+                    row = build_row(
+                        node, host, repo_id, current, cfg.rules, salt, fetched
+                    )
                     prev = seen.get(row["number"])
                     if prev is None or row["updated_at"] >= prev["updated_at"]:
                         seen[row["number"]] = row
@@ -747,13 +779,13 @@ def _aware(value) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def watermark(client, db: str, host: str, repo: str) -> tuple[datetime | None, bool]:
+def watermark(client, db: str, host: str, repo_id: str) -> tuple[datetime | None, bool]:
     """(where the next poll starts, whether that is a failed window's own start).
 
     The newest stored updatedAt, or the window start of a run that did not finish cleanly and has not
     been covered since by a clean one."""
-    where = "host = {h:String} AND repo = {r:String}"
-    params = {"h": host, "r": repo}
+    where = "host = {h:String} AND repo_id = {r:String}"
+    params = {"h": host, "r": repo_id}
     mark = _aware(
         client.query(
             f"SELECT max(updated_at) FROM {GhPullRequests.qualified(db)} WHERE {where}",
@@ -764,7 +796,7 @@ def watermark(client, db: str, host: str, repo: str) -> tuple[datetime | None, b
     bad_at, bad_from, ok_at, ok_from = client.query(
         f"SELECT maxIf(fetched_at, {bad}), argMaxIf(window_from, fetched_at, {bad}), "
         "maxIf(fetched_at, state = 'ok'), argMaxIf(window_from, fetched_at, state = 'ok') "
-        f"FROM {GhPrFetchStatus.qualified(db)} WHERE {where}",
+        f"FROM {GhFetchStatus.qualified(db)} WHERE {where} AND entity = 'pr'",
         parameters=params,
     ).result_rows[0]
     bad_at, bad_from, ok_at, ok_from = (
@@ -780,13 +812,13 @@ def watermark(client, db: str, host: str, repo: str) -> tuple[datetime | None, b
     return mark, False
 
 
-def stored_in_window(client, db: str, host: str, repo: str, lo: datetime) -> int:
+def stored_in_window(client, db: str, host: str, repo_id: str, lo: datetime) -> int:
     return int(
         client.query(
-            f"SELECT count() FROM {GhPullRequests.qualified(db)} FINAL "
-            "WHERE host = {h:String} AND repo = {r:String} "
+            f"SELECT uniqExact(number) FROM {GhPullRequests.qualified(db)} "
+            "WHERE host = {h:String} AND repo_id = {r:String} "
             "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')",
-            parameters={"h": host, "r": repo, "lo": int(lo.timestamp() * 1000)},
+            parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
         ).result_rows[0][0]
     )
 
@@ -818,11 +850,7 @@ def run(
     for host, repo in todo:
         if host in stopped:
             skipped = Outcome(
-                host,
-                cfg.aliases.get(repo, repo),
-                mode,
-                "skipped_rate_stop",
-                error_class="rate_limit",
+                host, repo, mode, state="skipped_rate_stop", error_class="rate_limit"
             )
             write(store, db, skipped, now, dry_run, out)
             print(
@@ -831,19 +859,19 @@ def run(
             )
             continue
 
-        def plan(current: str, host=host):
+        def plan(repo_id: str, host=host):
             if mode == "backfill":
                 return month_windows(since, now), None, False
             if mode == "reconcile":
                 lo = now - timedelta(days=days)
                 stored = (
-                    stored_in_window(store, db, host, current, lo)
+                    stored_in_window(store, db, host, repo_id, lo)
                     if store is not None
                     else None
                 )
                 return [(lo, now)], stored, False
             mark, failed = (
-                watermark(store, db, host, current)
+                watermark(store, db, host, repo_id)
                 if store is not None
                 else (None, False)
             )
@@ -860,11 +888,8 @@ def run(
         res = collect(clients[host], cfg, host, repo, mode, plan, salt, now)
         write(store, db, res, now, dry_run, out)
         label = f"{host}/{res.repo}"
-        if "renamed_from" in res.props:
-            print(
-                f"[rename] {host}/{res.props['renamed_from']} -> {res.repo}",
-                file=sys.stderr,
-            )
+        if res.repo.lower() != repo.lower():
+            print(f"[rename] {host}/{repo} -> {res.repo}", file=sys.stderr)
         if res.state == "ok":
             drift = res.props.get("stored_drift")
             tail = "" if drift is None else f", drift vs stored {drift:+d}"
@@ -891,13 +916,11 @@ def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> None:
                 json.dumps({"table": "gh_pull_requests", **shown}, default=str),
                 file=out,
             )
-        print(
-            json.dumps({"table": "gh_pr_fetch_status", **status}, default=str), file=out
-        )
+        print(json.dumps({"table": "gh_fetch_status", **status}, default=str), file=out)
         return
     for i in range(0, len(res.rows), INSERT_ROWS):
         GhPullRequests.insert(store, res.rows[i : i + INSERT_ROWS], db=db)
-    GhPrFetchStatus.insert(store, [status], db=db)
+    GhFetchStatus.insert(store, [status], db=db)
 
 
 def _month(value: str) -> datetime:
