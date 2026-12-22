@@ -57,6 +57,8 @@ from .pass_utils import (
     finite_upper_or_none,
     max_trip_count,
     identify_matmul_inputs,
+    indirect_info_from_op,
+    interleaved_index_row_axes,
     per_core_views_equal,
     replace_computed_buffer_body,
 )
@@ -442,6 +444,21 @@ def _prove_matmul_direct_read(
                 "direct source changes the pointwise stick variables: "
                 f"{source_stick} != {copy_stick}"
             )
+        # A gather index read in a counted loop needs each row's sticks
+        # adjacent; reorder_nonstick_dims may have relaid the staged copy out
+        # for that (_compute_loop_index_row_constraint). Reading the source
+        # directly must not bring the interleaved layout back (#6545).
+        if record.copy_name in indirect_info_from_op(consumer).load.names:
+            try:
+                direct_coords = device_coordinates(
+                    source_layout.device_layout, source_dep, None, op=direct_op
+                )
+            except Exception as exc:
+                return None, f"direct index read is not readable: {exc}"
+            if interleaved_index_row_axes(
+                source_layout.device_layout.device_size, direct_coords
+            ):
+                return None, "direct source interleaves the gather index's rows"
     if is_matmul:
         try:
             generated_var = find_matmul_generated_var(

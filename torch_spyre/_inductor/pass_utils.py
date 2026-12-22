@@ -2859,6 +2859,38 @@ _V = TypeVar("_V")
 ItSpaceSplits = tuple[dict[sympy.Expr, int], dict[sympy.Expr, int]]
 
 
+def interleaved_index_row_axes(
+    device_size: Sequence[Any], coordinates: Sequence[Any]
+) -> list[int]:
+    """Device axes that lie between the sticks of one row of an indirect index.
+
+    A counted loop's indirect row walker advances through adjacent physical
+    sticks. A row's sticks are where its symbols reach in the stick axis (the
+    last) and in each earlier axis that shares a symbol with it. An axis of
+    extent other than 1, after such an axis and before the stick axis, whose
+    coordinate does not carry that symbol, puts other data between the row's
+    sticks. ``SpyreKernel._check_indirect_index_step`` rejects such a layout and
+    ``nonstick_dim_order._compute_loop_index_row_constraint`` reorders it, both
+    by this rule.
+
+    Returns those axes in order; ``[]`` when each row's sticks are adjacent.
+    """
+    if not coordinates:
+        return []
+    coords = [sympy.sympify(c) for c in coordinates]
+    stick = len(coords) - 1
+    gaps: set[int] = set()
+    for axis in range(stick):
+        for symbol in coords[axis].free_symbols & coords[stick].free_symbols:
+            gaps.update(
+                middle
+                for middle in range(axis + 1, stick)
+                if device_size[middle] != 1
+                and symbol not in coords[middle].free_symbols
+            )
+    return sorted(gaps)
+
+
 def coeff_through_floor(expr: sympy.Expr, sym: sympy.Symbol) -> sympy.Expr:
     """``expr.coeff(sym)``, but also finds ``sym``'s coefficient when it
     only appears inside a ``floor(...)`` wrapper.

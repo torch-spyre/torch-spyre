@@ -49,6 +49,7 @@ source of bugs: it exercises the per-tile device_size[1] invariant described
 on softmax_row_tiled_fn in for_each_tile_fixtures.py).
 """
 
+import contextlib
 import functools
 import math
 import unittest
@@ -4344,6 +4345,177 @@ class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
         compiled = torch.compile(fn, dynamic=False, fullgraph=True)
         got = compiled(pool, idx, init.to(DEVICE_NAME))
         torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+
+
+def _embedding_rows_tiled_fn(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    """F.embedding(ids, table) with the rows of ``ids`` tiled four at a time."""
+
+    def body(carry, tiles):
+        (tile,) = tiles
+        return carry, F.embedding(tile, table)
+
+    _, out = for_each_tile(body, (ids,), dims=(0,), tile_size=4, out_dim=0)
+    return out
+
+
+def _embedding_rows_scaled_tiled_fn(
+    ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """As _embedding_rows_tiled_fn, with a pointwise op after the gather."""
+
+    def body(carry, tiles):
+        (tile,) = tiles
+        return carry, F.embedding(tile, table) * 0.5
+
+    _, out = for_each_tile(body, (ids,), dims=(0,), tile_size=4, out_dim=0)
+    return out
+
+
+def _embedding_rows_body_index_tiled_fn(
+    ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """As _embedding_rows_tiled_fn, gathering by an index the body computes."""
+
+    def body(carry, tiles):
+        (tile,) = tiles
+        return carry, F.embedding(torch.clamp(tile + 0, 0, table.shape[0] - 1), table)
+
+    _, out = for_each_tile(body, (ids,), dims=(0,), tile_size=4, out_dim=0)
+    return out
+
+
+def _embedding_rows_nested_tiled_fn(
+    ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """As _embedding_rows_tiled_fn, in an inner loop over an outer loop's tile."""
+
+    def outer(carry, tiles):
+        def inner(inner_carry, inner_tiles):
+            (tile,) = inner_tiles
+            return inner_carry, F.embedding(tile, table)
+
+        (outer_tile,) = tiles
+        _, out = for_each_tile(inner, (outer_tile,), dims=(0,), tile_size=4, out_dim=0)
+        return carry, out
+
+    _, out = for_each_tile(outer, (ids,), dims=(0,), tile_size=8, out_dim=0)
+    return out
+
+
+class TestForEachTileMultiStickIndexRowE2E(_DynamoResetTestCase):
+    """An embedding whose index rows span several sticks, inside a loop (#6545).
+
+    An int32 ``[B, S]`` index with ``S`` over 32 is stored by default as
+    ``[S/32, B, 32]``: the batch axis the loop tiles lies between a row's
+    sticks, and a counted-loop indirect read needs them adjacent
+    (``SpyreKernel._check_indirect_index_step``). The layout pass lays such an
+    index out ``[B, S/32, 32]`` (``_compute_loop_index_row_constraint``).
+    Before that, each multi-stick case failed to compile with "counted-loop
+    indirect index rows require adjacent physical sticks".
+
+    Each test records the layouts the constraint chooses, so it also fails if
+    the constraint stops running. Inductor's caches are off while it compiles:
+    a cached graph would skip the layout pass, and nothing would be recorded.
+
+    Embedding moves values without arithmetic, so 1e-2 bounds only the fp16
+    round trip through the device format, as in
+    test_embedding_restickify_table_no_span_overflow.
+    """
+
+    VOCAB, HIDDEN, ROWS, SEQ = 1024, 256, 16, 41
+
+    def _inputs(self, rows: int, seq: int) -> tuple[torch.Tensor, torch.Tensor]:
+        gen = torch.Generator().manual_seed(0)
+        table = torch.randn(self.VOCAB, self.HIDDEN, generator=gen).to(torch.float16)
+        ids = torch.randint(0, self.VOCAB, (rows, seq), generator=gen).int()
+        return table, ids
+
+    @contextlib.contextmanager
+    def _recording_layouts(self):
+        """Yield the index layouts the constraint chooses, with caches off."""
+        from torch._inductor import config as inductor_config
+        from torch_spyre._inductor import nonstick_dim_order
+
+        chosen: list[list[int]] = []
+        original = nonstick_dim_order._compute_loop_index_row_constraint
+
+        def record(*a, **kw):
+            result = original(*a, **kw)
+            if result is not None:
+                chosen.append([int(s) for s in result[0].device_size])
+            return result
+
+        with (
+            inductor_config.patch(force_disable_caches=True),
+            patch.object(
+                nonstick_dim_order, "_compute_loop_index_row_constraint", record
+            ),
+        ):
+            yield chosen
+
+    def _check_static(self, fn, rows, seq, expected_layouts, scale=1.0):
+        table, ids = self._inputs(rows, seq)
+        with self._recording_layouts() as chosen:
+            compiled = torch.compile(fn, dynamic=False, fullgraph=True)
+            out = compiled(ids.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        self.assertEqual(chosen, expected_layouts)
+        ref = F.embedding(ids.long(), table).float() * scale
+        torch.testing.assert_close(out.cpu().float(), ref, atol=1e-2, rtol=1e-2)
+
+    def test_embedding_multi_stick_index_row(self):
+        # 41 int32 entries take two sticks, one partly filled; 64 fill two.
+        for fn, seq, scale in (
+            (_embedding_rows_tiled_fn, self.SEQ, 1.0),
+            (_embedding_rows_scaled_tiled_fn, self.SEQ, 0.5),
+            (_embedding_rows_tiled_fn, 64, 1.0),
+        ):
+            with self.subTest(fn=fn.__name__, seq=seq):
+                torch._dynamo.reset()
+                self._check_static(fn, self.ROWS, seq, [[self.ROWS, 2, 32]], scale)
+
+    def test_embedding_multi_stick_body_index_row(self):
+        """An index the body computes is a loop buffer: relaid out in place."""
+        self._check_static(
+            _embedding_rows_body_index_tiled_fn, self.ROWS, self.SEQ, [[4, 2, 32]]
+        )
+
+    def test_embedding_multi_stick_index_row_nested_loops(self):
+        """The inner gather reads the outer loop's tile of the index, relaid out.
+
+        Read-copy elision would replace that tile with a direct read of the
+        input in its default layout; it declines when the direct read would
+        interleave the index rows again.
+        """
+        self._check_static(
+            _embedding_rows_nested_tiled_fn, self.ROWS, self.SEQ, [[8, 2, 32]]
+        )
+
+    def test_embedding_single_stick_index_row_keeps_layout(self):
+        """A row within one stick has no gap to close: the layout is kept."""
+        self._check_static(_embedding_rows_tiled_fn, self.ROWS, 20, [])
+
+    def test_embedding_multi_stick_index_row_declared_batch(self):
+        """One graph over a declared batch range runs right at every size."""
+        from torch._dynamo.utils import counters
+
+        counters.clear()
+        table, ids = self._inputs(64, self.SEQ)
+        table_dev = table.to(DEVICE_NAME)
+        ids_dev = ids.to(
+            DEVICE_NAME, dynamic={0: {"min": 8, "max": 64, "granularity": 4}}
+        )
+        with self._recording_layouts() as chosen:
+            compiled = torch.compile(_embedding_rows_tiled_fn, fullgraph=True)
+            for rows in (64, 8, 36):
+                ids_dev.resize_((rows, self.SEQ))
+                out = compiled(ids_dev, table_dev).cpu().float()
+                ref = F.embedding(ids[:rows].long(), table).float()
+                torch.testing.assert_close(
+                    out, ref, atol=1e-2, rtol=1e-2, msg=f"at {rows} rows"
+                )
+        # Reserved at the declared maximum of 64 rows.
+        self.assertEqual(chosen, [[64, 2, 32]])
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
 if __name__ == "__main__":
