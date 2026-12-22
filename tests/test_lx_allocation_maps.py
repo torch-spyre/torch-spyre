@@ -184,9 +184,12 @@ import os
 from types import SimpleNamespace
 
 import torch
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling, TileAxis, TileSpec,
+)
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType, CoreDivisionAndTiling, CoreDivisionBuffer, TileAxis, TileSpec,
+    BufferType, CoreDivisionBuffer,
 )
 
 import sitecustomize
