@@ -323,6 +323,8 @@ def _chdb_client():
             super().insert(table, rows, column_names)
 
     db = Db()
+    for table in ("benchmark_runs", "benchmarks"):
+        db.s.query(f"TRUNCATE TABLE {table}")
     return db, Client(db)
 
 
