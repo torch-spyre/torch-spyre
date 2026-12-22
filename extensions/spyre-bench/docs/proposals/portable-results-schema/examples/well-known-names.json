@@ -1,0 +1,555 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "DimensionRegistry",
+  "metadata": {
+    "version": "2026.12",
+    "description": "DRAFT seed. Canonical dimension names, so two teams do not spell one dimension three ways. A canonical name is the FLAT prop name the store already hashes (`tensor_parallel`); the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it, and is never stored. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to`. An unknown name warns by default and fails under --strict. `name_token`/`name_order` drive the derived benchmark name. `default` + `omit_if_default` mean a value equal to the default is NOT written as a prop: that is how a newly-required dimension can be stated in a file without re-keying a benchmark that was already implicitly running with that value. Every rewrite here is write-time; stored rows are never touched, because their benchmark_id was hashed when they were written.",
+    "disagreements_with_metric_context": {
+      "note": "core/metric-context.yaml is the authority and these must be reconciled IN that file, not forked here.",
+      "tensor_parallel": "spelled `tp` there, key system.tp",
+      "request_rate": "declared `ident: prop` there (recorded, not hashed); identity here, because an open-loop rate changes the workload and two rates are not comparable",
+      "kv_cache_dtype": "present there; confirm its ident class before relying on this entry",
+      "accelerator_count": "device count is a label there, identity here"
+    }
+  },
+  "dimensions": [
+    {
+      "name": "run_mode",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "serve",
+        "throughput",
+        "latency",
+        "prefill_only",
+        "decode_only",
+        "generate",
+        "op_benchmark"
+      ],
+      "description": "The benchmark kind. The enum is core/metric-context.yaml's, which is the authority: this registry extends that file, it does not replace it. `throughput`, `generate`, `prefill_only`, `decode_only` and `op_benchmark` are live stored values and stay exactly as they are. `serving` is accepted as INPUT and written as `serve` (value_aliases below), which is the only rewrite and applies to new writes only.",
+      "value_aliases": {
+        "serving": "serve",
+        "offline_throughput": "throughput",
+        "kernel": "op_benchmark"
+      }
+    },
+    {
+      "name": "model",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "model_id",
+        "model_name",
+        "model_path",
+        "system.model.name"
+      ],
+      "description": "The served model, as the harness names it."
+    },
+    {
+      "name": "model_revision",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "model_commit",
+        "system.model.revision"
+      ],
+      "description": "Weights revision. A different revision is different weights, so it is identity."
+    },
+    {
+      "name": "accelerator_vendor",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "system.accelerator.vendor"
+      ]
+    },
+    {
+      "name": "accelerator",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "chip",
+        "device",
+        "system.accelerator.model"
+      ],
+      "description": "The chip measured. Identity: Ascend and TPU baselines treat the chip this way, and v1 of this proposal left it unhashed."
+    },
+    {
+      "name": "accelerator_count",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "device_count",
+        "num_cards",
+        "num_devices",
+        "system.accelerator.count"
+      ],
+      "description": "Accelerators in the deployment. A 4-card and an 8-card number are not one series."
+    },
+    {
+      "name": "accelerator_memory_gib",
+      "type": "number",
+      "role": "identity",
+      "stability": "development",
+      "aliases": [
+        "system.accelerator.memory_gib"
+      ]
+    },
+    {
+      "name": "tensor_parallel",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "parallelism.tp",
+        "system.parallelism.tensor",
+        "tensor_parallel_size",
+        "tp",
+        "tp_size"
+      ],
+      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here. core/metric-context.yaml spells this facet `tp` with key `system.tp`; the two must be reconciled in that file rather than kept as rival spellings.",
+      "name_token": "tp",
+      "name_token_style": "num",
+      "name_order": 30,
+      "metric_context_name": "tp"
+    },
+    {
+      "name": "pipeline_parallel",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "parallelism.pp",
+        "pipeline_parallel_size",
+        "pp",
+        "pp_size",
+        "system.parallelism.pipeline"
+      ],
+      "default": 1,
+      "omit_if_default": true
+    },
+    {
+      "name": "expert_parallel",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "ep",
+        "ep_size",
+        "parallelism.ep",
+        "system.parallelism.expert"
+      ],
+      "description": "Expert parallelism for MoE models; v1 could not express it.",
+      "default": 1,
+      "omit_if_default": true
+    },
+    {
+      "name": "data_parallel",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "dp",
+        "dp_size",
+        "parallelism.dp",
+        "system.parallelism.data"
+      ],
+      "default": 1,
+      "omit_if_default": true
+    },
+    {
+      "name": "engine",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "inference_engine",
+        "serving_engine",
+        "system.engine"
+      ],
+      "description": "vllm, sglang, trt-llm. Split out of the v1 `backend`, which meant the engine, the attention backend or the device depending on who wrote it."
+    },
+    {
+      "name": "attention_backend",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "attn_backend",
+        "system.attention_backend"
+      ],
+      "description": "flash, paged, xformers. The other thing v1's `backend` was used for."
+    },
+    {
+      "name": "role",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "prefill",
+        "decode",
+        "aggregate"
+      ],
+      "description": "Disaggregated serving role. BR models this; v1 could not express it at all.",
+      "aliases": [
+        "system.role"
+      ]
+    },
+    {
+      "name": "replicas",
+      "type": "integer",
+      "role": "identity",
+      "stability": "development",
+      "aliases": [
+        "system.replicas"
+      ],
+      "default": 1,
+      "omit_if_default": true
+    },
+    {
+      "name": "max_model_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "context_len",
+        "max_seq_len",
+        "system.max_model_len"
+      ],
+      "name_token": "len",
+      "name_token_style": "num",
+      "name_order": 60
+    },
+    {
+      "name": "max_num_seqs",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "max_batch_size",
+        "max_running_requests",
+        "system.max_num_seqs"
+      ],
+      "name_token": "seqs",
+      "name_token_style": "num",
+      "name_order": 70
+    },
+    {
+      "name": "quantization",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "quant",
+        "quant_method",
+        "system.quantization"
+      ]
+    },
+    {
+      "name": "kv_cache_dtype",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "system.kv_cache_dtype"
+      ]
+    },
+    {
+      "name": "prefill_chunk_size",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "chunked_prefill_size",
+        "long_prefill_token_threshold",
+        "system.prefill_chunk_size"
+      ],
+      "description": "Per-request prefill chunk cap: SGLang's --chunked-prefill-size, vLLM's long_prefill_token_threshold. NOT max_num_batched_tokens, which is the per-step budget for the whole batch and is its own dimension -- an earlier draft conflated them."
+    },
+    {
+      "name": "speculative_tokens",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "num_speculative_tokens",
+        "system.speculative_tokens"
+      ]
+    },
+    {
+      "name": "machine_config",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "hardware_config",
+        "hw_config",
+        "system.machine_config"
+      ],
+      "description": "A named hardware configuration of the deployment, e.g. spyre-4card. Deliberately redundant with system.accelerator.{model,count}, which is the precise form for a new producer; kept because existing rows use it.",
+      "name_token": "mc",
+      "name_token_style": "slug",
+      "name_order": 20
+    },
+    {
+      "name": "load_model_type",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "closed_loop",
+        "open_loop"
+      ],
+      "aliases": [
+        "load.model_type",
+        "load_type"
+      ],
+      "description": "REQUIRED for serving. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. inference-perf's comparability note states these are not comparable at any rate, and `concurrency` means something different in each.",
+      "default": "closed_loop",
+      "omit_if_default": true
+    },
+    {
+      "name": "token_count_source",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "enum": [
+        "server",
+        "client_retokenized"
+      ],
+      "description": "REQUIRED for serving. A client that re-tokenises reports different token counts for the same run, so every per-token metric shifts. MLPerf Endpoints fixes a reference tokenizer for the same reason. SGLang reports both, as total_output_tokens and total_output_tokens_retokenized, so an adapter can state this rather than assume it.",
+      "aliases": [
+        "load.token_count_source"
+      ],
+      "default": "server",
+      "omit_if_default": true
+    },
+    {
+      "name": "warmup_included",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "description": "REQUIRED for serving. 1 when the measured window includes warmup. A cold first request moves TTFT percentiles more than most dimensions that are identity.",
+      "aliases": [
+        "load.warmup_included"
+      ],
+      "default": 0,
+      "omit_if_default": true
+    },
+    {
+      "name": "concurrency",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "load.concurrency",
+        "max_concurrency",
+        "num_concurrent"
+      ],
+      "description": "Target in-flight requests, per the MLPerf Endpoints definition. Meaningful only when load.model_type is closed_loop.",
+      "name_token": "c",
+      "name_token_style": "num",
+      "name_order": 40
+    },
+    {
+      "name": "request_rate",
+      "type": "number",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "load.request_rate",
+        "qps",
+        "rps"
+      ],
+      "description": "Target arrival rate. Meaningful only when load.model_type is open_loop.",
+      "name_token": "r",
+      "name_token_style": "num",
+      "name_order": 45
+    },
+    {
+      "name": "num_prompts",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "load.num_prompts",
+        "num_requests_sent"
+      ],
+      "name_token": "n",
+      "name_token_style": "num",
+      "name_order": 50
+    },
+    {
+      "name": "num_requests",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "description": "An offline throughput run's own count field; not a name token.",
+      "aliases": [
+        "load.num_requests"
+      ]
+    },
+    {
+      "name": "input_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "input_tokens",
+        "load.input_len",
+        "prompt_len",
+        "random_input_len"
+      ],
+      "name_token": "in",
+      "name_token_style": "num",
+      "name_order": 80
+    },
+    {
+      "name": "output_len",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "gen_len",
+        "load.output_len",
+        "output_tokens",
+        "random_output_len"
+      ],
+      "name_token": "out",
+      "name_token_style": "num",
+      "name_order": 90
+    },
+    {
+      "name": "input_len_distribution",
+      "type": "string",
+      "role": "identity",
+      "stability": "development",
+      "enum": [
+        "fixed",
+        "gaussian",
+        "sampled",
+        "uniform"
+      ],
+      "aliases": [
+        "load.input_len_distribution"
+      ],
+      "description": "How input lengths are drawn. Identity, and the reason `input_len` alone is not enough: llm-d BR states the length as a SequenceLength object ({distribution, value, std_dev}), so a gaussian draw around 2148 and a fixed 2148 are different workloads that would otherwise share a benchmark. Omitted when the draw is `fixed`, which is what every length-as-a-scalar producer means.",
+      "default": "fixed",
+      "omit_if_default": true
+    },
+    {
+      "name": "output_len_distribution",
+      "type": "string",
+      "role": "identity",
+      "stability": "development",
+      "enum": [
+        "fixed",
+        "gaussian",
+        "sampled",
+        "uniform"
+      ],
+      "aliases": [
+        "load.output_len_distribution"
+      ],
+      "description": "The same for output lengths. A gaussian output length changes how much decode work each request does, so it is not comparable with a fixed one.",
+      "default": "fixed",
+      "omit_if_default": true
+    },
+    {
+      "name": "dataset",
+      "type": "string",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "dataset_name",
+        "load.dataset"
+      ],
+      "description": "Where the prompts came from; see `spyre-bench catalogs --datasets`.",
+      "name_token": "ds",
+      "name_token_style": "slug",
+      "name_order": 10
+    },
+    {
+      "name": "arch",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Host architecture, e.g. s390x."
+    },
+    {
+      "name": "machine",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "aliases": [
+        "host",
+        "hostname",
+        "node"
+      ],
+      "description": "The host that measured it; two hosts of one configuration stay one series."
+    },
+    {
+      "name": "machine_notes",
+      "type": "string",
+      "role": "context",
+      "stability": "stable"
+    },
+    {
+      "name": "image",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Build digest. CONTEXT, not identity: a build is the trend axis, so hashing it would make every build its own series and destroy the comparison. A baseline pins the image in its own record instead."
+    },
+    {
+      "name": "ci_run_url",
+      "type": "string",
+      "role": "context",
+      "stability": "stable"
+    },
+    {
+      "name": "seed",
+      "type": "integer",
+      "role": "context",
+      "stability": "development"
+    },
+    {
+      "name": "invalid_reasons",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Why this run should not be trusted; AIPerf carries these and v1 had no place for them."
+    },
+    {
+      "name": "registry_version",
+      "type": "string",
+      "role": "context",
+      "stability": "stable",
+      "description": "Which registry release the row was resolved against, so a later rename can be told apart from older rows."
+    },
+    {
+      "name": "backend",
+      "type": "string",
+      "role": "identity",
+      "stability": "deprecated",
+      "renamed_to": "engine",
+      "description": "Ambiguous: meant the engine, the attention backend, or the device. The stored `backend` COLUMN keeps its current meaning (the stack measured) and is unaffected; this entry deprecates `backend` as an authored prop name."
+    },
+    {
+      "name": "max_num_batched_tokens",
+      "type": "integer",
+      "role": "identity",
+      "stability": "stable",
+      "aliases": [
+        "system.max_num_batched_tokens"
+      ],
+      "description": "The per-step token budget for the whole batch. Distinct from prefill_chunk_size, which caps one request's prefill chunk."
+    }
+  ]
+}
