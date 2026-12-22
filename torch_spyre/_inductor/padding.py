@@ -199,14 +199,9 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
     return cur_size + compute_padding(cur_size, dtype)
 
 
-def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
-    """Whether buffer ``name`` is an FP8 matmul RHS that already holds K rounded up
-    to a stick, with zero rows past ``k_val``: a ``spyre.qfp8wt`` over a zero
-    ``constant_pad_nd`` of dim -2 from ``k_val`` rows (``_pad_fp8_matmul_rhs``
-    builds these, #2831).  For an unpadded rank-2 one with N > stick off a stick
-    multiple it raises ``Unsupported`` instead: insert_bmm_padding calls it only
-    for a matmul whose K needs padding, and padding K cannot make that N right
-    (#5924).
+def _qfp8wt_input(name: str) -> object:
+    """The FX input of the ``spyre.qfp8wt`` that writes buffer ``name``, or
+    ``None`` if no qfp8wt writes it.
 
     Read from the graph, not from a mark on the buffer.  This is the one place to
     follow FP8 data-movement ops between a qfp8wt and its matmul; none can sit
@@ -214,21 +209,26 @@ def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
     """
     q_fx = find_fx_node(name, V.graph)
     if q_fx is None or q_fx.target is not torch.ops.spyre.qfp8wt.default:
+        return None
+    return q_fx.args[0]
+
+
+def _is_constant_pad(node: object) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.target is torch.ops.aten.constant_pad_nd.default
+    )
+
+
+def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
+    """Whether buffer ``name`` is an FP8 matmul RHS that already holds K rounded up
+    to a stick, with zero rows past ``k_val``: a ``spyre.qfp8wt`` over a zero
+    ``constant_pad_nd`` of dim -2 from ``k_val`` rows (``_pad_fp8_matmul_rhs``
+    builds these, #2831)."""
+    pad_fx = _qfp8wt_input(name)
+    if not _is_constant_pad(pad_fx):
         return False
-    pad_fx = q_fx.args[0]
-    if not (
-        isinstance(pad_fx, torch.fx.Node)
-        and pad_fx.target is torch.ops.aten.constant_pad_nd.default
-    ):
-        size = V.graph.get_buffer(name).get_size()
-        n, stick = concretize_expr(size[-1]), get_elem_in_stick(torch.float8_e4m3fn)
-        if len(size) == 2 and n > stick and n % stick != 0:  # noqa: PLR2004
-            # The FP8 matmul gives wrong values at this N (#5924); padding K
-            # would not change that.
-            raise Unsupported(
-                f"FP8 matmul RHS with N={n}: N > {stick} must be a multiple of {stick} (#5924)"
-            )
-        return False
+    assert isinstance(pad_fx, torch.fx.Node)
     pads, fill = pad_fx.args[1], pad_fx.args[2] if len(pad_fx.args) > 2 else 0
     # (before, after) pairs from the last dim back: dim -2 is the second pair.
     k_pad = round_up_to_stick(k_val, torch.float8_e4m3fn)
@@ -352,8 +352,10 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
         q_fx.replace_input_with(src, pad_fx)
         q_fx.meta["val"] = fp8
 
-        # The qfp8wt lowering's body over the padded input; the defaults bind
-        # this RHS's loader, not the last one of the loop.
+        # lower_qfp8wt's body over the padded input, read at the qfp8wt's own
+        # index. Renaming the old body's read would not do: it indexes the
+        # source (w.t(), a slice, 2 * w), not the padded rows. The defaults
+        # bind this RHS's loader, not the last one of the loop.
         def inner_fn(index, _load=padded.make_loader(), _q=ops_wrapper("qfp8wt")):
             return _q(_load(index))
 
@@ -1007,6 +1009,17 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
             )
         if y_host_k_dim == 0 and _qfp8wt_padded_k(y_dep.name, k_val):
             continue  # padded at its producer by _pad_fp8_matmul_rhs
+        y_q_src = _qfp8wt_input(y_dep.name) if y_host_k_dim == 0 else None
+        if y_q_src is not None and not _is_constant_pad(y_q_src):
+            assert y_buf_tmp is not None
+            y_size, stick = y_buf_tmp.get_size(), get_elem_in_stick(torch.float8_e4m3fn)
+            y_n = concretize_expr(y_size[-1])
+            if len(y_size) == 2 and y_n > stick and y_n % stick != 0:  # noqa: PLR2004
+                # The FP8 matmul gives wrong values at this N (#5924); padding K
+                # would not change that.
+                raise Unsupported(
+                    f"FP8 matmul RHS with N={y_n}: N > {stick} must be a multiple of {stick} (#5924)"
+                )
 
         # When y's buffer does not hold K as one whole host dim, pad a copy of what
         # the matmul reads instead.  A read that a loop moves every trip keeps the

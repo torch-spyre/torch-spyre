@@ -755,6 +755,37 @@ class TestFP8UnalignedShapes:
         ref = a.to(E4M3).float() @ torch.relu(w).to(E4M3).float()
         torch.testing.assert_close(out.float(), ref, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("source", ["transposed", "sliced", "scaled"])
+    def test_unaligned_k_rhs_source(self, source):
+        """The qfp8wt input is a view or a computation, with K off a stick: w.t(),
+        rows 3..3+K of a taller w, or 2 * w. The padded buffer must hold the
+        source's values, read at the qfp8wt's own index (#2831). Small integers
+        are exact in fp16 and E4M3, so the result must equal the CPU reference."""
+        M, K, N = 8, 130, 128
+        shape = {"transposed": (N, K), "sliced": (K + 6, N), "scaled": (K, N)}[source]
+        rhs_of = {
+            "transposed": lambda w: w.t(),
+            "sliced": lambda w: w[3 : 3 + K],
+            "scaled": lambda w: w * 2,
+        }[source]
+        g = torch.Generator().manual_seed(11)
+        a = torch.randint(-1, 2, (M, K), generator=g).to(FP16)
+        w = torch.randint(-4, 5, shape, generator=g).to(FP16)
+
+        def fn(a, w, s):
+            return torch.ops.aten._scaled_mm(
+                torch.ops.spyre.quantize_fp8_with_scale(a, s),
+                torch.ops.spyre.qfp8wt(rhs_of(w)),
+                scale_a=None,
+                scale_b=None,
+                bias=None,
+                out_dtype=FP16,
+            )
+
+        out = _compile(fn)(a.to(DEVICE), w.to(DEVICE), _st16(1.0, DEVICE)).cpu()
+        ref = a.to(E4M3).float() @ rhs_of(w).to(E4M3).float()
+        torch.testing.assert_close(out.float(), ref, atol=0, rtol=0)
+
     @pytest.mark.xfail(
         strict=True,
         raises=InductorError,
