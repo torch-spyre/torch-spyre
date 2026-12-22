@@ -25,8 +25,14 @@ from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
 from .loop_node import LoopCarryRecord
-from .loop_node import LoopNode, OpsView, all_ops, flat_view, remove_op, top_level
-from .loop_node import rewrite_deps
+from .loop_node import (
+    LoopNode,
+    OpsView,
+    all_ops,
+    flat_view,
+    remove_buffer_op,
+    top_level,
+)
 from .loop_node import _nodes_in as loop_nodes_in
 
 
@@ -214,37 +220,8 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             continue
         dead.append(op)
 
-    deleted: set[str] = set()
     for op in dead:
-        # A dead LoopNode takes its whole body with it; record each leaf's own
-        # writes, as removing those leaves one by one would (the node's
-        # summary also names its mutation targets, which it does not own).
-        for leaf in all_ops([op]):
-            rw = leaf.get_read_writes()
-            for dep in rw.writes:
-                graph.removed_buffers.add(dep.name)
-                deleted.add(dep.name)
-        remove_op(graph.operations, op)
-
-    _prune_dangling_ordering_deps(graph, deleted)
-
-
-def _prune_dangling_ordering_deps(graph: GraphLowering, deleted: set[str]) -> None:
-    """Forget ordering rules that point at buffers this pass deleted.
-
-    An op can be told to run after every output of an earlier op, unused ones
-    included (eg., an SDPA's logsumexp and philox seeds). Once those unused
-    buffers are deleted, the scheduler can't find them and fails (issue #6418).
-
-    Upstream does the similar cleanup after its own dead-code pass.
-    This ``BaseSchedulerNode.prune_weak_deps`` drops an ordering dep whose producer
-    was deleted. It can only do that because upstream keeps deleted buffers in
-    ``name_to_buf``, ours never get there, so we clean the source table ourself.
-    Like upstream, only names/deps on what this pass deleted are dropped.
-    ``additional_star_deps`` is left untouched, and so is an entry's key.
-    """
-    rewrite_deps(
-        graph,
-        dict.fromkeys(deleted),
-        tables=("additional_buffer_deps",),
-    )
+        # A dead LoopNode takes its whole body with it; remove_buffer_op records
+        # each leaf's own writes and reads (the node's summary also names its
+        # mutation targets, which it does not own).
+        remove_buffer_op(graph, op)

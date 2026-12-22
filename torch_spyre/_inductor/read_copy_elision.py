@@ -51,8 +51,7 @@ from .loop_node import (
     all_ops,
     flat_view,
     inherit_loop_membership,
-    remove_op,
-    retarget_buffer_deps,
+    remove_buffer_op,
 )
 from .views import tile_advance_refusal
 from .pass_utils import (
@@ -669,16 +668,10 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
         if hasattr(replacement, "_read_copy_elision_record"):
             del replacement._read_copy_elision_record  # type: ignore[attr-defined]
         V.graph.name_to_buffer[replacement.get_name()] = replacement
-        graph.removed_buffers.add(copy_op.get_name())
-        # The consumer now reads the copy's source directly, so an ordering dep
-        # on the copy follows the value to that source.
-        retarget_buffer_deps(
-            graph,
-            copy_op.get_name(),
-            record.source_name,
-            removed_operation_name=copy_op.get_operation_name(),
-        )
-        remove_op(operations, copy_op)
+        # The consumer (rebuilt as ``replacement``) now reads the copy's source
+        # directly, so it takes over the copy's key-role deps; value-role deps
+        # resolve through the copy's read of that source.
+        remove_buffer_op(graph, copy_op, taken_over_by=replacement)
         for orphan_name in record.orphaned_copy_names:
             orphan = next(
                 (
@@ -693,15 +686,9 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
                 and orphan_name not in graph_output_names
                 and not _copy_readers(operations, orphan_name)
             ):
-                graph.removed_buffers.add(orphan_name)
-                # Unlike the elided copy, an orphan has no replacement: nothing
-                # carries its value on, so its dep is simply dropped.
-                retarget_buffer_deps(
-                    graph,
-                    orphan_name,
-                    removed_operation_name=orphan.get_operation_name(),
-                )
-                remove_op(operations, orphan)
+                # Unlike the elided copy, nothing takes over an orphan's work;
+                # value-role deps resolve through its reads at scheduler entry.
+                remove_buffer_op(graph, orphan)
         logger.info(
             "removed read copy %s; %s reads %s directly",
             copy_op.get_name(),
