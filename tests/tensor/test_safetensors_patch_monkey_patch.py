@@ -19,7 +19,9 @@ Tests for the safetensors monkey-patch (_patch_safetensors_for_spyre).
 
 All tests are CPU-only: the Spyre DMA hook is replaced by a stub that leaves
 tensors on CPU, so no hardware is required.  The stub has the same signature as
-_spyre_tensor_from_safetensors (4 args: cpu_tensor, name, device, target_dtype).
+_spyre_tensor_from_safetensors (cpu_tensor, name, device, target_dtype,
+fp8_weight_layout). The FP8 routing tests run the real hook and stub the DMA
+helpers it calls instead.
 
 Test scope (mirrors reviewer requests):
   - _classify_safetensors_key correctness and false-positive elimination
@@ -39,10 +41,13 @@ Additional corner cases:
   - load_model shape mismatch raises RuntimeError
   - load_model size-1 model with no parameters or buffers
   - integer buffer (position ids) — not coerced by target_dtype
+  - FP8 tensors — never coerced; fp8_weight_layout='kernel' sends an FP8
+    Linear weight to the QFP8WT DMA as [K, N]
   - numpy framework passthrough (safe_open(framework='np') not intercepted)
   - safe_open device with index (device='spyre:1') still routes to _SpyreSafeOpen
 """
 
+import contextlib
 import os
 import tempfile
 import unittest
@@ -82,11 +87,13 @@ def _write_safetensors(tensors: Dict[str, torch.Tensor]) -> str:
     return tmp.name
 
 
-def _identity_hook(cpu_tensor, name, device, target_dtype=None):
+def _identity_hook(
+    cpu_tensor, name, device, target_dtype=None, fp8_weight_layout="default"
+):
     """Stub Spyre hook: returns the tensor unchanged (stays on CPU).
 
-    Accepts the same 4-arg signature as _spyre_tensor_from_safetensors after
-    the target_dtype threading patch.  target_dtype is intentionally ignored —
+    Accepts the same signature as _spyre_tensor_from_safetensors.
+    target_dtype and fp8_weight_layout are intentionally ignored —
     CPU-stub tests either pass target_dtype=None (dtype preserved) or rely on
     the mock to intercept the call before any coercion occurs.
     """
@@ -562,7 +569,9 @@ class TestIntegerBufferNotCoerced(TestCase):
         path = _write_safetensors(tensors)
         received_dtypes = {}
 
-        def _recording_hook(cpu_tensor, name, device, target_dtype=None):
+        def _recording_hook(
+            cpu_tensor, name, device, target_dtype=None, fp8_weight_layout="default"
+        ):
             received_dtypes[name] = cpu_tensor.dtype
             return cpu_tensor
 
@@ -577,6 +586,189 @@ class TestIntegerBufferNotCoerced(TestCase):
             self.assertEqual(received_dtypes["linear.weight"], torch.float16)
         finally:
             os.unlink(path)
+
+
+# ── FP8 checkpoints: no coercion, opt-in QFP8WT kernel layout ────────────────
+
+_DMA_HELPERS = (
+    "_dma_to_spyre_default",
+    "_dma_to_spyre_dim_order_swapped",
+    "_dma_to_spyre_indirect_access",
+    "_dma_to_spyre_fp8_kernel",
+)
+
+_FP8_Q_PROJ = "model.layers.0.self_attn.q_proj.weight"
+
+
+def _fp8(*shape, dtype=torch.float8_e4m3fn):
+    # randn has no FP8 kernel on CPU; draw in fp32 and cast.
+    return torch.randn(*shape).to(dtype)
+
+
+def _route(cpu_tensor, name, **kwargs):
+    """Run the real hook with every DMA helper stubbed.
+
+    Returns the name of the one helper it called and that call's arguments.
+    """
+    from torch_spyre._monkey_patch import _spyre_tensor_from_safetensors
+
+    with contextlib.ExitStack() as stack:
+        mocks = {
+            helper: stack.enter_context(
+                mock.patch(f"torch_spyre.model_utils.{helper}", return_value=helper)
+            )
+            for helper in _DMA_HELPERS
+        }
+        result = _spyre_tensor_from_safetensors(cpu_tensor, name, "spyre", **kwargs)
+    called = [helper for helper, m in mocks.items() if m.called]
+    assert called == [result], f"expected one DMA helper call, got {called}"
+    return result, mocks[result].call_args
+
+
+class TestFp8HookRouting(TestCase):
+    """_spyre_tensor_from_safetensors on FP8 checkpoint tensors.
+
+    The real hook runs; only the DMA helpers it picks from are stubbed, so the
+    routing and the dtype handed to the DMA are checked without hardware.
+    Before this, an FP8 Linear weight was sent to the dim_order=[1, 0] DMA with
+    target_dtype=fp16, which DCI rejects ("Unsupported DCI data format
+    conversion: src=3 dst=0").
+    """
+
+    def setUp(self):
+        torch.manual_seed(0)
+
+    def test_fp8_linear_weight_keeps_fp8_in_default_layout(self):
+        helper, call = _route(_fp8(128, 64), _FP8_Q_PROJ, target_dtype=torch.float16)
+        self.assertEqual(helper, "_dma_to_spyre_default")
+        self.assertEqual(call.args[0].dtype, torch.float8_e4m3fn)
+        self.assertIsNone(call.kwargs["target_dtype"])
+
+    def test_fp8_linear_weight_not_coerced_by_default_target_dtype(self):
+        """target_dtype left unset resolves to fp16; FP8 must still not cast."""
+        helper, call = _route(_fp8(128, 64), _FP8_Q_PROJ)
+        self.assertEqual(helper, "_dma_to_spyre_default")
+        self.assertIsNone(call.kwargs["target_dtype"])
+
+    def test_fp8_embedding_keeps_fp8_in_default_layout(self):
+        helper, call = _route(
+            _fp8(256, 128), "model.embed_tokens.weight", target_dtype=torch.float16
+        )
+        self.assertEqual(helper, "_dma_to_spyre_default")
+        self.assertIsNone(call.kwargs["target_dtype"])
+
+    def test_fp8_e5m2_never_takes_kernel_layout(self):
+        """QFP8WT holds float8_e4m3fn only; another FP8 dtype stays default."""
+        helper, call = _route(
+            _fp8(128, 64, dtype=torch.float8_e5m2),
+            _FP8_Q_PROJ,
+            target_dtype=torch.float16,
+            fp8_weight_layout="kernel",
+        )
+        self.assertEqual(helper, "_dma_to_spyre_default")
+        self.assertIsNone(call.kwargs["target_dtype"])
+
+    def test_fp32_weight_scale_still_follows_target_dtype(self):
+        """The scales of an FP8 checkpoint are ordinary floats: still coerced."""
+        helper, call = _route(
+            torch.rand(128, 1),
+            "model.layers.0.self_attn.q_proj.weight_scale",
+            target_dtype=torch.float16,
+            fp8_weight_layout="kernel",
+        )
+        self.assertEqual(helper, "_dma_to_spyre_default")
+        self.assertEqual(call.kwargs["target_dtype"], torch.float16)
+
+    def test_kernel_layout_sends_fp8_linear_weight_transposed(self):
+        """fp8_weight_layout='kernel': [N, K] goes to the QFP8WT DMA as [K, N]."""
+        weight = _fp8(128, 64)  # [N, K] = [out, in]
+        helper, call = _route(
+            weight,
+            _FP8_Q_PROJ,
+            target_dtype=torch.float16,
+            fp8_weight_layout="kernel",
+        )
+        self.assertEqual(helper, "_dma_to_spyre_fp8_kernel")
+        sent = call.args[0]
+        self.assertEqual(sent.dtype, torch.float8_e4m3fn)
+        self.assertEqual(list(sent.shape), [64, 128])
+        # Same codes, transposed: compare the bytes, so every code must match
+        # exactly (a value compare treats -0 as 0).
+        self.assertTrue(
+            torch.equal(sent.view(torch.uint8), weight.t().view(torch.uint8))
+        )
+
+    def test_kernel_layout_leaves_fp16_linear_weight_alone(self):
+        helper, call = _route(
+            torch.randn(128, 64, dtype=torch.float16),
+            _FP8_Q_PROJ,
+            target_dtype=torch.float16,
+            fp8_weight_layout="kernel",
+        )
+        self.assertEqual(helper, "_dma_to_spyre_dim_order_swapped")
+        self.assertEqual(call.kwargs["target_dtype"], torch.float16)
+
+    def test_kernel_layout_rejects_untileable_shape(self):
+        """N must be divisible by 64 and K by 2; say which key failed."""
+        for shape in ((96, 64), (128, 63)):
+            with self.subTest(shape=shape):
+                with self.assertRaisesRegex(ValueError, "q_proj.weight.*divisible"):
+                    _route(_fp8(*shape), _FP8_Q_PROJ, fp8_weight_layout="kernel")
+
+    def test_unknown_fp8_weight_layout_raises(self):
+        with self.assertRaisesRegex(ValueError, "fp8_weight_layout"):
+            _route(_fp8(128, 64), _FP8_Q_PROJ, fp8_weight_layout="qfp8wt")
+
+
+@requires_safetensors
+class TestFp8WeightLayoutThreading(TestCase):
+    """fp8_weight_layout must reach the hook from safe_open, get_slice and
+    load_file, and a bad value must fail before any tensor is read."""
+
+    def setUp(self):
+        torch.manual_seed(5)
+        self.path = _write_safetensors({_FP8_Q_PROJ: _fp8(128, 64)})
+
+    def tearDown(self):
+        os.unlink(self.path)
+
+    def _layouts_seen(self, mock_hook):
+        return [
+            call.kwargs.get("fp8_weight_layout") for call in mock_hook.call_args_list
+        ]
+
+    def test_safe_open_get_tensor_and_get_slice(self):
+        import safetensors as _st_mod
+
+        with _patch_hook(None) as mock_hook:
+            with _st_mod.safe_open(
+                self.path, framework="pt", device="spyre", fp8_weight_layout="kernel"
+            ) as f:
+                f.get_tensor(_FP8_Q_PROJ)
+                f.get_slice(_FP8_Q_PROJ)[:64, :]
+        self.assertEqual(self._layouts_seen(mock_hook), ["kernel", "kernel"])
+
+    def test_load_file(self):
+        with _patch_hook(None) as mock_hook:
+            _st_torch.load_file(self.path, device="spyre", fp8_weight_layout="kernel")
+        self.assertEqual(self._layouts_seen(mock_hook), ["kernel"])
+
+    def test_default_is_default(self):
+        with _patch_hook(None) as mock_hook:
+            _st_torch.load_file(self.path, device="spyre")
+        self.assertEqual(self._layouts_seen(mock_hook), ["default"])
+
+    def test_bad_value_raises_before_reading(self):
+        import safetensors as _st_mod
+
+        with _patch_hook(None) as mock_hook:
+            with self.assertRaisesRegex(ValueError, "fp8_weight_layout"):
+                _st_mod.safe_open(
+                    self.path, framework="pt", device="spyre", fp8_weight_layout="x"
+                )
+            with self.assertRaisesRegex(ValueError, "fp8_weight_layout"):
+                _st_torch.load_file(self.path, device="spyre", fp8_weight_layout="x")
+        mock_hook.assert_not_called()
 
 
 # ── load_model dtype preservation ────────────────────────────────────────────
