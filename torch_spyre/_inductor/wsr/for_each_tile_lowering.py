@@ -2042,6 +2042,8 @@ def _consume_tile_dim_markers(
             # surviving marker as an ordinary tile op instead guard on
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
+            # TODO(PR #7345 follow-up): migrate this multi-consumer INLINE_ERASED
+            # marker removal once remove_buffer_op supports multiple takeovers.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
             remove_op(operations, marker_op)
             if marker_op in group_ops:
@@ -4146,7 +4148,7 @@ def _take_active_counts(graph) -> None:
         LoopCountSource,
         LoopNode,
         all_ops,
-        remove_op,
+        remove_buffer_op,
     )
 
     def is_marker(op) -> bool:
@@ -4178,8 +4180,12 @@ def _take_active_counts(graph) -> None:
                 index=read.index,
                 max_value=int(marker.active_count_max),
             )
-            remove_op(graph.operations, marker)
-            graph.removed_buffers.add(marker.get_name())
+            # The enclosing LoopNode now reads the count via ``count_source``
+            # (reported as a StarDep read in LoopSchedulerNode), so it takes
+            # over the marker's key-role ordering deps. LoopNode.get_operation_name()
+            # matches LoopSchedulerNode.get_name(), so resolve_ordering_deps keys
+            # the entry directly on the loop.
+            remove_buffer_op(graph, marker, taken_over_by=node)
             for op in all_ops(node.body):
                 if isinstance(op, SpyreCollectiveKernel):
                     raise Unsupported(
