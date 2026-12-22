@@ -103,7 +103,7 @@ def _drop(key: str, why: str) -> None:
 
 
 def _scalar(key: str, value: Any) -> str | None:
-    """A runner config value as a short string; None (logged once per key per ingest) unless a
+    """A runner config value as a short string; None (logged once per key and reason per ingest) unless a
     plain scalar the key accepts. spyre_devices is validated whole, never truncated."""
     if isinstance(value, bool):
         text = str(value).lower()
