@@ -930,6 +930,34 @@ def test_reduced_input_dims_admits_other_reads_symbols_multi_read():
     assert reduced == [1] and kept == {0: d0}
 
 
+@pytest.mark.parametrize(
+    "index,var_sizes",
+    [
+        # x[:, 16:48] of an [8, 64] input: dim 1 walks 32 of its 64.
+        ("64*d0 + d1 + 16", (8, 32)),
+        # x[2:6]: dim 0 walks 4 of its 8.
+        ("64*d0 + d1 + 128", (4, 64)),
+    ],
+    ids=["column_box", "row_box"],
+)
+def test_reduced_input_dims_rejects_a_box_read(index, var_sizes):
+    """A box of a sharded input is admitted for pointwise reads only
+    (_box_pointwise_index). The reduction and matmul planners need every
+    input dim walked over its full extent, so a box read, which walks part
+    of a dim, fails here. (The constant itself is not checked: with full
+    extents, a non-zero one would read past the end of the input.)"""
+    import sympy
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _reduced_input_dims
+
+    d0, d1 = sympy.symbols("d0 d1")
+    read = _dep("x", sympy.sympify(index), (d0, d1), var_sizes)
+    write = _dep("y", d0, (d0,), (var_sizes[0],))
+    with pytest.raises(Unsupported, match="plain read of a contiguous sharded"):
+        _reduced_input_dims("buf0", read, write, [8, 64], False)
+
+
 def test_reduction_family_gate_messages():
     from types import SimpleNamespace
 
