@@ -1792,13 +1792,11 @@ def new_ones_decomp(
 
 @register_spyre_decompositions([torch.ops.aten.logical_not])
 def logical_not_decomp(input: torch.Tensor) -> torch.Tensor:
-    # Currently falling back to torch.zeros_like for dtypes other than bool
-    # This is needed until scalar False/0.0 or constant tensor [False]/[0.0] is supported
     if input.dtype is torch.bool:
-        zero = torch.ne(input, input)
-    else:
-        zero = torch.zeros_like(input)
-    return torch.eq(input, zero)
+        # TODO(#7413): a bool from a float32 op cannot be compared with a
+        # scalar yet, so compare it with a False of its own layout.
+        return torch.eq(input, torch.ne(input, input))
+    return torch.eq(input, 0)
 
 
 @register_spyre_decompositions([torch.ops.aten.sign.default])
@@ -1815,9 +1813,8 @@ def spyre_sign(input: torch.Tensor) -> torch.Tensor:
         # other operand ("Multi-arg pointwise with mixed EA").
         return torch.clamp(input, -1, 1)
 
-    zeros = torch.zeros_like(input)
-    pos = torch.gt(input, zeros).to(input.dtype)
-    neg = torch.lt(input, zeros).to(input.dtype)
+    pos = torch.gt(input, 0).to(input.dtype)
+    neg = torch.lt(input, 0).to(input.dtype)
     return pos - neg
 
 
@@ -5462,16 +5459,27 @@ def scaled_bmm_decomp(
     return result
 
 
+def _scalar_operand(value, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """``value`` as a 0-dim tensor, for an op that takes no scalar operand.
+
+    The op reads it broadcast, so filling it is a one-stick write, where a
+    tensor of the op's shape would be a full write and a full read.
+    """
+    return torch.full([], value, dtype=dtype, device=device)
+
+
 @register_spyre_decompositions([torch.ops.aten.where.ScalarOther])
 def where_scalar_other_decomp(condition, self, other):
-    other_t = torch.full_like(self, other)
-    return torch.ops.aten.where.self(condition, self, other_t)
+    return torch.ops.aten.where.self(
+        condition, self, _scalar_operand(other, self.dtype, self.device)
+    )
 
 
 @register_spyre_decompositions([torch.ops.aten.where.ScalarSelf])
 def where_scalar_self_decomp(condition, self, other):
-    self_t = torch.full_like(other, self)
-    return torch.ops.aten.where.self(condition, self_t, other)
+    return torch.ops.aten.where.self(
+        condition, _scalar_operand(self, other.dtype, other.device), other
+    )
 
 
 @register_spyre_decompositions([torch.ops.aten.where.Scalar])
@@ -5479,19 +5487,8 @@ def where_scalar_decomp(condition, self, other):
     # Derive the natural dtype from the two scalar values
     # lower_where handles any necessary promotion for hardware
     dtype = torch.result_type(self, other)
-    self_t = torch.ops.aten.full.default(
-        list(condition.shape),
-        self,
-        dtype=dtype,
-        device=condition.device,
-    )
-    other_t = torch.ops.aten.full.default(
-        list(condition.shape),
-        other,
-        dtype=dtype,
-        device=condition.device,
-    )
-
+    self_t = _scalar_operand(self, dtype, condition.device)
+    other_t = _scalar_operand(other, dtype, condition.device)
     return torch.ops.aten.where.self(condition, self_t, other_t)
 
 
@@ -5601,8 +5598,8 @@ def spyre_remainder(
 ) -> torch.Tensor:
     if not isinstance(a, torch.Tensor):
         # Scalar_Tensor (``5 % x``): torch.div takes no scalar dividend, so
-        # broadcast it to the divisor's shape in the promoted dtype.
-        a = torch.full_like(b, a, dtype=torch.result_type(a, b))
+        # pass it as a 0-dim tensor in the promoted dtype, read broadcast.
+        a = _scalar_operand(a, torch.result_type(a, b), b.device)
     a = _promote_bool_dividend(a, b)
     return a - torch.div(a, b, rounding_mode="floor") * b
 

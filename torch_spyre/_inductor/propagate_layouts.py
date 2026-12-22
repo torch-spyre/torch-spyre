@@ -3516,6 +3516,13 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
+        # A zero-element writer (a scatter into an empty tensor, say) writes
+        # nothing and is scheduled as a NopKernelSchedulerNode, which emits no
+        # kernel, as upstream Inductor does. It has no sticks to place, so it is
+        # left out of the groups: the stick expression of an empty target is
+        # meaningless and _find_alt_target_stl would fail on it (#4929).
+        if op.is_no_op():
+            continue
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
         name = _mutation_target_name(op)
@@ -3533,6 +3540,7 @@ def _scan_mutation_layout_inputs(
         target_layout = target_buffer.get_layout()
         if not isinstance(target_layout, FixedLayout):
             continue
+
         # A sliced target's own layout describes the slice, not the allocation,
         # so synthesizing an STL from it would under-count its sticks.
         target_stl = _target_device_layout(group[0].layout.target, name)

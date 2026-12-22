@@ -196,11 +196,6 @@ _SCATTER_KEYERROR = (
     "compile 1D scatter of a single element fails in SDSC generation with KeyError: arg1_1.",
     r"KeyError: arg1_1",
 )
-_ZERO_VOLUME_STICK_STRIDE = (
-    7314,
-    "index_copy_ on a zero-volume destination divides by a zero stride in validate_stick_dims.",
-    r"ZeroDivisionError: integer modulo by zero",
-)
 _OPSPEC_SLICED_VIEW = (
     6210,
     "indirect indexing on a sliced view with a non-zero storage offset fails OpSpec validation.",
@@ -896,20 +891,19 @@ class TestScatter1DDestRestickify:
     def test_scatter_1d_dest_length_64(self, execution_mode, patch_sencores):
         """scatter_ dest [64] fp16.
 
-        Compiled: the re-tile (#4399) now succeeds and the compile fails later with
-        KeyError tmp0 (#4637), the same error as scatter_reduce sum dim=1 fp16.
+        Compiled: the re-tile (#4399) and the KeyError tmp0 (#4637) are fixed, and
+        the copy-back restickify, written into a mutation target, is rejected by
+        insert_restickify_padding (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4637
-        # A KeyError is a bug, not a deliberate rejection, so this is a strict
-        # xfail (a plain spec), not a rejection(...) assertion.
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=_SCATTER_SRC_OUT_EAGER,
-            compiled=(
-                4637,
-                "compile scatter_ on a 1-D fp16 dest [64]: InductorError KeyError tmp0.",
-                r"KeyError: tmp0",
+            compiled=rejection(
+                6730,
+                "compile scatter_ on a 1-D fp16 dest [64]: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
+                r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
         )
         x = torch.zeros(64, dtype=torch.float16)
@@ -1075,21 +1069,20 @@ class TestScatterReduceTwoColliding:
     def test_scatter_reduce_sum_dim1_fp16(self, execution_mode):
         """scatter_reduce sum dim=1 fp16 dest (4, 64) src (4, 32).
 
-        Eager is aten::scatter_reduce.two_out (#4361). Compiled is KeyError tmp0 (#4637),
-        not #4346 (indirect_sizes {}) and not #4354 (ranges_from_index_vars). The
-        re-tile rejection (#4399) no longer applies to this case.
+        Eager is aten::scatter_reduce.two_out (#4361). Compiled: the re-tile (#4399)
+        and the KeyError tmp0 (#4637) are fixed, and the copy-back restickify,
+        written into a mutation target, is rejected by insert_restickify_padding
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4361
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4637
-        # A KeyError is a bug, not a deliberate rejection, so this is a strict
-        # xfail (a plain spec), not a rejection(...) assertion.
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=_SR_TWO,
-            compiled=(
-                4637,
-                "compile scatter_reduce sum dim=1 on an fp16 dest (4, 64): InductorError KeyError tmp0.",
-                r"KeyError: tmp0",
+            compiled=rejection(
+                6730,
+                "compile scatter_reduce sum dim=1 on an fp16 dest (4, 64): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
+                r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
         )
         dst = (
@@ -1794,15 +1787,7 @@ class TestIndexCopyEagerCompile:
         """Zero-volume trailing dimension — index_copy must be a safe no-op.
 
         Model shape: Ministral-3-14B (kv_heads=8, seq=4, head_dim=0 zero-volume).
-        Eager and compile both fail with a ZeroDivisionError in validate_stick_dims
-        (#7314). The old failures (#4474 eager, #3455 compile) may return once it is
-        fixed.
         """
-        _xfail_existing(
-            execution_mode,
-            eager=_ZERO_VOLUME_STICK_STRIDE,
-            compiled=_ZERO_VOLUME_STICK_STRIDE,
-        )
         self_t = torch.zeros(8, 4, 0, dtype=torch.bfloat16)
         src_t = torch.zeros(8, 2, 0, dtype=torch.bfloat16)
         idx_t = torch.tensor([1, 3], dtype=torch.int64)
