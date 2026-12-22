@@ -44,6 +44,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
@@ -51,14 +52,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
 )
 from utils_inductor import cached_randn, compare_with_cpu
-from sog_boxes import box
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -126,15 +125,15 @@ class TestAllocatorSpillReasons(TestCase):
     """The allocator reports spill reasons from the solved buffers alone."""
 
     def _solve(self, *extra):
-        barred = box("barred", 64, [0, 1], residency_reason="op not allowed")
-        first = box("first", 128, [0, 1])
+        barred = Allocation("barred", 64, [0, 1], residency_reason="op not allowed")
+        first = Allocation("first", 128, [0, 1])
         return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
 
     def test_placement_allocator(self):
         # "first" and "late" contend for the one 128-byte slot. "first" has
         # the shorter lifetime, so first-fit's shortest-first order places it
         # and "late" cannot fit.
-        allocation = self._solve(box("late", 128, [0, 2]))
+        allocation = self._solve(Allocation("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
@@ -144,7 +143,7 @@ class TestAllocatorSpillReasons(TestCase):
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(box("late", 128, [0, 2]))
+        allocation = self._solve(Allocation("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
@@ -403,9 +402,9 @@ class TestDrainLifetimeBoundary(TestCase):
     def test_extended_end_excludes_the_loop_end_boundary_sharer(self):
         # Storage fill at tick 0, tagged update read/write at tick 5
         # (loop_end = 5, so N = 7 with the post-loop drain op's slot).
-        storage = box("carry", 100, [0, 5], lifetime=(0, 7))
+        storage = Allocation("carry", 100, [0, 5], lifetime=(0, 7))
         self.assertEqual(storage.end_time, 7)
-        sharer = box("sharer", 100, [6])
+        sharer = Allocation("sharer", 100, [6])
         self.assertTrue(
             storage.overlaps_in_time(sharer),
             "end=7 must overlap a buffer born at the loop's textual end",
@@ -413,21 +412,21 @@ class TestDrainLifetimeBoundary(TestCase):
 
     def test_unextended_end_would_allow_the_boundary_sharer(self):
         """Un-extended, the same pair shares: this is the bug the plan fix closes."""
-        storage = box("carry", 100, [0, 5])
+        storage = Allocation("carry", 100, [0, 5])
         self.assertEqual(storage.end_time, 6)
-        sharer = box("sharer", 100, [6])
+        sharer = Allocation("sharer", 100, [6])
         self.assertFalse(storage.overlaps_in_time(sharer))
 
     def test_lifetime_extending_beyond_nominal_end_is_kept(self):
-        storage = box("carry", 100, [0, 9], lifetime=(0, 12))
+        storage = Allocation("carry", 100, [0, 9], lifetime=(0, 12))
         self.assertEqual(storage.end_time, 12)
 
     def test_lifetime_starting_before_first_use_is_kept(self):
-        storage = box("carry", 100, [3, 9], lifetime=(1, 10))
+        storage = Allocation("carry", 100, [3, 9], lifetime=(1, 10))
         self.assertEqual((storage.start_time, storage.end_time), (1, 10))
 
     def test_no_lifetime_takes_its_times_from_uses(self):
-        storage = box("plain", 100, [2, 4, 9])
+        storage = Allocation("plain", 100, [2, 4, 9])
         self.assertIsNone(storage.lifetime)
         self.assertEqual((storage.start_time, storage.end_time), (2, 10))
 
@@ -435,27 +434,27 @@ class TestDrainLifetimeBoundary(TestCase):
         # A lifetime from the program covers every use, so it can never be this
         # narrow; the constructor is the backstop for any other caller.
         with self.assertRaises(AssertionError):
-            box("bad", 100, [0, 9], lifetime=(0, 9))
+            Allocation("bad", 100, [0, 9], lifetime=(0, 9))
 
     def test_lifetime_starting_after_first_use_is_rejected(self):
         with self.assertRaises(AssertionError):
-            box("bad", 100, [2, 9], lifetime=(3, 10))
+            Allocation("bad", 100, [2, 9], lifetime=(3, 10))
 
     def test_uses_reassigned_outside_the_lifetime_fail_at_read(self):
         # ``__post_init__`` sees only the constructor's uses; a pass that moves a
         # use outside the lifetime without rebuilding it must fail when the
         # stale lifetime is read, not place the buffer by it.
-        early = box("early", 100, [3, 9], lifetime=(3, 10))
+        early = Allocation("early", 100, [3, 9], lifetime=(3, 10))
         early.uses = [2, 9]
         with self.assertRaises(AssertionError):
             early.start_time
-        late = box("late", 100, [3, 9], lifetime=(3, 10))
+        late = Allocation("late", 100, [3, 9], lifetime=(3, 10))
         late.uses = [3, 10]
         with self.assertRaises(AssertionError):
             late.end_time
 
     def test_uses_reassigned_inside_the_lifetime_keep_it(self):
-        storage = box("carry", 100, [3, 9], lifetime=(1, 12))
+        storage = Allocation("carry", 100, [3, 9], lifetime=(1, 12))
         storage.uses = [4, 8]
         self.assertEqual((storage.start_time, storage.end_time), (1, 12))
 
@@ -475,10 +474,10 @@ def _two_gap_buffers():
     FirstFit picks (0,40) → addr=0; BestFit picks (100,120) → addr=100.
     """
     return [
-        box("b_mid", 40, [2, 3]),
-        box("b_left", 30, [1, 4]),
-        box("b_right", 30, [3, 7]),
-        box("x", 10, [4, 8]),
+        Allocation("b_mid", 40, [2, 3]),
+        Allocation("b_left", 30, [1, 4]),
+        Allocation("b_right", 30, [3, 7]),
+        Allocation("x", 10, [4, 8]),
     ]
 
 
@@ -583,12 +582,12 @@ class BaseLayoutSolverTests:
         """Build the buffer flavour the solver under test consumes.
 
         The placement-only solvers (first-fit/best-fit) read only the
-        fields on :class:`Box`, so the base suite constructs
+        fields on :class:`Allocation`, so the base suite constructs
         those. :class:`JointDivisionSolverTests` overrides this to emit
         :class:`CoreDivisionBuffer`s carrying whole-buffer divisions, since the
         joint solver requires enumerated core divisions on every buffer.
         """
-        return box(name, size, uses, **kwargs)
+        return Allocation(name, size, uses, **kwargs)
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         self.last_solver = self.solver_class(buffers, size, alignment)
@@ -617,7 +616,7 @@ class BaseLayoutSolverTests:
 
     def verify_layout(
         self,
-        buffers: list[Box],
+        buffers: list[Allocation],
         expected_addresses: set[tuple[int | None]] | list[int | None],
         size=SMALL_SIZE,
         alignment=1,
@@ -969,16 +968,18 @@ class BaseLayoutSolverTests:
         )
 
     def test_rejects_wrong_end_time(self):
-        p = box("P", 20, [0, 4])
-        c = box(
+        p = Allocation("P", 20, [0, 4])
+        c = Allocation(
             "C", 15, [3, 8], in_place_parents=["P"]
         )  # uses[0]=3, need P.uses[-1]+1==4
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
 
     def test_rejects_oversized_child(self):
-        p = box("P", 10, [0, 4])
-        c = box("C", 15, [4, 8], in_place_parents=["P"])  # child larger than parent
+        p = Allocation("P", 10, [0, 4])
+        c = Allocation(
+            "C", 15, [4, 8], in_place_parents=["P"]
+        )  # child larger than parent
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
 
@@ -987,8 +988,8 @@ class BaseLayoutSolverTests:
         # storage holding data nothing consumes, and the two would come alive on
         # the same tick. P.end_time == C.start_time + 1 still holds, so only the
         # read-count invariant rejects this.
-        p = box("P", 20, [3])
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        p = Allocation("P", 20, [3])
+        c = Allocation("C", 15, [3, 8], in_place_parents=["P"])
         self.assertEqual(p.end_time, c.start_time + 1)
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
@@ -997,8 +998,8 @@ class BaseLayoutSolverTests:
         # A graph input's single use is a read, so handing its storage over is
         # legitimate; first_use_is_read is what distinguishes it from the
         # computed buffer above.
-        p = box("P", 20, [3], first_use_is_read=True)
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        p = Allocation("P", 20, [3], first_use_is_read=True)
+        c = Allocation("C", 15, [3, 8], in_place_parents=["P"])
         _check_in_place_relationships([p, c])
 
     def test_uses_must_be_strictly_increasing(self):
@@ -1006,25 +1007,25 @@ class BaseLayoutSolverTests:
         # written and read by the same operation, i.e. with a single live tick,
         # and would make read_count overstate the reads.
         with self.assertRaises(AssertionError):
-            box("P", 20, [3, 3])
+            Allocation("P", 20, [3, 3])
         with self.assertRaises(AssertionError):
-            box("P", 20, [4, 3])
-        box("P", 20, [3, 4])  # fine
-        box("P", 20, [3])  # fine
+            Allocation("P", 20, [4, 3])
+        Allocation("P", 20, [3, 4])  # fine
+        Allocation("P", 20, [3])  # fine
         # Empty is allowed: buffers may be registered before their uses are
         # known and filled in afterwards.
-        box("P", 20, [])
+        Allocation("P", 20, [])
 
     def test_residency_reads_prefer_the_served_count(self):
         # served_reads is what residency serves (loop trips included);
         # read_count stays one per accessing op.
-        b = box("I", 20, [3], first_use_is_read=True, served_reads=3)
+        b = Allocation("I", 20, [3], first_use_is_read=True, served_reads=3)
         self.assertEqual(b.read_count, 1)
         self.assertEqual(b.residency_reads, 3)
         # Without it, the flat count less the first use (the write or clone-in).
-        inp = box("I", 20, [3, 5], first_use_is_read=True)
+        inp = Allocation("I", 20, [3, 5], first_use_is_read=True)
         self.assertEqual(inp.residency_reads, 1)
-        self.assertEqual(box("C", 20, [3, 5, 8]).residency_reads, 2)
+        self.assertEqual(Allocation("C", 20, [3, 5, 8]).residency_reads, 2)
 
     def test_read_count_counts_every_use_of_a_read_first_buffer(self):
         # A computed buffer's first use is its producing write, so only the later
@@ -1032,15 +1033,15 @@ class BaseLayoutSolverTests:
         # including the first -- that read is the clone-in, which is still a read
         # of the buffer even though pinning cannot save it (the cost models
         # discount it themselves; see CpSat's ``spill_cost``).
-        self.assertEqual(box("C", 20, [3, 5, 8]).read_count, 2)
-        self.assertEqual(box("C", 20, [3]).read_count, 0)
-        inp = box("I", 20, [3, 5, 8], first_use_is_read=True)
+        self.assertEqual(Allocation("C", 20, [3, 5, 8]).read_count, 2)
+        self.assertEqual(Allocation("C", 20, [3]).read_count, 0)
+        inp = Allocation("I", 20, [3, 5, 8], first_use_is_read=True)
         self.assertEqual(inp.read_count, 3)
-        single = box("I", 20, [3], first_use_is_read=True)
+        single = Allocation("I", 20, [3], first_use_is_read=True)
         self.assertEqual(single.read_count, 1)
         # Empty uses is a transient registration state, not a negative count.
-        self.assertEqual(box("E", 20, []).read_count, 0)
-        self.assertEqual(box("E", 20, [], first_use_is_read=True).read_count, 0)
+        self.assertEqual(Allocation("E", 20, []).read_count, 0)
+        self.assertEqual(Allocation("E", 20, [], first_use_is_read=True).read_count, 0)
 
     def test_repeated_index_cannot_pass_as_a_read(self):
         # The in-place rule tests for a use strictly after the first rather than
@@ -1053,8 +1054,8 @@ class BaseLayoutSolverTests:
         # that moved the tail would trip the abutment check first and this would
         # pass without ever reaching the rule it is named for. Matched on the
         # message for the same reason.
-        p = box("P", 20, [2, 3])
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        p = Allocation("P", 20, [2, 3])
+        c = Allocation("C", 15, [3, 8], in_place_parents=["P"])
         _check_in_place_relationships([p, c])  # baseline: accepted
         p.uses = [3, 3]  # bypasses __post_init__
         self.assertEqual(p.end_time, c.start_time + 1)  # geometry still holds
@@ -1069,11 +1070,11 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 
 _DETERMINISM_SNIPPET_TEMPLATE = """
 import json
-from torch_spyre._inductor.optimizer.nodes import ComputeNode
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from {solver_module} import {solver_class}
 def b(n, s, st, en, ipp=None):
     uses = [st] if en - 1 == st else [st, en - 1]
-    return ComputeNode(name=n, size=s, uses=uses, in_place_parents=ipp or [])
+    return Allocation(name=n, size=s, uses=uses, in_place_parents=ipp or [])
 # c has two in-place parents at distinct addresses, both in-place candidates for
 # its gap -> _build_gaps' iteration order decides in_place_parents[0].
 bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5, ["pA", "pB"])]
@@ -1146,8 +1147,8 @@ class ScoreOrderingTests:
         # buffer with more uses scores lower and is placed first, winning the
         # slot — regardless of input order. The old span-only tiebreak would
         # tie (both span 5) and keep input order, pinning `few` instead.
-        many = box("many", 10, [0, 1, 2, 3, 4])  # 5 / 5 = 1.0
-        few = box("few", 10, [0, 4])  # 5 / 2 = 2.5
+        many = Allocation("many", 10, [0, 1, 2, 3, 4])  # 5 / 5 = 1.0
+        few = Allocation("few", 10, [0, 4])  # 5 / 2 = 2.5
         # `few` first in input order, to prove ordering is by score not input.
         result = self.solve([few, many], size=10)
         by_name = {b.name: b.address for b in result}
@@ -1160,9 +1161,9 @@ class ScoreOrderingTests:
         # `child`, earning a 0.25 discount → score (5 - 0.25) / 2 = 2.375 <
         # 2.5, so it is placed first and wins the single contested slot. The
         # old heuristic would tie and keep input order, pinning `plain`.
-        plain = box("plain", 10, [0, 4])  # 5 / 2 = 2.5
-        parent = box("parent", 10, [0, 4])  # (5 - 0.25) / 2
-        child = box("child", 10, [4, 8], in_place_parents=["parent"])
+        plain = Allocation("plain", 10, [0, 4])  # 5 / 2 = 2.5
+        parent = Allocation("parent", 10, [0, 4])  # (5 - 0.25) / 2
+        child = Allocation("child", 10, [4, 8], in_place_parents=["parent"])
         # `plain` first in input order; without the discount the tie would
         # keep input order and pin `plain`.
         result = self.solve([plain, parent, child], size=10)
@@ -1172,9 +1173,9 @@ class ScoreOrderingTests:
         self.assertIsNone(by_name["plain"])
 
     def test_failed_inplace_reuse_does_not_overlap_live_parent(self):
-        parent = box("parent", 20, [0, 4])
-        blocker = box("blocker", 5, [5, 8])
-        child = box("child", 10, [4, 8], in_place_parents=["parent"])
+        parent = Allocation("parent", 20, [0, 4])
+        blocker = Allocation("blocker", 5, [5, 8])
+        child = Allocation("child", 10, [4, 8], in_place_parents=["parent"])
 
         result = self.solve([parent, blocker, child], size=30)
         by_name = {buffer.name: buffer.address for buffer in result}
@@ -1190,8 +1191,8 @@ class ScoreOrderingTests:
         # 5 / 2.5 = 2.0 vs `reader`'s 5 / 2.0 = 2.5. `writer` is placed first and
         # wins the single contested slot. Without the write bonus the scores tie
         # and input order would pin `reader`.
-        reader = box("reader", 10, [0, 4], first_use_is_read=True)
-        writer = box("writer", 10, [0, 4], first_use_is_read=False)
+        reader = Allocation("reader", 10, [0, 4], first_use_is_read=True)
+        writer = Allocation("writer", 10, [0, 4], first_use_is_read=False)
         # `reader` first in input order, to prove ordering is by score not input.
         result = self.solve([reader, writer], size=10)
         by_name = {b.name: b.address for b in result}
@@ -2472,7 +2473,7 @@ class TestCpSatDivisionGate(TestCase):
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
-    """CP-SAT driven through ``plan_layout`` on plain boxes.
+    """CP-SAT driven through ``plan_layout`` on plain ``Allocation``s.
 
     This is the placement-only contract: the core division is already fixed
     upstream, so the footprint is just ``size`` and the division-dependent parts
@@ -2507,7 +2508,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # gate needs a consumer to match against). Placement-only has no such
         # gate, so the same buffer resides. This is the behavioural difference
         # between the two entry points.
-        solver = self.solver_class([box("solo", 40, [0, 1])], 256, 1)
+        solver = self.solver_class([Allocation("solo", 40, [0, 1])], 256, 1)
         (buf,) = solver.plan_layout()
         self.assertIsNotNone(buf.address)
         self.assertIsNone(buf.spill_reason)
@@ -2515,8 +2516,8 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
     def test_spilled_buffer_records_reason(self):
         # A buffer larger than capacity is pinned out up front and carries the
         # capacity cause; the one that fits resides with no reason.
-        small = box("small", 40, [0, 1])
-        huge = box("huge", 4000, [0, 1])
+        small = Allocation("small", 40, [0, 1])
+        huge = Allocation("huge", 4000, [0, 1])
         solver = self.solver_class([small, huge], 256, 1)
         result = {b.name: b for b in solver.plan_layout()}
         self.assertIsNone(result["huge"].address)
@@ -2529,13 +2530,13 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # ride on the buffer itself, so the placement-only path force-spills the
         # buffer up front and surfaces the allocator's reason verbatim -- the
         # same treatment the joint path gives it.
-        barred = box(
+        barred = Allocation(
             "barred",
             40,
             [0, 1],
             residency_reason="read by restickify (cross-frame barrier)",
         )
-        free = box("free", 40, [0, 1])
+        free = Allocation("free", 40, [0, 1])
         solver = self.solver_class([barred, free], 256, 1)
         result = {b.name: b for b in solver.plan_layout()}
         self.assertIsNone(result["barred"].address)
@@ -2548,8 +2549,8 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # In-place reuse is a placement-model feature (the merge relaxation of
         # no-overlap), not a division feature, so it must still fire when there
         # is no division to choose. Capacity fits only one of the two.
-        parent = box("parent", 100, [0, 1])
-        child = box("child", 100, [1, 2], in_place_parents=["parent"])
+        parent = Allocation("parent", 100, [0, 1])
+        child = Allocation("child", 100, [1, 2], in_place_parents=["parent"])
         result = {b.name: b for b in self.solve([parent, child], size=150)}
         self.assertIsNotNone(result["parent"].address)
         self.assertEqual(result["parent"].address, result["child"].address)
@@ -2945,9 +2946,9 @@ class TestSimulatedAnnealingLayoutSolver(
         # unlike other solvers, simulated annealing finds the optimal solution
         self.verify_layout(
             [
-                box("a", 10, [0, 3]),
-                box("b", 20, [0, 3]),
-                box("c", 30, [0, 3]),
+                Allocation("a", 10, [0, 3]),
+                Allocation("b", 20, [0, 3]),
+                Allocation("c", 30, [0, 3]),
             ],
             [None, 0, 20],
             size=50,
@@ -2971,9 +2972,9 @@ class TestTopologicalSort(TestCase):
         # A 3-level in-place chain gp -> p -> c. Each level has exactly one
         # ready node at a time, so topology alone fixes the order regardless of
         # the tie-break key or input order.
-        gp = box("gp", 100, [0, 1])
-        p = box("p", 100, [2, 3], in_place_parents=["gp"])
-        c = box("c", 100, [4, 5], in_place_parents=["p"])
+        gp = Allocation("gp", 100, [0, 1])
+        p = Allocation("p", 100, [2, 3], in_place_parents=["gp"])
+        c = Allocation("c", 100, [4, 5], in_place_parents=["p"])
         # Pass the inputs out of order to prove the result is driven by the
         # in-place edges, not the input order.
         self.assertEqual(self._names([c, p, gp], lambda b: 0), ["gp", "p", "c"])
@@ -2990,10 +2991,12 @@ class TestTopologicalSort(TestCase):
         # f sorts ascending by size, so the smaller buffer `a` must come first.
         # `a` deliberately has the LONGER lifetime, so the old lifetime-keyed
         # tie-break would (incorrectly) emit `b` before `a`.
-        root = box("root", 100, [0])
-        mid = box("mid", 100, [1], in_place_parents=["root"])
-        a = box("a", 1, [2, 101], in_place_parents=["mid"])  # size 1, lifetime 100
-        b = box("b", 100, [2], in_place_parents=["mid"])  # size 100, lifetime 1
+        root = Allocation("root", 100, [0])
+        mid = Allocation("mid", 100, [1], in_place_parents=["root"])
+        a = Allocation(
+            "a", 1, [2, 101], in_place_parents=["mid"]
+        )  # size 1, lifetime 100
+        b = Allocation("b", 100, [2], in_place_parents=["mid"])  # size 100, lifetime 1
 
         self.assertEqual(
             self._names([root, mid, a, b], lambda buf: buf.size),

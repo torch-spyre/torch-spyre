@@ -2982,7 +2982,7 @@ class TestCoarseTile(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.allocation import Allocation
         from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
@@ -3032,7 +3032,7 @@ class TestCoarseTile(unittest.TestCase):
         self.assertEqual(lifetimes["local"], (1, 3))
 
         def interval(name, uses, lifetime=None):
-            buffer = box(
+            buffer = Allocation(
                 name=name,
                 size=64,
                 uses=uses,
@@ -9698,7 +9698,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.ir import FixedTiledLayout
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.allocation import Allocation
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9752,7 +9752,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             else op
             for op in operations
         ]
-        buffer = box("result", 64, [0, 1])
+        buffer = Allocation("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         gap_solver = MagicMock()
@@ -9826,12 +9826,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_staging_switch_declines_before_placement(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.allocation import Allocation
 
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         allocator._collective_output_stages = {"stale": object()}
-        held = box("held", 128, [0], address=64)
+        held = Allocation("held", 128, [0], address=64)
         with (
             allocator_module.config.patch(lx_collective_output_staging=False),
             patch.object(allocator_module, "liveness", return_value={}) as live,
@@ -9914,8 +9914,10 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from sog_boxes import box
-        from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCopyBuffer
+        from torch_spyre._inductor.optimizer.allocation import Allocation
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            RelayoutCopyBuffer,
+        )
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
@@ -9940,7 +9942,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
-            box("late", 256, [92], address=768),
+            Allocation("late", 256, [92], address=768),
         ]
         # Reduction cores retain the full output part. Lifetimes do not
         # overlap the candidate, but staging must still avoid every span.
@@ -9994,7 +9996,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
-        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.allocation import Allocation
 
         c10d = torch.ops._c10d_functional
 
@@ -10067,7 +10069,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             allocator._push_allocation(
                 graph,
                 [
-                    box(
+                    Allocation(
                         source.get_name(),
                         1024,
                         [0, 1],

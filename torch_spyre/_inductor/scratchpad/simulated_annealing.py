@@ -58,7 +58,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
 )
@@ -69,7 +69,7 @@ class SolverToPermutation:
     def __init__(self, solver: MemoryPlanSolver):
         self.solver = solver
 
-    def permutation(self, buffers: list[Box]) -> list[int]:
+    def permutation(self, buffers: list[Allocation]) -> list[int]:
         """Lay out ``self.solver``'s own buffers, then sort ``buffers`` by the
         resulting addresses (looked up by name). Any non-allocated buffers come
         after all allocated buffers. Return this ordering as a list of indices;
@@ -135,7 +135,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
     def __init__(
         self,
-        buffers: Sequence[Box],
+        buffers: Sequence[Allocation],
         size: int,
         alignment: int = 128,
         *,
@@ -209,7 +209,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
             # an explicit Random to vary the search (e.g. in benchmarks/tests).
             self.random = rnd.Random(0)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Allocation]:
         if not self._skip_solve:
             self.solve()
             self.finalize()

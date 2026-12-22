@@ -21,7 +21,7 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 from enum import Enum
@@ -57,8 +57,8 @@ def ceil_div(a: int, b: int) -> int:
 
 
 @dataclass
-class CoreDivisionBuffer(Box):
-    """A :class:`Box` carrying the joint core-division metadata
+class CoreDivisionBuffer(Allocation):
+    """An :class:`Allocation` carrying the joint core-division metadata
 
     The placement-only solvers (first-fit/best-fit) never look at these
     fields, so they stay on this subclass rather than the shared base.
@@ -331,7 +331,7 @@ class RelayoutCharge(sympy.Function):
         )
 
 
-def solved_bindings(buffers: Sequence[Box]) -> dict:
+def solved_bindings(buffers: Sequence["Allocation"]) -> dict:
     """The objective's symbols as the solved plan fixes them: ``is_lx`` is 1
     for a placed buffer and 0 for a spilled one; a core-division buffer with a
     chosen division binds its ``division`` index and each per-axis split
@@ -368,7 +368,7 @@ def _evaluate(expr: sympy.Expr, bindings: dict) -> float | None:
 def cost_expr_record(
     cost_expr: sympy.Expr,
     bundle_terms: Sequence[tuple[list[str], sympy.Expr]],
-    buffers: Sequence[Box],
+    buffers: Sequence["Allocation"],
     params: object = None,
     off_expression_ns: Mapping[str, float] | None = None,
     score_ns: float | None = None,
@@ -719,7 +719,7 @@ def build_relayout_copy(
     )
 
 
-def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
+def check_in_place_parent_is_read(parent: "Allocation", child_name: str) -> None:
     """Reject an in-place parent whose storage is never read before handover.
 
     The child takes the parent's storage over at the parent's last use, so that
@@ -753,7 +753,7 @@ def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
 
 
 def _check_in_place_relationships(
-    buffers: Sequence[Box],
+    buffers: Sequence["Allocation"],
 ) -> None:
     """Reject any declared in-place pair that violates a required invariant."""
     buf_by_name = {b.name: b for b in buffers}
@@ -771,7 +771,7 @@ def _check_in_place_relationships(
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
                 # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
-                # the division-fixed case (plain ``Box``, no
+                # the division-fixed case (plain ``Allocation``, no
                 # ``core_divisions``) keeps the static check.
                 if not (
                     getattr(parent, "core_divisions", None)
@@ -807,7 +807,7 @@ class MemoryPlanSolver(ABC):
     @abstractmethod
     def supports_paired_buffers(cls) -> bool:
         """Places a committed LX relayout's source and destination as a pair
-        (``Box.paired_with``). The allocator collects committed
+        (``Allocation.paired_with``). The allocator collects committed
         relayout plans only for such a solver."""
 
     @classmethod
@@ -888,17 +888,19 @@ class MemoryPlanSolver(ABC):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")
 
-    def __init__(self, buffers: Sequence[Box], size: int, alignment: int = 128):
+    def __init__(
+        self, buffers: Sequence["Allocation"], size: int, alignment: int = 128
+    ):
         """Initialize the solver with its buffers, a fixed scratchpad capacity,
         and alignment.
 
         ``buffers`` is a :class:`Sequence` (not ``list``) because ``Sequence`` is
         covariant in its element type: that lets a caller hand over a
-        ``list[CoreDivisionBuffer]`` -- a subtype of ``Box`` -- and
+        ``list[CoreDivisionBuffer]`` -- a subtype of ``Allocation`` -- and
         still type-check.
 
         Args:
-            buffers (Sequence[Box]): The set of candidate buffers
+            buffers (Sequence[Allocation]): The set of candidate buffers
                 for memory planning. A solver instance is single-use: construct a
                 fresh one for each buffer set to plan.
             size (int): Total scratchpad size in bytes. Buffers whose aligned
@@ -908,14 +910,14 @@ class MemoryPlanSolver(ABC):
                 128 (one Spyre stick), which is also what every concrete solver
                 defaults to.
         """
-        self.buffers: list[Box] = list(buffers)
+        self.buffers: list["Allocation"] = list(buffers)
         assert self.supports_paired_buffers() or not any(
             buffer.paired_with for buffer in self.buffers
         ), f"{type(self).__name__} does not support paired-buffer placement"
         self.limit = size
         self.alignment = alignment
 
-    def excluded(self, buffer: Box) -> Optional[str]:
+    def excluded(self, buffer: "Allocation") -> Optional[str]:
         """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
         if buffer.residency_reason is not None:
             return buffer.residency_reason
@@ -946,7 +948,7 @@ class MemoryPlanSolver(ABC):
 
     def partition(
         self,
-    ) -> tuple[list[Box], list[Box]]:
+    ) -> tuple[list["Allocation"], list["Allocation"]]:
         """Split :attr:`buffers` into ``(placeable, excluded)``, recording every
         exclusion on its buffer via :meth:`record_exclusions`.
         """
@@ -956,7 +958,7 @@ class MemoryPlanSolver(ABC):
         return placeable, excluded
 
     @abstractmethod
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Allocation]:
         """
         Utilizes an implementation defined algorithm to determine
         if and where :attr:`buffers` should be placed in scratchpad memory based
@@ -966,7 +968,7 @@ class MemoryPlanSolver(ABC):
             log_lx_usage (bool): If True, emit per-timestep scratchpad usage at DEBUG level.
 
         Returns:
-            list[Box]: The set of buffers with their placements defined.
+            list[Allocation]: The set of buffers with their placements defined.
         """
 
 

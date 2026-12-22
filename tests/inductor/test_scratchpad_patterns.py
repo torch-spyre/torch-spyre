@@ -23,7 +23,7 @@ import os
 
 import torch
 
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from torch_spyre._inductor.scratchpad.allocator import (
     _lx_planning_size,
 )
@@ -34,19 +34,20 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
+from torch_spyre._inductor.optimizer.allocation import Allocation as Buffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
 )
-from sog_boxes import box
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 
 
-def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Box]:
+def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Buffer]:
     return {
-        name: box(name=name, size=size, uses=[]) for (name, size) in names_sizes.items()
+        name: Buffer(name=name, size=size, uses=[])
+        for (name, size) in names_sizes.items()
     }
 
 
@@ -55,7 +56,7 @@ class Operation:
     name: str
     inputs: list[str]
     output: str
-    _buffer_registry: dict[str, Box]
+    _buffer_registry: dict[str, Buffer]
 
     @property
     def outputs(self):
@@ -64,7 +65,7 @@ class Operation:
 
 def make_operations(
     names_inputs_outputs: Iterable[tuple[str, str | list[str], str]],
-    buffers: dict[str, Box],
+    buffers: dict[str, Buffer],
 ) -> list[Operation]:
     result = []
     for name, ins, out in names_inputs_outputs:
@@ -81,7 +82,7 @@ class Component(Enum):
 
 
 @dataclass
-class Allocation:
+class PlacedRange:
     buffer: str
     component: Component = Component.LX
     # If the component is LX, then the address must be an integer. If the component is HBM, we don't
@@ -93,22 +94,22 @@ class Allocation:
 # A type alias for the result of an allocation. The ith entry in the list is the state during
 # the ith operation. It maps each allocated buffer to the scratch pad address where it is
 # allocated at that point in time.
-AllocationResult = list[dict[str, Allocation]]
+AllocationResult = list[dict[str, PlacedRange]]
 
 
 def make_nonevicting_allocation_result(
-    buffers: dict[str, Box], addresses: dict[str, int], ops: list[Operation]
+    buffers: dict[str, Buffer], addresses: dict[str, int], ops: list[Operation]
 ) -> AllocationResult:
     """Simple way to create an allocation result if buffers don't move around and stay in memory
     from their first to their last op."""
     allocations = {}
     for buffer_name in buffers:
         if buffer_name in addresses:
-            allocations[buffer_name] = Allocation(
+            allocations[buffer_name] = PlacedRange(
                 buffer=buffer_name, address=addresses[buffer_name]
             )
         else:
-            allocations[buffer_name] = Allocation(
+            allocations[buffer_name] = PlacedRange(
                 buffer=buffer_name, component=Component.HBM
             )
 
@@ -130,7 +131,7 @@ def make_nonevicting_allocation_result(
     ]
 
 
-def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationResult:
+def make_general_allocation_result(lists: list[list[PlacedRange]]) -> AllocationResult:
     """Fully general way to create an allocation result, when make_nonevicting_allocation_result is
     not appropriate."""
     return [{alloc.buffer: alloc for alloc in lst} for lst in lists]
@@ -138,7 +139,7 @@ def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationR
 
 @dataclass
 class Pattern:
-    buffers: dict[str, Box]
+    buffers: dict[str, Buffer]
     operations: list[Operation]
     # A "good" allocation pattern that we want to compare to. The test verifies that this pattern
     # is valid and that the current result is at least as good -- that is, the HBM usage of the
@@ -242,8 +243,8 @@ class PatternTests:
         operations: list[Operation],
         allocations: AllocationResult,
         *,
-        see_later: Optional[Callable[[Operation, Allocation, str], None]] = None,
-        see_first: Optional[Callable[[Operation, Allocation, str], None]] = None,
+        see_later: Optional[Callable[[Operation, PlacedRange, str], None]] = None,
+        see_first: Optional[Callable[[Operation, PlacedRange, str], None]] = None,
     ):
         """Returns the set of buffers that are used only once in the list of operations. see_first
         is called the first time any buffer is seen, and see_later is called any other time any
@@ -279,7 +280,7 @@ class PatternTests:
 
         # Verify that we didn't write any operations that write to a buffer, except possibly the
         # first time we see that buffer, unless this pattern is marked as inplace.
-        def no_output(op: Operation, _: Allocation, buffer_name: str):
+        def no_output(op: Operation, _: PlacedRange, buffer_name: str):
             self.assertNotIn(
                 buffer_name,
                 op.outputs,
@@ -289,7 +290,7 @@ class PatternTests:
             )
 
         # Verify that the first access to any buffer in LX is a write access.
-        def is_hbm_or_write(op: Operation, alloc: Allocation, buffer_name: str):
+        def is_hbm_or_write(op: Operation, alloc: PlacedRange, buffer_name: str):
             self.assertTrue(
                 alloc.component == Component.HBM or buffer_name in op.outputs,
                 f"Buffer {buffer_name} is read from LX in operation {op.name} without first being "
@@ -352,7 +353,9 @@ class PatternTests:
                     f"operation {op.name}",
                 )
 
-    def verify_actual_run(self, pattern: Pattern, planned_buffers: dict[str, Box]):
+    def verify_actual_run(
+        self, pattern: Pattern, planned_buffers: dict[str, Allocation]
+    ):
         # Verify that the actual run's allocation is valid. We assume that any allocation is "live"
         # during the entire liveness of the corresponding buffer.
         liveness_start = {}
@@ -427,7 +430,7 @@ class PatternTests:
             live_buffers.difference_update(deallocate_at[i + 1])
 
     def hbm_usage_for_good_allocation(
-        self, pattern: Pattern, planned_buffers: dict[str, Box]
+        self, pattern: Pattern, planned_buffers: dict[str, Allocation]
     ) -> int:
         hbm_usage = 0
         allocation = pattern.good_allocation
@@ -440,7 +443,7 @@ class PatternTests:
         return hbm_usage
 
     def hbm_usage_for_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, Box]
+        self, pattern: Pattern, planned_buffers: dict[str, Allocation]
     ) -> int:
         hbm_usage = 0
 
@@ -653,40 +656,40 @@ class PatternTests:
 
         good_allocation = [
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="A_HBM", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="A_HBM", component=Component.HBM),
             ],
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="C1", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="C1", component=Component.HBM),
             ],
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="C2", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="C2", component=Component.HBM),
             ],
             [
-                Allocation(buffer="B", address=0),
-                Allocation(buffer="B_HBM", component=Component.HBM),
+                PlacedRange(buffer="B", address=0),
+                PlacedRange(buffer="B_HBM", component=Component.HBM),
             ],
             [
-                Allocation(buffer="B", address=0),
-                Allocation(buffer="C3", component=Component.HBM),
+                PlacedRange(buffer="B", address=0),
+                PlacedRange(buffer="C3", component=Component.HBM),
             ],
             [
-                Allocation(buffer="B", address=0),
-                Allocation(buffer="C4", component=Component.HBM),
+                PlacedRange(buffer="B", address=0),
+                PlacedRange(buffer="C4", component=Component.HBM),
             ],
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="A_HBM", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="A_HBM", component=Component.HBM),
             ],
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="C5", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="C5", component=Component.HBM),
             ],
             [
-                Allocation(buffer="A", address=0),
-                Allocation(buffer="C6", component=Component.HBM),
+                PlacedRange(buffer="A", address=0),
+                PlacedRange(buffer="C6", component=Component.HBM),
             ],
         ]
 
@@ -755,17 +758,17 @@ class PatternTests:
             input_buffer = []
             for buffer in group:
                 input_buffer.append(
-                    Allocation(buffer=buffer, address=addresses_per_group[i][buffer])
+                    PlacedRange(buffer=buffer, address=addresses_per_group[i][buffer])
                 )
                 good_allocations.append(
-                    [Allocation(buffer=f"S{i}_HBM", component=Component.HBM)]
+                    [PlacedRange(buffer=f"S{i}_HBM", component=Component.HBM)]
                     + input_buffer
                 )
 
             for j in range(4):
                 good_allocations.append(
                     input_buffer
-                    + [Allocation(buffer=f"C{i}_{j}", component=Component.HBM)]
+                    + [PlacedRange(buffer=f"C{i}_{j}", component=Component.HBM)]
                 )
 
         pattern = Pattern(

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The graph the LX allocator plans over: what the solve places, and the graph.
+"""What the solve places: a value's allocation in LX.
 
 Plain data types. This module imports no solver.
 """
@@ -28,13 +28,10 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class Box:
+class Allocation:
     """
-    What the solve places: one LX allocation, with its lifetime and residency.
-
-    The base of every graph object the solve sees (an op node or a step). A
-    plain ``Box`` stands for no op: a solver-side scratch footprint (a packer or
-    gap probe) or a paired relayout destination.
+    The LX space one value asks the solve for, and the answer: its size and
+    lifetime, and the address the solve gave it or why it has none.
 
     ``uses`` is the strictly increasing list of operation indices at which the
     buffer is accessed (the program's uses, as returned by ``liveness``).  It is
@@ -84,7 +81,9 @@ class Box:
     lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
-    paired_with: list["Box"] = field(default_factory=list, repr=False, compare=False)
+    paired_with: list["Allocation"] = field(
+        default_factory=list, repr=False, compare=False
+    )
     # LX relayout plans for which this buffer is the source.
     lx_relayout_plans: list["LXRelayoutPlan"] = field(
         default_factory=list, repr=False, compare=False
@@ -177,7 +176,7 @@ class Box:
         """Smallest LX footprint the buffer can take, for the capacity check"""
         return self.size
 
-    def overlaps_in_time(self, other: "Box") -> bool:
+    def overlaps_in_time(self, other: "Allocation") -> bool:
         """Returns true iff self and other overlap in time."""
         return self.start_time < other.end_time and other.start_time < self.end_time
 

@@ -81,9 +81,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
-from torch_spyre._inductor.optimizer.graph import Box
-from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
-from torch_spyre._inductor.optimizer.nodes import InputNode
+from torch_spyre._inductor.optimizer.allocation import Allocation
 from torch_spyre._inductor.scratchpad.plan_solver import (
     ceil_div,
     cost_expr_record,
@@ -272,7 +270,7 @@ def _with_widening(
     )
 
 
-def _widening(buffer: Box) -> tuple[Optional[int], Optional[int]]:
+def _widening(buffer: Allocation) -> tuple[Optional[int], Optional[int]]:
     """How far ``buffer.lifetime`` reaches past its uses: the start when it is
     below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
     ``None`` otherwise.  ``buffer.uses`` must be non-empty.  The inverse of
@@ -965,8 +963,8 @@ def _hoisted_input_clone_entry(
 
 def _assert_drain_plan_committed(
     graph: GraphLowering,
-    storage_buffer: Box,
-    buffers_by_name: Mapping[str, Box],
+    storage_buffer: Allocation,
+    buffers_by_name: Mapping[str, Allocation],
     op_by_name: dict[str, Operation],
     plan: DrainPlan,
 ) -> None:
@@ -1450,7 +1448,7 @@ class ScratchpadAllocator:
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division boxes.
+        """Buffers to hand the solver. Base: fixed-division Allocations.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
         nothing and passes it to :meth:`_generate_buffers` for the buffers'
@@ -1499,7 +1497,7 @@ class ScratchpadAllocator:
 
     def _finalize_lx_relayout_allocation(
         self,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
         plans = [plan for buffer in allocation for plan in buffer.lx_relayout_plans]
@@ -1541,7 +1539,7 @@ class ScratchpadAllocator:
     def _get_spill_reasons(
         self,
         graph: GraphLowering,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
     ) -> dict:
         """Get spill reasons for every buffer that did not land in LX.
 
@@ -1989,8 +1987,8 @@ class ScratchpadAllocator:
         ncores_reasons: dict[str, str],
         lx_views: dict[str, PerCoreView],
         live_ranges: Mapping[str, tuple[int, int]],
-    ) -> list[Box]:
-        """Build one box per buffer, barred or not; OpFactory picks an output's class.
+    ) -> list[Allocation]:
+        """Build one :class:`Allocation` per buffer, barred or not.
 
         Nothing is dropped for eligibility: an ineligible buffer is handed over
         carrying its ``residency_reason`` and the solver declines to place it
@@ -2006,14 +2004,13 @@ class ScratchpadAllocator:
         ``live_ranges`` (:func:`buffer_lifetimes`) gives each built buffer its
         ``lifetime`` and the reverse-parent edge its handoff ticks.
         """
-        factory = OpFactory(SPYRE_V1)
-        buffers: list[Box] = []
+        buffers: list[Allocation] = []
         for output_name, info in mem_usage.items():
             uses = uses_by_buffer.get(output_name, [])
             if not uses:
                 continue
             buffers.append(
-                factory.box_class(graph.get_buffer(output_name))(
+                Allocation(
                     output_name,
                     # An unsized (-1) or core-div-mismatched (negative) entry is
                     # always barred, so its footprint is never used; clamp it so
@@ -2075,7 +2072,7 @@ class ScratchpadAllocator:
                     reason = f"clone ownership: {failure}"
             clone_size = self._input_footprint(graph, input_name, ncores)
             buffers.append(
-                InputNode(
+                Allocation(
                     input_name,
                     clone_size,
                     uses,
@@ -2255,7 +2252,7 @@ class ScratchpadAllocator:
         lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         *,
         program: LoopProgram,
-    ) -> list[Box]:
+    ) -> list[Allocation]:
         # Compute the graph-wide residency facts + mem_usage once and share; the
         # helpers below treat them read-only. `ncores` is the placement path's
         # split-dependent core-div check; get_read_writes() is memoized per op
@@ -2330,7 +2327,7 @@ class ScratchpadAllocator:
         return buffers
 
     def _append_lx_relayout_destinations(
-        self, graph: GraphLowering, buffers: list[Box]
+        self, graph: GraphLowering, buffers: list[Allocation]
     ) -> None:
         operations = flat_view(graph.operations)
         op_index = {op.get_name(): i for i, op in enumerate(operations)}
@@ -2370,9 +2367,9 @@ class ScratchpadAllocator:
 
         # Adjacent half-ticks rely on DSCs within a bundle executing serially;
         # otherwise the allocator's lifetime reuse is unsound beyond relayout too.
-        entries_by_source: dict[str, list[tuple[Box, LXRelayoutPlan, list[int]]]] = (
-            defaultdict(list)
-        )
+        entries_by_source: dict[
+            str, list[tuple[Allocation, LXRelayoutPlan, list[int]]]
+        ] = defaultdict(list)
         for entry in entries:
             entries_by_source[entry[0].name].append(entry)
 
@@ -2398,7 +2395,7 @@ class ScratchpadAllocator:
                     and original_end > nominal_destination_end
                     else None
                 )
-                destination = Box(
+                destination = Allocation(
                     plan.destination_name,
                     round_up_to_alignment(
                         plan.destination_footprint_bytes or source.size,
@@ -2428,7 +2425,9 @@ class ScratchpadAllocator:
                     source.uses, original_start, original_end
                 )
 
-    def _allocated_lx_relayout_sources(self, allocation: Sequence[Box]) -> set[str]:
+    def _allocated_lx_relayout_sources(
+        self, allocation: Sequence[Allocation]
+    ) -> set[str]:
         by_name = {buffer.name: buffer for buffer in allocation}
         complete = set()
         for source in allocation:
@@ -2459,7 +2458,7 @@ class ScratchpadAllocator:
 
     def _clear_lx_relayout_groups(
         self,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
         sources: set[str],
     ) -> None:
         by_name = {buffer.name: buffer for buffer in allocation}
@@ -2472,7 +2471,7 @@ class ScratchpadAllocator:
             if buffer.name in names:
                 buffer.address = None
 
-    def _accepted_plans(self, allocation: Sequence[Box]) -> list[LXRelayoutPlan]:
+    def _accepted_plans(self, allocation: Sequence[Allocation]) -> list[LXRelayoutPlan]:
         by_name = {buffer.name: buffer for buffer in allocation}
         return [
             replace(
@@ -2501,7 +2500,7 @@ class ScratchpadAllocator:
     def _push_allocation(
         self,
         graph: GraphLowering,
-        buffers: Sequence[Box],
+        buffers: Sequence[Allocation],
         accepted_lx_relayouts: list[LXRelayoutPlan],
     ):
         """Push the allocation into the code generation. This includes cloning graph inputs and
@@ -3689,7 +3688,7 @@ def check_priced_footprints(
 
 def commit_lx_views(
     graph: GraphLowering,
-    allocation: Sequence[Box],
+    allocation: Sequence[Allocation],
     accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     drained_readers: Optional[Mapping[str, Collection[str]]] = None,
 ) -> None:
@@ -4162,7 +4161,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return result
 
     @staticmethod
-    def _idle_core_tiebreak(buffers: Sequence[Box]):
+    def _idle_core_tiebreak(buffers: Sequence[Allocation]):
         """``CostParams.idle_core_tiebreak_ns`` for every core each of ``buffers``'
         ops leaves idle, over the same split symbols the cost model prices.
 
@@ -4184,7 +4183,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         )
 
     @staticmethod
-    def _extra_tile_tiebreak(buffers: Sequence[Box]):
+    def _extra_tile_tiebreak(buffers: Sequence[Allocation]):
         """``CostParams.extra_tile_tiebreak_ns`` for every trip past the first of
         each tiled axis of ``buffers``' ops, over the tile-count symbols the cost
         model prices.
@@ -4211,7 +4210,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     @staticmethod
     def _planner_tiling_tiebreak(
-        buffers: Sequence[Box],
+        buffers: Sequence[Allocation],
         menus: Mapping[str, tuple[TileSpec, ...]],
     ):
         """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
@@ -4332,7 +4331,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     def _finalize_lx_relayout_allocation(
         self,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
         """Turn the solver's fired relayouts into materializable plans.
@@ -4426,7 +4425,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _stage_collective_outputs(
         self,
         graph: GraphLowering,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
         relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
         """Use otherwise unused frontend LX for a matmul's collective drain.
@@ -4458,7 +4457,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         current_uses = liveness(program)
         by_name = {b.name: b for b in allocation}
         gaps = FirstFitLayoutSolver([], self.size)
-        placed: list[Box] = []
+        placed: list[Allocation] = []
         for b in allocation:
             if b.address is None:
                 continue
@@ -4476,7 +4475,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             else:
                 span = b.size
             span = round_up_to_alignment(span, gaps.alignment)
-            placed.append(Box(b.name, span, [0], address=b.address))
+            placed.append(Allocation(b.name, span, [0], address=b.address))
 
         outputs = set(graph.get_output_names())
         candidates: dict[str, tuple[Operation, ...]] = {}
@@ -4556,7 +4555,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 span = partition_footprint(graph.get_buffer(name).layout, view)
             except (ValueError, TypeError):
                 continue
-            scratch = Box(name, span, [0])
+            scratch = Allocation(name, span, [0])
             gap = gaps._pick_gap(gaps._build_gaps(scratch, placed), span)
             if gap is None:
                 continue
@@ -4576,7 +4575,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _get_spill_reasons(
         self,
         graph: GraphLowering,
-        allocation: Sequence[Box],
+        allocation: Sequence[Allocation],
     ) -> dict:
         # Surface the solver's per-buffer spill causes so the LX-pinning debug
         # log reports why each buffer landed in HBM, on par with the other

@@ -49,7 +49,7 @@ from torch_spyre._inductor.pass_utils import (
     estimated_access_transfers,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.allocation import Allocation
 
 logger = get_inductor_logger("scratchpad.utils")
 
@@ -854,7 +854,7 @@ def _would_produce_lx_back_gap(
     return False
 
 
-def plot_buffers(buffers: list[Box], max_height: int):
+def plot_buffers(buffers: list[Allocation], max_height: int):
     """Visualize a scratchpad allocation layout.
 
     Allocated buffers are shown in blue; buffers that exceed the capacity
