@@ -259,7 +259,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivisionAndTiling(
+            CoreDivisionAndTiling.create(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],
@@ -364,7 +364,7 @@ def node_features(
 
     menu = node.span_overflow_menu
     splits = Sym.core_divs(node)
-    division = CoreDivisionAndTiling(
+    division = CoreDivisionAndTiling.create(
         splits=splits, reduction_syms=_reduction_syms(op, splits)
     )
     ws = _work_slices(op, division)

@@ -48,8 +48,8 @@ def _buffers() -> list[Box]:
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 1, "h": 4, "q": 2}),
-                CoreDivisionAndTiling(splits={"b": 2, "h": 4, "q": 4}),
+                CoreDivisionAndTiling.create(splits={"b": 1, "h": 4, "q": 2}),
+                CoreDivisionAndTiling.create(splits={"b": 2, "h": 4, "q": 4}),
             ],
             residency_reason="no consumer reads it from LX",
         ),

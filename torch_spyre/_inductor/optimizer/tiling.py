@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import math
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import sympy
 
@@ -118,14 +120,65 @@ class TileSpec:
         )
 
 
-@dataclass
-class CoreDivisionAndTiling:
-    """One permissible core-division of a buffer's producing op.
+@dataclass(frozen=True)
+class Axis:
+    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
+    extent; padding is derived from it, the core division and the tiling. It is
+    ``None`` on an axis known by its symbol alone, as
+    :meth:`CoreDivisionAndTiling.create` builds one."""
 
-    ``splits`` is keyed by the producer's iteration symbols -- one entry per
-    axis with a split factor.
-    ``reduction_syms`` names the subset of those keys that split a reduction
-    axis rather than an output axis.
+    symbol: sympy.Symbol
+    extent: sympy.Expr | None
+    reduction: bool = False
+
+
+@dataclass(frozen=True)
+class CoreDivision:
+    """How an op's work divides across cores (parallelism only): a factor per
+    split axis. :meth:`over` builds one from an op's axes
+    (``work_division.op_axes``), in their order and with only the factors above 1.
+    Tiling is a separate choice; :class:`CoreDivisionAndTiling` pairs the two as
+    the solver's candidate."""
+
+    factors: tuple[tuple[Axis, int], ...] = ()
+
+    @classmethod
+    def over(
+        cls, axes: Iterable[Axis], factors: Mapping[sympy.Symbol, int]
+    ) -> "CoreDivision":
+        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
+        A symbol with no factor, or a factor of 1, stays whole. Raises
+        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
+        1, since that split would otherwise be lost."""
+        axes = tuple(axes)
+        symbols = {axis.symbol for axis in axes}
+        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
+        if unknown:
+            raise ValueError(
+                f"core division over unknown axes: {sorted(map(str, unknown))}"
+            )
+        return cls(
+            tuple(
+                (axis, int(factors[axis.symbol]))
+                for axis in axes
+                if int(factors.get(axis.symbol, 1)) > 1
+            )
+        )
+
+    def by_symbol(self) -> dict[sympy.Symbol, int]:
+        """The factor of each split axis, keyed by its iteration symbol: the form
+        the work-division transport and the ownership commit read."""
+        return {axis.symbol: factor for axis, factor in self.factors}
+
+
+@dataclass(frozen=True)
+class CoreDivisionAndTiling:
+    """One permissible core division of a buffer's producing op, with a tiling.
+
+    ``core_division`` is the split across cores. ``splits`` and
+    ``reduction_syms`` read it by the producer's iteration symbols: ``splits``
+    has one entry per split axis, and ``reduction_syms`` names the subset of
+    those keys that split a reduction axis rather than an output axis.
     ``tiling`` pairs a coarse tiling onto this division as one candidate. The
     empty :class:`TileSpec` is untiled and inert.
     ``tile_splits`` is that tiling in the keys ``splits`` uses: one
@@ -134,10 +187,54 @@ class CoreDivisionAndTiling:
     carry both and be matched the same way. Empty when untiled.
     """
 
-    splits: dict[sympy.Symbol, int] = field(default_factory=dict)
-    reduction_syms: frozenset[sympy.Symbol] = field(default_factory=frozenset)
+    core_division: CoreDivision = field(default_factory=CoreDivision)
     tiling: TileSpec = field(default_factory=TileSpec)
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+
+    @classmethod
+    def create(
+        cls,
+        splits: Mapping[sympy.Symbol, int] | None = None,
+        reduction_syms: Collection[sympy.Symbol] = frozenset(),
+        tiling: TileSpec | None = None,
+        tile_splits: tuple[tuple[sympy.Symbol, int], ...] = (),
+    ) -> "CoreDivisionAndTiling":
+        """The candidate that symbol-keyed ``splits`` describe.
+
+        Every entry of ``splits`` becomes a factor of the core division, as given
+        and in its order, a factor of 1 included, because the solvers key their
+        variables by these entries in this order. The axes carry no extent.
+        Raises ``ValueError`` if a symbol of ``reduction_syms`` has no entry in
+        ``splits``, since that role would otherwise be lost."""
+        splits = {} if splits is None else splits
+        unsplit = [s for s in reduction_syms if s not in splits]
+        if unsplit:
+            raise ValueError(
+                f"reduction axes with no split: {sorted(map(str, unsplit))}"
+            )
+        return cls(
+            core_division=CoreDivision(
+                tuple(
+                    (Axis(symbol, None, reduction=symbol in reduction_syms), factor)
+                    for symbol, factor in splits.items()
+                )
+            ),
+            tiling=TileSpec() if tiling is None else tiling,
+            tile_splits=tile_splits,
+        )
+
+    @cached_property
+    def splits(self) -> dict[sympy.Symbol, int]:
+        """The factor of each split axis, keyed by its iteration symbol. Every
+        read returns the same dict, so it must not be changed."""
+        return self.core_division.by_symbol()
+
+    @cached_property
+    def reduction_syms(self) -> frozenset[sympy.Symbol]:
+        """The symbols of ``splits`` that split a reduction axis."""
+        return frozenset(
+            axis.symbol for axis, _ in self.core_division.factors if axis.reduction
+        )
 
     @property
     def cores_used(self) -> int:

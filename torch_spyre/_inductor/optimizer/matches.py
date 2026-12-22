@@ -166,7 +166,7 @@ def clone_divisions_and_matches(
                 read_syms = read_dep.index.free_symbols
                 k = len(clone_divs)
                 clone_divs.append(
-                    CoreDivisionAndTiling(
+                    CoreDivisionAndTiling.create(
                         splits={
                             sym: split
                             for sym, split in per_sym.items()

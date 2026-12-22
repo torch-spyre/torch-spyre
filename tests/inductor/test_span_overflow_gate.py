@@ -831,10 +831,10 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
 
     x, k = sympy.symbols("x k")
     divisions = {
-        "buf0": CoreDivisionAndTiling(
+        "buf0": CoreDivisionAndTiling.create(
             splits={x: 2, k: 2}, reduction_syms=frozenset({k})
         ),
-        "buf1": CoreDivisionAndTiling(splits={x: 4}),
+        "buf1": CoreDivisionAndTiling.create(splits={x: 4}),
     }
     planned = [
         SimpleNamespace(name=name, core_divisions=[division], chosen_division=0)
@@ -1153,7 +1153,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
             divisions_module,
             _DivisionPins=pins,
             _fp8_matmul_consumer_seeds=lambda graph: {},
-            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
+            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling.create({}),
             legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
@@ -1183,7 +1183,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
             _core_division=lambda op,
             splits,
             tiling,
-            tile_splits: CoreDivisionAndTiling(splits, tiling=tiling),
+            tile_splits: CoreDivisionAndTiling.create(splits, tiling=tiling),
         ),
         mock.patch.object(
             coarse_tiling,

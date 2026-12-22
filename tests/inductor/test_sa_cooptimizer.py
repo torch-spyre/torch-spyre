@@ -1354,7 +1354,9 @@ class ImprovementSmokeTest(TestCase):
 
 def _div(partition):
     """A core division with the given output partition (1 == trivial/whole)."""
-    return CoreDivisionAndTiling(splits=({1: partition} if partition > 1 else {}))
+    return CoreDivisionAndTiling.create(
+        splits=({1: partition} if partition > 1 else {})
+    )
 
 
 def _cdbuf(name, size=1024, uses=(0, 1), divisions=None):
@@ -2071,10 +2073,12 @@ class CostExprScoringTest(TestCase):
         # A tiled menu candidate declares the buffer's tile-count symbol, and
         # the score binds it from the chosen config's own tiling: ``chosen``
         # holds configs, not menu positions.
-        tiled = CoreDivisionAndTiling(
+        tiled = CoreDivisionAndTiling.create(
             splits={0: 2}, tiling=TileSpec((TileAxis(host_dim=0, count=4),))
         )
-        buffers = [_cdbuf("A", divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])]
+        buffers = [
+            _cdbuf("A", divisions=[CoreDivisionAndTiling.create(splits={0: 2}), tiled])
+        ]
         graph = graph_of(buffers, 1 << 30)
         (sym,) = Sym.tile_counts(buffers[0]).values()
         solver, _ = _solved(graph, sym * 10)
@@ -2097,11 +2101,11 @@ class CostExprScoringTest(TestCase):
             first_use_is_read=False,
             residency_reason=None,
             core_divisions=[
-                CoreDivisionAndTiling(splits={0: 1, 1: 1}),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(splits={0: 1, 1: 1}),
+                CoreDivisionAndTiling.create(
                     splits={0: 2, 1: 1, 2: 1}, reduction_syms=frozenset({2})
                 ),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(
                     splits={0: 4, 1: 2, 2: 2}, reduction_syms=frozenset({2})
                 ),
             ],
@@ -2141,8 +2145,10 @@ class CostExprScoringTest(TestCase):
         cost_expr = syms[0, False] * 10 + syms[1, False] * 100
         solver, _ = _solved(graph, cost_expr)
         self.assertIsNotNone(solver._score_fn)
-        untiled = _config(CoreDivisionAndTiling(splits={_AXIS_0: 2}))
-        tiled = _config(CoreDivisionAndTiling(splits={_AXIS_0: 2}, tiling=_TILE_4))
+        untiled = _config(CoreDivisionAndTiling.create(splits={_AXIS_0: 2}))
+        tiled = _config(
+            CoreDivisionAndTiling.create(splits={_AXIS_0: 2}, tiling=_TILE_4)
+        )
         self.assertEqual(
             solver._score_fn([untiled], frozenset()),
             utils.to_fixed_us((10 + 100) / 1000),
@@ -2175,7 +2181,7 @@ class CostExprScoringTest(TestCase):
             utils.to_fixed_us(prices[position] / 1000),
         )
         tiled = source.config_for(
-            CoreDivisionAndTiling(splits=dict(on_menu.splits), tiling=_TILE_4)
+            CoreDivisionAndTiling.create(splits=dict(on_menu.splits), tiling=_TILE_4)
         )
         self.assertEqual(solver._score_fn([tiled], frozenset()), 0)
 
@@ -2195,7 +2201,7 @@ class CostExprScoringTest(TestCase):
         for tiling, extent in expected.items():
             with self.subTest(tiling=tiling):
                 config = _config(
-                    CoreDivisionAndTiling(splits={_AXIS_0: 2}, tiling=tiling)
+                    CoreDivisionAndTiling.create(splits={_AXIS_0: 2}, tiling=tiling)
                 )
                 self.assertEqual(
                     solver._score_fn([config], frozenset()),
@@ -2232,29 +2238,29 @@ class CanonicalKeyTest(TestCase):
     *generated* config leans on that."""
 
     def test_key_ignores_dict_order(self):
-        a = CoreDivisionAndTiling(splits={0: 2, 1: 4})
-        b = CoreDivisionAndTiling(splits={1: 4, 0: 2})
+        a = CoreDivisionAndTiling.create(splits={0: 2, 1: 4})
+        b = CoreDivisionAndTiling.create(splits={1: 4, 0: 2})
         self.assertEqual(_canonical_key(a), _canonical_key(b))
         self.assertEqual(_config(a), _config(b, menu_index=3))
 
     def test_the_key_is_derived_not_supplied(self):
         # The constructor takes no key, so a config's key cannot disagree with
         # the config it identifies -- what dedup and memoization rest on.
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.create(
             splits={0: 4, 1: 2}, reduction_syms=frozenset([1])
         )
         self.assertEqual(DivisionConfig(division, 0).key, _canonical_key(division))
 
     def test_each_way_a_division_can_differ_changes_the_key(self):
-        base = CoreDivisionAndTiling(splits={0: 2})
+        base = CoreDivisionAndTiling.create(splits={0: 2})
         others = {
-            "output factor": CoreDivisionAndTiling(splits={0: 4}),
-            "output axis": CoreDivisionAndTiling(splits={1: 2}),
-            "extra output axis": CoreDivisionAndTiling(splits={0: 2, 1: 2}),
-            "reduction split": CoreDivisionAndTiling(
+            "output factor": CoreDivisionAndTiling.create(splits={0: 4}),
+            "output axis": CoreDivisionAndTiling.create(splits={1: 2}),
+            "extra output axis": CoreDivisionAndTiling.create(splits={0: 2, 1: 2}),
+            "reduction split": CoreDivisionAndTiling.create(
                 splits={0: 2, 1: 2}, reduction_syms=frozenset([1])
             ),
-            "tiling": CoreDivisionAndTiling(
+            "tiling": CoreDivisionAndTiling.create(
                 splits={0: 2}, tiling=TileSpec((TileAxis(host_dim=0, count=4),))
             ),
         }
@@ -2266,7 +2272,7 @@ class CanonicalKeyTest(TestCase):
         # A generated config with no menu behind it must still compare equal to
         # the menu entry making the same choice -- that is what lets a generator
         # replace an enumerator without every consumer noticing.
-        division = CoreDivisionAndTiling(splits={0: 2})
+        division = CoreDivisionAndTiling.create(splits={0: 2})
         self.assertEqual(_config(division, menu_index=0), _config(division, 7))
         self.assertEqual(hash(_config(division, 0)), hash(_config(division, 7)))
         self.assertNotEqual(_config(division), object())
@@ -2332,7 +2338,7 @@ class ConfigStateTest(TestCase):
 def _axis_div(**factors):
     """A division over the two named axes ``d0`` / ``d1``, factor 1 dropped."""
     axes = {"d0": _AXIS_0, "d1": _AXIS_1}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits={axes[name]: f for name, f in factors.items() if f > 1}
     )
 
@@ -2630,7 +2636,7 @@ class GeneratedWriteBackTest(TestCase):
         solver = _primed([buf], 1 << 30)
         twin = _axis_div(d0=4, d1=2)
         self.assertIn(twin.label, [d.label for d in _TWO_AXIS_MENU])
-        tiled = CoreDivisionAndTiling(splits=dict(twin.splits), tiling=_TILE_4)
+        tiled = CoreDivisionAndTiling.create(splits=dict(twin.splits), tiling=_TILE_4)
         solver.chosen = [solver._sources[0].config_for(tiled)]
         solver._write_back()
         self.assertEqual(len(buf.core_divisions), len(_TWO_AXIS_MENU) + 1)
@@ -2705,7 +2711,7 @@ class EdgeRelationTest(TestCase):
         tiled config through its untiled twin, so a pair naming a tiled entry
         is not projected: it would vouch for the twin."""
         tiled = _config(
-            CoreDivisionAndTiling({_AXIS_0: 2}, tiling=_TILE_2), menu_index=1
+            CoreDivisionAndTiling.create({_AXIS_0: 2}, tiling=_TILE_2), menu_index=1
         )
         parent = _MenuDivisions([_config(_axis_div(), menu_index=0), tiled], {})
         child = _MenuDivisions(
@@ -2780,7 +2786,7 @@ class EdgeRelationTest(TestCase):
         child_source = _GeneratedDivisions(space, _config(_axis_div(), menu_index=0))
         edge = mock.MagicMock()
         edge.consumer_division_for.side_effect = (
-            lambda division, _space: CoreDivisionAndTiling(
+            lambda division, _space: CoreDivisionAndTiling.create(
                 splits=dict(division.splits),
                 reduction_syms=division.reduction_syms,
                 tiling=division.tiling,
@@ -3042,7 +3048,7 @@ class ApplyGroupAgreementTest(TestCase):
         solver = _primed(bufs, 1 << 30)
         for idx in range(len(bufs)):
             solver.chosen[idx] = _config(
-                CoreDivisionAndTiling({_AXIS_0: 2}, tiling=_TILE_2)
+                CoreDivisionAndTiling.create({_AXIS_0: 2}, tiling=_TILE_2)
             )
         return solver
 
@@ -3093,14 +3099,14 @@ class ApplyGroupAgreementTest(TestCase):
         )
 
     def test_a_boundary_flip_stops_at_a_misaligned_read(self):
-        tiled = _config(CoreDivisionAndTiling({_AXIS_0: 2}, tiling=_TILE_2))
+        tiled = _config(CoreDivisionAndTiling.create({_AXIS_0: 2}, tiling=_TILE_2))
         for position, draw, expected in (
             (1, 0.0, [False, True, True, False]),  # forward: O misreads V
             (3, 0.9, [False, False, False, True]),  # back: likewise
         ):
             solver = self._solver(_attention_ops())
             for idx in range(4):
-                solver.chosen[idx] = _config(CoreDivisionAndTiling({_AXIS_0: 2}))
+                solver.chosen[idx] = _config(CoreDivisionAndTiling.create({_AXIS_0: 2}))
             with mock.patch.object(solver._rng, "random", return_value=draw):
                 solver._retile_boundary(position, tiled)
             self.assertEqual(
@@ -3341,7 +3347,7 @@ class TestQuench(TestCase):
                 [i, i + 1],
                 core_divisions=[CoreDivisionAndTiling()]
                 + [
-                    CoreDivisionAndTiling(splits={1: cores})
+                    CoreDivisionAndTiling.create(splits={1: cores})
                     for cores in (2, 4, 8, 16, 32)
                 ],
                 residency_reason="no consumer reads it from LX",

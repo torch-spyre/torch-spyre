@@ -68,7 +68,7 @@ def _cd(d: dict) -> CoreDivisionAndTiling:
     # Keys serialize as strings; the real substrate keys them by int stride.
     output = {int(k): v for k, v in d["output_splits"].items()}
     reduction = {int(k): v for k, v in d["reduction_splits"].items()}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits={**output, **reduction}, reduction_syms=frozenset(reduction)
     )
 

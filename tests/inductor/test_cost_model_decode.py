@@ -1370,7 +1370,7 @@ def _optimizer_features(
     monkeypatch.setattr(Sym, "core_divs", staticmethod(lambda _box: splits))
     node = SimpleNamespace(
         name="buf1",
-        core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
+        core_divisions=[CoreDivisionAndTiling.create(splits=dict(s)) for s in menu],
         span_overflow_menu=None,
     )
     with V.set_graph_handler(graph or _StubGraph()):

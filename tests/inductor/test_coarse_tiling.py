@@ -8025,7 +8025,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertEqual(r.label, "d0:4/~d2:3")
 
     def test_core_division_tiling_defaults_untiled_and_inert(self):
-        cd = CoreDivisionAndTiling(splits={0: 2})
+        cd = CoreDivisionAndTiling.create(splits={0: 2})
         self.assertEqual(cd.tiling, TileSpec())
         self.assertTrue(cd.tiling.is_untiled)
         # Distinct CoreDivisions do not share one mutable default.
@@ -8036,7 +8036,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="x",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2})],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2))
 
@@ -8046,7 +8046,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="y",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -8057,7 +8057,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="z",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -9081,7 +9081,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer.solver.solver_type import SolverType
 
         drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
-        divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
+        divisions = {op.name: [CoreDivisionAndTiling.create(splits={})] for op in ops}
         mem_usage = {
             name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
         }
@@ -9882,7 +9882,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 [90],
                 address=0,
                 core_divisions=[
-                    CoreDivisionAndTiling(
+                    CoreDivisionAndTiling.create(
                         splits={out: 2, reduction: 4},
                         reduction_syms=frozenset({reduction}),
                     )
@@ -10604,7 +10604,7 @@ class TestHoistedInputClone(unittest.TestCase):
             size=0x4000,
             uses=[3],
             in_place=_in_place_of(x),
-            core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 16})],
             address=0x5000,
         )
         reader.chosen_division = 0

@@ -53,8 +53,8 @@ def test_a_box_hands_out_the_scheme_symbols():
         64,
         [0, 2],
         core_divisions=[
-            CoreDivisionAndTiling(splits={0: 4}),
-            CoreDivisionAndTiling(splits={1: 4}, tiling=tiling),
+            CoreDivisionAndTiling.create(splits={0: 4}),
+            CoreDivisionAndTiling.create(splits={1: 4}, tiling=tiling),
         ],
         padded_extents={0: (100, 128)},
     )

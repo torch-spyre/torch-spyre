@@ -98,7 +98,7 @@ def test_relayout_shortlist_prices_the_consumer(cap, costs, expected):
             _candidate("C", 0, 500, group=0, j=0),
             _candidate("C", 0, 1000, group=1, j=1),
         ]
-        divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
+        divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 2
         kept = _cap_relayout_groups("P", "C", candidates, divisions, costs)
         assert [c.group for c in kept] == expected
 
@@ -190,7 +190,7 @@ def test_relayout_full_replica_preserves_sibling_pins(cap, pinned, expected):
                 destination_footprint_bytes=64,
             ),
         ]
-        divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 3
+        divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 3
         kept = _cap_relayout_groups(
             "P",
             "C",
@@ -224,7 +224,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         _candidate("C", 0, 100, group=0, j=0),
         _candidate("C", 0, 200, group=1, j=1),
     ]
-    divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
+    divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 2
     kept = _cap_relayout_groups(
         "P", "C", candidates, divisions, pinned_consumer_divisions=pinned
     )
@@ -276,7 +276,7 @@ def _producer(uses, divisions=1) -> Box:
         64,
         uses,
         core_divisions=[
-            CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(divisions)
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(divisions)
         ],
     )
 
@@ -286,7 +286,7 @@ def _consumer(producer, name, start, end, candidates, *, matches=()) -> Box:
         name,
         64,
         [start, end],
-        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
     )
     edge(producer, consumer, pairs=matches, relayouts=candidates)
     return consumer
@@ -921,7 +921,7 @@ def _distant(relayout_cost_ns, blocker_size):
             "B",
             blocker_size,
             [3, 7],
-            core_divisions=[CoreDivisionAndTiling(splits={1: 1})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={1: 1})],
         ),
     )
 
@@ -1014,14 +1014,16 @@ def _chain(relayout_cost_ns):
         "M",
         64,
         [1, 2],
-        core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(2)
+        ],
     )
     edge(p, m, pairs=[], relayouts=[_candidate("M", 0, relayout_cost_ns, j=1)])
     c = box(
         "C",
         64,
         [2, 3],
-        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
     )
     edge(
         m,
@@ -1315,8 +1317,8 @@ def _sibling(relayout_cost_ns):
         64,
         [1, 2],
         core_divisions=[
-            CoreDivisionAndTiling(splits={1: 4}),
-            CoreDivisionAndTiling(splits={1: 2}),
+            CoreDivisionAndTiling.create(splits={1: 4}),
+            CoreDivisionAndTiling.create(splits={1: 2}),
         ],
     )
     edge(p, c1, pairs=[(0, 0), (0, 1)])
@@ -1347,8 +1349,8 @@ def _seam(relayout_cost_ns):
         64,
         [1, 2],
         core_divisions=[
-            CoreDivisionAndTiling(splits={1: 4}),
-            CoreDivisionAndTiling(splits={0: 4}),
+            CoreDivisionAndTiling.create(splits={1: 4}),
+            CoreDivisionAndTiling.create(splits={0: 4}),
         ],
     )
     edge(p, c, pairs=[(0, 0)], relayouts=[_candidate("C", 0, relayout_cost_ns, j=1)])
@@ -1417,7 +1419,9 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
         "D",
         64,
         [2, 3],
-        core_divisions=[CoreDivisionAndTiling(splits={1 - k: 4}) for k in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - k: 4}) for k in range(2)
+        ],
     )
     candidates = [_candidate("C", 0, 5000.0), _candidate("D", 0, 5000.0, j=1)]
     ticks = {b.name: b.start_time for b in (p, c, d)}
@@ -1436,7 +1440,7 @@ def _unread_copy():
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
     )
     producer = _producer([0, 1])
     copy = build_relayout_copy(producer, 0, [_candidate("C", 0, 5000.0)], {"C": 1})
@@ -1594,7 +1598,9 @@ def _two_way(name, uses, reads=(), relayouts=None):
         name,
         64,
         list(uses),
-        core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(2)
+        ],
     )
     for parent, pairs in reads:
         edge(
