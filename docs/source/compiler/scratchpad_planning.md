@@ -364,7 +364,7 @@ Scratchpad planning has three layers with separate concerns:
 :align: center
 
 `ScratchpadAllocator` runs pre-passes (clone insertion), gathers
-`Allocation`s, hands them to a pluggable solver, then writes the
+`MemoryBlock`s, hands them to a pluggable solver, then writes the
 chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
 extends this flow with a split-search step before the solver runs.
 :::
@@ -375,7 +375,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`) |
-| `../optimizer/allocation.py` | `Allocation`: one value's LX request and the solve's answer |
+| `../optimizer/memory_block.py` | `MemoryBlock`: one value's LX request and the solve's answer |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
@@ -401,7 +401,7 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
 2. **Buffer analysis.** `_generate_buffers` produces one
-   `Allocation` per buffer, *including* the ones that may not
+   `MemoryBlock` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
    (in `allocator.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
@@ -452,7 +452,7 @@ checks this boundary.
 
 The ordinary pre-solve verdict is computed in `ScratchpadAllocator._residency_reasons`
 in `allocator.py`, and carried
-to the solver as a single field, `Allocation.residency_reason`:
+to the solver as a single field, `MemoryBlock.residency_reason`:
 `None` means the buffer may be pinned, any string is the reason it may not.
 
 **No buffer is ever dropped.** A barred buffer is still handed to the
@@ -960,7 +960,7 @@ boundaries.
 Three suites cover the planner:
 
 - `tests/inductor/test_scratchpad_solver.py`: solver-level unit tests.
-  Buffers are constructed directly as `Allocation` lists and
+  Buffers are constructed directly as `MemoryBlock` lists and
   fed to each solver.
 - `tests/inductor/test_scratchpad_use.py`: end-to-end op-level checks
   that LX is actually used for representative graphs.

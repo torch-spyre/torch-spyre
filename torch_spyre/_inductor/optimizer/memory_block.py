@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What the solve places: a value's allocation in LX.
+"""What the solve places: a block of LX memory for one value.
 
 Plain data types. This module imports no solver.
 """
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class Allocation:
+class MemoryBlock:
     """
     The LX space one value asks the solve for, and the answer: its size and
     lifetime, and the address the solve gave it or why it has none.
@@ -81,7 +81,7 @@ class Allocation:
     lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
-    paired_with: list["Allocation"] = field(
+    paired_with: list["MemoryBlock"] = field(
         default_factory=list, repr=False, compare=False
     )
     # LX relayout plans for which this buffer is the source.
@@ -176,7 +176,7 @@ class Allocation:
         """Smallest LX footprint the buffer can take, for the capacity check"""
         return self.size
 
-    def overlaps_in_time(self, other: "Allocation") -> bool:
+    def overlaps_in_time(self, other: "MemoryBlock") -> bool:
         """Returns true iff self and other overlap in time."""
         return self.start_time < other.end_time and other.start_time < self.end_time
 

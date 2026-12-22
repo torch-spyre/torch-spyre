@@ -95,7 +95,7 @@ gate thus becomes "slicing match, or a resident copy serving this edge". Under
 the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
-The same model also serves plain :class:`Allocation`s via
+The same model also serves plain :class:`MemoryBlock`s via
 ``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
 calls). Those buffers carry no candidate divisions, so the division-dependent
 pieces -- per-core sizing, the slicing-match gate, the merge division gate and
@@ -153,7 +153,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.optimizer.tiling import TileSpec
-from torch_spyre._inductor.optimizer.allocation import Allocation
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
@@ -192,8 +192,8 @@ _CRASHING_SUBSOLVERS = (
 )
 
 # Buffer type the wrapper carries: the base placement wrapper holds any
-# Allocation; the joint subclass binds this to CoreDivisionBuffer.
-_BufT = TypeVar("_BufT", bound=Allocation)
+# MemoryBlock; the joint subclass binds this to CoreDivisionBuffer.
+_BufT = TypeVar("_BufT", bound=MemoryBlock)
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
@@ -297,7 +297,7 @@ def _misread(
     return lit
 
 
-def _chose_a_tiling(buffer: Allocation) -> bool:
+def _chose_a_tiling(buffer: MemoryBlock) -> bool:
     return (
         isinstance(buffer, CoreDivisionBuffer)
         and buffer.chosen_division is not None
@@ -371,7 +371,7 @@ def _table_entries(model: "cp_model.CpModel") -> int:
 
 @dataclass
 class _LifetimeBufferWithCpVars(Generic[_BufT]):
-    """An :class:`Allocation` bundled with the CP-SAT variables the
+    """A :class:`MemoryBlock` bundled with the CP-SAT variables the
     solver creates for it, so one object flows through the solve instead of a
     buffer list shadowed by a parallel ``name -> {var}`` dict.
 
@@ -487,7 +487,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         residency turns into a free LX write. A graph input has no producer write
         to save; a graph output's write-out is unavoidable either way, so it too
         cancels. Both cases are exactly ``boundary != Intermediate`` -- for a
-        plain :class:`Allocation`, whose boundary is not tracked,
+        plain :class:`MemoryBlock`, whose boundary is not tracked,
         ``first_use_is_read`` marks the same distinction for inputs.
 
         The reads residency serves are ``residency_reads``: each read once per
@@ -804,7 +804,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def __init__(
         self,
-        buffers: Sequence[Allocation],
+        buffers: Sequence[MemoryBlock],
         size: int,
         alignment: int = 128,
         time_limit_seconds: Optional[float] = None,
@@ -842,7 +842,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         ``cost_expr`` for the plan it chose. Empty when it added none."""
         return dict(self._off_expression)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Allocation]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[MemoryBlock]:
         """Place buffers on their already-fixed core divisions (placement-only).
 
         Same model as :meth:`plan_layout_and_core_divisions` minus the joint
@@ -852,7 +852,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         Dispatch is per buffer and keys on whether it carries candidate
         divisions, not on its class, so a :class:`CoreDivisionBuffer` with an
         empty candidate list is placed here rather than divided."""
-        return cast("list[Allocation]", list(self._plan_layout_generic()))
+        return cast("list[MemoryBlock]", list(self._plan_layout_generic()))
 
     def plan_layout_and_core_divisions(
         self, cost_expr: sympy.Expr | None = None
@@ -876,14 +876,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         )
 
     def _wrap(
-        self, model: "cp_model.CpModel", buffer: Allocation
+        self, model: "cp_model.CpModel", buffer: MemoryBlock
     ) -> _LifetimeBufferWithCpVars:
         """Bundle a *copy* of ``buffer`` with its CP-SAT vars, scaled into the
         alignment units the solver works in.
 
         A buffer carrying enumerated core divisions gets the joint wrapper (its
         ``size`` is the total device footprint, divided down by the chosen
-        division); anything else -- a plain :class:`Allocation`, or a
+        division); anything else -- a plain :class:`MemoryBlock`, or a
         :class:`CoreDivisionBuffer` with nothing to choose from -- gets the
         placement-only wrapper, whose footprint is ``size`` as given."""
         units = ceil_div(buffer.size, self.alignment)
@@ -906,7 +906,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         log_lx_usage: bool = False,
         cost_expr: sympy.Expr | None = None,
-    ) -> list[Allocation | CoreDivisionBuffer]:
+    ) -> list[MemoryBlock | CoreDivisionBuffer]:
         buffers = self.buffers
         if not buffers:
             return []
@@ -1770,7 +1770,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         tensors: dict[str, _LifetimeBufferWithCpVars],
         forced_reasons: dict[str, str],
         cost_expr: sympy.Expr | None,
-    ) -> dict[str, Allocation]:
+    ) -> dict[str, MemoryBlock]:
         children_of = self._get_children(tensors)
         # Relayout copies are ordinary buffers to the placement model (the
         # in-place relaxation and its 2D no-overlap need nothing special); the
@@ -2253,7 +2253,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         solver: "cp_model.CpSolver",
         bufs: dict[str, _LifetimeBufferWithCpVars],
-    ) -> dict[str, Allocation]:
+    ) -> dict[str, MemoryBlock]:
         """Read the solution back onto each buffer and return ``name -> buffer``.
 
         Every buffer gets its ``chosen_division`` (a no-op for a placement-only

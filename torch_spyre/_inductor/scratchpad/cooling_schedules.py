@@ -28,10 +28,10 @@ from typing import Optional
 from typing_extensions import override
 from heapq import heappush, heappop
 
-from torch_spyre._inductor.optimizer.allocation import Allocation
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 
 
-def peak_memory_load(buffers: list[Allocation]) -> int:
+def peak_memory_load(buffers: list[MemoryBlock]) -> int:
     """Maximum total size of simultaneously-live buffers (a lower bound on the
     space any layout needs). Swept over lifetime start points."""
     by_start = sorted(buffers, key=lambda b: b.start_time)
@@ -47,7 +47,7 @@ def peak_memory_load(buffers: list[Allocation]) -> int:
     return peak_load
 
 
-def default_initial_temperature(buffers: list[Allocation]) -> float:
+def default_initial_temperature(buffers: list[MemoryBlock]) -> float:
     """A principled starting temperature from the peak memory load -- the paper's
     tau_s. Used when a schedule is not given an explicit ``t0``."""
     return peak_memory_load(buffers) / 300.0
@@ -67,7 +67,7 @@ class CoolingSchedule(ABC):
     schedule can be reused across anneals).
     """
 
-    def set_buffers(self, buffers: list[Allocation]) -> None:
+    def set_buffers(self, buffers: list[MemoryBlock]) -> None:
         """Preparation hook: the solver calls this with the buffer set before
         annealing, so a schedule may derive parameters (e.g. an initial
         temperature from the peak load). Default: no-op."""
@@ -221,7 +221,7 @@ class SelfCalibratingReheatingSchedule(CoolingSchedule):
         self._seed_center = 1.0
 
     @override
-    def set_buffers(self, buffers: list[Allocation]) -> None:
+    def set_buffers(self, buffers: list[MemoryBlock]) -> None:
         if self._total_steps is None:
             self.total_steps = min(
                 self.max_steps,

@@ -10,7 +10,7 @@ document exists.
 The solver's code lives in `torch_spyre/_inductor/scratchpad/`,
 which contains the following files.
 
-- **`../optimizer/allocation.py`** — the shared `Allocation` data type.
+- **`../optimizer/memory_block.py`** — the shared `MemoryBlock` data type.
 - **`plan_solver.py`** — the `MemoryPlanSolver` ABC.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of
