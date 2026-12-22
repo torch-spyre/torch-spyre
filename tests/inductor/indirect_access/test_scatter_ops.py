@@ -201,11 +201,6 @@ _SCATTER_KEYERROR = (
     "compile 1D scatter of a single element fails in SDSC generation with KeyError: arg1_1.",
     r"KeyError: arg1_1",
 )
-_ZERO_VOLUME_STICK_STRIDE = (
-    7314,
-    "index_copy_ on a zero-volume destination divides by a zero stride in validate_stick_dims.",
-    r"ZeroDivisionError: integer modulo by zero",
-)
 _OPSPEC_SLICED_VIEW = (
     6210,
     "indirect indexing on a sliced view with a non-zero storage offset fails OpSpec validation.",
@@ -1796,15 +1791,7 @@ class TestIndexCopyEagerCompile:
         """Zero-volume trailing dimension — index_copy must be a safe no-op.
 
         Model shape: Ministral-3-14B (kv_heads=8, seq=4, head_dim=0 zero-volume).
-        Eager and compile both fail with a ZeroDivisionError in validate_stick_dims
-        (#7314). The old failures (#4474 eager, #3455 compile) may return once it is
-        fixed.
         """
-        _xfail_existing(
-            execution_mode,
-            eager=_ZERO_VOLUME_STICK_STRIDE,
-            compiled=_ZERO_VOLUME_STICK_STRIDE,
-        )
         self_t = torch.zeros(8, 4, 0, dtype=torch.bfloat16)
         src_t = torch.zeros(8, 2, 0, dtype=torch.bfloat16)
         idx_t = torch.tensor([1, 3], dtype=torch.int64)
