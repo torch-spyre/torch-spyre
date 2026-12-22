@@ -843,8 +843,9 @@ def test_histogram_scatter_add_matches_bincount():
         )
 
 
-# TODO(#4502): Cannot resolve target for 'index_expr'; when fixed remove the
-# pytest.raises wrapper and @expects_raise.
+# TODO(#6163): the scalar is materialized (spyre_scatter_value), and the
+# restickify of the scatter.src rewrite cannot be padded in place; when fixed
+# remove the pytest.raises wrapper and @expects_raise.
 @expects_raise
 def test_one_hot_via_scatter():
     """zeros(n, NCLS).scatter_(1, l.unsqueeze(1), 1.0) — one-hot encoding."""
@@ -857,7 +858,10 @@ def test_one_hot_via_scatter():
         return dest.scatter(1, lab.long(), 1.0)
 
     traced = _map_fn(cfg.granularity, op, cfg)
-    with pytest.raises(InductorError, match="Cannot resolve target for 'index_expr'"):
+    with pytest.raises(
+        InductorError,
+        match="insert_restickify_padding: restickify written into a slice",
+    ):
         _run_dynamic(
             cfg,
             traced,
@@ -985,9 +989,9 @@ def test_backward_gather():
     )
 
 
-# TODO(#4472): store value of unexpected type Constant; when fixed remove the
-# pytest.raises wrapper and @expects_raise.
-@expects_raise
+# The scalar 0.0 is materialized (spyre_scatter_value), so this is a dim-0
+# scatter, as in test_backward_scatter_add.
+@_xfail_gather_index_conversion("backward of scatter")
 def test_backward_scatter():
     """torch.scatter(x, 0, i, s) + backward — grads w.r.t. x and s."""
     cfg = _CFG["backward_scatter"]
@@ -1000,14 +1004,13 @@ def test_backward_scatter():
         g = torch.ones_like(a)
         return torch.scatter(g, 0, idx, 0.0), torch.gather(g, 0, idx)
 
-    with pytest.raises(InductorError, match="store value of unexpected type"):
-        _backward_test(
-            cfg,
-            grad_op,
-            lambda a, idx, src: torch.scatter(a, 0, idx, src),
-            [x, i, s],
-            (0, 2),
-        )
+    _backward_test(
+        cfg,
+        grad_op,
+        lambda a, idx, src: torch.scatter(a, 0, idx, src),
+        [x, i, s],
+        (0, 2),
+    )
 
 
 @_xfail_gather_index_conversion("backward of scatter_add")
