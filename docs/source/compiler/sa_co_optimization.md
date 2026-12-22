@@ -15,18 +15,18 @@ For the surrounding optimizer and the other solvers, see
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
 `SolverType(family=SAFamily, divides_work=True)`. It is also the family the optimizer plans with
 again (`replan`) when a CP-SAT solve fails without a plan. Work division has left each op's split to
-the solve (`divide_later`), so the build (`Builder.build`) gives each box of the optimization graph
+the solve (`divide_later`), so the build (`Builder.build`) gives each node of the optimization graph
 its candidate division menu, the `division_pairs` compatibility relation on its data edges, and,
 where it could derive them, the per-candidate machinery that stands in for both (`division_space`
 and each edge's `residency`). The graph is then `under_constrained`, and the `decide` step calls the
-family's `plan_layout_and_core_divisions()`, which decides each box's `chosen_division` and
+family's `plan_layout_and_core_divisions()`, which decides each node's `chosen_division` and
 `address` on the graph in place; `apply_plan` then writes them into the lowering.
 
 The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
-`graph.boxes` (parents, children, edge relations, division sources) and the score function compiled
+`graph.planned` (parents, children, edge relations, division sources) and the score function compiled
 from the card's cost. `solve(model)` runs the restarts and installs the winner in the model.
-`read_back(model, graph)` writes the winner onto the boxes. The model hands the native packer one
-plain record per box (name, per-core size, uses, lifetime and in-place parents), so neither the
+`read_back(model, graph)` writes the winner onto the nodes. The model hands the native packer one
+plain record per node (name, per-core size, uses, lifetime and in-place parents), so neither the
 packer nor a forked restart holds a graph object.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
@@ -168,9 +168,9 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
 `ceil(extent / count)`, so its footprint is the tile the builder predicts
-(`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
+(`GraphNode.tile_sizes`) over `output_partition`. The padding its last tile computes is
 priced through `Sym.paddings`: output traffic always, compute for a pointwise op only. The companion
-charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
+charge moves the padded full buffer (`GraphNode.padded_size`), while an outside consumer
 reads only its own extent of it. Such a count is offered only where every read advancing along the
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
@@ -192,7 +192,7 @@ Four move types:
   *or* one coarse tile level, never both. A division step is the drawn buffer's alone. A tiling step
   moves a **boundary**: `_retile_boundary` re-specs the drawn op's run from it to one end, truncated
   at the first op that refuses the spec. Runs are the groups `derive_tiling_groups` forms, measured
-  over `Box.op_position`. Tile levels are concatenated onto the neighbour list, not
+  over `GraphNode.op_position`. Tile levels are concatenated onto the neighbour list, not
   weighted against it (`OpSplitSpace.neighbours`).
 
 * **recolor** (weight 0.1) — draw a splitting anchor division, flood the residency relation
@@ -390,7 +390,7 @@ same compile: every Inductor graph names its buffers `buf0..`, so names collide 
 graphs without lining up. Regenerating it requires a Spyre machine, since the feature extractor
 reads live Inductor IR.
 
-One contract is worth stating explicitly. A box's reads are the
+One contract is worth stating explicitly. A node's reads are the
 optimization graph's, which do not stop at the solver's buffer set, so an op's graph inputs and
 extern outputs appear among its parents. The solver **skips** parents it does not own
 rather than asserting on them — a buffer the solver does not own is never LX-resident, so the

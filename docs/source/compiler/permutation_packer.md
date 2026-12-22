@@ -22,7 +22,7 @@ The packer and the routines around it are in the following files.
   a test oracle only.
 - **`torch_spyre/_inductor/optimizer/solver/simulated_annealing.py`** — `PackerRecord`, the
   packer's view of one buffer: plain values (size, lifetime, in-place parents by name),
-  never a box.
+  never a node.
 
 **Native packer.** The packer is C++ only. A Python implementation was the original one and
 served as the canonical spec until the C++ port took over as the default; it was measured at

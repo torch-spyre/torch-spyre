@@ -89,7 +89,7 @@ The co-optimizer runs inside the `optimize` pass
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`;
 `configured_solver` (`optimizer/solver/solver_type.py`) turns the two into a `SolverType`.
 Under it, work division pins no division: it marks each op it would divide (`divide_later`),
-and the `Builder` builds the graph's boxes with every legal division on each op's menu. The
+and the `Builder` builds the graph's nodes with every legal division on each op's menu. The
 graph is then `under_constrained`, and the solver family's solve
 (`plan_layout_and_core_divisions`) decides residency, address and division together; a graph
 with nothing open, such as an empty one, is not solved. `apply_plan` then commits the chosen
@@ -178,7 +178,7 @@ below the count, which keeps CP-SAT's products over it within the solver's integ
 model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
 factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
 scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
-(`Box.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+(`GraphNode.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
 as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
 The cost model's real pricing (`predict_ops`) has many more terms (turnaround,
 replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a
@@ -309,7 +309,7 @@ At a high level: both solvers decide tiling jointly with LX placement and work d
 rank it differently. CP-SAT does so in the *same* constraint model, just ranked by a different
 objective. When `auto_coarse_tiling` is on, CP-SAT uses no `cost_expr`: a cost solve would
 replace the ladder below. `OrToolsFamily.generates_divisions()` is False (it takes each
-box's divisions and tilings off its menu and ranks auto coarse tilings by its own ladder), so
+node's divisions and tilings off its menu and ranks auto coarse tilings by its own ladder), so
 under `auto_coarse_tiling` the builder prices nothing (`price_nodes`) and the solve has no
 expression. The model does price a tiling, through the underfill
 of a smaller tile and the re-reads of an operand the loop does not advance, but it ranks
@@ -325,7 +325,7 @@ the graph is physically rewritten to apply it, the divisions the solve chose are
 the tiled graph's ops, and the placement stands.
 
 **Both solvers support it; it is off by default.** `CoreDivisionAndTiling.tiling`
-(`optimizer/tiling.py`) / `Box.min_footprint` (`optimizer/graph.py`) account for a tiling if one is present, and
+(`optimizer/tiling.py`) / `GraphNode.min_footprint` (`optimizer/graph.py`) account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
 

@@ -186,7 +186,7 @@ The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) of a
 lowering has a node per op. It keeps no copy of the program: `nodes` (the ops in
 program order) and `reads` (what an op reads) look at the lowering each time, so
 a step edits the lowering alone and there is nothing to bring up to date. Data
-edges between the nodes are made when a solve's boxes are built
+edges between the nodes are made when a solve's nodes are built
 (`start_solve`).
 
 Decisions are recorded on the graph as pins (`Pins`, `optimizer/graph.py`; the
@@ -245,7 +245,7 @@ Two ordering constraints fix this slot:
 
 When CP-SAT chooses the work divisions and `config.ignore_span_overflow_hints`
 is off, `generate` pins no span-overflow tiling. The `tiling_menus` step runs the
-planner instead, before `build_options` builds the boxes. One switch,
+planner instead, before `build_options` builds the nodes. One switch,
 `SolverType.plans_span_overflow`, says which of the two runs it.
 One function in `scratchpad/coarse_tiling.py`, `span_overflow_tilings`,
 does the work. It runs the planner, which decides which ops tile and groups them into
@@ -329,7 +329,7 @@ optimization is added.
 :width: 720px
 :align: center
 
-Each stage corresponds to one capability the planner gained. Boxes
+Each stage corresponds to one capability the planner gained. Nodes
 coloured red touch HBM, green stays on LX, yellow is in-place reuse, and
 blue is a clone inserted by the planner.
 :::
@@ -354,8 +354,8 @@ the graph input and graph output, for `3MN` bytes total, a 62% reduction.
 **Stage 4, clone the input to LX.** The graph input is read by several
 ops. Without a clone each reader would re-fetch from HBM.
 The graph builder (`BuildPass`, gated by `clone_at_graph_boundaries()`) gives
-each graph input that more than one read would be served from LX a box for its
-clone. When the plan places that box, `apply_plan` inserts a `clone` op
+each graph input that more than one read would be served from LX a node for its
+clone. When the plan places that node, `apply_plan` inserts a `clone` op
 before the input's first reader. The clone reads HBM once and writes LX;
 every subsequent op reads from LX. After stage 4 total HBM is
 `2MN`, the input read plus the output write, which is the theoretical
@@ -401,11 +401,11 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 
 Scratchpad planning has three parts with separate concerns: the optimization
 graph, on which each step pins its decisions; the optimizer, whose steps build
-the graph's boxes, get them decided and apply the result; and the solver, which
+the graph's nodes, get them decided and apply the result; and the solver, which
 decides what is open.
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: The optimizer's steps. generate builds the graph, tiling_menus runs only when the solve picks the span-overflow tilings, build_options builds the boxes, decide places or solves them and apply_plan writes the plan. With LX planning off, elide_proven_read_copies follows generate. A failed solve goes through replan back to build_options; an infeasible one fails the compile.
+:alt: The optimizer's steps. generate builds the graph, tiling_menus runs only when the solve picks the span-overflow tilings, build_options builds the nodes, decide places or solves them and apply_plan writes the plan. With LX planning off, elide_proven_read_copies follows generate. A failed solve goes through replan back to build_options; an infeasible one fails the compile.
 :width: 640px
 :align: center
 
@@ -431,11 +431,12 @@ The optimizer lives in `torch_spyre/_inductor/optimizer/`:
 | File | Responsibility |
 |---|---|
 | `optimizer.py` | `optimize` (the pass), `optimize_for`, `timed_block`, the steps |
-| `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each box's class |
-| `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
+| `hardware.py` | `Hardware`, `SPYRE_V1`, `target_hardware`, `span_limit`, and `OpFactory`, which picks each node's class |
+| `memory_block.py` | `MemoryBlock`: the buffer a node writes, with its size, uses, lifetime, LX address and residency |
+| `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `GraphNode`, `under_constrained`), the in-place checks (`check_in_place_edges`), `Pins`, `Pin`, `PinSource` |
 | `nodes.py`, `steps.py`, `symbols.py`, `flags.py` | node types, `Restickify` and `Relayout` steps, `Sym`, `Restriction` |
 | `pins.py` | `pinned_layout`, `pin_restickify`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
-| `builder.py` | `Builder`, `BuildPass`: the boxes of one solve and the facts of their reads; `price_nodes` |
+| `builder.py` | `Builder`, `BuildPass`: the nodes of one solve and the facts of their reads; `price_nodes` |
 | `divisions.py` | `DivisionCandidates`: the core divisions and tilings each op may take |
 | `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
 | `residency.py` | `residency_reasons` and `input_residency_reason`: which buffers may reside in LX, and why the others may not |
@@ -451,7 +452,7 @@ The solvers live in `torch_spyre/_inductor/optimizer/solver/`:
 | File | Responsibility |
 |---|---|
 | `solver_type.py` | `SolverType`, `configured_solver`, `family_for`, `PLACEMENTS` |
-| `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
+| `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every node |
 | `errors.py` | `SolveError` and `InfeasiblePlan`, how a solve that ends without a plan says so |
 | `firstfit_bestfit_solver.py` | the gap engine (`free_gaps`, `first_gap`, `tightest_gap`) the greedy routines and the SA seed pack with |
 | `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
@@ -493,7 +494,7 @@ def optimize(lowering, graph):
   (`divides_work`). A family is required: without one, `configured_solver()`
   raises `ValueError`.
 - Without it, every work division is pinned first. The family, if there is one,
-  solves over the pinned divisions; otherwise the greedy routine places every box
+  solves over the pinned divisions; otherwise the greedy routine places every node
   (`best_fit` for `bestfit`, `first_fit` otherwise).
 - `switches_context` follows `config.enable_lx_context_switching`, except that
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
@@ -521,9 +522,9 @@ builds the loop nodes the step asked for and checks the loop tree.
 : Builds what the solver decides over. `optimize_for` first fixes the canonical
   owner order of the relayout sources (`anchor_lx_relayout_ownership`). The step
   validates the loop-carry drain plans (`validated_drain_plans`), and calls
-  `Builder.build`. The builder makes a `Box` for each op output and each cloned
+  `Builder.build`. The builder makes a `GraphNode` for each op output and each cloned
   graph input, out of its node of the optimization graph, whose reads it keeps.
-  Each box carries its liveness, its candidate core divisions and tilings, the
+  Each node carries its liveness, its candidate core divisions and tilings, the
   relayouts its reads may take, and its `residency_reason`. Nothing is filtered
   out: `residency_reasons` decides eligibility (see [Declarative
   exclusion](#declarative-exclusion) below). `price_nodes` then prices each node
@@ -531,11 +532,11 @@ builds the loop nodes the step asked for and checks the loop tree.
   under `auto_coarse_tiling`, which ranks tilings by an objective of its own.
 
 `decide`
-: Decides every open choice. A greedy routine decides every box: under each op's
-  committed division it gives each box that may reside an LX address, and each
-  other box a `spill_reason`. A family solves the graph if it is
+: Decides every open choice. A greedy routine decides every node: under each op's
+  committed division it gives each node that may reside an LX address, and each
+  other node a `spill_reason`. A family solves the graph if it is
   `under_constrained` (`plan_layout_and_core_divisions`): it chooses each open
-  box's address or spill, and, where work division was left to it, each op's
+  node's address or spill, and, where work division was left to it, each op's
   division and tiling. A graph with nothing open is not solved. With
   `config.dump_cost_expr_file` set, each solve with a cost expression appends one
   record of its objective to that file (`dump_solve`).
@@ -599,7 +600,7 @@ checks this boundary.
 
 The ordinary pre-solve verdict is computed by `residency_reasons`
 in `optimizer/residency.py`, and carried
-to the solver as a single field, `Box.residency_reason`:
+to the solver as a single field, `MemoryBlock.residency_reason`:
 `None` means the buffer may be pinned, any string is the reason it may not.
 
 **No buffer is ever dropped.** A barred buffer is still handed to the
@@ -811,24 +812,24 @@ need `CO_OPTIMIZING_LX_PLANNING=0`; with co-optimization on they raise
 
 ### first_fit and best_fit
 
-The greedy routines (`optimizer/solver/greedy.py`) decide every box of a graph whose
+The greedy routines (`optimizer/solver/greedy.py`) decide every node of a graph whose
 divisions are committed: its residency, under the rules for a committed
 division, and its address, so nothing is left to solve. They pack with the
 gap engine in `optimizer/solver/firstfit_bestfit_solver.py`.
 
-Both routines see *all* boxes up front and place them in priority order:
+Both routines see *all* nodes up front and place them in priority order:
 topologically (an in-place parent before its child), with ties broken by
 the ascending score `(span - discount) / (uses + write_bonus)`. A short-lived
 buffer that is read often comes first. `discount` is 0.25 for each in-place
-relationship the box takes part in, and `write_bonus` is 0.5 when its first
-use is a write, which residency also keeps off HBM. A box barred from LX is
+relationship the node takes part in, and `write_bonus` is 0.5 when its first
+use is a write, which residency also keeps off HBM. A node barred from LX is
 never placed.
 
-For each box, `free_gaps` computes the free address gaps during its
+For each node, `free_gaps` computes the free address gaps during its
 lifetime by subtracting the address intervals of every overlapping placed
-box. A placed in-place parent's address is tried first, so the child can
-land on top of it; when a third live box blocks that slot, the parent counts
-as a conflict and the ordinary gaps are tried. A box that fits in no gap
+node. A placed in-place parent's address is tried first, so the child can
+land on top of it; when a third live node blocks that slot, the parent counts
+as a conflict and the ordinary gaps are tried. A node that fits in no gap
 stays in HBM with the reason `no room on scratchpad` (`note_no_room`).
 
 The two routines differ only in the gap-selection policy:
@@ -1014,8 +1015,8 @@ the guard there too, but the pass does not run.
 
 ### No defragmentation
 
-The greedy routines place each box once, in the gaps `free_gaps` finds
-between boxes already placed; they cannot compact the address space, so
+The greedy routines place each node once, in the gaps `free_gaps` finds
+between nodes already placed; they cannot compact the address space, so
 placement order can fragment LX. The CP-SAT and annealing families search
 the placement globally.
 
@@ -1084,7 +1085,7 @@ The solver does not edit the program. Edits it could drive:
 - **Operation re-ordering.** Re-order independent ops to extend or
   shorten lifetimes for better packing.
 - **Driving cloning from the solver.** The graph builder decides which
-  graph inputs get a clone box from a heuristic (`input_residency_reason`);
+  graph inputs get a clone node from a heuristic (`input_residency_reason`);
   the solver could decide which clones pay off based on the global layout.
 
 ### Cross-core ring transfers
@@ -1111,7 +1112,7 @@ boundaries.
 Four suites cover the planner:
 
 - `tests/inductor/test_scratchpad_solver.py`: solver-level unit tests.
-  Boxes are built directly (`make_node()` in `tests/inductor/sog_nodes.py`)
+  Nodes are built directly (`make_node()` in `tests/inductor/sog_nodes.py`)
   and fed to each greedy routine and solver family.
 - `tests/inductor/test_scratchpad_use.py`: end-to-end op-level checks
   that LX is actually used for representative graphs.
