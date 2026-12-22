@@ -94,8 +94,10 @@ from .ir import (
     BroadcastKernel,
     SpyreCollectiveKernel,
     SpyreConstantFallback,
+    SpyreDtypeAlias,
     SpyreEmptyFallback,
     SpyreArangeFallback,
+    dtype_alias_layout,
 )
 from .loop_node import (
     OpsView,
@@ -4357,6 +4359,28 @@ def _handle_empty_fallback_mutation(
         op.layouts = candidates
 
 
+def _dtype_alias_layout_guess(alias: SpyreDtypeAlias) -> SpyreTensorLayout:
+    """The alias layout over its base's first candidate (or committed) layout.
+
+    Only the optimizer's costs depend on this guess. If the base commits another
+    candidate, finalize_layouts derives the alias layout from that one before it
+    plans the readers' restickifies, so the readers still read the right bytes.
+    """
+    base = V.graph.get_buffer(alias.base_name())
+    candidates = getattr(base, "layouts", None)
+    if not candidates:
+        box = V.graph.graph_inputs.get(base.get_name())
+        candidates = getattr(box, "layouts", None)
+    base_layout = base.get_layout()
+    stl = candidates[0] if candidates else getattr(base_layout, "device_layout", None)
+    derived = (
+        dtype_alias_layout(stl, base.get_dtype(), alias.get_dtype())
+        if stl is not None
+        else None
+    )
+    return derived if derived is not None else generic_layout(alias)
+
+
 def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
@@ -4820,6 +4844,11 @@ def propagate_spyre_tensor_layouts(
             # no alternatives to propagate; committing it here lets consumers read
             # the stick constraint like they would from a graph input.
             op.layouts = [op.get_layout().device_layout]
+            op.restick_cost_fn = AnyInNode.from_args()
+        elif isinstance(op, SpyreDtypeAlias):
+            # The base's bytes seen at the alias's width, so readers plan against
+            # the layout finalize_layouts commits from the base's choice.
+            op.layouts = [_dtype_alias_layout_guess(op)]
             op.restick_cost_fn = AnyInNode.from_args()
         elif isinstance(op, ExternKernel):
             logger.warning(f"unhandled node type {type(op)}")

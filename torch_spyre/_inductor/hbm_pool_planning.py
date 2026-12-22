@@ -24,7 +24,7 @@ from torch._inductor.ir import FallbackKernel
 from torch._inductor.virtualized import V
 from torch_spyre._C import get_device_size_in_bytes
 from .constants import MAX_POOL_SIZE_BYTES, INTERMEDIATES_SEGMENT
-from .ir import FixedTiledLayout, SpyreEmptyFallback
+from .ir import FixedTiledLayout, SpyreEmptyFallback, dtype_alias_names
 from .logging_utils import get_inductor_logger
 from .scheduled_queries import ScheduledProgram
 from .scheduler import CountedLoopSchedulerNode
@@ -291,6 +291,8 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     # Buffers read by Fallback/Extern/Nop nodes must stay Python-side tensors,
     # regardless of which bundle they belong to.
     all_flat_nodes: list[BaseSchedulerNode] = list(_iter_all_nodes(nodes))
+    # A dtype alias and its base share one wrapper-side storage.
+    aliased = dtype_alias_names(V.graph)
     fallback_read = {
         dep.name
         for node in all_flat_nodes
@@ -477,7 +479,7 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
 
     all_candidates = {
         name
-        for name in (written & read) - io_names - fallback_read
+        for name in (written & read) - io_names - fallback_read - aliased
         if _is_intermediate(name) and not _is_cross_bundle(name)
     }
 

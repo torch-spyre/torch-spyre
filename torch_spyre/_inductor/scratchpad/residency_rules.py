@@ -29,6 +29,7 @@ class ResidencyChecks(Protocol):
     def multi_output_extern(self) -> Optional[str]: ...
     def collective(self) -> Optional[str]: ...
     def indirect(self) -> Optional[str]: ...
+    def dtype_alias(self) -> Optional[str]: ...
     def reinterpret_output(self) -> Optional[str]: ...
     def mutated_output(self) -> Optional[str]: ...
     def partial_read(self) -> Optional[str]: ...
@@ -214,6 +215,17 @@ BUFFER_RESIDENCY_RULES = (
         lambda c: c.indirect(),
         ("direct addressing",),
         ("Data-dependent indices and the values they address resolve through HBM."),
+        ("test_buffer_residency_adapter_rejection_strings",),
+    ),
+    ResidencyRule(
+        "dtype_alias",
+        "dtype alias or its base",
+        lambda c: c.dtype_alias(),
+        ("own wrapper tensor",),
+        (
+            "A view between dtype widths names its base's storage; kernels reach "
+            "each side through its own HBM tensor."
+        ),
         ("test_buffer_residency_adapter_rejection_strings",),
     ),
     ResidencyRule(
