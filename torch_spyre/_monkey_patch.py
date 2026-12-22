@@ -607,6 +607,10 @@ def _patch_tensor_for_spyre():
     # ``orig_to`` semantics for them).
     torch._dynamo.allow_in_graph(torch.Tensor.to)
     torch.empty = spyre_empty
+    # Same as torch.full below: torch.jit.script matches torch.empty by identity in
+    # its builtin table, so scripting any function that calls it fails once patched.
+    # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
+    torch.jit._builtins._register_builtin(spyre_empty, "aten::empty")
     # AOTAutogradCache finds a graph's call targets by import path; publish both
     # wrappers at module level so graphs that call them can be cached (see
     # torch_spyre._inductor._allow_tensor_wrapper_caching).
@@ -672,16 +676,14 @@ def _patch_tensor_for_spyre():
                 f"torch.full with device_layout= does not support {unsupported}"
             )
         device = kwargs.get("device")
-        # device_layout= only supports float16/float32; default to float16 (Spyre
-        # default dtype) rather than inferring from fill_value like real torch.full
-        # would — callers using device_layout= are explicitly targeting Spyre and
-        # must pass dtype= if they want float32.
+        # Default to float16 (Spyre's default dtype) rather than inferring from
+        # fill_value like real torch.full would: callers using device_layout= are
+        # explicitly targeting Spyre and must pass dtype= if they want another one.
+        # The dtype is checked in spyre::full_with_layout (FULL_LAYOUT_DTYPES).
         dtype = kwargs.get("dtype") or torch.float16
-        if dtype not in (torch.float16, torch.float32):
-            raise TypeError(
-                "torch.full with device_layout= only supports float16 and float32, "
-                f"got {dtype}"
-            )
+        # The layout is checked against size inside spyre::full_with_layout (and its
+        # fake kernel), not here: Dynamo inlines this wrapper, and checking the size
+        # here would specialize a dynamic size before the lowering can reject it.
         return torch.ops.spyre.full_with_layout(
             list(size),
             float(fill_value),
@@ -694,7 +696,17 @@ def _patch_tensor_for_spyre():
     # holds the torch.ops.spyre.full_with_layout call (the SpyreTensorLayout argument
     # is a constant opaque type, see customops._register_stl_as_constant) and no
     # wrapper that the AOTAutograd cache would need to know.
+    # Dynamo inlines spyre_full only because its cached trace-rule map is built
+    # before torch.full is patched here.  If that order flips, spyre_full would be
+    # looked up as a leaf and land in the graph;
+    # test_graph_with_full_layout_is_cached_without_the_wrapper_flag (in
+    # tests/inductor/test_tensor_wrapper_cache_flag.py) checks the wrapper is gone.
+    # Recheck on a PyTorch upgrade.
     torch.full = spyre_full
+    # torch.jit.script resolves torch.full by identity against its builtin table, so
+    # without this any scripted function calling torch.full fails once patched.
+    # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
+    torch.jit._builtins._register_builtin(spyre_full, "aten::full")
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).

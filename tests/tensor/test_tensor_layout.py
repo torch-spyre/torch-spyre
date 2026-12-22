@@ -1503,8 +1503,10 @@ class TestSpyreTensorLayout(TestCase):
     def test_offset_stick_conversion_writes_from_a_restickified_input(self):
         """An upcast reading ``x[:, 32:96]`` of an fp16 ``[64, 128]`` starts its
         input stick mid-stick, which the whole-stick conversion cannot read. Its
-        only layout is the one written from the input restickified onto the
-        rows, so the output's stick walks the row variable. Needs no device."""
+        dense layout is the one written from the input restickified onto the
+        rows, so the output's stick walks the row variable. A sparse layout, one
+        element per stick, follows it as the last resort (#6239). Needs no
+        device."""
         from torch._inductor.dependencies import MemoryDep
         from torch_spyre._C import ElementArrangement
         from torch_spyre._inductor.propagate_layouts import _typecast_layouts
@@ -1519,7 +1521,7 @@ class TestSpyreTensorLayout(TestCase):
         )
         d0, d1 = (sympy.Symbol(f"d{i}", integer=True, nonnegative=True) for i in (0, 1))
         sliced_read = MemoryDep("x", 128 * d0 + d1 + 32, (d0, d1), (64, 64))
-        [out] = _typecast_layouts(
+        out, sparse = _typecast_layouts(
             _host_layout(torch.float32, [64, 64]),
             _dep("y", [64, 64]),
             sliced_read,
@@ -1529,6 +1531,90 @@ class TestSpyreTensorLayout(TestCase):
         self.assertEqual(list(out.device_size), [2, 64, 32])
         self.assertEqual(list(out.stride_map), [2048, 1, 64])
         self.assertEqual(out.element_arrangement, ElementArrangement.DL16_TO_FP32)
+        self.assertEqual(list(sparse.device_size), [64, 1, 64, 32])
+        self.assertEqual(list(sparse.stride_map), [1, 0, 64, 0])
+        self.assertEqual(sparse.element_arrangement, ElementArrangement.DL16_TO_FP32)
+
+    def test_clean_offset_slice_conversion_offers_no_sparse_layout(self):
+        """A slice whose stick starts on a stick boundary has dense layouts to offer,
+        so none of its candidates may be sparse (one element per stick, stride 0 on
+        the stick dim): a sparse layout costs 64x the memory at fp16 and would still
+        pass every correctness test. Needs no device (#6239)."""
+        from torch._inductor.dependencies import MemoryDep
+        from torch_spyre._C import ElementArrangement
+        from torch_spyre._inductor.propagate_layouts import _typecast_layouts
+
+        fp16 = get_device_dtype(torch.float16)
+        stl = SpyreTensorLayout(
+            [2, 64, 64],
+            [64, 128, 1],
+            fp16,
+            {(0, 2): 128, (1,): 64},
+            ElementArrangement.STANDARD,
+        )
+        d0, d1 = (sympy.Symbol(f"d{i}", integer=True, nonnegative=True) for i in (0, 1))
+        for offset in (0, 64):
+            with self.subTest(offset=offset):
+                layouts = _typecast_layouts(
+                    _host_layout(torch.float32, [64, 64]),
+                    _dep("y", [64, 64]),
+                    MemoryDep("x", 128 * d0 + d1 + offset, (d0, d1), (64, 64)),
+                    _host_layout(torch.float16, [64, 128]),
+                    stl,
+                )
+                self.assertGreaterEqual(len(layouts), 1)
+                self.assertTrue(all(layout.stride_map[-1] != 0 for layout in layouts))
+
+    def test_const_outer_dim_for_stick_finds_the_stick_count_dim(self):
+        """The dim a restickify reuses for the old stick's count is the one no
+        variable runs over: a zero coordinate, or for a slice that starts on a stick
+        boundary the nonzero constant the offset leaves there (``x[:, 64:128]`` of an
+        fp16 ``[128, 128]`` reads at ``[1, d0, d1]``). Of several constants it is the
+        one in the stick's group that steps a stick of the stick's host dim, and a
+        zero outside that group (a leading ``x[0]`` dim) does not preempt it. Needs
+        no device (#6239)."""
+        from torch_spyre._C import ElementArrangement
+        from torch_spyre._inductor.pass_utils import _const_outer_dim_for_stick
+
+        fp16 = get_device_dtype(torch.float16)
+        d0, d1 = (sympy.Symbol(f"d{i}", integer=True, nonnegative=True) for i in (0, 1))
+        one, zero, five = sympy.Integer(1), sympy.Integer(0), sympy.Integer(5)
+
+        def layout(device_size, stride_map, stick_group=(0, 2)):
+            rows = next(j for j in range(len(device_size) - 1) if j not in stick_group)
+            sticks = device_size[stick_group[0]] * device_size[stick_group[1]]
+            return SpyreTensorLayout(
+                device_size,
+                stride_map,
+                fp16,
+                {stick_group: sticks, (rows,): device_size[rows]},
+                ElementArrangement.STANDARD,
+            )
+
+        # [sticks, rows, stick]: a zero, and a nonzero constant, in the count dim.
+        rows_by_stick = layout([2, 128, 64], [64, 128, 1])
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [zero, d0, d1]), 0)
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [one, d0, d1]), 0)
+        # Two constants: the stick-count dim (stride 64) wins over the rows (128).
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [five, one, d1]), 0)
+        # The count dim is not first: the constant on the stride-64 dim is picked.
+        sticks_second = layout([128, 2, 64], [128, 64, 1], stick_group=(1, 2))
+        self.assertEqual(_const_outer_dim_for_stick(sticks_second, [five, one, d1]), 1)
+        # A constant on a dim that does not step a stick is not the count dim, and
+        # with no other candidate there is none.
+        self.assertIsNone(_const_outer_dim_for_stick(rows_by_stick, [d0, five, d1]))
+        # Every outer coordinate carries a variable: nothing to reuse.
+        self.assertIsNone(_const_outer_dim_for_stick(rows_by_stick, [d0, d1, d1]))
+        # A zero outside the stick's group does not preempt the count dim, which
+        # reads the constant a stick-aligned slice leaves there.
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [one, zero, d1]), 0)
+        # With no count dim to find, that zero is still the fallback.
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [d0, zero, d1]), 1)
+        # Rows whose stride equals one stick (a 64-wide host) tie with the count dim
+        # on stride alone; only the one in the stick's group is the count dim.
+        narrow = layout([1, 128, 64], [64, 64, 1])
+        self.assertEqual(_const_outer_dim_for_stick(narrow, [five, d0, d1]), 0)
+        self.assertIsNone(_const_outer_dim_for_stick(narrow, [d0, five, d1]))
 
     def test_qfp8ch_layout_rescales_the_stick_count_dim_not_a_row_dim(self):
         """A sequence-rows dim with the stick stride, placed first, must not be

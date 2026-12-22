@@ -121,6 +121,11 @@ class LifetimeBoundBuffer:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
+    # The reads residency would serve, loop trips included
+    # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
+    # ``None`` (a buffer not built by the allocator) falls back to the flat count;
+    # see :attr:`residency_reads`.
+    served_reads: Optional[int] = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         # Not also asserted non-empty: buffers are sometimes registered before
@@ -154,13 +159,23 @@ class LifetimeBoundBuffer:
         (a graph input) every use is a read.  Exact because ``uses`` holds one
         distinct index per accessing op.
 
-        This counts the buffer's reads, not the reads residency would save: an
-        input's first read is the clone-in that pinning cannot avoid, so a cost
-        model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
-        the transient empty-``uses`` state described in :meth:`__post_init__`.
+        This counts the accessing ops, not the reads residency would save: it
+        counts an input's clone-in, and a read inside a loop once however many
+        trips it runs. The cost models price :attr:`residency_reads` instead.
+        The ``max`` only guards the transient empty-``uses`` state described in
+        :meth:`__post_init__`.
         """
         return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
+
+    @property
+    def residency_reads(self) -> int:
+        """The reads residency would serve from LX: :attr:`served_reads` when the
+        allocator set it (a read inside a loop counts each trip it re-reads the
+        same data), else :attr:`read_count` less an input's clone-in, which
+        pinning cannot avoid."""
+        if self.served_reads is not None:
+            return self.served_reads
+        return max(0, self.read_count - (1 if self.first_use_is_read else 0))
 
     @property
     def start_time(self) -> int:
@@ -402,7 +417,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     op_position: Optional[int] = None
     # Parent name -> whether this buffer's op reads that computed parent tile
     # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
+    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
+    # off its split space or off the menu.
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the

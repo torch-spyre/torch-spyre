@@ -35,7 +35,7 @@ DEVICE = "spyre"
 M16 = 0xFFFF
 SEED = 0x0123456789ABCDEF
 # Row 0 of this seed at offset 0 holds a raw 1.0 within 200,000 columns.
-CLAMP_SEED = 52
+CLAMP_SEED = 41
 
 
 def _compile(fn):
@@ -81,6 +81,19 @@ def _uniform24(s):
     return ((s + 1).double() * 2.0**-24).float()
 
 
+def _uniform32(w):
+    """Correctly rounded float32 of ``(w + 0.5) * 2**-32``, ``w`` uint32 in int64."""
+    return ((w.double() + 0.5) * 2.0**-32).float()
+
+
+def _assert_matches_model(got, ref):
+    """``stateless_uniform``'s contract: exact below 2**-9, one float32 step above."""
+    small = ref < 2.0**-9
+    assert torch.equal(got[small], ref[small])
+    steps = (got.view(torch.int32).long() - ref.view(torch.int32).long()).abs()
+    assert int(steps.max()) <= 1
+
+
 def _key_schedule(seed):
     """The five 16-bit key words: the seed's four words and their parity word."""
     k = [(seed >> (16 * i)) & M16 for i in range(4)]
@@ -94,7 +107,7 @@ def _counter_offset_words(offset):
 
 
 def _model_row(cols, seed, offset, clamp=True):
-    """One row: Threefry-4x16-8 per instance, then the five uniforms of each element."""
+    """One row: Threefry-4x16-8 per instance, then one uniform per output word."""
     elements = rng._row_elements(cols)
     j = torch.arange(2 * elements, dtype=torch.int64)
     k, p = j // 2, j % 2
@@ -119,13 +132,8 @@ def _model_row(cols, seed, offset, clamp=True):
             for w in range(4):
                 x[w] = (x[w] + ks[(s + w) % 5] + (s if w == 3 else 0)) & M16
     element = [y[0::2] | (y[1::2] << 16) for y in x]
-    u = [_uniform24(v & 0xFFFFFF) for v in element]
-    u.append(
-        _uniform24(
-            ((element[0] >> 24) << 16) | ((element[1] >> 24) << 8) | (element[2] >> 24)
-        )
-    )
-    u = torch.stack(u).reshape(rng.UNIFORMS_PER_ELEMENT, -1, rng.ELEMENTS_PER_STICK)
+    u = torch.stack([_uniform32(v) for v in element])
+    u = u.reshape(rng.UNIFORMS_PER_ELEMENT, -1, rng.ELEMENTS_PER_STICK)
     u = u.transpose(0, 1).reshape(-1)[:cols]
     return u.clamp(max=rng.UNIFORM_MAX) if clamp else u
 
@@ -230,7 +238,15 @@ class TestStatelessUniform:
     def test_matches_model(self, cols, seeds, offsets):
         got = _uniform(cols, seeds, offsets)
         assert got.shape == (len(seeds), cols)
-        assert torch.equal(got, _model(cols, seeds, offsets))
+        _assert_matches_model(got, _model(cols, seeds, offsets))
+
+    def test_small_values_keep_32_bits(self):
+        # Below 2**-9 a uniform is exact, so it keeps the bits that a 24-bit
+        # uniform, a multiple of 2**-24, would drop.
+        u = _uniform(400_000, [SEED, 3], [1, 2])
+        small = u[u < 2.0**-9].double()
+        assert small.numel() > 0
+        assert bool(((small * 2.0**24) % 1 != 0).all())
 
     def test_row_does_not_depend_on_the_batch(self):
         cols, seed, offset = 4096, 2**63 + 1, 17
@@ -254,17 +270,19 @@ class TestStatelessUniform:
         assert float(_model_row(cols, seed, 0, clamp=False).max()) == 1.0
         u = _uniform(cols, [seed], [0])
         assert float(u.max()) == rng.UNIFORM_MAX
-        assert torch.equal(u[0], _model_row(cols, seed, 0))
+        _assert_matches_model(u[0], _model_row(cols, seed, 0))
 
     def test_exponential_of_the_clamped_row(self):
         # The documented transform, on the row that reaches the clamp: positive,
-        # finite and accurate on the device. The docstring's 1.2e-6 relative
-        # bound comes from an offline sweep over every uniform value.
+        # finite and accurate on the device. The reference is the device's own
+        # uniforms: near 1, one float32 step of u moves -log1p(-u) by percents.
+        # The docstring's 1.4e-6 relative bound comes from an offline sweep over
+        # every float32 value in [2**-33, 1 - 2**-24].
         cols, seed = 200_000, CLAMP_SEED
         keys = stateless_rng_keys([seed], [0]).to(DEVICE)
         e = _compile(lambda k: -torch.log1p(-stateless_uniform(k, cols)))(keys)
         e = e.cpu().double()[0]
-        u = _model_row(cols, seed, 0).double()
+        u = _uniform(cols, [seed], [0])[0].double()
         assert bool(torch.isfinite(e).all()) and float(e.min()) > 0.0
         torch.testing.assert_close(e, -torch.log1p(-u), rtol=1e-5, atol=0.0)
 

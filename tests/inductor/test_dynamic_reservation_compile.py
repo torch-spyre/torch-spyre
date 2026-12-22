@@ -37,6 +37,7 @@ import os
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._dynamo.utils import counters
 from torch._inductor.exc import InductorError
 from torch._inductor.utils import fresh_cache, run_and_get_code
@@ -180,6 +181,18 @@ def test_a_relayout_of_a_reserved_input_is_refused_at_compile(shape, alias):
     assert str(get_spyre_tensor_layout(x_in)) == layout
     assert get_reserved_dims(x) == {0: spec}
     torch.testing.assert_close(x.cpu(), before, rtol=0, atol=0)
+@expects_raise
+def test_an_fp32_matmul_over_the_declared_dim_is_refused():
+    # TODO: an fp32 matmul over a declared M should become a for_each_tile loop
+    # over M at the declared granularity; then this becomes a positive test.
+    x = torch.rand(SPEC["max"], 128, dtype=torch.float32)
+    w = torch.rand(128, 96, dtype=torch.float32)
+    y = x.to(DEVICE, dynamic={0: SPEC})
+    y.resize_((SPEC["min"], 128))
+
+    # The decomposition refuses it while tracing, before Inductor lowers it.
+    with pytest.raises(BackendCompilerFailed, match="fp32 matmul .*: a dynamic dim"):
+        torch.compile(torch.mm)(y, w.to(DEVICE))
 
 
 @pytest.mark.parametrize("case", sorted(PLAIN_CASES))

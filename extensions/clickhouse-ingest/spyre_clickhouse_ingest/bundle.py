@@ -257,6 +257,8 @@ def vllm_rows(root: Path, meta: dict) -> list:
             str(root / "results"), perf.get("head_branch", ""), perf.get("head_sha", ""),
             "", "0", meta.get("workflow") or "vLLM Benchmark", 0, arch=meta["arch"],
             model=perf.get("model", ""),
+            # `or`, not a default: an absent key and an empty one both mean the new stack.
+            device=perf.get("device") or "spyre",
         )  # fmt: skip
 
 
@@ -583,8 +585,10 @@ def record_verdict(
 
     append = is_append(props)
     if append:
+        # The insert below writes 'performance' at every tier, so the prior
+        # round is read under that kind, not the one the tier implies.
         state, duration_s = ArtifactWriter.over_prior(
-            client, db, aid, rid, meta["test_type"], state, duration_s
+            client, db, aid, rid, meta["test_type"], state, duration_s, "performance"
         )
     insert_artifact_result(
         client, db, artifact_id=aid, run_id=rid, test_type=meta["test_type"], state=state,
@@ -676,7 +680,8 @@ def generic_entries(rows: list) -> list:
 
 def write_generic(client, db, root, meta, aid, rid, props) -> int:
     """Generic benchmark rows (evals, harnesses with no runner format) under the bundle's own
-    component, then its verdict: the tier is perf or quality, the result_kind performance."""
+    component, then its verdict: any benchmark tier (offline.BENCHMARK_TIERS),
+    the result_kind performance -- a measuring fvt*/svt* leg keeps its tier."""
     from .client import tables_present
     from .schema import ARTIFACT_RESULTS, BENCHMARK_RUNS, BENCHMARKS
     from .writer import (

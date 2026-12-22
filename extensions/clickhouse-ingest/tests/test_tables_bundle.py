@@ -76,7 +76,7 @@ def test_a_tables_bundle_validates(tmp_path):
         ({"test_case_runs": {"rows": [{"name": "t", "status": "passed", "note": 1}]}}, "regression", "unknown key"),
         ({"test_case_runs": {"rows": [{"name": "t", "status": "passed", "props": {"x": 1}}]}}, "regression", "result.*"),
         ({"test_case_runs": {"rows": [{"name": "t", "status": "passed", "measurements": {"m": float("inf")}}]}}, "regression", "finite"),
-        ({"benchmark_runs": BENCH}, "regression", "perf, quality, bench or bench-quality"),
+        ({"benchmark_runs": BENCH}, "regression", r"perf, quality, bench, bench-quality or an fvt\*/svt\* stage"),
         ({"capability_runs": CAP}, "regression", "capability test_type"),
         ({"test_case_runs": CASES}, "model_ops", "functional test_type"),
         ({"capability_runs": CAP}, "model_serving", "row has test_type 'model_ops'"),
@@ -90,7 +90,7 @@ def test_a_bad_bundle_is_refused_with_the_reason(tmp_path, files, test_type, pro
         offline.check(_bundle(tmp_path, files, test_type))
 
 
-@pytest.mark.parametrize("tier", ("bench", "bench-quality"))
+@pytest.mark.parametrize("tier", ("bench", "bench-quality", "svt", "fvt-static"))
 @pytest.mark.parametrize("table", ("benchmark_runs", "test_case_runs"))
 def test_a_bench_tier_carries_either_benchmark_or_functional_rows(
     tmp_path, tier, table
@@ -98,9 +98,27 @@ def test_a_bench_tier_carries_either_benchmark_or_functional_rows(
     """A bench leg times a selection and reports it as JUnit too: bench-on-demand.yml ingests
     that XML with --trigger-type bench, so test_case_runs at a bench tier is what the connected
     path already writes. Refusing it offline would make the two disagree -- which is why
-    BENCHMARK_TEST_TYPES and FUNCTIONAL_EXCLUSIVE_TEST_TYPES are deliberately different sets."""
+    BENCHMARK_TEST_TYPES and FUNCTIONAL_EXCLUSIVE_TEST_TYPES are deliberately different sets.
+    An fvt*/svt* stage is the same both ways round: a functional tier that may also measure."""
     rows = BENCH if table == "benchmark_runs" else CASES
     assert offline.check(_bundle(tmp_path, {table: rows}, tier))["test_type"] == tier
+
+
+def test_a_measuring_svt_tables_bundle_lands_performance_at_its_tier(tmp_path):
+    """benchmark_runs decides the kind, the bundle decides the tier: svt + performance, which
+    is what lets a reader tell an SVT measurement from a vLLM perf run (torch-spyre#7437)."""
+    root = _bundle(tmp_path, {"benchmark_runs": BENCH}, "svt")
+    meta = offline.check(root)
+    c = DryRunClient()
+    bundle.write_tables(
+        c, "db", root, {**meta, "run_key": "k"}, AID, RID, {"source": "bundle"}
+    )
+    (verdict,) = c.rows[schema.ARTIFACT_RESULTS.name]
+    assert (verdict["test_type"], verdict["result_kind"], verdict["state"]) == (
+        "svt",
+        "performance",
+        "passed",
+    )
 
 
 def test_cases_and_a_verdict_go_through_the_test_writer(tmp_path):

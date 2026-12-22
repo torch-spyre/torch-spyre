@@ -443,11 +443,11 @@ def fn(x):
 
 `device_layout=` takes a `SpyreTensorLayout`, built the same way as for `torch.empty(device_layout=)` and `Tensor.to(device_layout=)`. The layout is a constant of the compiled graph, so a different layout compiles a different graph.
 
-- Only `torch.float16` and `torch.float32` are supported. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
+- `dtype=` can be any dtype the identity op handles: `torch.float16`, `torch.bfloat16`, `torch.float32`, `torch.int32`, `torch.int64` or `torch.bool`. Under `torch.compile`, `torch.int64` and `torch.bool` are rejected for now, because the constant fill has no device kernel for them. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
 - The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError` (reported as a `TorchRuntimeError` under `torch.compile`).
 - `device=` defaults to `spyre` when `device_layout=` is given, unlike `torch.full`, which defaults to the CPU. On the CPU the layout is ignored and an ordinary CPU tensor is returned, so a CPU reference run of the same function works.
 - `fill_value` must be a Python `bool`, `int` or `float`, not a tensor.
-- The layout is not checked against the shape: it must describe the tensor you ask for, as with `torch.empty(device_layout=)`.
+- The layout must describe the shape you ask for: a layout built for a different host shape raises `TypeError`. The check compares the non-unit host extents (those other than 1) with the layout's `valid_elements`, ignoring their order and the strides, so a layout for `[1, 64]` passes for size `[64]`.
 - A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`, as do `out=`, `requires_grad=True`, `pin_memory=True`, `names=` and a non-strided `layout=`, which `device_layout=` does not support.
 
 ### Reserving Memory for a Dynamic Dimension
