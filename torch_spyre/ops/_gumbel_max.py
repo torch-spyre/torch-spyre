@@ -21,26 +21,46 @@ compiled with ``fullgraph=True`` on Spyre: the row loop needs the whole graph.
 
 At large ``rows x cols`` the float32 scores and the noise do not fit in the
 scratchpad together, and every pass over them goes through device memory. The
-draw then runs as a loop over blocks of rows, so each block stays on chip. The
-token ids are the same either way.
+draw then runs as a loop over blocks of rows, sized to the scratchpad of the
+cores in use, so each block stays on chip. The token ids are the same either
+way.
 """
 
 import torch
 
 from torch_spyre.ops._stateless_rng import stateless_uniform
 
-# Measured on a temperature draw: below this many float32 score elements (32 MB)
-# the loop gains nothing or costs a little; from it up, 12% at 32 x 262,144 and
-# 44% at 64 x 262,144.
-TILED_MIN_ELEMENTS = 8_000_000
-TILE_ROWS = 16
+# The draw's float32 scores and noise are live at once. Measured at 8, 16 and 32
+# cores: a draw whose scores pass half the LX budget gains from the loop (44% at
+# 64 x 262,144 on 32 cores), smaller ones gain nothing or lose; the fastest block
+# holds about a third of the budget in scores.
+_LOOP_MIN_BUDGET_FRACTION = 2
+_BLOCK_MAX_BUDGET_FRACTION = 3
+# Fewest rows per block: the smallest measured to gain is 4.
+_MIN_BLOCK_ROWS = 4
+
+
+def _lx_budget_bytes() -> int:
+    """The scratchpad bytes the frontend plans, over every core."""
+    from torch_spyre._inductor import config
+    from torch_spyre._inductor.scratchpad.allocator import _lx_planning_size
+
+    return _lx_planning_size() * config.sencores
 
 
 def tile_rows(rows: int, cols: int) -> int | None:
-    """Rows per loop trip for a ``[rows, cols]`` draw, or None to draw at once."""
-    if rows * cols < TILED_MIN_ELEMENTS or rows % TILE_ROWS or rows < 2 * TILE_ROWS:
+    """Rows per loop trip for a ``[rows, cols]`` draw, or None to draw at once.
+
+    The largest divisor of ``rows`` whose float32 scores fit a third of the LX
+    budget, once the scores of every row pass half of it.
+    """
+    budget = _lx_budget_bytes()
+    row_bytes = cols * torch.float32.itemsize
+    if rows * row_bytes * _LOOP_MIN_BUDGET_FRACTION <= budget:
         return None
-    return TILE_ROWS
+    most = min(rows - 1, budget // (_BLOCK_MAX_BUDGET_FRACTION * row_bytes))
+    block = next((r for r in range(most, 0, -1) if rows % r == 0), 0)
+    return block if block >= _MIN_BLOCK_ROWS else None
 
 
 def gumbel_max(

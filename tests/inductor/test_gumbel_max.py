@@ -97,20 +97,30 @@ class TestGumbelMax:
         assert torch.equal(_draw(logits, temperature, keys), whole)
 
 
+# The block each core count measured fastest, and None where the loop lost.
 @pytest.mark.parametrize(
-    "rows, cols, tile",
+    "cores, rows, cols, tile",
     [
-        (64, 262_144, 16),
-        (32, 262_144, 16),
-        (64, 129_024, 16),
-        (16, 262_144, None),
-        (32, 129_024, None),
-        (64, 51_200, None),
-        (8, 262_144, None),
-        (48, 1_048_576, 16),
-        (40, 262_144, None),
-        (16, 1_048_576, None),
+        (32, 64, 262_144, 16),
+        (32, 32, 262_144, 16),
+        (32, 64, 129_024, 32),
+        (32, 16, 262_144, None),
+        (32, 32, 129_024, None),
+        (32, 64, 51_200, None),
+        (32, 8, 262_144, None),
+        (16, 64, 262_144, 8),
+        (16, 32, 262_144, 8),
+        (16, 16, 262_144, 8),
+        (16, 64, 129_024, 16),
+        (16, 32, 129_024, 16),
+        (8, 64, 262_144, 4),
+        (8, 8, 262_144, 4),
+        (8, 16, 129_024, 8),
+        (8, 4, 262_144, None),
     ],
 )
-def test_tile_rows(rows, cols, tile):
+def test_tile_rows(monkeypatch, cores, rows, cols, tile):
+    from torch_spyre._inductor import config
+
+    monkeypatch.setattr(config, "sencores", cores)
     assert gm.tile_rows(rows, cols) == tile
