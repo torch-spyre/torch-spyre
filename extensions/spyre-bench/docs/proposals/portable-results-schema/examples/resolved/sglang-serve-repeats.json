@@ -44,7 +44,10 @@
         "registry_version": "2026.12",
         "run.purpose": "upload",
         "run.repeat_count": "3",
-        "run.validity": "external"
+        "run.validity": "external",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.request_throughput": "req/s"
       },
       "tags": []
     }

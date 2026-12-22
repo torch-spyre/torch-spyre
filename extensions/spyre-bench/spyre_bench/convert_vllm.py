@@ -70,9 +70,10 @@ _SERVE_PERCENTILE_RE = re.compile(r"^(?:mean|median|std|p\d+)_(?:ttft|tpot|itl|e
 
 # The schema a run_mode label names, for --run-mode on a record whose shape we do not recognise.
 _SCHEMA_OF_RUN_MODE = {"latency": "latency", "throughput": "throughput", "serve": "serve", "serving": "serve"}
-# The label a schema carries by default. "serving" matches the sweep cases in the shared catalog
-# (catalogs/llm, examples/real-vllm-bench); --run-mode serve spells it the other way.
-RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serving"}
+# The label a schema carries by default. `serve` is what every serving case under
+# suites/llm-serving/ declares, and what the DimensionRegistry's run_mode enum names;
+# `serving` is an accepted input alias only.
+RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serve"}
 RUN_MODES = tuple(_SCHEMA_OF_RUN_MODE)
 
 # Identity dimensions vLLM's client-side JSON reports itself, per schema: prop name <- record field.

@@ -1,7 +1,11 @@
 # Portable results schema — review package
 
 Draft, for review. The proposal is [`../portable-results-schema.md`](../portable-results-schema.md);
-this folder holds the machine-readable parts so reviewers can validate against them.
+this folder holds the machine-readable parts so reviewers can validate against them. The resolver
+exists: `spyre-bench resolve-results` (`spyre_bench/resolve_results.py`) turns an envelope into rows,
+the schema and both registries ship packaged as `spyre_bench/core/registries/*.json` byte-identical
+to the copies here, and every `resolved/` file below is that command's output rather than an
+illustration.
 
 | File | What it is |
 |---|---|
@@ -40,15 +44,18 @@ folds. Compare the pair:
 ```jsonc
 // examples/vllm-serve-repeats-existing.json  -- authored: 3 cases, same props, fold: mean
 "fold": "mean",
-"cases": [ {"props": {"concurrency": 5, "num_prompts": 200}, "iterations": 200, ...},   // x3
+"cases": [ {"load": {"concurrency": 5, "num_prompts": 200}, "iterations": 200, ...},   // x3
 ```
 
 ```jsonc
-// examples/resolved/vllm-serve-repeats-existing.json  -- emitted: 1 row
+// examples/resolved/vllm-serve-repeats-existing.json  -- emitted: 1 row, 10 props, 29 run props
 "iterations": 600,                       // summed
 "run_props": {
   "arch": "s390x",
-  "run.repeat_count": "3"                // derived here, never authored
+  "registry_version": "2026.12",
+  "run.repeat_count": "3",               // derived here, never authored
+  "unit.mean_ttft_ms": "ms",             // one per metric, 23 of them
+  ...
 }
 ```
 
@@ -65,16 +72,28 @@ Everything below is checked on every run of
 [`tests/test_docs_proposal_results.py`](../../../tests/test_docs_proposal_results.py), which the
 `bench-conformance` workflow runs: the schema is valid, all 7 envelopes validate, the mutations this
 folder claims are refused really are, the schema's enums equal the `DimensionRegistry`'s and
-`core/metric-context.yaml`'s, and **every prop count and every `benchmark_id` quoted here is derived
-from the `resolved/` file it describes rather than typed**. Counts and ids in this folder went stale
-between review rounds; now they cannot.
+`core/metric-context.yaml`'s, and **every prop count, run-prop count and `benchmark_id` quoted here
+is checked against the row `resolve_results` derives from the envelope**, not against the `resolved/`
+file beside it, which would let the two rot together. The counts live as `PROP_COUNTS` and
+`RUN_PROP_COUNTS` in that test and are typed there; of the figures below, only the full example's
+20 keys against the minimal 10 are also matched against this file's text, and every id quoted here
+must be one the test re-derives. Counts and ids in this folder went stale between review rounds.
 
 ```bash
 cd extensions/spyre-bench
 uv run --with pytest --with jsonschema python -m pytest -q tests/test_docs_proposal_results.py
 ```
 
-To check the schema by hand, from this directory:
+To resolve an envelope yourself — the real path, and what produced every `resolved/` file here:
+
+```bash
+spyre-bench resolve-results examples/vllm-serve-single.json             # rows to stdout
+spyre-bench resolve-results examples/vllm-serve-full.json --out rows.json --strict
+```
+
+`--strict` refuses what is otherwise only warned about (an unknown prop name, a prop the registry
+calls run context, a `serve` file stating no accelerator); `--no-schema` skips schema validation for
+a draft file. To check the schema alone, by hand, from this directory:
 
 ```bash
 pip install jsonschema
@@ -139,10 +158,11 @@ grouped path is an alias.
 `vllm-serve-full.json` resolves to 2 rows with **20 identity keys** — `accelerator`,
 `accelerator_count`, `engine`, `role`, `quantization`, `kv_cache_dtype` and the rest, all flat —
 while `arch`, `machine`, `image`, `ci_run_url`, `seed`, `registry_version`, `producer.*`, the three
-`native.vllm.*` flags and the stamped `run.validity` / `run.purpose` stay in `run_props` where
-nothing hashes them. Its six cases fold to two rows of `iterations` 600 with `run.repeat_count` `"3"`
-derived — an earlier draft authored three-sample arrays in one case instead, which folded nothing and
-let the repeat count be self-reported.
+`native.vllm.*` flags, a `unit.<metric>` for each of the 7 metrics and the stamped `run.validity` /
+`run.purpose` stay in `run_props` where nothing hashes them — **21 run props**, counting the
+`run.repeat_count` below. Its six cases fold to two rows of `iterations` 600 with
+`run.repeat_count` `"3"` derived — an earlier draft authored three-sample arrays in one case instead,
+which folded nothing and let the repeat count be self-reported.
 
 Dimensions equal to a registry default (`load_model_type`, `token_count_source`, `warmup_included`,
 the pipeline/expert/data parallelism) are stated in the file and **omitted from props**, which is
@@ -160,12 +180,16 @@ full dimension set from its first upload.
 `br_v0_2_json_schema.json` — which is how the earlier draft's invented `load_type`, `num_requests`,
 `input_tokens`, `output_tokens`, `dataset.name` and `model.revision` were found: BR v0.2 has none of
 them. `llm-d-br-adapter.json` maps it, and `llm-d-br-imported.json` is the envelope that comes out:
-**1 case** with 14 measurements, resolving to one row with **14 identity keys**, 19 run props and
+**1 case** with 14 measurements, resolving to one row with **14 identity keys**, **28 run props** and
 `iterations` 500. `br_version`, `br_run_uid`, `br_run_eid`, `br_stage`, the two `br_load_tool*` keys
 and `failed_requests` ride along as context; BR's `native.args` and `native.envars` flatten to
 `native.llm-d.*` and `native.inference-perf.*` run props, so nothing is promoted to a key just to
-survive. BR's `run.eid` groups the **stages** of one run rather than its repeats, so the adapter does
-not fold on it; repeats arrive as separate reports and are folded by matching identity.
+survive. `registry_version`, `producer.*`, the stamped `run.validity` / `run.purpose` and a
+`unit.<metric>` for each of the 9 metrics whose unit is known make up the rest; the five the
+`MetricRegistry` does not name and whose names carry no unit suffix — the two `br.*_s_per_token`
+metrics, `input_throughput`, `mean_input_length` and `mean_output_length` — carry no `unit.*`. BR's
+`run.eid` groups the **stages** of one run rather than its repeats, so the adapter does not fold on
+it; repeats arrive as separate reports and are folded by matching identity.
 
 Five dimensions the file states are **omitted from props** as registry defaults
 (`token_count_source`, `warmup_included`, the pipeline/expert/data parallelism), and three more are

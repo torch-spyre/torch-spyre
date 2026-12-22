@@ -83,7 +83,16 @@
         "producer.tool_version": "1.0.0",
         "registry_version": "2026.12",
         "run.purpose": "upload",
-        "run.validity": "external"
+        "run.validity": "external",
+        "unit.max_ttft_ms": "ms",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p50_ttft_ms": "ms",
+        "unit.p90_ttft_ms": "ms",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
       },
       "tags": []
     }
