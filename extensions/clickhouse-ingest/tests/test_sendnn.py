@@ -32,11 +32,12 @@ AID = "93c0abb3-ed25-5934-b811-31b6c149ba47"
 #   matmul  -> matmul_decode-n12800
 #   granite -> granite/config=full-model/mode=prefill-only
 # The granite one only agrees because the config string's layer and mode are split back apart; before
-# that it was f0ebde0b-2e2d-5b05-80c8-0ec6c860daa8, an id no torch-spyre row ever carried, so the
-# model half of the comparison joined nothing.
+# that it was an id no torch-spyre row ever carried, so the model half of the comparison joined nothing.
+# The FMS Granite run's operation is results.LEGACY_GRANITE_MODEL, not the bare family "granite"
+# (which merged every granite model into one benchmark), so its id is the one below.
 PROD_IDS = {
     "matmul": "3c086bfe-db98-51f8-a661-908f073dc177",
-    "granite": "c214d6b3-cf67-5f71-81ff-e7db0db942df",
+    "granite-8b-fms": "d8db0255-bb95-5269-9b00-1391f103e4da",
 }
 
 
@@ -71,8 +72,8 @@ def test_the_merged_report_lands_on_prods_benchmark_ids():
     # config_name and run_mode split out of the one config string, the way report.xml's own
     # `config__`/`mode__` tags already arrive. bs/pl stay as props: they are not hashed.
     assert granite["props"] == {
-        "record_type": "model", "config_name": "full_model", "run_mode": "prefill_only",
-        "batch_size": "1", "prompt_length": "512",
+        "record_type": "model", "model": "granite-8b-fms", "config_name": "full_model",
+        "run_mode": "prefill_only", "batch_size": "1", "prompt_length": "512",
     }  # fmt: skip
 
 

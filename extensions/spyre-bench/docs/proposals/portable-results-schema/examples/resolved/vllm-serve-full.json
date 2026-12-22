@@ -1,0 +1,180 @@
+{
+  "benchmarks": [
+    {
+      "backend": "spyre",
+      "iterations": 600,
+      "measurements": {
+        "count": [
+          200,
+          200,
+          200
+        ],
+        "mean_itl_ms": [
+          120.67,
+          122.41,
+          119.88
+        ],
+        "mean_ttft_ms": [
+          379.49,
+          391.02,
+          372.18
+        ],
+        "output_throughput": [
+          39.485,
+          38.902,
+          39.871
+        ],
+        "p99_ttft_ms": [
+          1608.01,
+          1701.44,
+          1572.9
+        ],
+        "request_throughput": [
+          0.6075,
+          0.5981,
+          0.6142
+        ],
+        "sum_e2el_ms": [
+          1620395.4,
+          1648112.0,
+          1601884.2
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
+      "props": {
+        "accelerator": "spyre",
+        "accelerator_count": 4,
+        "accelerator_memory_gib": 128,
+        "accelerator_vendor": "ibm",
+        "attention_backend": "flash",
+        "concurrency": 5,
+        "dataset": "trace-aiops",
+        "engine": "vllm",
+        "input_len": 200,
+        "kv_cache_dtype": "fp8",
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "model_revision": "a1b2c3d4e5f6",
+        "num_prompts": 200,
+        "quantization": "w8a8",
+        "role": "aggregate",
+        "run_mode": "serve",
+        "tensor_parallel": 4
+      },
+      "run_props": {
+        "arch": "s390x",
+        "ci_run_url": "https://ci.example.invalid/runs/13749",
+        "image": "quay.io/spyre/vllm@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "machine": "spyre-node7",
+        "native.vllm.--disable-log-requests": "true",
+        "native.vllm.--enable-chunked-prefill": "true",
+        "native.vllm.--scheduling-policy": "fcfs",
+        "producer.tool": "vllm",
+        "producer.tool_version": "0.11.0",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.repeat_count": "3",
+        "run.validity": "external",
+        "seed": 1234,
+        "unit.count": "1",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.sum_e2el_ms": "ms"
+      },
+      "tags": []
+    },
+    {
+      "backend": "spyre",
+      "iterations": 600,
+      "measurements": {
+        "count": [
+          200,
+          200,
+          200
+        ],
+        "mean_itl_ms": [
+          138.2,
+          139.77,
+          137.44
+        ],
+        "mean_ttft_ms": [
+          812.03,
+          828.6,
+          801.47
+        ],
+        "output_throughput": [
+          112.77,
+          111.94,
+          113.82
+        ],
+        "p99_ttft_ms": [
+          3380.7,
+          3471.22,
+          3310.08
+        ],
+        "request_throughput": [
+          1.8124,
+          1.7998,
+          1.8301
+        ],
+        "sum_e2el_ms": [
+          1824520.0,
+          1841003.6,
+          1812277.4
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
+      "props": {
+        "accelerator": "spyre",
+        "accelerator_count": 4,
+        "accelerator_memory_gib": 128,
+        "accelerator_vendor": "ibm",
+        "attention_backend": "flash",
+        "concurrency": 16,
+        "dataset": "trace-aiops",
+        "engine": "vllm",
+        "input_len": 200,
+        "kv_cache_dtype": "fp8",
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "model_revision": "a1b2c3d4e5f6",
+        "num_prompts": 200,
+        "quantization": "w8a8",
+        "role": "aggregate",
+        "run_mode": "serve",
+        "tensor_parallel": 4
+      },
+      "run_props": {
+        "arch": "s390x",
+        "ci_run_url": "https://ci.example.invalid/runs/13749",
+        "image": "quay.io/spyre/vllm@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "machine": "spyre-node7",
+        "native.vllm.--disable-log-requests": "true",
+        "native.vllm.--enable-chunked-prefill": "true",
+        "native.vllm.--scheduling-policy": "fcfs",
+        "producer.tool": "vllm",
+        "producer.tool_version": "0.11.0",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.repeat_count": "3",
+        "run.validity": "external",
+        "seed": 1234,
+        "unit.count": "1",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.sum_e2el_ms": "ms"
+      },
+      "tags": []
+    }
+  ]
+}

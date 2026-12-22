@@ -28,6 +28,7 @@ from unittest.mock import patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
 
 import sympy
+from sympy import FiniteSet, Interval, S, oo
 import torch
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
@@ -36,13 +37,14 @@ from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
     InputBuffer,
+    InputsKernel,
     MutationLayoutSHOULDREMOVE,
     Operation,
     Reduction,
 )
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import run_and_get_code
-from torch._inductor.virtualized import V
+from torch._inductor.virtualized import V, ops
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -53,11 +55,22 @@ from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes
 from torch_spyre._inductor.codegen import superdsc
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
-from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
+from torch_spyre._inductor.ir import (
+    FixedTiledLayout,
+    SpyreConstantFallback,
+    SpyreEmptyFallback,
+)
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+from torch_spyre._inductor import padding
 from torch_spyre._inductor.padding import (
+    ArgNameToIndexTracer,
+    DomainRangeSolver,
+    InvalidDomain,
+    SetDtype,
+    SetDtypeTracer,
     _compute_digits,
     _is_dense_flattened_coordinate,
     _is_nonoverlapping_aligned_stick_coordinate,
@@ -74,7 +87,6 @@ from utils_inductor import (
     total_core_split,
     cached_randn,
 )
-
 
 Ts = TypeVarTuple("Ts")
 
@@ -137,6 +149,33 @@ class TestRestickifyInputLoop(unittest.TestCase):
                         .expand(batch, 32)
                     )
                     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
+
+
+class TestRestickifyInputCatOutput(unittest.TestCase):
+    """A restickify reading a ``cat`` output pads that output in place.
+
+    The rows stacked by the ``cat`` fill part of a stick, so the restickify of
+    the stacked buffer reads a whole-stick window past its last row.
+    """
+
+    def test_cat_of_column_chunks_stacked_as_rows(self) -> None:
+        # (input shape, chunks): 8 and 16 stacked rows fill part of a float32
+        # stick; 32 fill it whole, which needs no padding.
+        for shape, chunks in (((4, 8192), 2), ((1, 65536), 16), ((8, 16384), 4)):
+            with self.subTest(shape=shape, chunks=chunks):
+                width = shape[1] // chunks
+
+                def fn(x):
+                    stacked = torch.cat(
+                        [x[:, i * width : (i + 1) * width] for i in range(chunks)], 0
+                    )
+                    return torch.topk(stacked, 64, dim=1).values
+
+                torch.compiler.reset()
+                # Distinct integers below 2**24 are exact in float32.
+                x = torch.randperm(math.prod(shape)).float().reshape(shape)
+                out = torch.compile(fn, dynamic=False)(x.to("spyre")).cpu()
+                torch.testing.assert_close(out, fn(x), atol=0.0, rtol=0.0)
 
 
 class TestRestickifyInputCoordinate(unittest.TestCase):
@@ -274,6 +313,972 @@ class TestSlicedRestickifyNewStick(unittest.TestCase):
         in_coords = [d1, sympy.Mod(d0, 4), sympy.floor(d0 / 4)]
 
         self.assertFalse(_is_one_dense_run(in_coords, d0, [1, 2]))
+
+
+# ---------------------------------------------------------------------------
+# Padding-value propagation: DomainRangeSolver, SetDtypeTracer,
+# ArgNameToIndexTracer. These are pure set computations and need no device.
+# ---------------------------------------------------------------------------
+
+_I = sympy.Symbol("i")
+_NON_NEG = Interval(0, oo)
+_NAN = padding._NAN
+
+
+def _rationalize(s):
+    return s.xreplace({f: sympy.nsimplify(f) for f in s.atoms(sympy.Float)})
+
+
+class TestDomainRangeSolver(unittest.TestCase):
+    """The solver maps the set of possible padding values through each op.
+
+    The image it returns must contain every value the op can produce from the
+    input set (soundness); where it can, it is the exact image.
+    """
+
+    def setUp(self) -> None:
+        self.s = DomainRangeSolver()
+
+    def assertSetEqual(self, actual, expected) -> None:
+        # Compare by inclusion: sympy compares sets structurally, so {0.0} and
+        # {0}, or Range(1, 4) and {1, 2, 3}, are not ==. Floats become
+        # rationals so that inclusion of float and integer bounds is decidable.
+        actual, expected = _rationalize(actual), _rationalize(expected)
+        self.assertTrue(
+            actual.is_subset(expected) and expected.is_subset(actual),
+            f"{actual} != {expected}",
+        )
+
+    def assertSubset(self, sub, sup) -> None:
+        self.assertTrue(sub.is_subset(sup), f"{sub} is not a subset of {sup}")
+
+    def assertRaisesDomain(
+        self, fn, *args, func: str, domain=None, arg_index: int = 0
+    ) -> InvalidDomain:
+        with self.assertRaises(InvalidDomain) as ctx:
+            fn(*args)
+        self.assertEqual(ctx.exception.func, func)
+        self.assertEqual(ctx.exception.arg_index, arg_index)
+        if domain is not None:
+            self.assertSetEqual(ctx.exception.domain, domain)
+        return ctx.exception
+
+    # -- finite sets: evaluated exactly ----------------------------------------
+
+    def test_constant_is_singleton(self) -> None:
+        self.assertSetEqual(self.s.constant(2.5, torch.float16), FiniteSet(2.5))
+
+    def test_unary_on_finite_set_maps_each_element(self) -> None:
+        self.assertSetEqual(self.s.exp(FiniteSet(0)), FiniteSet(1.0))
+        self.assertSetEqual(self.s.relu(FiniteSet(-2, 3)), FiniteSet(0, 3))
+        self.assertSetEqual(self.s.neg(FiniteSet(1, -4)), FiniteSet(-1, 4))
+        self.assertSetEqual(self.s.abs(FiniteSet(-2, 3)), FiniteSet(2, 3))
+        self.assertSetEqual(self.s.square(FiniteSet(-2, 1)), FiniteSet(1, 4))
+        self.assertSetEqual(self.s.sigmoid(FiniteSet(0)), FiniteSet(0.5))
+        self.assertSetEqual(self.s.tanh(FiniteSet(0)), FiniteSet(0))
+        self.assertSetEqual(self.s.silu(FiniteSet(0)), FiniteSet(0))
+        self.assertSetEqual(self.s.reciprocal(FiniteSet(2)), FiniteSet(0.5))
+        self.assertSetEqual(
+            self.s.softplus(FiniteSet(0), 1.0, 20.0), FiniteSet(math.log(2))
+        )
+        # Above the threshold softplus is the identity, as in torch.
+        self.assertSetEqual(self.s.softplus(FiniteSet(100), 1.0, 20.0), FiniteSet(100))
+
+    def test_binary_on_finite_sets_is_cartesian(self) -> None:
+        self.assertSetEqual(
+            self.s.add(FiniteSet(0, 1), FiniteSet(10)), FiniteSet(10, 11)
+        )
+        self.assertSetEqual(
+            self.s.mul(FiniteSet(0, 2), FiniteSet(3, 4)), FiniteSet(0, 6, 8)
+        )
+        self.assertSetEqual(
+            self.s.sub(FiniteSet(0), FiniteSet(1, 2)), FiniteSet(-1, -2)
+        )
+        self.assertSetEqual(self.s.truediv(FiniteSet(0), FiniteSet(2)), FiniteSet(0))
+        self.assertSetEqual(
+            self.s.maximum(FiniteSet(0), FiniteSet(-1, 2)), FiniteSet(0, 2)
+        )
+        self.assertSetEqual(
+            self.s.minimum(FiniteSet(0), FiniteSet(-1, 2)), FiniteSet(-1, 0)
+        )
+
+    def test_equal_values_of_different_types_merge(self) -> None:
+        # sympy keeps {0, 0.0} as two elements; every result is a float.
+        self.assertEqual(len(self.s.add(FiniteSet(0), FiniteSet(0, 0.0))), 1)
+
+    def test_finite_set_values_like_the_device(self) -> None:
+        # Overflow and underflow as in floating point.
+        self.assertSetEqual(self.s.exp(FiniteSet(1000)), FiniteSet(oo))
+        self.assertSetEqual(self.s.exp(FiniteSet(-1e4)), FiniteSet(0))
+        self.assertSetEqual(self.s.sigmoid(FiniteSet(-1000)), FiniteSet(0))
+        self.assertSetEqual(self.s.square(FiniteSet(1e300)), FiniteSet(oo))
+        # Undefined results are NaN, not a crash.
+        self.assertSetEqual(self.s.mul(FiniteSet(0), FiniteSet(oo)), FiniteSet(_NAN))
+        self.assertSetEqual(self.s.add(FiniteSet(oo), FiniteSet(-oo)), FiniteSet(_NAN))
+        self.assertSetEqual(self.s.log(FiniteSet(oo)), FiniteSet(oo))
+
+    def test_comparisons(self) -> None:
+        self.assertSetEqual(self.s.eq(FiniteSet(0), FiniteSet(0)), FiniteSet(1))
+        self.assertSetEqual(self.s.lt(FiniteSet(1), FiniteSet(0)), FiniteSet(0))
+        self.assertSetEqual(self.s.ne(FiniteSet(0, 1), FiniteSet(0)), FiniteSet(0, 1))
+        self.assertSetEqual(
+            self.s.logical_and(FiniteSet(1), FiniteSet(0)), FiniteSet(0)
+        )
+        self.assertSetEqual(self.s.logical_or(FiniteSet(1), FiniteSet(0)), FiniteSet(1))
+        # Not both finite sets: any boolean.
+        self.assertSetEqual(self.s.lt(FiniteSet(0), S.Reals), FiniteSet(0, 1))
+
+    def test_comparisons_compare_by_value(self) -> None:
+        # Computed values are sympy Floats and constants are Integers, which
+        # sympy does not compare equal.
+        zero = self.s.mul(FiniteSet(0), FiniteSet(2))
+        self.assertEqual(zero, FiniteSet(sympy.Float(0.0)))
+        self.assertSetEqual(self.s.eq(zero, FiniteSet(0)), FiniteSet(1))
+        self.assertSetEqual(self.s.ne(zero, FiniteSet(0)), FiniteSet(0))
+        self.assertSetEqual(self.s.eq(FiniteSet(1), FiniteSet(1.0)), FiniteSet(1))
+        self.assertSetEqual(self.s.ne(FiniteSet(oo), FiniteSet(oo)), FiniteSet(0))
+
+    def test_bool_constant_is_zero_or_one(self) -> None:
+        true, false = (
+            self.s.constant(True, torch.bool),
+            self.s.constant(False, torch.bool),
+        )
+        self.assertEqual((true, false), (FiniteSet(1), FiniteSet(0)))
+        self.assertSetEqual(self.s.eq(true, FiniteSet(1)), FiniteSet(1))
+        self.assertSetEqual(self.s.add(true, FiniteSet(1)), FiniteSet(2))
+
+    # -- anything else: the signs of the result, within the op's range --------
+
+    @parametrize(
+        "op,image",
+        [
+            ("abs", Interval(0, oo)),
+            ("exp", Interval(0, oo).union(FiniteSet(oo))),
+            ("neg", S.Reals),
+            ("sigmoid", Interval(0, 1)),
+            ("silu", Interval(-0.279, oo)),
+            ("square", Interval(0, oo).union(FiniteSet(oo))),
+            ("tanh", Interval(-1, 1)),
+        ],
+    )
+    def test_unary_on_unknown_values_is_the_range(self, op, image) -> None:
+        self.assertSetEqual(getattr(self.s, op)(S.Reals), image)
+
+    def test_unary_keeps_the_sign(self) -> None:
+        pos = Interval.open(0, oo)
+        self.assertSetEqual(self.s.abs(pos), pos)
+        self.assertSetEqual(self.s.neg(pos), Interval.open(-oo, 0))
+        self.assertSetEqual(self.s.tanh(pos), Interval.Lopen(0, 1))
+        # exp of a negative underflows to 0 but is not negative.
+        self.assertSetEqual(self.s.exp(Interval.open(-oo, 0)), _NON_NEG)
+        self.assertSetEqual(self.s.reciprocal(pos), pos.union(FiniteSet(oo)))
+
+    def test_sign_rule_models_underflow_and_overflow(self) -> None:
+        pos = Interval.open(0, oo)
+        # A sum of positives is at least the larger one: never 0, maybe inf.
+        self.assertSetEqual(self.s.add(pos, pos), pos.union(FiniteSet(oo)))
+        # A product of positives can underflow to 0.
+        self.assertSetEqual(self.s.mul(pos, pos), _NON_NEG.union(FiniteSet(oo)))
+        # silu and square of a tiny positive underflow to 0.
+        self.assertTrue(self.s.silu(pos).contains(0))
+        self.assertTrue(self.s.square(pos).contains(0))
+        # Without a sign to go on, overflow makes +-inf possible.
+        self.assertSetEqual(
+            self.s.add(S.Reals, S.Reals), S.Reals.union(FiniteSet(-oo, oo))
+        )
+        self.assertSetEqual(self.s.sub(pos, pos), S.Reals)
+
+    def test_sign_rule_finds_undefined_results(self) -> None:
+        # 0 * oo is NaN: it is possible when the operands can be 0 and oo.
+        extended = _NON_NEG.union(FiniteSet(oo))
+        self.assertTrue(self.s.mul(extended, extended).has(_NAN))
+        self.assertFalse(self.s.mul(_NON_NEG, _NON_NEG).has(_NAN))
+
+    def test_device_saturates_to_range_bounds(self) -> None:
+        # sigmoid(-20) is 0 and tanh(10) is 1 in fp16, so the bounds are closed.
+        self.assertTrue(self.s.sigmoid(S.Reals).contains(0))
+        self.assertTrue(self.s.sigmoid(S.Reals).contains(1))
+        self.assertTrue(self.s.tanh(S.Reals).contains(-1))
+        self.assertTrue(self.s.exp(S.Reals).contains(0))
+        # silu's fp16 minimum is -0.27856, below the real minimum -0.27846.
+        self.assertTrue(self.s.silu(S.Reals).contains(-0.27856))
+
+    def test_positive_denominator_needs_no_mask(self) -> None:
+        # 1 / (1 + exp(-x)): a positive plus a non-negative is positive.
+        denominator = self.s.add(FiniteSet(1), self.s.exp(self.s.neg(S.Reals)))
+        self.assertFalse(denominator.contains(0))
+        self.assertTrue(denominator.is_subset(self.s.extended_non_zero_reals))
+        self.s.reciprocal(denominator)
+        self.s.truediv(FiniteSet(1), denominator)
+
+    def test_epsilon_keeps_rsqrt_in_domain(self) -> None:
+        # rsqrt(v + eps) for a non-negative v (a variance or a square).
+        variance = _NON_NEG.union(FiniteSet(oo))
+        self.s.rsqrt(self.s.add(variance, FiniteSet(1e-5)))
+        # x * x of an unknown x is not known to be non-negative: the solver
+        # cannot tell x * x from x * y (TODO: track repeated operands).
+        with self.assertRaises(InvalidDomain):
+            self.s.rsqrt(self.s.add(self.s.mul(S.Reals, S.Reals), FiniteSet(1e-5)))
+
+    def test_log_of_sigmoid_masks(self) -> None:
+        # sigmoid saturates to 0 on the device, so log's input may be 0.
+        with self.assertRaises(InvalidDomain):
+            self.s.log(self.s.sigmoid(S.Reals))
+
+    # -- max, min, relu, clamp: exact set algebra ---------------------------------
+
+    def test_max_min_bound_attained_where_one_argument_dominates(self) -> None:
+        # max(x, 0) = 0 for every x <= 0, so 0 is attained.
+        self.assertSetEqual(self.s.maximum(S.Reals, Interval(0, 1)), _NON_NEG)
+        self.assertSetEqual(self.s.maximum(S.Reals, FiniteSet(0)), _NON_NEG)
+        self.assertSetEqual(self.s.minimum(S.Reals, Interval(0, 1)), Interval(-oo, 1))
+        # relu is max(x, 0): 0 is attained for every x <= 0.
+        self.assertSetEqual(self.s.relu(S.Reals), _NON_NEG)
+        self.assertSetEqual(self.s.relu(Interval.open(-1, 1)), Interval.Ropen(0, 1))
+        self.assertSetEqual(self.s.relu(Interval.open(-oo, 0)), FiniteSet(0))
+
+    def test_max_min_exact_image(self) -> None:
+        # Values of one argument below every value of the other are not in
+        # the image of max.
+        self.assertSetEqual(
+            self.s.maximum(Interval.Lopen(0, 1), Interval.Ropen(0, 1)),
+            Interval.Lopen(0, 1),
+        )
+        self.assertSetEqual(
+            self.s.maximum(Interval.open(0, 1), Interval.open(0, 1)),
+            Interval.open(0, 1),
+        )
+        self.assertSetEqual(self.s.maximum(S.EmptySet, S.Reals), S.EmptySet)
+
+    def test_max_min_keep_infinities(self) -> None:
+        # max(oo, 1) = oo: an extended set keeps its infinite points.
+        extended = _NON_NEG.union(FiniteSet(oo))
+        self.assertSetEqual(
+            self.s.maximum(extended, FiniteSet(1)),
+            Interval(1, oo).union(FiniteSet(oo)),
+        )
+        self.assertSetEqual(self.s.minimum(extended, FiniteSet(1)), Interval(0, 1))
+        neg_extended = Interval(-oo, 0).union(FiniteSet(-oo))
+        self.assertSetEqual(self.s.minimum(neg_extended, FiniteSet(1)), neg_extended)
+
+    def test_clamp_floor_where(self) -> None:
+        self.assertSetEqual(self.s.clamp(S.Reals, 0, 1), Interval(0, 1))
+        self.assertSetEqual(self.s.clamp(S.Reals, min=0), _NON_NEG)
+        # Values outside the range move to the nearest bound.
+        self.assertSetEqual(self.s.clamp(FiniteSet(5), 0, 1), FiniteSet(1))
+        self.assertSetEqual(
+            self.s.clamp(FiniteSet(-3, 0.5, 9), 0, 1), FiniteSet(0, 0.5, 1)
+        )
+        self.assertSetEqual(self.s.clamp(Interval(2, 3), 0, 1), FiniteSet(1))
+        # floor(0.5) = 0 is in the image although 0 is not in the input.
+        self.assertSetEqual(self.s.floor(Interval(0.5, 3)), FiniteSet(0, 1, 2, 3))
+        self.assertSetEqual(self.s.floor(FiniteSet(0.5)), FiniteSet(0))
+        self.assertSetEqual(self.s.floor(FiniteSet(-0.5, 2.7)), FiniteSet(-1, 2))
+        self.assertSetEqual(self.s.floor(Interval(0.2, 0.7)), FiniteSet(0))
+        self.assertSetEqual(self.s.floor(S.Reals), S.Integers)
+        self.assertSetEqual(
+            self.s.floor(Interval(-oo, 1.5).union(FiniteSet(-oo))),
+            S.Integers.intersect(Interval(-oo, 1)).union(FiniteSet(-oo)),
+        )
+        self.assertSetEqual(self.s.floor(FiniteSet(oo, -oo)), FiniteSet(oo, -oo))
+        # The motivating case: sigmoid of zero padding is 0.5, whose floor is
+        # 0, so a following reciprocal must see 0 in its input, not EmptySet.
+        floored = self.s.floor(self.s.sigmoid(FiniteSet(0)))
+        self.assertSetEqual(floored, FiniteSet(0))
+        with self.assertRaises(padding.InvalidDomain):
+            self.s.reciprocal(floored)
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), FiniteSet(0), FiniteSet(2)), FiniteSet(0, 2)
+        )
+
+    def test_range_fallbacks_contain_the_range(self) -> None:
+        # Ops without an exact image return a superset of their range.
+        self.assertSubset(Interval(-0.17, 5), self.s.gelu(S.Reals))
+        self.assertSubset(_NON_NEG, self.s.layernormscale(S.Reals, 1e-5))
+        self.assertSetEqual(self.s.to_dtype(FiniteSet(3), torch.float32), FiniteSet(3))
+
+    def test_unknown_op_returns_user_values(self) -> None:
+        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
+            self.assertSetEqual(self.s._default("foo", (FiniteSet(0),), {}), S.Reals)
+        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
+            self.assertTrue(self.s._default("foo", (FiniteSet(0),), {}).has(_NAN))
+
+    # -- domain checks ----------------------------------------------------------
+
+    def test_domain_violations_raise(self) -> None:
+        zero = FiniteSet(0)
+        self.assertRaisesDomain(self.s.log, zero, func="log")
+        self.assertRaisesDomain(self.s.log, FiniteSet(-1), func="log")
+        self.assertRaisesDomain(self.s.rsqrt, zero, func="rsqrt")
+        self.assertRaisesDomain(self.s.reciprocal, zero, func="reciprocal")
+        self.assertRaisesDomain(
+            self.s.sqrt, FiniteSet(-1), func="sqrt", domain=_NON_NEG
+        )
+        # truediv blames the divisor and uses the realdiv mask key.
+        self.assertRaisesDomain(
+            self.s.truediv, FiniteSet(1), zero, func="realdiv", arg_index=1
+        )
+
+    def test_domain_satisfied_does_not_raise(self) -> None:
+        self.assertSetEqual(self.s.log(FiniteSet(1)), FiniteSet(0))
+        self.assertSetEqual(self.s.rsqrt(FiniteSet(4)), FiniteSet(0.5))
+        self.assertSetEqual(self.s.sqrt(FiniteSet(0)), FiniteSet(0))
+        # The mask values for these ops (inf, see _PADDING_MASK_VALUES) are
+        # in the extended domain.
+        self.assertSetEqual(self.s.reciprocal(FiniteSet(oo)), FiniteSet(0))
+        self.assertSetEqual(self.s.rsqrt(FiniteSet(oo)), FiniteSet(0))
+        self.assertSetEqual(self.s.truediv(FiniteSet(1), FiniteSet(oo)), FiniteSet(0))
+
+    def test_indirect_indexing_requires_zero_padding(self) -> None:
+        self.assertEqual(
+            self.s.indirect_indexing(FiniteSet(0), 4), padding._INDIRECT_INDEX_SYM
+        )
+        # The second indirect_indexing call: arg_index is the call's ordinal.
+        self.assertRaisesDomain(
+            self.s.indirect_indexing,
+            FiniteSet(0, 1),
+            4,
+            func="indirect_indexing",
+            domain=FiniteSet(0),
+            arg_index=1,
+        )
+
+    def test_indirect_indexing_blames_its_call_ordinal(self) -> None:
+        # index_put with several index tensors: the third call is the one
+        # whose operand is rejected, so arg_index names it, not operand 0.
+        self.s.indirect_calls = 0
+        self.s.indirect_indexing(FiniteSet(0), 4)
+        self.s.indirect_indexing(FiniteSet(0), 4)
+        with self.assertRaises(padding.InvalidDomain) as ctx:
+            self.s.indirect_indexing(FiniteSet(0, 1), 4)
+        self.assertEqual(ctx.exception.func, "indirect_indexing")
+        self.assertEqual(ctx.exception.arg_index, 2)
+
+    def test_indirect_indexing_admits_a_computed_zero(self) -> None:
+        # A zero computed by _evaluate is a sympy Float, not Integer(0).
+        zero = self.s.mul(FiniteSet(0), FiniteSet(2))
+        self.assertEqual(self.s.indirect_indexing(zero, 4), padding._INDIRECT_INDEX_SYM)
+        self.assertEqual(
+            self.s.indirect_indexing(zero.union(FiniteSet(0)), 4),
+            padding._INDIRECT_INDEX_SYM,
+        )
+
+    # -- reductions -------------------------------------------------------------
+
+    def test_sum_reduction(self) -> None:
+        self.assertSetEqual(
+            self.s.reduction(torch.float16, torch.float16, "sum", FiniteSet(0)),
+            S.Reals,
+        )
+        self.assertRaisesDomain(
+            self.s.reduction,
+            torch.float16,
+            torch.float16,
+            "sum",
+            FiniteSet(0, 1),
+            func="sum",
+            domain=FiniteSet(0),
+        )
+
+    @parametrize(
+        "reduction_type,dtype,pad",
+        [
+            ("max", torch.float16, padding._FP16_MIN),
+            ("min", torch.float16, padding._FP16_MAX),
+            ("max", torch.float32, padding._FP32_MIN),
+            ("min", torch.float32, padding._FP32_MAX),
+        ],
+    )
+    def test_max_min_reduction_requires_identity(
+        self, reduction_type, dtype, pad
+    ) -> None:
+        self.assertRaisesDomain(
+            self.s.reduction,
+            dtype,
+            dtype,
+            reduction_type,
+            FiniteSet(0),
+            func=reduction_type,
+            domain=FiniteSet(pad),
+        )
+        self.assertSetEqual(
+            self.s.reduction(dtype, dtype, reduction_type, FiniteSet(pad)), S.Reals
+        )
+
+    def test_batchmatmul_needs_one_zero_padded_operand(self) -> None:
+        for value in [
+            (FiniteSet(0), S.Reals),
+            (S.Reals, FiniteSet(0)),
+            (FiniteSet(0), FiniteSet(0)),
+        ]:
+            self.assertSetEqual(
+                self.s.reduction(torch.float16, torch.float16, BATCH_MATMUL_OP, value),
+                FiniteSet(0),
+            )
+        self.assertRaisesDomain(
+            self.s.reduction,
+            torch.float16,
+            torch.float16,
+            BATCH_MATMUL_OP,
+            (S.Reals, S.Reals),
+            func=BATCH_MATMUL_OP,
+            domain=FiniteSet(0),
+        )
+
+
+instantiate_parametrized_tests(TestDomainRangeSolver)
+
+
+_NAN_SET = FiniteSet(_NAN)
+
+
+class TestDomainRangeSolverNaN(unittest.TestCase):
+    """In strict mode the padding of unknown memory may hold NaN.
+
+    NaN is a set element (padding._NAN) that pointwise ops propagate, that
+    comparisons turn into either boolean, and that no domain admits.
+    """
+
+    def setUp(self) -> None:
+        self.s = DomainRangeSolver()
+
+    def assertSetEqual(self, actual, expected) -> None:  # noqa: N802
+        TestDomainRangeSolver.assertSetEqual(self, actual, expected)
+
+    def test_strict_mode_user_values_hold_nan(self) -> None:
+        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
+            values = padding._user_values()
+        self.assertTrue(values.has(_NAN))
+        self.assertTrue(values.is_superset(S.Reals))
+
+    def test_unlisted_input_kernel_holds_any_value(self) -> None:
+        # An extern kernel with no _ASSUMED_PADDING entry must not crash the
+        # compile; its padding is unknown.
+        class UnlistedKernel(InputsKernel):
+            pass
+
+        op = UnlistedKernel.__new__(UnlistedKernel)
+        op.name = "buf0"
+        tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
+        for strict in (False, True):
+            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
+                with self.assertLogs(padding.logger, "WARNING"):
+                    tracer.handle_graph_input(op, padded=True)
+                self.assertSetEqual(tracer.buffer_range["buf0"], padding._user_values())
+
+    def test_strict_mode_applies_to_assumed_padding(self) -> None:
+        # The assumed padding of a fallback output follows the flag at trace
+        # time, not at import time.
+        op = SpyreEmptyFallback.__new__(SpyreEmptyFallback)
+        op.name = "buf0"
+        tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
+        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
+            tracer.handle_graph_input(op, padded=True)
+        self.assertTrue(tracer.buffer_range["buf0"].has(_NAN))
+        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
+            tracer.handle_graph_input(op, padded=True)
+        self.assertSetEqual(tracer.buffer_range["buf0"], S.Reals)
+
+    def test_nan_mixes_with_numbers(self) -> None:
+        # S.NaN cannot share a set with numbers; the marker can.
+        self.assertEqual(len(FiniteSet(0, _NAN)), 2)
+        self.assertEqual(
+            padding._without_nan(Interval(0, oo).union(FiniteSet(oo, _NAN))),
+            (Interval(0, oo).union(FiniteSet(oo)), True),
+        )
+        self.assertEqual(padding._without_nan(S.Reals), (S.Reals, False))
+
+    @parametrize(
+        "op",
+        [
+            "abs",
+            "exp",
+            "floor",
+            "neg",
+            "relu",
+            "sigmoid",
+            "silu",
+            "square",
+            "tanh",
+            "gelu",
+        ],
+    )
+    def test_unary_propagates_nan(self, op) -> None:
+        for x in (_NAN_SET, S.Reals.union(_NAN_SET), FiniteSet(0, _NAN)):
+            result = getattr(self.s, op)(x)
+            self.assertTrue(result.has(_NAN), f"{op}({x}) = {result}")
+            real, _ = padding._without_nan(result)
+            self.assertSetEqual(real, getattr(self.s, op)(padding._without_nan(x)[0]))
+
+    @parametrize("op", ["add", "sub", "mul", "truediv", "maximum", "minimum"])
+    def test_binary_propagates_nan(self, op) -> None:
+        # NaN from either argument; the real values still combine. A NaN
+        # divisor is outside truediv's domain (test_nan_is_in_no_domain).
+        fn = getattr(self.s, op)
+        self.assertSetEqual(fn(_NAN_SET, FiniteSet(1)), _NAN_SET)
+        if op != "truediv":
+            self.assertSetEqual(fn(FiniteSet(1), _NAN_SET), _NAN_SET)
+        result = fn(FiniteSet(2, _NAN), FiniteSet(1))
+        self.assertSetEqual(result, fn(FiniteSet(2), FiniteSet(1)).union(_NAN_SET))
+
+    def test_other_pointwise_propagate_nan(self) -> None:
+        self.assertSetEqual(self.s.clamp(FiniteSet(5, _NAN), 0, 1), FiniteSet(1, _NAN))
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), FiniteSet(0, _NAN), FiniteSet(2)),
+            FiniteSet(0, 2, _NAN),
+        )
+        self.assertSetEqual(self.s.softplus(_NAN_SET, 1.0, 20.0), _NAN_SET)
+
+    def test_where_keeps_the_other_branch_of_a_nan_only_branch(self) -> None:
+        # where selects a branch, so a NaN-only branch or condition does not
+        # make the result NaN-only.
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), _NAN_SET, Interval(0, 1)),
+            Interval(0, 1).union(_NAN_SET),
+        )
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), FiniteSet(2), _NAN_SET),
+            FiniteSet(2, _NAN),
+        )
+        self.assertSetEqual(
+            self.s.where(_NAN_SET, FiniteSet(0), FiniteSet(2)), FiniteSet(0, 2)
+        )
+
+    @parametrize(
+        "op", ["eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or"]
+    )
+    def test_comparison_with_nan_gives_any_boolean(self, op) -> None:
+        fn = getattr(self.s, op)
+        self.assertSetEqual(fn(_NAN_SET, FiniteSet(1)), FiniteSet(0, 1))
+        self.assertSetEqual(fn(FiniteSet(1), FiniteSet(0, _NAN)), FiniteSet(0, 1))
+
+    @parametrize("op", ["log", "rsqrt", "reciprocal", "sqrt"])
+    def test_nan_is_in_no_domain(self, op) -> None:
+        # The domain check sees NaN, not just the real values beside it: a
+        # padding the op is masked for when negative must be masked for NaN.
+        fn = getattr(self.s, op)
+        for x in (_NAN_SET, FiniteSet(1, _NAN), FiniteSet(0, _NAN)):
+            with self.assertRaises(InvalidDomain, msg=f"{op}({x})"):
+                fn(x)
+        self.assertFalse(fn(FiniteSet(1)).has(_NAN))
+
+    def test_nan_divisor_is_in_no_domain(self) -> None:
+        for divisor in (_NAN_SET, FiniteSet(1, _NAN)):
+            with self.assertRaises(InvalidDomain) as ctx:
+                self.s.truediv(FiniteSet(1), divisor)
+            self.assertEqual(ctx.exception.arg_index, 1)
+            self.assertEqual(ctx.exception.func, "realdiv")
+        # A NaN dividend is fine: the result is NaN.
+        self.assertTrue(self.s.truediv(_NAN_SET, FiniteSet(2)).has(_NAN))
+
+    def test_norm_and_quant_ops_propagate_nan(self) -> None:
+        reals = FiniteSet(1)
+        cases = {
+            "exx2": lambda x: self.s.exx2(x, 1.0, False),
+            "layernormnorm": lambda x: self.s.layernormnorm(
+                x, reals, reals, reals, reals
+            ),
+            "layernormnorm(mean)": lambda x: self.s.layernormnorm(
+                reals, x, reals, reals, reals
+            ),
+            "layernormscale": lambda x: self.s.layernormscale(x, 1e-5),
+            "quantscalepertokenfp8": lambda x: self.s.quantscalepertokenfp8(x, 1.0),
+        }
+        for name, fn in cases.items():
+            self.assertTrue(fn(FiniteSet(1, _NAN)).has(_NAN), name)
+            self.assertFalse(fn(FiniteSet(1)).has(_NAN), name)
+
+    def test_layernormscale_of_a_negative_variance_is_nan(self) -> None:
+        # 1 / sqrt(x + eps) of a padding that can be negative.
+        self.assertTrue(self.s.layernormscale(S.Reals, 1e-5).has(_NAN))
+
+    def test_strict_mode_reduction_output_padding_holds_nan(self) -> None:
+        # A non-matmul reduction leaves unknown values in its output padding.
+        for strict in (False, True):
+            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
+                result = self.s.reduction(
+                    torch.float16, torch.float16, "sum", FiniteSet(0)
+                )
+                self.assertSetEqual(result, padding._user_values())
+
+    def test_nan_reaching_valid_data_raises(self) -> None:
+        # Reductions, matmul and gathers would mix NaN into valid lanes.
+        nan_padding = FiniteSet(0, _NAN)
+        with self.assertRaises(InvalidDomain):
+            self.s.reduction(torch.float16, torch.float16, "sum", nan_padding)
+        with self.assertRaises(InvalidDomain):
+            self.s.reduction(
+                torch.float16,
+                torch.float16,
+                BATCH_MATMUL_OP,
+                (nan_padding, nan_padding),
+            )
+        with self.assertRaises(InvalidDomain):
+            self.s.indirect_indexing(nan_padding, 4)
+        # A zero-padded (or unpadded) operand does not save the products:
+        # 0 * NaN is NaN. The operand that holds NaN is the one to mask.
+        for zero in (FiniteSet(0), S.EmptySet):
+            for nan_index in (0, 1):
+                operands = [zero, zero]
+                operands[nan_index] = nan_padding
+                with self.subTest(zero=zero, nan_index=nan_index):
+                    with self.assertRaises(InvalidDomain) as caught:
+                        self.s.reduction(
+                            torch.float16,
+                            torch.float16,
+                            BATCH_MATMUL_OP,
+                            tuple(operands),
+                        )
+                    self.assertEqual(caught.exception.arg_index, nan_index)
+        # Against finite padding, one zero-padded operand zeroes the products.
+        self.assertSetEqual(
+            self.s.reduction(
+                torch.float16,
+                torch.float16,
+                BATCH_MATMUL_OP,
+                (S.Reals, FiniteSet(0)),
+            ),
+            FiniteSet(0),
+        )
+
+    def test_pick_element_never_picks_nan(self) -> None:
+        self.assertEqual(padding.pick_element(FiniteSet(2, _NAN)), 2)
+        self.assertEqual(padding.pick_element(S.Reals.union(_NAN_SET)), 0)
+        with self.assertRaises(ValueError):
+            padding.pick_element(_NAN_SET)
+
+
+instantiate_parametrized_tests(TestDomainRangeSolverNaN)
+
+
+class _FixedLoadSolver(DomainRangeSolver):
+    """A DomainRangeSolver whose loads return a fixed set per buffer."""
+
+    def __init__(self, ranges: dict[str, Any]) -> None:
+        super().__init__()
+        self.ranges = ranges
+
+    def load(self, name, index):
+        return self.ranges[name]
+
+
+class _DtypeGraph:
+    """Stands in for V.graph: SetDtypeTracer.load only calls get_dtype."""
+
+    def __init__(self, dtypes: dict[str, torch.dtype]) -> None:
+        self.dtypes = dtypes
+
+    def get_dtype(self, name: str) -> torch.dtype:
+        return self.dtypes[name]
+
+
+class TestSetDtypeTracer(unittest.TestCase):
+    """SetDtypeTracer pairs each set with the value's dtype."""
+
+    def _run(self, fn, inputs: dict[str, tuple[Any, torch.dtype]]):
+        ranges = {name: s for name, (s, _) in inputs.items()}
+        dtypes = {name: d for name, (_, d) in inputs.items()}
+        tracer = SetDtypeTracer(_FixedLoadSolver(ranges))
+        with V.set_graph_handler(_DtypeGraph(dtypes)), V.set_ops_handler(tracer):
+            r = fn()
+        # ops.* wraps the handler's result in an OpsValue.
+        return getattr(r, "value", r)
+
+    def _load(self, name: str):
+        return ops.load(name, _I)
+
+    def test_load_carries_buffer_dtype(self) -> None:
+        r = self._run(lambda: self._load("x"), {"x": (FiniteSet(0), torch.float16)})
+        self.assertEqual(r, SetDtype(FiniteSet(0), torch.float16))
+
+    def test_constant_carries_its_dtype(self) -> None:
+        r = self._run(lambda: ops.constant(2.0, torch.float32), {})
+        self.assertEqual(r, SetDtype(FiniteSet(2.0), torch.float32))
+
+    def test_pointwise_propagates_set_and_dtype(self) -> None:
+        r = self._run(
+            lambda: ops.mul(self._load("x"), ops.constant(2.0, torch.float16)),
+            {"x": (FiniteSet(3), torch.float16)},
+        )
+        self.assertEqual(r, SetDtype(FiniteSet(6.0), torch.float16))
+
+    def test_binary_promotes_dtype(self) -> None:
+        r = self._run(
+            lambda: ops.add(self._load("x"), self._load("y")),
+            {"x": (FiniteSet(1), torch.float16), "y": (FiniteSet(2), torch.float32)},
+        )
+        self.assertEqual(r, SetDtype(FiniteSet(3.0), torch.float32))
+
+    def test_comparison_is_bool(self) -> None:
+        r = self._run(
+            lambda: ops.lt(self._load("x"), self._load("y")),
+            {"x": (FiniteSet(1), torch.float16), "y": (FiniteSet(2), torch.float16)},
+        )
+        self.assertEqual(r, SetDtype(FiniteSet(1), torch.bool))
+
+    def test_to_dtype_changes_dtype_keeps_set(self) -> None:
+        r = self._run(
+            lambda: ops.to_dtype(self._load("x"), torch.float32),
+            {"x": (FiniteSet(50), torch.float16)},
+        )
+        self.assertEqual(r, SetDtype(FiniteSet(50), torch.float32))
+
+    def test_reduction_dtype(self) -> None:
+        r = self._run(
+            lambda: ops.reduction(torch.float32, torch.float16, "sum", self._load("x")),
+            {"x": (FiniteSet(0), torch.float16)},
+        )
+        self.assertEqual(r, SetDtype(S.Reals, torch.float32))
+
+    def test_unknown_input_dtype_stays_unknown(self) -> None:
+        tracer = SetDtypeTracer(_FixedLoadSolver({}))
+        with V.set_ops_handler(tracer):
+            r = ops.add(SetDtype(FiniteSet(1), None), SetDtype(FiniteSet(2), None))
+        self.assertEqual(r, SetDtype(FiniteSet(3), None))
+
+    def test_wrapped_domain_checks_still_raise(self) -> None:
+        with self.assertRaises(InvalidDomain) as ctx:
+            self._run(
+                lambda: ops.log(self._load("x")),
+                {"x": (FiniteSet(0), torch.float16)},
+            )
+        self.assertEqual(ctx.exception.func, "log")
+
+    @parametrize(
+        "dtype,value,overflows",
+        [
+            (torch.float16, 11.0, False),
+            (torch.float16, 12.0, True),
+            (torch.bfloat16, 12.0, True),
+            (torch.float32, 50.0, False),
+            (torch.float32, 89.0, True),
+        ],
+    )
+    def test_exp_domain_depends_on_dtype(self, dtype, value, overflows) -> None:
+        def fn():
+            return ops.exp(self._load("x"))
+
+        inputs = {"x": (FiniteSet(value), dtype)}
+        if overflows:
+            with self.assertRaises(InvalidDomain) as ctx:
+                self._run(fn, inputs)
+            self.assertEqual(ctx.exception.func, "exp")
+            self.assertFalse(ctx.exception.domain.contains(value))
+        else:
+            r = self._run(fn, inputs)
+            self.assertEqual(r.dtype, dtype)
+            self.assertAlmostEqual(float(next(iter(r.set))), math.exp(value), 2)
+
+    def test_exp_uses_dtype_after_upcast(self) -> None:
+        # 50 overflows exp in fp16 but not after an upcast to fp32.
+        r = self._run(
+            lambda: ops.exp(ops.to_dtype(self._load("x"), torch.float32)),
+            {"x": (FiniteSet(50), torch.float16)},
+        )
+        self.assertEqual(r.dtype, torch.float32)
+
+    def test_exp_mask_value_is_in_domain(self) -> None:
+        # The fp16 exp mask value must pass the fp16 exp domain check.
+        pad = padding.get_pad_value("exp", torch.float16)
+        r = self._run(
+            lambda: ops.exp(self._load("x")), {"x": (FiniteSet(pad), torch.float16)}
+        )
+        self.assertEqual(r.set, FiniteSet(0.0))
+
+
+instantiate_parametrized_tests(TestSetDtypeTracer)
+
+
+class TestArgNameToIndexTracer(unittest.TestCase):
+    """inx2arg maps InvalidDomain.arg_index back to the buffer it blames."""
+
+    def _trace(self, fn) -> list[str]:
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            fn()
+        return tracer.get_inx2arg()
+
+    def _load(self, name: str):
+        return ops.load(name, _I)
+
+    def test_binary_op(self) -> None:
+        self.assertEqual(
+            self._trace(lambda: ops.mul(self._load("x"), self._load("y"))), ["x", "y"]
+        )
+
+    def test_operand_order_is_argument_order(self) -> None:
+        # truediv(y, x): arg_index=1 (the divisor) must resolve to x.
+        self.assertEqual(
+            self._trace(lambda: ops.truediv(self._load("y"), self._load("x"))),
+            ["y", "x"],
+        )
+
+    def test_same_buffer_twice(self) -> None:
+        self.assertEqual(
+            self._trace(lambda: ops.mul(self._load("x"), self._load("x"))), ["x", "x"]
+        )
+
+    def test_constant_takes_a_slot(self) -> None:
+        inx = self._trace(
+            lambda: ops.truediv(ops.constant(1.0, torch.float16), self._load("x"))
+        )
+        self.assertEqual(len(inx), 2)
+        self.assertTrue(inx[0].startswith("__const_"))
+        self.assertEqual(inx[1], "x")
+
+    def test_ternary_op(self) -> None:
+        self.assertEqual(
+            self._trace(
+                lambda: ops.where(self._load("c"), self._load("a"), self._load("b"))
+            ),
+            ["c", "a", "b"],
+        )
+
+    def test_store_is_ignored(self) -> None:
+        self.assertEqual(
+            self._trace(lambda: ops.store("out", _I, ops.exp(self._load("x")))), ["x"]
+        )
+
+    def test_reduction(self) -> None:
+        self.assertEqual(
+            self._trace(
+                lambda: ops.store_reduction(
+                    "out",
+                    _I,
+                    ops.reduction(
+                        torch.float16,
+                        torch.float16,
+                        BATCH_MATMUL_OP,
+                        (self._load("x"), self._load("y")),
+                    ),
+                )
+            ),
+            ["x", "y"],
+        )
+
+    def test_reduction_same_buffer_twice(self) -> None:
+        # batchmatmul(x, x): arg_index=1 must resolve to x too.
+        self.assertEqual(
+            self._trace(
+                lambda: ops.reduction(
+                    torch.float16,
+                    torch.float16,
+                    BATCH_MATMUL_OP,
+                    (self._load("x"), self._load("x")),
+                )
+            ),
+            ["x", "x"],
+        )
+
+    def test_skipped_argument_is_detected(self) -> None:
+        # The check covers the first pair of entries too.
+        tracer = ArgNameToIndexTracer()
+        tracer.name2inx = {"a": [0], "b": [2]}
+        with self.assertRaisesRegex(AssertionError, "Skipped argument"):
+            tracer.get_inx2arg()
+
+    def test_indirect_indexing(self) -> None:
+        # The index is an indirect operand, not an operand of the body's op.
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            idx = ops.indirect_indexing(self._load("idx"), 4)
+            self.assertEqual(idx, padding._INDIRECT_INDEX_SYM)
+        self.assertEqual(tracer.get_inx2arg(), [])
+        self.assertEqual(tracer.indirect_operands, ["idx"])
+
+    def test_several_index_tensors_are_mapped_in_call_order(self) -> None:
+        # index_put with three index tensors: each indirect_indexing call has
+        # its own ordinal, so none of them counts as an op taking operands.
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            for name in ("i0", "i1", "i2"):
+                ops.indirect_indexing(self._load(name), 8)
+            ops.store("out", _I, self._load("v"))
+        self.assertEqual(tracer.get_inx2arg(), [])
+        self.assertEqual(tracer.indirect_operands, ["i0", "i1", "i2"])
+
+    def test_gather_feeding_an_op_keeps_its_operand_positions(self) -> None:
+        # exp(x[idx]): the index does not take exp's operand slot 0.
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            ops.indirect_indexing(self._load("idx"), 4)
+            ops.exp(self._load("x"))
+        self.assertEqual(tracer.get_inx2arg(), ["x"])
+        self.assertEqual(tracer.indirect_operands, ["idx"])
+
+    def test_indirect_index_computed_by_an_op_is_refused(self) -> None:
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.indirect_indexing(
+                    ops.add(self._load("a"), self._load("b")), 4
+                )
+            )
+
+    def test_buffer_passed_as_kwarg_is_rejected(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "kwargs"):
+            self._trace(lambda: ops.clamp(self._load("x"), min=self._load("y")))
+
+    def test_nested_operand_is_refused(self) -> None:
+        # truediv(a, to_dtype(b)): b is not truediv's operand, to_dtype's
+        # result is, so arg_index=1 cannot name a buffer. split_multi_ops
+        # leaves no such body; a fused one must not blame a.
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.truediv(
+                    self._load("a"), ops.to_dtype(self._load("b"), torch.float16)
+                )
+            )
+
+    def test_reduction_over_an_op_is_refused(self) -> None:
+        # An int or bool sum lowers to reduction(to_dtype(load)).
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.reduction(
+                    torch.int64,
+                    torch.int64,
+                    "sum",
+                    ops.to_dtype(self._load("b"), torch.int64),
+                )
+            )
+
+    def test_two_ops_taking_operands_are_refused(self) -> None:
+        # exp(a) and truediv(b, c) both number their operands from 0, so
+        # arg_index=1 would resolve to b, not to the divisor c.
+        with self.assertRaisesRegex(Unsupported, "more than one op"):
+            self._trace(
+                lambda: (
+                    ops.exp(self._load("a")),
+                    ops.truediv(self._load("b"), self._load("c")),
+                )
+            )
+
+    def test_index_expr_takes_a_slot(self) -> None:
+        # truediv(index_expr, x): arg_index=1 must still resolve to x.
+        inx = self._trace(
+            lambda: ops.truediv(ops.index_expr(_I, torch.int32), self._load("x"))
+        )
+        self.assertEqual(len(inx), 2)
+        self.assertTrue(inx[0].startswith("__leaf_"))
+        self.assertEqual(inx[1], "x")
+
+
+class TestArgIndexResolvedOnViolationOnly(unittest.TestCase):
+    """trace_op maps operands to buffers only for an op that violates a domain."""
+
+    def _compiled_ops_mapped(self, fn) -> list[str]:
+        torch.compiler.reset()
+        x = torch.rand(4, 100, dtype=torch.float16, device="spyre")
+        y = torch.rand(4, 100, dtype=torch.float16, device="spyre") + 1
+        with patch.object(padding, "inx2arg", wraps=padding.inx2arg) as mapped:
+            torch.compile(fn, fullgraph=True, dynamic=False)(x, y)
+        return [call.args[0].get_name() for call in mapped.call_args_list]
+
+    def test_no_violation_maps_nothing(self) -> None:
+        self.assertEqual(self._compiled_ops_mapped(lambda x, y: x + y), [])
+
+    def test_violation_maps_its_op(self) -> None:
+        # The divisor's padding is unknown, so realdiv rejects it.
+        self.assertEqual(len(self._compiled_ops_mapped(lambda x, y: x / y)), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1124,7 +2129,6 @@ class TestInsertPaddingIR(unittest.TestCase):
         wrong one would read the wrong place after the first trip.  It must raise
         rather than leave the unpadded step in place (#5573).
         """
-        from torch_spyre._inductor.errors import Unsupported
         from torch_spyre._inductor.padding import restride_loop_step
 
         # Two dims of size 2 and 3 share stride 4 (an overlapping view).
@@ -1439,8 +2443,10 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_division(self, shape, dtype) -> None:
-        a_spyre = torch.full(shape, 2, dtype=dtype, device="spyre")
-        b_spyre = torch.full(shape, 2, dtype=dtype, device="spyre")
+        # Copied from the host, so the padding holds 0: 0 / 0 must be
+        # coordinate-masked.
+        a_spyre = torch.full(shape, 2, dtype=dtype).to("spyre")
+        b_spyre = torch.full(shape, 2, dtype=dtype).to("spyre")
 
         def fn(x, y):
             return x / y
@@ -1452,8 +2458,6 @@ class TestCoordinateMasking(unittest.TestCase):
         exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
             :, shape[-1] :
         ]
-        print(f"{exposed_padding.shape=}")
-        print(f"{exposed_padding=}")
         assert (exposed_padding == 0).all().item()
 
     @parametrize("dtype", COORD_MASK_DTYPES)
@@ -1485,9 +2489,48 @@ class TestCoordinateMasking(unittest.TestCase):
             result.cpu(), torch.full((full, width), 1.5, dtype=dtype)
         )
 
+    def test_codegen_rejects_a_mask_padding_expects_but_it_drops(self) -> None:
+        # padding._drops_pointwise_mask copies the broadcast rule of
+        # superdsc._get_coordinate_mask. If they disagree, padding propagates
+        # the padding of a mask that codegen never applies, so codegen refuses.
+        full, half = full_half_stick(torch.float16)
+        x = torch.full((full, half), 3, dtype=torch.float16, device="spyre")
+        y = torch.full((full, 1), 2, dtype=torch.float16, device="spyre")
+        torch.compiler.reset()
+        compiled = torch.compile(lambda a, b: a / b, fullgraph=True, dynamic=False)
+        with patch.object(padding, "_drops_pointwise_mask", return_value=False):
+            with self.assertRaisesRegex(
+                InductorError, "_drops_pointwise_mask disagrees"
+            ):
+                compiled(x, y)
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("half_sticks", [1, 5, 11])
+    def test_division_by_broadcast_sum(self, dtype, half_sticks) -> None:
+        # The sum leaves its padding unknown, so realdiv asks for a mask on the
+        # divisor. The divisor is broadcast along the padded stick dim, so
+        # codegen drops that mask, and the quotient's padding is whatever
+        # x / garbage gives; the valid lanes must still be right.
+        full, half = full_half_stick(dtype)
+        width = half * half_sticks
+        a_spyre = torch.full((full, width), 3, dtype=dtype, device="spyre")
+
+        def fn(x):
+            return x / x.sum(-1, keepdim=True)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        torch.testing.assert_close(
+            result.cpu(), torch.full((full, width), 1.0 / width, dtype=dtype)
+        )
+
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_exp(self, shape, dtype) -> None:
+        # The analysis cannot know the padding of a graph input, so it must
+        # assume the padding (222s from the full allocation) can hold
+        # anything.
         unpadded = unpad_shape(shape, dtype)
         a_spyre_full = torch.full(unpadded, 222, dtype=dtype, device="spyre")
         a_spyre = try_reinterpret_host_shape(a_spyre_full, shape)
@@ -1506,7 +2549,9 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_pow_neg(self, shape, dtype) -> None:
-        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+        # Copied from the host, so the padding holds 0, which the op
+        # cannot take: the kernel must coordinate-mask it.
+        a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
         def fn(x):
             return torch.pow(x, -1.0)
@@ -1523,7 +2568,9 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_reciprocal(self, shape, dtype) -> None:
-        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+        # Copied from the host, so the padding holds 0, which the op
+        # cannot take: the kernel must coordinate-mask it.
+        a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
         def fn(x):
             return torch.reciprocal(x)
@@ -1541,7 +2588,9 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("shape", SHAPES)
     def test_rsqrt(self, shape, dtype) -> None:
         full, half = full_half_stick(dtype)
-        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+        # Copied from the host, so the padding holds 0, which the op
+        # cannot take: the kernel must coordinate-mask it.
+        a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
         def fn(x):
             return torch.rsqrt(x)
@@ -1558,7 +2607,9 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_log(self, shape, dtype) -> None:
-        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+        # Copied from the host, so the padding holds 0, which the op
+        # cannot take: the kernel must coordinate-mask it.
+        a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
         def fn(x):
             return torch.log(x)
@@ -1574,6 +2625,60 @@ class TestCoordinateMasking(unittest.TestCase):
             assert (exposed_padding == 0).all().item()
         else:
             assert (exposed_padding < 1e-2).all().item()
+
+
+class TestNonStandardArrangementPadding(unittest.TestCase):
+    """Only an input whose live elements end its stick can be masked."""
+
+    def _decisions(self, fn, x) -> tuple[dict[str, Any], torch.Tensor]:
+        decisions: dict[str, padding.PaddingDecision] = {}
+        track = padding.track_padding_value
+
+        def capture(graph: GraphLowering) -> None:
+            tracer_cls = padding.DomainRangeTracer
+            orig_run = tracer_cls.run_node
+
+            def run_node(tracer, op):
+                decision = orig_run(tracer, op)
+                if isinstance(op, ComputedBuffer):
+                    decisions[op.get_name()] = decision
+                return decision
+
+            with patch.object(tracer_cls, "run_node", run_node):
+                track(graph)
+
+        with patch.object(passes, "track_padding_value", capture):
+            result = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        self.assertTrue(decisions, "no op traced")
+        return decisions, result
+
+    def test_staggered_input_in_one_run_is_masked(self) -> None:
+        # The fp16 -> fp32 upcast leaves its output in DL16_TO_FP32. Its 3 live
+        # elements fit in the first run of the write group, so they are still
+        # one interval at the start of the stick and the sum is masked.
+        x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
+        decisions, result = self._decisions(lambda a: a.float().sum(), x)
+        self.assertFalse(any(d.unsafe for d in decisions.values()), decisions)
+        self.assertTrue(any(d.do_mask for d in decisions.values()), decisions)
+        torch.testing.assert_close(result.cpu(), x.float().sum(), atol=0.05, rtol=0.05)
+
+    def test_staggered_input_across_runs_is_unsafe(self) -> None:
+        # 69 elements leave 5 in the last write group of the DL16_TO_FP32
+        # upcast, more than one run, so its live and padding lanes alternate:
+        # log's input can be neither masked nor overwritten, and is reported.
+        x = torch.rand(69, dtype=torch.float16) + 0.5
+        with self.assertLogs(padding.logger, "WARNING") as logs:
+            decisions, result = self._decisions(lambda a: a.float().log(), x)
+        unsafe = [d for d in decisions.values() if d.unsafe]
+        self.assertTrue(unsafe, decisions)
+        for d in unsafe:
+            self.assertFalse(d.do_mask or d.do_overwrite, d)
+            self.assertEqual(d.input_vals, {}, d)
+        self.assertTrue(
+            any("cannot be masked or overwritten" in m for m in logs.output),
+            logs.output,
+        )
+        torch.testing.assert_close(result.cpu(), x.float().log(), atol=0.05, rtol=0.05)
 
 
 class TestMatmulPaddingNaN(unittest.TestCase):
@@ -1682,6 +2787,193 @@ class TestMatmulPaddingNaN(unittest.TestCase):
         result = compiled(a_spyre, b_spyre)
         expected = fn(a_cpu, b_cpu)
         self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+
+@instantiate_parametrized_tests
+class TestGraphInputPadding(unittest.TestCase):
+    """The padding of a graph input is unknown to the padding analysis.
+
+    A fill, a host copy or an earlier graph may have left any value there, so
+    a graph that needs a known padding on an input must mask it.
+    """
+
+    # 3 fp16 elements in a 64-element stick: 61 padding elements.
+    SIZE = 3
+
+    def setUp(self) -> None:
+        # Compile every graph afresh: a cached graph skips track_padding_value,
+        # and the dynamic-shape tests would then pass without exercising it.
+        torch._dynamo.reset()
+        patcher = t_inductor_config.patch("force_disable_caches", True)
+        patcher.__enter__()
+        self.addCleanup(patcher.__exit__, None, None, None)
+
+    def _filled(self, value: float) -> torch.Tensor:
+        t = torch.empty(self.SIZE, dtype=torch.float16, device="spyre")
+        t.fill_(value)
+        return t
+
+    def test_compiled_inplace_then_sum(self) -> None:
+        t = self._filled(5.0)
+
+        def scale(x):
+            x.mul_(2)
+            return x
+
+        torch.compile(scale, fullgraph=True, dynamic=False)(t)
+        # The sum must not count the padding, whatever it now holds.
+        result = torch.compile(lambda x: x.sum(), dynamic=False)(t)
+        torch.testing.assert_close(result.cpu(), torch.tensor(30.0).half())
+
+    def test_compiled_double_inplace(self) -> None:
+        t = self._filled(5.0)
+
+        def scale_shift(x):
+            x.mul_(2)
+            x.add_(1)
+            return x
+
+        torch.compile(scale_shift, fullgraph=True, dynamic=False)(t)
+        torch.testing.assert_close(t.cpu(), torch.full((self.SIZE,), 11.0).half())
+
+    def test_dynamic_recompile_of_inplace(self) -> None:
+        # The second call recompiles with a symbolic size. The slice check in
+        # track_padding_value must not compare it with the concrete
+        # valid_elements of the layout ("cannot determine truth value").
+        def scale(x):
+            x.mul_(2)
+            return x
+
+        compiled = torch.compile(scale, fullgraph=True)
+        compiled(self._filled(5.0))
+        t = torch.empty(64, dtype=torch.float16, device="spyre")
+        t.fill_(1.0)
+        compiled(t)
+        torch.testing.assert_close(t.cpu(), torch.full((64,), 2.0).half())
+
+    def test_dynamic_slice_is_masked(self) -> None:
+        # A symbolic slice of the stick dim leaves valid input elements in the
+        # output padding; the following sum must still count only the slice.
+        def fn(x):
+            return (x[:, : x.shape[1] - 3] + 1).sum(dim=1)
+
+        x = torch.ones(4, 64, dtype=torch.float16)
+        x_dev = x.to("spyre")
+        # Spyre refuses dynamic=True; declare the varying dim on the tensor.
+        torch._dynamo.mark_dynamic(x_dev, 1)
+        result = torch.compile(fn, fullgraph=True)(x_dev)
+        torch.testing.assert_close(result.cpu(), fn(x))
+
+    def test_unmaskable_op_on_unknown_padding_warns(self) -> None:
+        # Depthwise conv needs zero padding on both inputs and cannot be
+        # coordinate-masked. With the padding of both inputs unknown the
+        # analysis must ask for zero padding on each input in turn: the
+        # reduction has to name the input it rejects (arg_index), or the retries
+        # keep blaming input 0 and end in "Infinite loop". No pass rewrites
+        # padding yet, so the result is the "incompatible values" warning.
+        from torch_spyre._C import SpyreTensorLayout, get_device_dtype
+
+        dtype = get_device_dtype(torch.float16)
+        x = torch.randn(1, 16, 64, dtype=torch.float16)
+        w = torch.randn(16, 1, 3, dtype=torch.float16)
+        # 16 channels in a 64-wide stick: 48 padding elements per stick.
+        x_dev = x.to(
+            device_layout=SpyreTensorLayout(
+                [64, 1, 1, 64],
+                [1, -1, 1024, 64],
+                dtype,
+                {(0,): 16, (1,): 0, (2, 3): 64},
+            )
+        )
+        w_dev = w.to(
+            device_layout=SpyreTensorLayout(
+                [3, 1, 1, 64], [1, -1, 3, 3], dtype, {(0,): 3, (1,): 0, (2, 3): 16}
+            )
+        )
+
+        def conv(x, w):
+            return torch.conv1d(x, w, None, stride=1, padding=0, groups=16)
+
+        with self.assertLogs("spyre.inductor.padding", level="WARNING") as logs:
+            result = torch.compile(conv, dynamic=False)(x_dev, w_dev)
+        self.assertTrue(any("incompatible values" in m for m in logs.output))
+        # The padding is in fact still zero here, so the result is correct.
+        torch.testing.assert_close(result.cpu(), conv(x, w), atol=0.5, rtol=0.1)
+
+    def test_eager_inplace_then_sum(self) -> None:
+        # In-place eager ops write self through a compiled copy_from_d2d.
+        t = self._filled(5.0)
+        t.add_(1)
+        torch.testing.assert_close(t.sum().cpu(), torch.tensor(18.0).half())
+
+    def test_host_copy_input_is_masked(self) -> None:
+        # The sum needs zero padding. The H2D copy leaves 0 there, but the
+        # analysis cannot know that for a graph input, so the sum is masked.
+        from torch_spyre._inductor import padding
+
+        masked: dict[str, bool] = {}
+        track = padding.track_padding_value
+
+        def capture(graph: GraphLowering) -> None:
+            tracer_cls = padding.DomainRangeTracer
+            orig_run = tracer_cls.run_node
+
+            def run_node(tracer, op):
+                decision = orig_run(tracer, op)
+                if isinstance(op, ComputedBuffer):
+                    masked[op.get_name()] = decision.do_mask
+                return decision
+
+            with patch.object(tracer_cls, "run_node", run_node):
+                track(graph)
+
+        x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
+        x_spyre = x.to("spyre")
+        with patch.object(passes, "track_padding_value", capture):
+            result = torch.compile(lambda a: a.sum(), dynamic=False)(x_spyre)
+        self.assertTrue(masked, "no op traced")
+        self.assertTrue(any(masked.values()), masked)
+        torch.testing.assert_close(result.cpu(), x.sum(), atol=0.05, rtol=0.05)
+
+    def test_allocation_padding_is_unknown_not_nan(self) -> None:
+        # insert_bmm_padding pads y's K through constant_pad_nd, whose first op
+        # is an empty() allocation. Inductor gives it zero ranges, so tracing
+        # it would load nop_loader_fn's NaN constant: sympy's NaN, which no set
+        # can hold beside a number. The allocation's padding is unknown memory.
+        from torch_spyre._inductor import padding
+
+        ranges: dict[str, Any] = {}
+        track = padding.track_padding_value
+
+        def capture(graph: GraphLowering) -> None:
+            tracer_cls = padding.DomainRangeTracer
+            orig_run = tracer_cls.run_node
+
+            def run_node(tracer, op):
+                decision = orig_run(tracer, op)
+                ranges[op.get_name()] = tracer.buffer_range.get(op.get_name())
+                return decision
+
+            with patch.object(tracer_cls, "run_node", run_node):
+                track(graph)
+
+        x = torch.randn(4, 3, dtype=torch.float16)
+        w = torch.randn(3, 8, dtype=torch.float16)
+        with patch.object(passes, "track_padding_value", capture):
+            result = torch.compile(lambda a, b: a @ b, dynamic=False)(
+                x.to("spyre"), w.to("spyre")
+            )
+        allocations = [
+            name
+            for name, r in ranges.items()
+            if r is not None and r.is_superset(S.Reals)
+        ]
+        self.assertTrue(allocations, f"no unknown-padding buffer in {ranges}")
+        for name, r in ranges.items():
+            self.assertFalse(
+                r is not None and r.has(S.NaN), f"{name} padding range is {r}"
+            )
+        torch.testing.assert_close(result.cpu(), x @ w, atol=0.05, rtol=0.05)
 
 
 # (activation shape, kernel shape) for each layout batchmatmul is lowered from.

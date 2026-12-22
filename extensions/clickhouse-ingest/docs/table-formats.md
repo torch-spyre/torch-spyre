@@ -57,13 +57,21 @@ the file and row number.
 
 | `test_type` | may hold |
 |---|---|
-| `smoke`, `unit`, `integration`, `regression`, `trunk`, `fvt*`, `svt*` | `test_case_runs`, `artifact_results` |
+| `smoke`, `unit`, `integration`, `regression`, `trunk` | `test_case_runs`, `artifact_results` |
+| `fvt*`, `svt*` | `test_case_runs` **or** `benchmark_runs`, `artifact_results` |
 | `perf`, `quality` | `benchmark_runs`, `artifact_results` |
 | `model_ops`, `model_modules`, `model_support`, `model_serving` | `capability_runs`, `artifact_results` |
 
 - `component` names the suite's owner. It is part of every identity hash, so keep it stable.
 - If you give no `artifact_results.json`, the verdict is derived: `failed` if any case or capability
   failed, else `passed`.
+- **An `fvt*`/`svt*` leg that measures** (an SVT run reporting TTFT, ITL and throughput over many
+  prompts and shapes) carries `benchmark_runs` and keeps its own tier: the verdict is
+  `test_type: svt` with `result_kind: performance`, so the run is SVT performance rather than
+  another row in the generic `perf` class. A tier that carries only `test_case_runs` stays
+  `functional` as before. One bundle is one leg and so one verdict, so a bundle carrying
+  `benchmark_runs` is a `performance` verdict even if it also carries `test_case_runs` — put
+  measurements and pass/fail in separate bundles if you want both verdicts.
 
 ## Each table's file
 
@@ -93,8 +101,9 @@ One row per test outcome.
 
 ### `benchmark_runs.json`: measurements
 
-One row per (benchmark, backend). Use it for performance numbers (`test_type: perf`) and for
-accuracy or evaluation results (`test_type: quality`).
+One row per (benchmark, backend). Use it for performance numbers (`test_type: perf`), for
+accuracy or evaluation results (`test_type: quality`), and for a measuring suite stage
+(`test_type: svt`, `fvt`, …), which keeps its tier on the verdict.
 
 ```json
 {"rows": [
