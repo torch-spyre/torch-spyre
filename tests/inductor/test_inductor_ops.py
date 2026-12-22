@@ -1830,18 +1830,18 @@ def _stag_arg_param_sets():
         for tag in ("up", "down"):
             add(tag, name, shape, dim, kind)
     # A dim past 1024 is ranked in chunks, with and without a tail. On a staggered
-    # upcast the chunk hint splits by fp32 sticks (32 elements) but the tensor is
-    # counted in stick pairs (16 of them in 1024 elements), so the work division
-    # rejects it ("size=16 is not evenly divisible by split=32").
-    # TODO(#7215): fix the chunk hint of a DL16_TO_FP32 tensor. Then these cases must
-    # become positive tests: remove them from expect_raise.
-    for name, shape in (
-        ("2d_last_n2048_chunks", (8, 2048)),
-        ("2d_last_n1025_tail", (8, 1025)),
+    # upcast with a tail the chunk hint splits by fp32 sticks (32 elements) but the
+    # tensor is counted in stick pairs (16 of them in 1024 elements), so the work
+    # division rejects it ("size=16 is not evenly divisible by split=32").
+    # TODO(#7215): fix the chunk hint of a DL16_TO_FP32 tensor. Then the tail cases
+    # must become positive tests: remove them from expect_raise.
+    for name, shape, upcast_rejected in (
+        ("2d_last_n2048_chunks", (8, 2048), False),
+        ("2d_last_n1025_tail", (8, 1025), True),
     ):
         for tag in ("up", "down", "up_bf16", "down_bf16"):
             add(tag, name, shape, 1, "ties")
-            if tag.startswith("up"):
+            if upcast_rejected and tag.startswith("up"):
                 rejected.append(f"{tag}_{name}")
     for tag in ("up", "down_bf16"):
         for keepdim in (False, True):
