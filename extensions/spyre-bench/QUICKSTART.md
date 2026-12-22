@@ -40,7 +40,7 @@ spyre-bench suites --path kernel-ops
 |---|---|
 | `kernel-ops` | one Benchmark per operator (matmul, softmax, attention, …) with its shape matrix |
 | `model-layer` | a model or one block, in prefill / decode / generate — the model is a **slot** |
-| `llm-eval` | GSM8K and MMLU accuracy over fifty vendored questions |
+| `llm-eval` | one quality case for each combination of an `eval_models` row and an `eval_tasks` row |
 
 The split never moves:
 
