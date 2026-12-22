@@ -84,7 +84,7 @@ from torch_spyre._inductor.optimizer.tiling import (
 from synthetic_cooptimization_graphs import synthetic_graphs
 from torch_spyre._inductor.optimizer.builder import set_residency, set_tile_reads
 from torch_spyre._inductor.optimizer.symbols import Sym
-from sog_boxes import box, edge, graph_of, in_place, solve_with_cost, wire
+from sog_nodes import make_node, edge, graph_of, in_place, solve_with_cost, wire
 from utils_inductor import (
     ir_computed_buffer,
     ir_input_loader,
@@ -97,7 +97,8 @@ def _seed_footprint(buffers):
     """Total per-core footprint of the seed (index-0) divisions -- the scale used
     to pick exercise capacities."""
     return sum(
-        math.ceil(b.size / b.core_divisions[0].output_partition) for b in buffers
+        math.ceil(b.memory_block.size / b.core_divisions[0].output_partition)
+        for b in buffers
     )
 
 
@@ -207,28 +208,38 @@ def _geometry_violations(buffers, capacity, alignment):
       parent's storage at the handoff tick and so must sit at *exactly* the
       parent's address.
     """
-    resident = [b for b in buffers if b.address is not None]
+    resident = [b for b in buffers if b.memory_block.address is not None]
     bad = []
     footprint = {}
     for b in resident:
         part = b.core_divisions[b.chosen_division].output_partition
-        footprint[b.name] = max(0, -(-b.size // part))
-        if b.address % alignment:
-            bad.append(f"{b.name}: address {b.address} is not {alignment}-aligned")
-        if b.address + footprint[b.name] > capacity:
+        footprint[b.name] = max(0, -(-b.memory_block.size // part))
+        if b.memory_block.address % alignment:
             bad.append(
-                f"{b.name}: [{b.address}, {b.address + footprint[b.name]}) crosses "
+                f"{b.name}: address {b.memory_block.address} is not {alignment}-aligned"
+            )
+        if b.memory_block.address + footprint[b.name] > capacity:
+            bad.append(
+                f"{b.name}: [{b.memory_block.address}, {b.memory_block.address + footprint[b.name]}) crosses "
                 f"the capacity {capacity}"
             )
     # A buffer with no uses is alive at no tick, so it can overlap nothing; the
     # alignment and capacity checks above still covered it.
-    live = [b for b in resident if b.uses]
+    live = [b for b in resident if b.memory_block.uses]
 
     def start(b):
-        return min(b.uses[0], b.lifetime[0] if b.lifetime else b.uses[0])
+        return min(
+            b.memory_block.uses[0],
+            b.memory_block.lifetime[0]
+            if b.memory_block.lifetime
+            else b.memory_block.uses[0],
+        )
 
     def end(b):
-        return max(b.uses[-1] + 1, b.lifetime[1] if b.lifetime else 0)
+        return max(
+            b.memory_block.uses[-1] + 1,
+            b.memory_block.lifetime[1] if b.memory_block.lifetime else 0,
+        )
 
     for i, bi in enumerate(live):
         for bj in live[i + 1 :]:
@@ -237,8 +248,14 @@ def _geometry_violations(buffers, capacity, alignment):
             # counted loop's bounds when the buffer carries a lifetime.
             if not (start(bi) < end(bj) and start(bj) < end(bi)):
                 continue
-            lo_i, hi_i = bi.address, bi.address + footprint[bi.name]
-            lo_j, hi_j = bj.address, bj.address + footprint[bj.name]
+            lo_i, hi_i = (
+                bi.memory_block.address,
+                bi.memory_block.address + footprint[bi.name],
+            )
+            lo_j, hi_j = (
+                bj.memory_block.address,
+                bj.memory_block.address + footprint[bj.name],
+            )
             if hi_i <= lo_j or hi_j <= lo_i:
                 continue
             merged = any(e.parent.name == bj.name for e in bi.in_place) or any(
@@ -266,10 +283,12 @@ class OutputContractTest(TestCase):
                     self.assertTrue(0 <= b.chosen_division < len(b.core_divisions), tag)
                     # A spilled buffer (no address) must carry a spill reason;
                     # a resident one must not.
-                    if b.address is None:
-                        self.assertIsNotNone(b.spill_reason, f"{tag} {b.name}")
+                    if b.memory_block.address is None:
+                        self.assertIsNotNone(
+                            b.memory_block.spill_reason, f"{tag} {b.name}"
+                        )
                     else:
-                        self.assertIsNone(b.spill_reason, tag)
+                        self.assertIsNone(b.memory_block.spill_reason, tag)
 
     def test_empty_graph(self):
         solver = SAFamily(graph_of([], 1024))
@@ -290,7 +309,7 @@ class GeometricValidityTest(TestCase):
     def _placed(name, size, uses, address):
         """A buffer already carrying a solved division and address, for the
         checks that hand the validator a layout instead of solving one."""
-        buf = box(
+        buf = make_node(
             name=name,
             size=size,
             uses=list(uses),
@@ -300,7 +319,7 @@ class GeometricValidityTest(TestCase):
             boundary=BufferType.Intermediate,
         )
         buf.chosen_division = 0
-        buf.address = address
+        buf.memory_block.address = address
         return buf
 
     def test_returned_layout_is_geometrically_valid(self):
@@ -312,12 +331,12 @@ class GeometricValidityTest(TestCase):
                 self.assertEqual(
                     _geometry_violations(out, cap, 128), [], f"{case}[{gi}] cap={cap}"
                 )
-                resident = [b for b in out if b.address is not None]
+                resident = [b for b in out if b.memory_block.address is not None]
                 co_live += sum(
                     1
                     for i, a in enumerate(resident)
                     for b in resident[i + 1 :]
-                    if a.overlaps_in_time(b)
+                    if a.memory_block.overlaps_in_time(b.memory_block)
                 )
         # Non-overlap is vacuous on a corpus that never holds two buffers at
         # once, so pin that the fan-out really did exercise it.
@@ -331,23 +350,27 @@ class GeometricValidityTest(TestCase):
         b = self._placed("b", 256, (1, 5), 256)
         self.assertEqual(_geometry_violations([a, b], cap, 128), [])
 
-        b.address = 128  # aligned and in capacity, but overlaps a's [0, 256)
+        b.memory_block.address = (
+            128  # aligned and in capacity, but overlaps a's [0, 256)
+        )
         self.assertEqual(len(_geometry_violations([a, b], cap, 128)), 1)
 
-        b.address = 300  # clear of a, but not a multiple of 128
+        b.memory_block.address = 300  # clear of a, but not a multiple of 128
         self.assertEqual(len(_geometry_violations([a, b], cap, 128)), 1)
 
-        b.address = 896  # aligned and clear of a, but [896, 1152) exceeds 1024
+        b.memory_block.address = (
+            896  # aligned and clear of a, but [896, 1152) exceeds 1024
+        )
         self.assertEqual(len(_geometry_violations([a, b], cap, 128)), 1)
 
     def test_extended_lifetime_end_keeps_buffers_apart(self):
         """A buffer a counted loop keeps alive past its last use (the loop body
         re-runs) must not donate its bytes to one that starts after that use."""
         a = self._placed("a", 512, (0, 1), None)
-        a.lifetime = (0, 4)
+        a.memory_block.lifetime = (0, 4)
         b = self._placed("b", 512, (2, 3), None)
         out = SAFamily(graph_of([a, b], 1024)).plan_layout_and_core_divisions()
-        self.assertTrue(all(buf.address is not None for buf in out))
+        self.assertTrue(all(buf.memory_block.address is not None for buf in out))
         self.assertEqual(_geometry_violations(out, 1024, 128), [])
 
     def test_in_place_child_may_share_the_parent_address(self):
@@ -358,7 +381,7 @@ class GeometricValidityTest(TestCase):
         child = in_place(self._placed("c", 128, (2, 3), 0), parent)
         self.assertEqual(_geometry_violations([parent, child], 1024, 128), [])
 
-        child.address = 128  # inside the parent, but not its slot
+        child.memory_block.address = 128  # inside the parent, but not its slot
         self.assertEqual(len(_geometry_violations([parent, child], 1024, 128)), 1)
 
 
@@ -413,7 +436,7 @@ class SeedPermutationTest(TestCase):
         checked = 0
         for case, gi, buffers in _all_cases_incl_synthetic():
             bufs = copy.deepcopy(buffers)
-            if not any(b.residency_reason is not None for b in bufs):
+            if not any(b.memory_block.residency_reason is not None for b in bufs):
                 continue
             for cap in _capacities(bufs):
                 solver = _primed(copy.deepcopy(bufs), cap)
@@ -424,7 +447,7 @@ class SeedPermutationTest(TestCase):
                 pinned = [
                     i
                     for i, b in enumerate(solver._bufs)
-                    if b.residency_reason is not None
+                    if b.memory_block.residency_reason is not None
                 ]
                 if not placed or not pinned:
                     continue
@@ -453,7 +476,7 @@ class SeedPermutationTest(TestCase):
             for cap in _capacities(buffers):
                 solver = _primed(copy.deepcopy(buffers), cap)
                 for i, b in enumerate(solver._bufs):
-                    if b.residency_reason is not None:
+                    if b.memory_block.residency_reason is not None:
                         self.assertIsNone(
                             solver.packer.addresses[i],
                             f"{case}[{gi}] cap={cap} {b.name}: pinned but placed",
@@ -478,7 +501,7 @@ class UnsizedBufferTest(TestCase):
         under test carried by the unsized buffer."""
 
         def buf(name, size, reason):
-            return box(
+            return make_node(
                 name=name,
                 size=size,
                 uses=[0, 1],
@@ -494,10 +517,11 @@ class UnsizedBufferTest(TestCase):
         unsized = 0
         for case, gi, buffers in _all_cases_incl_synthetic():
             for b in buffers:
-                if b.size < 0:
+                if b.memory_block.size < 0:
                     unsized += 1
                     self.assertIsNotNone(
-                        b.residency_reason, f"{case}[{gi}] {b.name}: unsized, unpinned"
+                        b.memory_block.residency_reason,
+                        f"{case}[{gi}] {b.name}: unsized, unpinned",
                     )
         # The corpus has to actually carry the sentinel, or this proves nothing.
         self.assertGreater(unsized, 0, "no unsized buffer in the corpus")
@@ -512,9 +536,9 @@ class UnsizedBufferTest(TestCase):
         out = {b.name: b for b in solver.plan_layout_and_core_divisions()}
         # The pin is spilled under its own reason, and never occupies a slot the
         # sized buffer would then be stacked on top of.
-        self.assertIsNone(out["unsized"].address)
-        self.assertEqual(out["unsized"].spill_reason, "op not allowed")
-        self.assertEqual(out["sized"].address, 0)
+        self.assertIsNone(out["unsized"].memory_block.address)
+        self.assertEqual(out["unsized"].memory_block.spill_reason, "op not allowed")
+        self.assertEqual(out["sized"].memory_block.address, 0)
 
 
 class DeterminismTest(TestCase):
@@ -524,9 +548,9 @@ class DeterminismTest(TestCase):
         solver, out = _solved(graph_of(copy.deepcopy(buffers), cap))
         return (
             [b.chosen_division for b in out],
-            [b.address for b in out],
+            [b.memory_block.address for b in out],
             solver.best_score,
-            [b.spill_reason for b in out],
+            [b.memory_block.spill_reason for b in out],
         )
 
     def test_repeated_solves_are_bit_identical(self):
@@ -570,7 +594,7 @@ class GoldenSolveTest(TestCase):
             self.assertEqual(
                 (
                     [b.chosen_division for b in out],
-                    [b.address for b in out],
+                    [b.memory_block.address for b in out],
                     solver.best_score,
                 ),
                 expected,
@@ -599,8 +623,8 @@ def _solved_view(solver, out):
             (
                 b.name,
                 b.chosen_division,
-                b.address,
-                b.spill_reason,
+                b.memory_block.address,
+                b.memory_block.spill_reason,
                 len(b.core_divisions),
             )
             for b in out
@@ -612,7 +636,7 @@ def _solve_cost(buffers, cap):
     """Solve a copy of ``buffers`` under :func:`_synth_cost_expr`; returns the
     solver and :func:`_solved_view`."""
     graph = graph_of(copy.deepcopy(buffers), cap)
-    solver, out = _solved(graph, _synth_cost_expr(graph.boxes))
+    solver, out = _solved(graph, _synth_cost_expr(graph.planned))
     return solver, _solved_view(solver, out)
 
 
@@ -1364,7 +1388,7 @@ def _cdbuf(name, size=1024, uses=(0, 1), divisions=None):
     trivial, 1 split-2, 2 split-4); :func:`wire` joins it to its parents.
     ``size`` / ``uses`` are overridable for the fixtures that need layout
     pressure (the flood tests do not care)."""
-    return box(
+    return make_node(
         name=name,
         size=size,
         uses=list(uses),
@@ -1498,7 +1522,7 @@ def _chain(n=8):
 
 def _chain_caps(buffers):
     """Roomy plus two spill-forcing capacities for a hand-built fixture."""
-    tot = sum(b.size for b in buffers)
+    tot = sum(b.memory_block.size for b in buffers)
     return [tot, max(1, tot // 2), max(1, tot // 3)]
 
 
@@ -1689,7 +1713,7 @@ class AllEligibleResidentTest(TestCase):
 
         solver, out = _solved(graph_of(copy.deepcopy(buffers), 1 << 30))
         self.assertEqual(solver.best_score, _baseline_score(buffers, 1 << 30))
-        self.assertTrue(all(b.address is not None for b in out))
+        self.assertTrue(all(b.memory_block.address is not None for b in out))
 
     def test_the_cool_stops_at_the_first_step_with_no_applicable_move(self):
         # Nothing can change the state once no move applies, so the remaining
@@ -1718,20 +1742,20 @@ import copy, json, math, sys
 # helpers import by the same bare name used at module level.
 sys.path.insert(0, {helper_dir!r})
 from cooptimization_capture_loader import load_captures
-from sog_boxes import graph_of
+from sog_nodes import graph_of
 from synthetic_cooptimization_graphs import synthetic_graphs
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 case = {case!r}
 src = load_captures() if case in load_captures() else synthetic_graphs()
 g = src[case][0]
-cap = max(1, sum(math.ceil(b.size / b.core_divisions[0].output_partition)
+cap = max(1, sum(math.ceil(b.memory_block.size / b.core_divisions[0].output_partition)
                  for b in g.buffers) // 2)
 family = SAFamily(graph_of(copy.deepcopy(g.buffers), cap))
 out = family.plan_layout_and_core_divisions()
 s = family.model
 print("RESULT " + json.dumps({{
     "chosen": [b.chosen_division for b in out],
-    "addr": [b.address for b in out],
+    "addr": [b.memory_block.address for b in out],
     "best": s.best_score,
     "restarts": s.last_solve_stats["restarts"],
     "workers": s.last_solve_stats["workers"],
@@ -1833,7 +1857,7 @@ class LargeCaptureTest(TestCase):
                 s, out = _solved(graph_of(copy.deepcopy(buffers), cap))
                 return (
                     [b.chosen_division for b in out],
-                    [b.address for b in out],
+                    [b.memory_block.address for b in out],
                     s.best_score,
                 )
 
@@ -1893,11 +1917,13 @@ class ReorderSweepTest(TestCase):
         case, gi, buffers = next(iter(_all_cases()))
         buffers = copy.deepcopy(buffers)
         for i, b in enumerate(buffers):
-            b.served_reads = i + 7
+            b.memory_block.served_reads = i + 7
         s = _primed(buffers, max(1, _seed_footprint(buffers)))
         sizes = [s._per_core_size(i, s.chosen[i]) for i in range(len(s._bufs))]
-        got = [b.served_reads for b in s._seed_boxes(sizes)]
-        self.assertEqual(got, [b.served_reads for b in s._bufs], f"{case}[{gi}]")
+        got = [b.memory_block.served_reads for b in s._seed_nodes(sizes)]
+        self.assertEqual(
+            got, [b.memory_block.served_reads for b in s._bufs], f"{case}[{gi}]"
+        )
 
     def test_cold_sweep_takes_a_non_worsening_position_when_one_exists(self):
         """At a temperature that accepts nothing uphill, the sweep must accept some
@@ -2022,11 +2048,15 @@ class MemoryOnlyFallbackTest(TestCase):
                 solver, out = _solved(graph_of(copy.deepcopy(buffers), cap))
                 traffic = 0
                 for b in out:
-                    if b.address is not None:
+                    if b.memory_block.address is not None:
                         continue
-                    reads = b.read_count - (1 if b.first_use_is_read else 0)
+                    reads = b.memory_block.read_count - (
+                        1 if b.memory_block.first_use_is_read else 0
+                    )
                     intermediate = b.boundary == BufferType.Intermediate
-                    traffic += (reads + (1 if intermediate else 0)) * max(0, b.size)
+                    traffic += (reads + (1 if intermediate else 0)) * max(
+                        0, b.memory_block.size
+                    )
                 self.assertEqual(
                     solver.best_score,
                     utils.to_fixed_us(traffic / utils.hbm_bytes_per_us()),
@@ -2094,7 +2124,7 @@ class CostExprScoringTest(TestCase):
         # A single cost_expr mixing Sym.is_lx with more than one Sym.core_divs
         # entry (two output-split keys and one reduction-split key) at once --
         # the two tests above each isolate one symbol kind.
-        buf = box(
+        buf = make_node(
             name="A",
             size=1024,
             uses=[0, 1],
@@ -2861,7 +2891,7 @@ def _run_buffer(name, position, space=None):
     """A two-axis buffer that sits at a stated operation position, so it can be
     part of a coarse-tiling run."""
     buf = _cdbuf(name, divisions=_TWO_AXIS_MENU)
-    buf.uses = [position, position + 1]
+    buf.memory_block.uses = [position, position + 1]
     buf.op_position = position
     buf.division_space = space
     return buf
@@ -3194,7 +3224,7 @@ class CompanionBufferPricingTest(TestCase):
             solver, _ = _solved(graph_of(bufs, 512))
         self.assertEqual([config.tiling for config in solver.chosen], [_TILE_4] * 2)
         self.assertEqual(solver._run_bounds(0), (0, 1))
-        self.assertTrue(all(buf.address is not None for buf in bufs))
+        self.assertTrue(all(buf.memory_block.address is not None for buf in bufs))
         self.assertEqual(solver.best_score, 0)
         self.assertIn(
             f"tiled A, B at {_TILE_4.label}; companion HBM traffic 0 bytes",
@@ -3213,7 +3243,7 @@ class CompanionBufferPricingTest(TestCase):
     @staticmethod
     def _sized_run_buffer(name, position):
         buf = _run_buffer(name, position, _two_axis_space(tiling=_tiling_space()))
-        buf.size = 8192
+        buf.memory_block.size = 8192
         return buf
 
     @staticmethod
@@ -3341,7 +3371,7 @@ class TestQuench(TestCase):
         """Five ops offered 1 to 32 cores, priced only by the allocator's
         idle-core tie-break: under a nanosecond per op."""
         buffers = [
-            box(
+            make_node(
                 f"tied{i}",
                 64,
                 [i, i + 1],

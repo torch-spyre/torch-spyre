@@ -22,6 +22,7 @@ import sympy
 import torch
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.virtualized import V
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import cost_model as cm
@@ -753,7 +754,7 @@ def test_real_builder_keeps_proven_priced_direct_read_candidates(
     program = LoopProgram(graph.operations, input_names=())
     built = _dividing_later(graph)
     Builder(hardware, solver).build(built, graph, program=program)
-    buffers = built.boxes
+    buffers = built.planned
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
     result = solve(OrToolsFamily(built), graph)
@@ -904,7 +905,7 @@ def test_real_builder_pins_unproved_or_unpriced_direct_reads(
         solver = SolverType(family=OrToolsFamily, divides_work=True)
         builder = Builder(card(2**20), solver)
         if failure in ("source_clone", "relayout"):
-            from sog_boxes import box
+            from sog_nodes import make_node
             from torch_spyre._inductor.optimizer.steps import Relayout
             from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
@@ -915,18 +916,16 @@ def test_real_builder_pins_unproved_or_unpriced_direct_reads(
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
-                    extra = box(
+                    extra = make_node(
                         "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:
                     extra = Relayout(
-                        "shuffle",
-                        128,
-                        [0, 1],
+                        MemoryBlock("shuffle", 128, [0, 1]),
                         core_divisions=[CoreDivisionAndTiling()],
                         relayout_parent=stage.name,
                     )
-                built.boxes.append(extra)
+                built.planned.append(extra)
 
             monkeypatch.setattr(Builder, "build_pass", with_allocation_choice)
         built = _dividing_later(graph)
@@ -936,5 +935,5 @@ def test_real_builder_pins_unproved_or_unpriced_direct_reads(
                 builder.build(built, graph, program=program)
             return
         builder.build(built, graph, program=program)
-        actual = next(buf for buf in built.boxes if buf.name == consumer.name)
+        actual = next(buf for buf in built.planned if buf.name == consumer.name)
         assert actual.core_divisions == [divisions.fixed_core_division(consumer)]

@@ -118,6 +118,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileAxis,
     TileSpec,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
@@ -131,7 +132,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_stride,
 )
 from optimizer_utils import card
-from sog_boxes import box, graph_of
+from sog_nodes import make_node, graph_of
 from utils_inductor import (
     assert_layout_equal,
     expects_raise,
@@ -2987,7 +2988,7 @@ class TestCoarseTile(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from sog_boxes import box
+        from sog_nodes import make_node
         from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
@@ -3037,14 +3038,14 @@ class TestCoarseTile(unittest.TestCase):
         self.assertEqual(lifetimes["local"], (1, 3))
 
         def interval(name, uses, lifetime=None):
-            buffer = box(
+            buffer = make_node(
                 name=name,
                 size=64,
                 uses=uses,
                 first_use_is_read=True,
                 lifetime=lifetime,
             )
-            return buffer.start_time, buffer.end_time
+            return buffer.memory_block.start_time, buffer.memory_block.end_time
 
         # v carries its widened lifetime; local, whose lifetime is its uses'
         # own span, carries none and takes its times from its uses.
@@ -7239,7 +7240,7 @@ class TestPredictFrame(unittest.TestCase):
 
         op = self._reading_rows((10, 64), held=12, name="sized")
         even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
-        buffer = box(
+        buffer = make_node(
             "sized",
             10 * 64 * 2,
             [0, 1],
@@ -8032,7 +8033,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertIsNot(CoreDivisionAndTiling().tiling, CoreDivisionAndTiling().tiling)
 
     def test_min_footprint_inert_when_untiled(self):
-        buf = box(
+        buf = make_node(
             name="x",
             size=1024,
             uses=[0, 1],
@@ -8042,7 +8043,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
 
     def test_min_footprint_shrinks_by_output_tile_count(self):
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 2)))  # 8 output tiles
-        buf = box(
+        buf = make_node(
             name="y",
             size=1024,
             uses=[0, 1],
@@ -8053,7 +8054,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
     def test_min_footprint_reduction_level_does_not_shrink_accumulator(self):
         # The reduction-tiled op's own buffer is the accumulator: full extent.
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 3, is_reduction=True)))
-        buf = box(
+        buf = make_node(
             name="z",
             size=1024,
             uses=[0, 1],
@@ -9123,7 +9124,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 {},
             )
             build.run()
-            built = sog.boxes
+            built = sog.planned
         # Before the drain extension the carry dies as the reader is born.
         self.assertEqual(
             build.handoff_ranges["carry"][1] - 1, build.handoff_ranges["reader"][0]
@@ -9132,7 +9133,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
         check_in_place_edges(built)
         buffers = {b.name: b for b in built}
-        self.assertEqual(buffers["carry"].end_time, len(ops))
+        self.assertEqual(buffers["carry"].memory_block.end_time, len(ops))
         self.assertEqual(buffers["reader"].in_place, ())
         self.assertEqual([e.parent.name for e in buffers["tail"].in_place], ["reader"])
 
@@ -9199,10 +9200,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph.get_buffer.return_value = storage_op
         buffer = SimpleNamespace(
             name="buf2",
-            address=address,
-            lx_view=object(),
             in_place=(),
             drain=plan if with_plan else None,
+            memory_block=SimpleNamespace(address=address, lx_view=object()),
         )
         clone = SimpleNamespace(
             loop_member=object(),
@@ -9224,7 +9224,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
             apply_plan_module._push_allocation(
-                SimpleNamespace(boxes=[buffer]), graph, []
+                SimpleNamespace(planned=[buffer]), graph, []
             )
         return SimpleNamespace(
             editor=editor,
@@ -9301,13 +9301,19 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             "outA": other_op,
         }.get
         buffer = SimpleNamespace(
-            name="buf2", address=0x4000, lx_view=object(), in_place=(), drain=plan
+            name="buf2",
+            in_place=(),
+            drain=plan,
+            memory_block=SimpleNamespace(address=0x4000, lx_view=object()),
         )
         # Ordinary output clone first, then the drain: the drain's anchor is
         # the same object, whatever the ordinary push did to the list.
         buffers = [
             SimpleNamespace(
-                name="outA", address=0x2000, lx_view=object(), in_place=(), drain=None
+                name="outA",
+                in_place=(),
+                drain=None,
+                memory_block=SimpleNamespace(address=0x2000, lx_view=object()),
             ),
             buffer,
         ]
@@ -9329,7 +9335,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
             apply_plan_module._push_allocation(
-                SimpleNamespace(boxes=buffers), graph, []
+                SimpleNamespace(planned=buffers), graph, []
             )
         calls = editor.push_allocation_with_clone.call_args_list
         self.assertEqual(len(calls), 2)
@@ -9665,7 +9671,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import (
             boundary_clones as boundary_clones_module,
         )
-        from sog_boxes import box, edge, graph_of
+        from sog_nodes import make_node, edge, graph_of
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9719,9 +9725,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             else op
             for op in operations
         ]
-        buffer = box("result", 64, [0, 1])
+        buffer = make_node("result", 64, [0, 1])
         # The result reads a relayout copy the solve fired: an LX operand.
-        source = box("weight", 64, [0])
+        source = make_node("weight", 64, [0])
         edge(source, buffer).chosen_relayout = SimpleNamespace()
         with (
             apply_plan_module.config.patch(lx_collective_output_staging=True),
@@ -9787,14 +9793,14 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             apply_plan_module._stage_collective_outputs(
                 graph_of([*placed, source, buffer], 1024), graph
             )
-        self.assertEqual(buffer.uses, [0, 1])
+        self.assertEqual(buffer.memory_block.uses, [0, 1])
         return buffer, graph, collective, external, gap, views
 
     def test_staging_switch_declines_before_placement(self):
         from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
-        from sog_boxes import box, graph_of
+        from sog_nodes import make_node, graph_of
 
-        held = box("held", 128, [0], address=64)
+        held = make_node("held", 128, [0], address=64)
         with (
             apply_plan_module.config.patch(lx_collective_output_staging=False),
             patch.object(apply_plan_module, "liveness", return_value={}) as live,
@@ -9812,7 +9818,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 graph_of([held], 1024), SimpleNamespace(get_output_names=lambda: [])
             )
         self.assertIsNone(held.collective_stage)
-        self.assertEqual(held.address, 64)
+        self.assertEqual(held.memory_block.address, 64)
         live.assert_not_called()
         gaps.assert_not_called()
         clone.assert_not_called()
@@ -9826,7 +9832,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_inserted_operation_does_not_hide_eligible_stage(self):
         buffer, graph, collective, external, gap, views = self._run_stage()
         self.assertEqual(buffer.collective_stage, (collective,))
-        self.assertEqual(buffer.address, 0)
+        self.assertEqual(buffer.memory_block.address, 0)
         external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
@@ -9841,7 +9847,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
         buffer, graph, collective, external, *_ = self._run_stage(extern_after=True)
         self.assertEqual(buffer.collective_stage[0], collective)
-        self.assertEqual(buffer.address, 0)
+        self.assertEqual(buffer.memory_block.address, 0)
         external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         # The buffer's whole range, to the late reader, reaches the extern kernel.
         self.assertTrue(
@@ -9852,12 +9858,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         # The loop-free twin is staged, so the declines below can fail.
         buffer, _, collective, *_ = self._run_stage()
         self.assertEqual(buffer.collective_stage, (collective,))
-        self.assertEqual(buffer.address, 0)
+        self.assertEqual(buffer.memory_block.address, 0)
         for in_loop in ("producer", "consumer"):
             with self.subTest(in_loop=in_loop):
                 buffer, _, _, external, gap, views = self._run_stage(in_loop=in_loop)
                 self.assertIsNone(buffer.collective_stage)
-                self.assertIsNone(buffer.address)
+                self.assertIsNone(buffer.memory_block.address)
                 external.assert_not_called()
                 gap.assert_not_called()
                 views.assert_not_called()
@@ -9865,18 +9871,18 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_new_current_reader_prevents_stage(self):
         buffer, _, _, external, gap, views = self._run_stage(extra_reader=True)
         self.assertIsNone(buffer.collective_stage)
-        self.assertIsNone(buffer.address)
+        self.assertIsNone(buffer.memory_block.address)
         external.assert_not_called()
         gap.assert_not_called()
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from sog_boxes import box
+        from sog_nodes import make_node
         from torch_spyre._inductor.optimizer.steps import Relayout
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
-            box(
+            make_node(
                 "split_k",
                 512,
                 [90],
@@ -9890,14 +9896,11 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 chosen_division=0,
             ),
             Relayout(
-                "__spyre_lx_relayout__:copy",
-                128,
-                [91],
-                address=384,
+                MemoryBlock("__spyre_lx_relayout__:copy", 128, [91], address=384),
                 core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
-            box("late", 256, [92], address=768),
+            make_node("late", 256, [92], address=768),
         ]
         # Reduction cores retain the full output part. Lifetimes do not
         # overlap the candidate, but staging must still avoid every span.
@@ -9910,16 +9913,19 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                     span=span,
                     real_gaps=True,
                 )
-                self.assertEqual([b.address for b in placed], [0, 384, 768])
+                self.assertEqual(
+                    [b.memory_block.address for b in placed], [0, 384, 768]
+                )
                 if span == 384:
-                    self.assertIsNone(staged.address)
+                    self.assertIsNone(staged.memory_block.address)
                     self.assertIsNone(staged.collective_stage)
                 else:
-                    self.assertEqual(staged.address, 512)
+                    self.assertEqual(staged.memory_block.address, 512)
                     self.assertEqual(staged.collective_stage, (collective,))
                     for start, end in spans:
                         self.assertTrue(
-                            staged.address + span <= start or end <= staged.address
+                            staged.memory_block.address + span <= start
+                            or end <= staged.memory_block.address
                         )
 
     def test_stage_push_rewrites_a_captured_matmul_collective(self):
@@ -9946,7 +9952,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             GraphEditor,
             unwrapped_buffer_name,
         )
-        from sog_boxes import box
+        from sog_nodes import make_node
 
         c10d = torch.ops._c10d_functional
 
@@ -10016,8 +10022,8 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             view = object()
             _push_allocation(
                 SimpleNamespace(
-                    boxes=[
-                        box(
+                    planned=[
+                        make_node(
                             source.get_name(),
                             1024,
                             [0, 1],
@@ -10285,7 +10291,7 @@ class TestHoistedInputClone(unittest.TestCase):
             get_buffer=lambda name: SimpleNamespace(layout=layout)
         )
         build.handoff_ranges = build.live_ranges = live_ranges
-        child = SimpleNamespace(name=reader, size=2048)
+        child = SimpleNamespace(name=reader, memory_block=SimpleNamespace(size=2048))
         return build._in_place_edge_ok(child, ["x"], "x")
 
     def _graph(self, ops):
@@ -10530,7 +10536,9 @@ class TestHoistedInputClone(unittest.TestCase):
 
         def buf(name, address, *parents):
             return SimpleNamespace(
-                name=name, address=address, size=0x1000, in_place=_in_place_of(*parents)
+                name=name,
+                in_place=_in_place_of(*parents),
+                memory_block=SimpleNamespace(address=address, size=0x1000),
             )
 
         x = buf("x", 0x4000)
@@ -10559,11 +10567,21 @@ class TestHoistedInputClone(unittest.TestCase):
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, in_place=())
+        x = SimpleNamespace(
+            name="x", in_place=(), memory_block=SimpleNamespace(address=0x4000)
+        )
         buffers = [
             x,
-            SimpleNamespace(name="a", address=0x4000, in_place=_in_place_of(x)),
-            SimpleNamespace(name="b", address=0x4000, in_place=_in_place_of(x)),
+            SimpleNamespace(
+                name="a",
+                in_place=_in_place_of(x),
+                memory_block=SimpleNamespace(address=0x4000),
+            ),
+            SimpleNamespace(
+                name="b",
+                in_place=_in_place_of(x),
+                memory_block=SimpleNamespace(address=0x4000),
+            ),
         ]
         with self.assertRaisesRegex(RuntimeError, "x"):
             _in_place_handoff_children(buffers, {"x"})
@@ -10576,11 +10594,17 @@ class TestHoistedInputClone(unittest.TestCase):
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
+        x = SimpleNamespace(
+            name="x",
+            in_place=(),
+            memory_block=SimpleNamespace(address=0x4000, size=0x1000),
+        )
 
         def child(address):
             return SimpleNamespace(
-                name="reader", address=address, size=0x1000, in_place=_in_place_of(x)
+                name="reader",
+                in_place=_in_place_of(x),
+                memory_block=SimpleNamespace(address=address, size=0x1000),
             )
 
         with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
@@ -10598,8 +10622,12 @@ class TestHoistedInputClone(unittest.TestCase):
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
-        reader = box(
+        x = SimpleNamespace(
+            name="x",
+            in_place=(),
+            memory_block=SimpleNamespace(address=0x4000, size=0x1000),
+        )
+        reader = make_node(
             name="reader",
             size=0x4000,
             uses=[3],
@@ -10612,7 +10640,7 @@ class TestHoistedInputClone(unittest.TestCase):
         # Its total size (0x4000) would overlap x's bytes; its per-core
         # footprint does not.
         self.assertEqual(_in_place_handoff_children([x, reader], {"x"}), {})
-        reader.address = 0x4C00
+        reader.memory_block.address = 0x4C00
         with self.assertRaisesRegex(RuntimeError, "reader"):
             _in_place_handoff_children([x, reader], {"x"})
 
@@ -10778,7 +10806,9 @@ class TestHoistedInputClone(unittest.TestCase):
         graph.get_buffer.return_value = source
         lx_view = object()
         buffer = SimpleNamespace(
-            name="x", address=0x4000, size=0x1000, lx_view=lx_view, in_place=()
+            name="x",
+            in_place=(),
+            memory_block=SimpleNamespace(address=0x4000, size=0x1000, lx_view=lx_view),
         )
         clone = SimpleNamespace(
             loop_member=object(),
@@ -10795,7 +10825,7 @@ class TestHoistedInputClone(unittest.TestCase):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
             apply_plan_module._push_allocation(
-                SimpleNamespace(boxes=[buffer, *extra_buffers(buffer)]), graph, []
+                SimpleNamespace(planned=[buffer, *extra_buffers(buffer)]), graph, []
             )
         return SimpleNamespace(
             editor=editor,
@@ -10828,11 +10858,10 @@ class TestHoistedInputClone(unittest.TestCase):
         buffers = [
             SimpleNamespace(
                 name=n,
-                address=a,
-                lx_view=object(),
                 in_place=(),
                 drain=None,
                 collective_stage=None,
+                memory_block=SimpleNamespace(address=a, lx_view=object()),
             )
             for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
         ]
@@ -10865,7 +10894,7 @@ class TestHoistedInputClone(unittest.TestCase):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = SimpleNamespace()
             apply_plan_module._push_allocation(
-                SimpleNamespace(boxes=buffers), graph, []
+                SimpleNamespace(planned=buffers), graph, []
             )
         return seen, built, editor
 
@@ -10923,12 +10952,12 @@ class TestHoistedInputClone(unittest.TestCase):
             return [
                 SimpleNamespace(
                     name="reader",
-                    address=reader_address,
-                    size=0x1000,
-                    lx_view=None,
                     in_place=_in_place_of(x),
                     drain=None,
                     collective_stage=None,
+                    memory_block=SimpleNamespace(
+                        address=reader_address, size=0x1000, lx_view=None
+                    ),
                 )
             ]
 

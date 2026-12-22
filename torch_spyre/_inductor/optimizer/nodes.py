@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The program's ops as graph nodes. Each node is the box of the op's output."""
+"""The program's ops as graph nodes. Each node is the node of the op's output."""
 
 import dataclasses
 from collections.abc import Callable, Mapping
@@ -50,7 +50,7 @@ from torch_spyre._inductor.loop_facts import (
     is_looped,
 )
 from torch_spyre._inductor.optimizer.flags import Restriction
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.pass_utils import (
     concretize_expr,
@@ -238,8 +238,8 @@ def coarse_tile_local_of(op: ComputedBuffer) -> CoarseTileLocal | None:
 
 
 @dataclass(eq=False)
-class OpNode(Box):
-    """A graph input or an op of the program, as the box of its output. Never
+class OpNode(GraphNode):
+    """A graph input or an op of the program, as the node of its output. Never
     instantiated: every node is a concrete subclass, which
     :class:`~torch_spyre._inductor.optimizer.hardware.OpFactory` picks."""
 
@@ -249,7 +249,7 @@ class OpNode(Box):
 
 @dataclass(eq=False)
 class InputNode(OpNode):
-    """A graph input. As a box it is the input's LX clone, so every use of it is
+    """A graph input. As a node it is the input's LX clone, so every use of it is
     a read (``first_use_is_read``)."""
 
 

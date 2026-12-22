@@ -147,7 +147,7 @@ def add_carry_writer_edges(
 
     A writer without one leaves the storage in HBM and drops every edge
     on it. Returns the writers of each storage the edges kept, which the
-    builder hands to the storage's box (``Box.carry_writers``).
+    builder hands to the storage's node (``GraphNode.carry_writers``).
     """
     carry_writers: dict[str, list[str]] = {}
     for writer in all_ops(graph.operations):

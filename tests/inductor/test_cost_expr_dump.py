@@ -46,7 +46,7 @@ from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 from torch_spyre._inductor.optimizer.symbols import Sym
 
-from sog_boxes import box, edge, graph_of
+from sog_nodes import make_node, edge, graph_of
 
 _CORE = sympy.Symbol("core_id")
 
@@ -56,7 +56,7 @@ def _view(slot: int) -> PerCoreView:
 
 
 def _buffers():
-    p = box(
+    p = make_node(
         "P",
         64,
         [0, 2],
@@ -65,7 +65,7 @@ def _buffers():
             CoreDivisionAndTiling.create(splits={0: 4}),
         ],
     )
-    c = box(
+    c = make_node(
         "C",
         64,
         [1, 2],
@@ -94,8 +94,8 @@ def _buffers():
 
 def test_solved_bindings_read_the_plan_like_the_annealer():
     p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = None, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = None, 0
     b = solved_bindings([p, c])
     assert b[Sym.is_lx(p.name)] == 1 and b[Sym.is_lx(c.name)] == 0
     assert b[Sym.division(p.name)] == 1 and b[Sym.division(c.name)] == 0
@@ -114,14 +114,14 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         tiling=TilingSpace(max_dims=2, output_counts={0: [4], 1: [2]}),
     )
     tiling = TileSpec((TileAxis(host_dim=0, count=4),))
-    t = box(
+    t = make_node(
         "T",
         64,
         [0, 1],
         core_divisions=[CoreDivisionAndTiling.create(splits={d1: 2}, tiling=tiling)],
         division_space=space,
     )
-    t.address, t.chosen_division = 0, 0
+    t.memory_block.address, t.chosen_division = 0, 0
     tiles = Sym.tile_counts(t)
     b = solved_bindings([t])
     assert b[tiles[0, False]] == 4 and b[tiles[1, False]] == 1, "d1 is split, not tiled"
@@ -134,7 +134,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     # tiles of 4 over a range of 10 make 12, 2 past it, which the replay binds,
     # and the footprint is the predicted tile, not size / count.
     tiling = TileSpec((TileAxis(host_dim=0, count=3),))
-    t = box(
+    t = make_node(
         "T",
         640,
         [0, 1],
@@ -146,7 +146,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     t.padded_extents = {0: (10, 10)}
     t.tile_sizes = {tiling: 256}
     (padding,) = Sym.paddings(t).values()
-    t.address = 0
+    t.memory_block.address = 0
     for division, excess, per_core in ((0, 0, 640), (1, 2, 128)):
         t.chosen_division = division
         assert solved_bindings([t])[padding] == excess
@@ -156,9 +156,9 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
     (copy,) = add_relayout_copies([p, c])
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
-    copy.address = 32
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
+    copy.memory_block.address = 32
     spill = 4000 * (1 - Sym.is_lx(p.name)) + 2000 * (1 - Sym.is_lx(c.name))
     bundle_terms = [
         (["P"], 4000 * (1 - Sym.is_lx(p.name))),
@@ -240,7 +240,9 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
 
     members = bundle_members(operations, features)
     assert members == [["buf0"], ["buf1"]]
-    nodes = {name: box(name, 64, [0, 1], features=features[name]) for name in features}
+    nodes = {
+        name: make_node(name, 64, [0, 1], features=features[name]) for name in features
+    }
     graph = graph_of(nodes.values(), 1 << 20)
     graph.bundles = tuple(tuple(nodes[name] for name in bundle) for bundle in members)
     named = [names for names, _ in bundle_terms(graph)]
@@ -257,8 +259,8 @@ def test_the_record_carries_the_context_the_buffers_cannot_show():
     graph's output names are the identity a reader joins on.
     """
     p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     context = {
         "op_names": {"C": "amax_1"},
         "op_ids": {"C": "op1"},
@@ -279,8 +281,8 @@ def test_context_may_not_redefine_the_record():
     """Context describes the record; it does not get to replace it. Without the
     guard a caller key named ``bundles`` would silently drop the terms."""
     p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     with pytest.raises(AssertionError, match="bundles"):
         cost_expr_record(
             sympy.Integer(0), [], [p, c], CostParams(), context={"bundles": "oops"}
@@ -291,9 +293,9 @@ def test_a_buffer_carries_the_reason_it_never_reached_the_solver():
     """Three outcomes a reader must not conflate: excluded before the solve,
     weighed and declined, resident. ``reason`` separates the first."""
     p, c = _buffers()
-    p.residency_reason = "op not allowed"
-    p.address, p.chosen_division = None, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.residency_reason = "op not allowed"
+    p.memory_block.address, p.chosen_division = None, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     divs = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())["divisions"]
     assert divs["P"]["reason"] == "op not allowed"
     assert divs["C"]["reason"] is None, "C reached the solver; bindings say the rest"
@@ -304,8 +306,8 @@ def test_priced_relayouts_record_the_copies_that_were_not_taken():
     reader cannot tell "relayout was never on the table" from "it was available
     and lost"."""
     p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
     priced = rec["priced_relayouts"]
     assert list(priced) == ["C"], "keyed by the consumer, as divisions are"
@@ -327,9 +329,9 @@ def test_record_carries_the_divisions_the_choice_was_made_over():
     # The gate admits only P's axis-1 split as a per-core match for C.
     c.parents()[0].division_pairs = ((0, 0),)
     (copy,) = add_relayout_copies([p, c])
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
-    copy.address = 32
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
+    copy.memory_block.address = 32
     rec = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())
     divs = rec["divisions"]
     # Relayout copies carry a single division each and are left out.
@@ -358,9 +360,9 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     p, c = _buffers()
     c.parents()[0].division_pairs = None  # the gate built no edge for P at all
     (copy,) = add_relayout_copies([p, c])
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
-    copy.address = 32
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
+    copy.memory_block.address = 32
     divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
         "divisions"
     ]
@@ -379,7 +381,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
 
 def _tied_buffer(name="T"):
     """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
-    return box(
+    return make_node(
         name,
         64,
         [0, 1],
@@ -398,8 +400,8 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
     p, c = _buffers()
     per_core = CostParams().idle_core_tiebreak_ns
     term = idle_core_tiebreak([p, c])
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
     # Both ops run on 4 of the 32 cores.
     assert rec["core_tiebreak"]["value_ns"] == pytest.approx(2 * 28 * per_core)
@@ -426,8 +428,8 @@ def test_no_tiebreak_term_without_a_rate(monkeypatch):
 
 def test_a_record_without_a_tiebreak_says_so():
     p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
+    p.memory_block.address, p.chosen_division = 0, 1
+    c.memory_block.address, c.chosen_division = 16, 0
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
     assert rec["core_tiebreak"] is None
     assert rec["tile_tiebreak"] is None
@@ -435,7 +437,7 @@ def test_a_record_without_a_tiebreak_says_so():
 
 def _tiled_buffer():
     """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
-    return box(
+    return make_node(
         "tiled",
         64,
         [0, 1],
@@ -469,7 +471,7 @@ def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
 
 def test_the_record_lists_the_tile_tiebreak_apart():
     buffer = _tiled_buffer()
-    buffer.address, buffer.chosen_division = 0, 1
+    buffer.memory_block.address, buffer.chosen_division = 0, 1
     term = extra_tile_tiebreak([buffer])
     rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
     per_trip = CostParams().extra_tile_tiebreak_ns

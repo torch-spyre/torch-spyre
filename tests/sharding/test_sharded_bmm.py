@@ -67,7 +67,8 @@ from device_env import num_shards
 from device_suite import make_device_suite_test, requires_emulation
 from torch.distributed.tensor import Replicate, Shard
 
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
+from torch_spyre._inductor.optimizer.graph import GraphNode
 from torch_spyre.execution import kernel_runner
 
 
@@ -1143,7 +1144,7 @@ def test_row_parallel_planner_admits_the_matched_pair():
     n = 8
     pin = _plan_row_parallel_matmul(
         graph,
-        Box("buf0", 0, [], op=op),
+        GraphNode(MemoryBlock("buf0", 0, []), op=op),
         [x, w],
         [ShardedPlacement(1, n, 0), ShardedPlacement(0, n, 0)],
         write,
@@ -1175,7 +1176,7 @@ def test_row_parallel_planner_admits_the_linear_form_structurally():
     op = SimpleNamespace(get_dtype=lambda: torch.float16)
     assert _plan_row_parallel_matmul(
         graph,
-        Box("buf0", 0, [], op=op),
+        GraphNode(MemoryBlock("buf0", 0, []), op=op),
         [x, w],
         [ShardedPlacement(1, 8, 0), ShardedPlacement(1, 8, 0)],
         write,
@@ -1207,7 +1208,7 @@ def test_row_parallel_planner_rejects_a_batch_sharded_pair():
     op = SimpleNamespace(get_dtype=lambda: torch.float16)
     assert not _plan_row_parallel_matmul(
         graph,
-        Box("buf0", 0, [], op=op),
+        GraphNode(MemoryBlock("buf0", 0, []), op=op),
         [x, w],
         [ShardedPlacement(0, 8, 0), ShardedPlacement(0, 8, 0)],
         write,
@@ -1235,7 +1236,7 @@ def test_row_parallel_planner_rejects_unequal_contraction_extents():
     op = SimpleNamespace(get_dtype=lambda: torch.float16)
     assert not _plan_row_parallel_matmul(
         graph,
-        Box("buf0", 0, [], op=op),
+        GraphNode(MemoryBlock("buf0", 0, []), op=op),
         [x, w],
         [ShardedPlacement(1, 8, 0), ShardedPlacement(0, 8, 0)],
         write,
@@ -1272,5 +1273,10 @@ def test_k_sharded_mm_with_unsharded_weight_fails_at_the_planner():
         match="needs the other operand sharded on the contraction dim too",
     ):
         _plan_shard_local_reduction(
-            graph, Box("buf0", 0, [], op=op), [x], [w], write, ShardedPlacement(1, 8, 0)
+            graph,
+            GraphNode(MemoryBlock("buf0", 0, []), op=op),
+            [x],
+            [w],
+            write,
+            ShardedPlacement(1, 8, 0),
         )

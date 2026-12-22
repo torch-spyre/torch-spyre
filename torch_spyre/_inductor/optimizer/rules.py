@@ -746,7 +746,7 @@ def overlapping_window_split_domains(
             coord_terms = coordinate.as_coeff_Add()[1].as_coefficients_dict()
             coord_ranges = ranges
             if symbolic_vars & coordinate.free_symbols:
-                # An inner symbolic extent can grow past its stride-ratio box
+                # An inner symbolic extent can grow past its stride-ratio node
                 # at runtime. A symbolic outer extent does not affect that
                 # ratio, provided it is unambiguously the outermost term.
                 terms = [

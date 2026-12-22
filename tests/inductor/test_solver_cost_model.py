@@ -750,11 +750,11 @@ def _stamps(op, graph):
 
 def test_extractor_reads_residency_from_is_lx(monkeypatch):
     from torch._inductor.virtualized import V
-    from sog_boxes import box
+    from sog_nodes import make_node
 
     row, other, cores = sympy.symbols("row other cores", integer=True)
-    output = box("buf1", 128, [0])
-    source = box("buf0", 128, [0])
+    output = make_node("buf1", 128, [0])
+    source = make_node("buf0", 128, [0])
     is_lx = {output.name: Sym.is_lx(output.name), source.name: Sym.is_lx(source.name)}
     op = _extractable_op("buf1", ["buf0", "outside"])
     rw = op.get_read_writes()

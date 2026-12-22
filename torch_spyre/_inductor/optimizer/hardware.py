@@ -27,6 +27,7 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.optimizer.cost import spyre_v1_cost
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
     ComputeNode,
@@ -113,8 +114,8 @@ class OpFactory:
     def __init__(self, hardware: Hardware) -> None:
         self.hardware = hardware
 
-    def box_class(self, op: Operation | Buffer) -> type[OpNode | Restickify]:
-        """The class of the box of ``op``'s output."""
+    def node_class(self, op: Operation | Buffer) -> type[OpNode | Restickify]:
+        """The class of the node of ``op``'s output."""
         if not isinstance(op, ComputedBuffer):
             return OpaqueNode
         if op_short_name(op) == "restickify":
@@ -129,9 +130,9 @@ class OpFactory:
         about the op's kind: it has no size and no uses, and the fields of a
         kernel's object (a compute node or a restickify) are set from ``op``'s
         IR."""
-        cls = self.box_class(op)
+        cls = self.node_class(op)
         fields = {}
         if issubclass(cls, (ComputeNode, Restickify)):
             assert isinstance(op, ComputedBuffer)
             fields = cls.fields_from_ir(op)
-        return cls(name=op.get_name(), size=0, uses=[], **fields)
+        return cls(MemoryBlock(op.get_name(), 0, []), **fields)

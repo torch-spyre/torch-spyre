@@ -14,11 +14,11 @@
 
 """Apply a solved plan to the lowering (:func:`apply_plan`).
 
-The solve leaves its decisions on the graph's boxes and edges: an LX
-``address`` for each resident box and a ``spill_reason`` for the others, the
-``chosen_division`` of a box with candidate divisions, the ``chosen_relayout``
+The solve leaves its decisions on the graph's nodes and edges: an LX
+``address`` for each resident node and a ``spill_reason`` for the others, the
+``chosen_division`` of a node with candidate divisions, the ``chosen_relayout``
 of a read served from a relayout copy, and on a loop carry its planned
-``drain``. :func:`apply_plan` reads them off ``graph.boxes`` and their edges
+``drain``. :func:`apply_plan` reads them off ``graph.planned`` and their edges
 and writes them into the lowering: the chosen tilings, the core divisions and
 the LX views, then input and output clones, post-loop drains, each buffer's LX
 allocation, and the relayouts the solve committed. Where work division was
@@ -54,11 +54,12 @@ from torch_spyre._inductor.optimizer.divisions import (
     split_option_is_legal,
 )
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     CoreDivisionAndTiling,
     SpyreOptimizationGraph,
     ceil_div,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
@@ -175,7 +176,7 @@ def fired_relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
     """
     fired = [
         read
-        for consumer in graph.boxes
+        for consumer in graph.planned
         for read in consumer.parents()
         if read.chosen_relayout is not None
     ]
@@ -196,19 +197,19 @@ def fired_relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
         )
         source = reads[0].parent
         copy_name = relayout_copy_name(group.parent, group.group)
-        copy = next(box for box in graph.boxes if box.name == copy_name)
+        copy = next(node for node in graph.planned if node.name == copy_name)
         assert source.chosen_division == group.source_division, (
             f"relayout group {group.parent}/g{group.group} chose source "
             f"division {group.source_division} but {source.chosen_division} "
             "was committed"
         )
-        assert source.address is not None, (
+        assert source.memory_block.address is not None, (
             f"relayout source {group.parent} has no LX address"
         )
-        assert copy.address == group.destination_address, (
+        assert copy.memory_block.address == group.destination_address, (
             f"relayout group {group.parent}/g{group.group}: consumers read the "
             f"copy at {group.destination_address} but it was placed at "
-            f"{copy.address}"
+            f"{copy.memory_block.address}"
         )
         for read in reads:
             consumer = read.child
@@ -220,14 +221,14 @@ def fired_relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
                 f"division {consumer.chosen_division} on {group.parent} -> "
                 f"{consumer.name}"
             )
-        plans.append(group.plan(source.address))
+        plans.append(group.plan(source.memory_block.address))
     return plans
 
 
 def check_priced_footprints(
     graph: SpyreOptimizationGraph, lowering: GraphLowering
 ) -> None:
-    """Every tiled box's applied per-core footprint fits the one it was
+    """Every tiled node's applied per-core footprint fits the one it was
     placed at, or this raises.
 
     The solve divides the buffer's *total* size by
@@ -243,7 +244,7 @@ def check_priced_footprints(
     was packed above this buffer's LX interval; a smaller one only leaves
     part of the interval unused, so it is logged rather than refused.
     """
-    for buffer in graph.boxes:
+    for buffer in graph.planned:
         if buffer.chosen_division is None:
             continue
         division = buffer.core_divisions[buffer.chosen_division]
@@ -277,7 +278,7 @@ def check_priced_footprints(
                 )
             else:
                 how = (
-                    f"{buffer.size} bytes over {partition} cores x "
+                    f"{buffer.memory_block.size} bytes over {partition} cores x "
                     f"{tiling.output_tile_count} tiles"
                 )
             raise Unsupported(
@@ -293,7 +294,7 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
 
     The solver optimizes a core division for all buffers, not just resident
     ones: a resident producer and its consumers are pinned by
-    ``_BoxVars.constrain_residency`` to one shared slicing (so those
+    ``_NodeVars.constrain_residency`` to one shared slicing (so those
     commits are mutually consistent), while a spilled
     buffer is free of that gate -- its accesses round-trip through HBM,
     which re-slices on load -- so it takes its most parallel candidate.
@@ -311,10 +312,10 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     counts as divided by the work-division pass: committing here decides it,
     and pins the division on its node.
     """
-    splits, violations = planned_splits(lowering, graph.boxes)
+    splits, violations = planned_splits(lowering, graph.planned)
     if violations:
         raise Unsupported("; ".join(violations))
-    commits: list[tuple[Box, dict[sympy.Symbol, int]]] = []
+    commits: list[tuple[GraphNode, dict[sympy.Symbol, int]]] = []
     for node in graph.nodes:
         op = node.op
         op_splits = splits.get(op.name)
@@ -355,12 +356,12 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
 def _chosen_division(
     graph: SpyreOptimizationGraph, name: str
 ) -> Optional[CoreDivisionAndTiling]:
-    """The division the solve chose for the box named ``name``, if any."""
+    """The division the solve chose for the node named ``name``, if any."""
     return next(
         (
-            box.core_divisions[box.chosen_division]
-            for box in graph.boxes
-            if box.name == name and box.chosen_division is not None
+            node.core_divisions[node.chosen_division]
+            for node in graph.planned
+            if node.name == name and node.chosen_division is not None
         ),
         None,
     )
@@ -372,18 +373,18 @@ def commit_lx_views(
     accepted_lx_relayouts: Sequence[LXRelayoutPlan],
 ) -> None:
     """Set ``lx_view``, the per-core view LX holds it under, on every resident
-    box the solve left without one.
+    node the solve left without one.
 
-    Every placed box gets its view here: the one its committed division
+    Every placed node gets its view here: the one its committed division
     gives it, where every division was committed before planning.
     """
     # A relayout copy is not a graph buffer: materialize_lx_relayouts creates
     # its destination, carrying the plan's view.
     pending = [
         buffer
-        for buffer in graph.boxes
-        if buffer.address is not None
-        and buffer.lx_view is None
+        for buffer in graph.planned
+        if buffer.memory_block.address is not None
+        and buffer.memory_block.lx_view is None
         and not isinstance(buffer, Relayout)
     ]
     if not pending:
@@ -402,7 +403,7 @@ def commit_lx_views(
     # Likewise a drained carry's post-loop accesses still read the carry here;
     # the push repoints them at the drain, so they do not constrain the carry.
     drained_readers = _drained_accesses(
-        {box.name: box.drain for box in graph.boxes if box.drain is not None}
+        {node.name: node.drain for node in graph.planned if node.drain is not None}
     )
     _, reasons, views = get_ncores_for_buffers(
         lowering, drained_readers=drained_readers
@@ -412,7 +413,7 @@ def commit_lx_views(
         if view is None:
             reason = reasons.get(buffer.name, "physical ownership was not accepted")
             raise Unsupported(f"{buffer.name}: {reason}")
-        buffer.lx_view = view
+        buffer.memory_block.lx_view = view
 
 
 def _stage_collective_outputs(
@@ -437,7 +438,7 @@ def _stage_collective_outputs(
     collective, an unrepointable access, an alias or a graph output retains
     HBM.
 
-    A staged box gets an address, a view and no spill reason, and its
+    A staged node gets an address, a view and no spill reason, and its
     ``collective_stage`` names the accesses the push moves onto the drain.
     """
     if not config.lx_collective_output_staging or not clone_at_graph_boundaries():
@@ -448,9 +449,9 @@ def _stage_collective_outputs(
     program = LoopProgram(lowering)
     current_uses = liveness(program)
     alignment = graph.hardware.alignment
-    placed: list[Box] = []
-    for b in graph.boxes:
-        if b.address is None:
+    placed: list[GraphNode] = []
+    for b in graph.planned:
+        if b.memory_block.address is None:
             continue
         # Use the span actually reserved by the solver, including
         # integer/index buffers and pending relayout copies. The
@@ -463,14 +464,16 @@ def _stage_collective_outputs(
             )
             return
         span = round_up_to_alignment(span, alignment)
-        placed.append(Box(b.name, span, [0], address=b.address))
+        placed.append(
+            GraphNode(MemoryBlock(b.name, span, [0], address=b.memory_block.address))
+        )
 
     outputs = set(lowering.get_output_names())
-    candidates: list[tuple[Box, tuple[Operation, ...]]] = []
+    candidates: list[tuple[GraphNode, tuple[Operation, ...]]] = []
     operations = flat_view(lowering.operations)
-    for b in graph.boxes:
+    for b in graph.planned:
         uses = current_uses.get(b.name, [])
-        if b.address is not None or b.name in outputs or len(uses) < 2:
+        if b.memory_block.address is not None or b.name in outputs or len(uses) < 2:
             continue
         op, consumer = (operations[i] for i in uses[:2])
         accesses = _post_loop_collective_accesses(
@@ -511,11 +514,14 @@ def _stage_collective_outputs(
             lowering, b.name, lx_uses
         ):
             continue
-        # It must read a relayout copy or a resident box: an LX operand.
+        # It must read a relayout copy or a resident node: an LX operand.
         reads = {dep.name for dep in op_read_writes(op).reads}
         if not any(
             read.chosen_relayout is not None
-            or (read.parent.address is not None and read.parent.name in reads)
+            or (
+                read.parent.memory_block.address is not None
+                and read.parent.name in reads
+            )
             for read in b.reads()
         ):
             continue
@@ -543,19 +549,23 @@ def _stage_collective_outputs(
             span = partition_footprint(lowering.get_buffer(b.name).layout, view)
         except (ValueError, TypeError):
             continue
-        scratch = Box(b.name, span, [0])
+        scratch = GraphNode(MemoryBlock(b.name, span, [0]))
         gap = first_gap(free_gaps(scratch, placed, graph.capacity), span, alignment)
         if gap is None:
             continue
-        scratch.address = round_up_to_alignment(gap.start, alignment)
+        scratch.memory_block.address = round_up_to_alignment(gap.start, alignment)
         placed.append(scratch)
-        b.address, b.lx_view, b.spill_reason = scratch.address, view, None
+        b.memory_block.address, b.memory_block.lx_view, b.memory_block.spill_reason = (
+            scratch.memory_block.address,
+            view,
+            None,
+        )
         b.collective_stage = accesses
         logger.debug(
             "collective output stage: %s LX [%d, %d), HBM drain before %s",
             b.name,
-            b.address,
-            b.address + span,
+            b.memory_block.address,
+            b.memory_block.address + span,
             collective.get_name(),
         )
 
@@ -563,7 +573,7 @@ def _stage_collective_outputs(
 def log_solver_decisions(
     graph: SpyreOptimizationGraph, lowering: GraphLowering
 ) -> None:
-    """Dump what the joint solve actually decided, per box.
+    """Dump what the joint solve actually decided, per node.
 
     The solve's own output is otherwise invisible: the spill log reports
     residency but not the chosen division or tiling, and nothing reports
@@ -574,7 +584,7 @@ def log_solver_decisions(
     if not logger.isEnabledFor(logging.DEBUG):
         return
     op_by_name = {op.name: op for op in all_ops(lowering.operations)}
-    for b in graph.boxes:
+    for b in graph.planned:
         cd = (
             b.core_divisions[b.chosen_division]
             if b.chosen_division is not None and b.core_divisions
@@ -591,8 +601,8 @@ def log_solver_decisions(
             [level.trip_count for level in loops] if loops else "-",
             cd.label if cd is not None else "-",
             cd.tiling.label if cd is not None else "-",
-            b.address,
-            b.size,
+            b.memory_block.address,
+            b.memory_block.size,
             "yes"
             if getattr(op, "iteration_space_ownership", None) is not None
             else "NO(skipped)",
@@ -602,13 +612,13 @@ def log_solver_decisions(
 def _warn_spilled_carries(graph: SpyreOptimizationGraph) -> None:
     """Warn for each carry whose extra writers all had an ownership edge
     but which the solve still left in HBM."""
-    for b in graph.boxes:
-        if b.carry_writers and b.address is None:
+    for b in graph.planned:
+        if b.carry_writers and b.memory_block.address is None:
             logger.warning(
                 "loop carry %s with writers %s spilled to HBM: %s",
                 b.name,
                 ", ".join(b.carry_writers),
-                b.spill_reason or "not chosen by the solve",
+                b.memory_block.spill_reason or "not chosen by the solve",
             )
 
 
@@ -617,21 +627,23 @@ def _spill_reasons(
 ) -> dict[str, str]:
     """Why each buffer is not in LX, for the pinning log.
 
-    The ``spill_reason`` the solve left on a box is authoritative. An op a
+    The ``spill_reason`` the solve left on a node is authoritative. An op a
     coarse tiling added to the lowering was never in the solve, and the log
     reads an op with no reason as resident, so each one gets a reason here.
     Only a solve that chooses divisions can have tiled the graph after its
     build. Where every division was committed before planning, the graph was
-    tiled before it, and an op without a box is one with no buffer to place.
+    tiled before it, and an op without a node is one with no buffer to place.
     """
     reasons = {
-        b.name: b.spill_reason for b in graph.boxes if b.spill_reason is not None
+        b.name: b.memory_block.spill_reason
+        for b in graph.planned
+        if b.memory_block.spill_reason is not None
     }
     if _chose_divisions(graph) and any(
         getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
         for op in all_ops(lowering.operations)
     ):
-        planned = {b.name for b in graph.boxes}
+        planned = {b.name for b in graph.planned}
         for op in all_ops(lowering.operations):
             if op.name not in planned:
                 reasons.setdefault(op.name, "added by coarse tiling")
@@ -682,17 +694,19 @@ def _push_allocation(
     # none later and no clone can be hoisted.
     graph_has_loops = False
     if any(
-        b.address is not None and b.name in inputs and buffer_users[b.name]
-        for b in graph.boxes
+        b.memory_block.address is not None and b.name in inputs and buffer_users[b.name]
+        for b in graph.planned
     ):
         first = LoopProgram(lowering)
         graph_has_loops = any(first.loops_of(op) for op in first.ops())
     # The solved buffer that took each input's LX address in place: the
     # hoist asks the allocation, not the graph (#7053).
-    handoff = _in_place_handoff_children(graph.boxes, inputs)
+    handoff = _in_place_handoff_children(graph.planned, inputs)
 
-    for b in graph.boxes:
-        if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
+    for b in graph.planned:
+        if b.memory_block.address is None or b.name.startswith(
+            "__spyre_lx_relayout__:"
+        ):
             continue
 
         buf = lowering.get_buffer(b.name)
@@ -715,12 +729,14 @@ def _push_allocation(
                 buf,
                 buffer_users[b.name],
                 input=True,
-                lx_view=b.lx_view,
+                lx_view=b.memory_block.lx_view,
                 lower_before=hoist_before,
             )
             if hoist_before is not None:
                 _clear_loop_membership_metadata(new_buffer)
-            _set_one_allocation(new_buffer, b.address, b.lx_view)
+            _set_one_allocation(
+                new_buffer, b.memory_block.address, b.memory_block.lx_view
+            )
 
         elif b.name in outputs:
             if b.drain is not None:
@@ -755,7 +771,7 @@ def _push_allocation(
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf, buffer_users[b.name], input=False
                 )
-            _set_one_allocation(buf, b.address, b.lx_view)
+            _set_one_allocation(buf, b.memory_block.address, b.memory_block.lx_view)
             graph_editor.change_graph_output(buf, new_buffer)
 
         else:
@@ -791,7 +807,7 @@ def _push_allocation(
                 graph_editor.replace_post_loop_accesses(
                     b.drain.post_loop_accesses, b.name, drained
                 )
-            _set_one_allocation(buf, b.address, b.lx_view)
+            _set_one_allocation(buf, b.memory_block.address, b.memory_block.lx_view)
 
     # Keep graph mutation last and in pre-scheduling: solver retries require
     # the original graph, and post-grad no-op elimination has already run.
@@ -821,13 +837,13 @@ def _lx_span(buffer: Any) -> Optional[int]:
         if buffer.chosen_division is None:
             return None
         return buffer.per_core_size(buffer.chosen_division)
-    return buffer.size
+    return buffer.memory_block.size
 
 
 def _in_place_handoff_children(
-    boxes: Iterable[Box], parents: Collection[str]
+    nodes: Iterable[GraphNode], parents: Collection[str]
 ) -> dict[str, str]:
-    """Map each parent in ``parents`` to the solved box that took its LX
+    """Map each parent in ``parents`` to the solved node that took its LX
     address in place.
 
     No solver records the in-place merges it made, but every solver shows one
@@ -845,33 +861,35 @@ def _in_place_handoff_children(
     otherwise make a hoisted clone read overwritten bytes on trip 2.
 
     Push passes the graph inputs as ``parents``: only an input clone can be
-    hoisted.  ``boxes`` are the ones the solve placed, so the names match the
+    hoisted.  ``planned`` are the ones the solve placed, so the names match the
     graph's and the addresses are the solve's.  Between the solve and push an
     address is only newly assigned, in bytes disjoint from every placed buffer
-    (``_stage_collective_outputs``); nothing renames a box or edits
+    (``_stage_collective_outputs``); nothing renames a node or edits
     ``in_place`` after the build.
     """
     children: dict[str, str] = {}
-    for child in boxes:
-        if child.address is None:
+    for child in nodes:
+        if child.memory_block.address is None:
             continue
         for edge in child.in_place:
             parent = edge.parent
-            if parent.name not in parents or parent.address is None:
+            if parent.name not in parents or parent.memory_block.address is None:
                 continue
-            if parent.address != child.address:
+            if parent.memory_block.address != child.memory_block.address:
                 parent_span, child_span = _lx_span(parent), _lx_span(child)
                 if (
                     parent_span is not None
                     and child_span is not None
-                    and child.address < parent.address + parent_span
-                    and parent.address < child.address + child_span
+                    and child.memory_block.address
+                    < parent.memory_block.address + parent_span
+                    and parent.memory_block.address
+                    < child.memory_block.address + child_span
                 ):
                     raise RuntimeError(
                         f"in-place child {child.name} at "
-                        f"[{child.address:#x}, +{child_span:#x}) partly overlaps "
+                        f"[{child.memory_block.address:#x}, +{child_span:#x}) partly overlaps "
                         f"its parent {parent.name} at "
-                        f"[{parent.address:#x}, +{parent_span:#x}): a solve "
+                        f"[{parent.memory_block.address:#x}, +{parent_span:#x}): a solve "
                         "either merges a declared pair at one address or keeps "
                         "it in disjoint bytes"
                     )
@@ -886,7 +904,7 @@ def _in_place_handoff_children(
 
 
 def _assert_drain_plan_committed(
-    lowering: GraphLowering, storage: Box, plan: DrainPlan
+    lowering: GraphLowering, storage: GraphNode, plan: DrainPlan
 ) -> None:
     """Fail-fast checks for a planned drain the solver committed to LX.
 

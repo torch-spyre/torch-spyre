@@ -157,7 +157,7 @@ from .loop_node import (
     top_level_entry,
 )
 from .op_spec import IndirectAccess
-from .optimizer.graph import Box, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -969,7 +969,7 @@ def _write_dep(op):
     return writes[0]
 
 
-def _single_read(sog: SpyreOptimizationGraph, node: Box):
+def _single_read(sog: SpyreOptimizationGraph, node: GraphNode):
     """Return ``(in_dep, in_buf, in_layout)`` for ``node``'s one read, or
     ``(None, None, None)`` unless it has exactly one read, of a buffer or graph
     input with a FixedTiledLayout.
@@ -1052,7 +1052,7 @@ def _stick_symbol(stl: SpyreTensorLayout, dep) -> object | None:
 
 
 def _split_sliced_restickify(
-    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
 ) -> bool:
     """Split a restickify written straight into a slice of another buffer (the
     pieces of a ``torch.cat``) into a restickify into a fresh buffer, then a
@@ -1475,7 +1475,7 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     )
 
 
-def _pad_restickify_output(sog: SpyreOptimizationGraph, node: Box) -> None:
+def _pad_restickify_output(sog: SpyreOptimizationGraph, node: GraphNode) -> None:
     """Pad the output dim carrying the input's old stick to a stick boundary, so
     the second+ stick block and every batch plane land at the correct offset.
 
@@ -1872,7 +1872,7 @@ def _clone_input_for_padding(
 
 
 def _pad_restickify_input(
-    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
 ) -> None:
     """Pad a restickify input's non-stick dim to cover codegen's stick-boundary
     read window.
@@ -3809,7 +3809,7 @@ def _pad_upcast_output(
 
 
 def _pad_single_stick_shuffle_input(
-    sog: SpyreOptimizationGraph, node: Box, graph: GraphLowering
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
 ) -> None:
     """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
 

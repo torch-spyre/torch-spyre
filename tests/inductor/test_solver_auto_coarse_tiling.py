@@ -40,6 +40,7 @@ from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise, Reduct
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre.constants import DEVICE_NAME
@@ -77,7 +78,7 @@ from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
-from sog_boxes import box, graph_of  # noqa: E402
+from sog_nodes import make_node, graph_of  # noqa: E402
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
 
 try:
@@ -659,8 +660,8 @@ class AutomatedCoarseTilingTests(
                             b.name,
                             b.chosen_division,
                             str(b.core_divisions[b.chosen_division]),
-                            b.address,
-                            b.spill_reason,
+                            b.memory_block.address,
+                            b.memory_block.spill_reason,
                         )
                         for b in out
                     ],
@@ -1911,15 +1912,15 @@ class CommitLxViewsTests(unittest.TestCase):
 
     @staticmethod
     def _buf(name, address=None):
-        return box(
+        return make_node(
             name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
         resident, spilled = self._buf("a", address=0), self._buf("b")
         commit_lx_views(graph_of([resident, spilled], 0), self.graph, [])
-        self.assertEqual(resident.lx_view, self.judged["a"])
-        self.assertIsNone(spilled.lx_view)
+        self.assertEqual(resident.memory_block.lx_view, self.judged["a"])
+        self.assertIsNone(spilled.memory_block.lx_view)
 
     def test_a_relayout_source_takes_the_view_its_plan_carries(self):
         core_id = sympy.Symbol("core_id")
@@ -1935,18 +1936,15 @@ class CommitLxViewsTests(unittest.TestCase):
         # The copy is in the allocation but is not a buffer of the graph:
         # materialize_lx_relayouts gives its destination the plan's view.
         copy = Relayout(
-            relayout_copy_name("a", 0),
-            128,
-            [1, 2],
+            MemoryBlock(relayout_copy_name("a", 0), 128, [1, 2], address=256),
             core_divisions=[CoreDivisionAndTiling()],
-            address=256,
             relayout_parent="a",
             group=0,
         )
         commit_lx_views(graph_of([source, copy, consumer], 0), self.graph, [plan])
-        self.assertIs(source.lx_view, plan.source_view)
-        self.assertEqual(consumer.lx_view, self.judged["b"])
-        self.assertIsNone(copy.lx_view)
+        self.assertIs(source.memory_block.lx_view, plan.source_view)
+        self.assertEqual(consumer.memory_block.lx_view, self.judged["b"])
+        self.assertIsNone(copy.memory_block.lx_view)
 
 
 class _HeldDivisions(sa._GeneratedDivisions):

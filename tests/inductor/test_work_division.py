@@ -62,8 +62,9 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
 from optimizer_utils import card
-from sog_boxes import box, edge, graph_of
+from sog_nodes import make_node, edge, graph_of
 
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._C import (
     DataFormats,
     ElementArrangement,
@@ -1441,7 +1442,7 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
         )
         found = (MagicMock(), MagicMock())
         with (
-            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch.object(OpFactory, "node_class", return_value=Restickify),
             patch(
                 "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
                 return_value=found,
@@ -2734,7 +2735,7 @@ class TestKeepByIndexConstraints(unittest.TestCase):
             _rule_result(Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
 
     def test_an_op_that_writes_nothing_has_no_k_rule(self):
-        node = KeepByIndexNode(name="keep_by_index", size=0, uses=[])
+        node = KeepByIndexNode(MemoryBlock("keep_by_index", 0, []))
         ctx = _make_context(
             _computed_buffer((64,), name="keep_by_index", reduction_type="keepbyindex"),
             _tensor_dep("keep_by_index", (64,), (_isym("search"),)),
@@ -4642,7 +4643,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for op in graph.operations:
                 op.iteration_space_ownership = object()
             apply_plan_module._push_allocation(built, graph, [])
-        return plans, {b.name: b for b in built.boxes}, solved, editor_cls
+        return plans, {b.name: b for b in built.planned}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
         """A drained carry under the carry-read gate: resident only if readers agree.
@@ -4705,7 +4706,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self.subTest("reader splits like the storage"):
             plan, built, solved, editor_cls = run(self.consumer_divs[:2])
             storage = solved["plain"]
-            self.assertIsNotNone(storage.address)
+            self.assertIsNotNone(storage.memory_block.address)
             editor = editor_cls.return_value
             editor.push_allocation_with_clone.assert_called_once_with(
                 storage_op,
@@ -4730,11 +4731,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             # The drain plan keeps the storage live to the graph exit (4 ops),
             # past the loop's end (3) that the counted-loop rule alone gives.
-            self.assertEqual(built["plain"].end_time, len(ops))
+            self.assertEqual(built["plain"].memory_block.end_time, len(ops))
 
         with self.subTest("reader splits the storage differently"):
             plan, built, solved, editor_cls = run([self.consumer_divs[3]])
-            self.assertIsNone(solved["plain"].address)
+            self.assertIsNone(solved["plain"].memory_block.address)
             editor = editor_cls.return_value
             editor.push_allocation_with_clone.assert_not_called()
             editor.change_graph_output.assert_not_called()
@@ -4833,13 +4834,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             plan = plans["plain"]
             self.assertIs(plan.collective, all_reduce)
             self.assertEqual(plan.post_loop_accesses, (all_reduce, wait, tail_op))
-            self.assertIsNotNone(solved["plain"].address)
+            self.assertIsNotNone(solved["plain"].memory_block.address)
             for name in ("all_reduce", "wait", "tail"):
                 read = [edge.parent.name for edge in built[name].parents()]
                 self.assertNotIn("plain", read)
             # Live to its last access (tail), not to the graph exit.
-            self.assertEqual(built["plain"].end_time, ops.index(tail_op) + 1)
-            self.assertLess(built["plain"].end_time, len(ops))
+            self.assertEqual(
+                built["plain"].memory_block.end_time, ops.index(tail_op) + 1
+            )
+            self.assertLess(built["plain"].memory_block.end_time, len(ops))
             editor = editor_cls.return_value
             editor.push_allocation_with_clone.assert_called_once_with(
                 storage_op,
@@ -4857,7 +4860,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         with self.subTest("without a plan the all_reduce edge keeps it in HBM"):
             _plans, built, solved, editor_cls = run(with_plan=False)
-            self.assertIsNone(solved["plain"].address)
+            self.assertIsNone(solved["plain"].memory_block.address)
             pairs = {
                 edge.parent.name: edge.division_pairs
                 for edge in built["all_reduce"].parents()
@@ -5098,10 +5101,10 @@ class TestCarryWriterEdges(unittest.TestCase):
         )
         return edges
 
-    def _storage_box(self):
+    def _storage_node(self):
         """The storage's box as the builder makes it: carrying the writers
         the carry edges kept."""
-        return box(
+        return make_node(
             "storage",
             2048,
             [0, 1],
@@ -5147,12 +5150,12 @@ class TestCarryWriterEdges(unittest.TestCase):
         self._copy_back("copy_back_2")
         self._carry_edges()
         self.assertEqual(self.writers, {"storage": ["copy_back", "copy_back_2"]})
-        storage = self._storage_box()
+        storage = self._storage_node()
         with self.assertLogs(apply_plan_module.logger, "WARNING") as logs:
             apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
         self.assertEqual(len(logs.output), 1)
         self.assertIn("copy_back, copy_back_2", logs.output[0])
-        storage.address = 0
+        storage.memory_block.address = 0
         with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
             apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
 
@@ -5172,7 +5175,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         )
         with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
             apply_plan_module._warn_spilled_carries(
-                graph_of([self._storage_box()], 4096)
+                graph_of([self._storage_node()], 4096)
             )
 
     def _relayout_sources_asked(self):
@@ -5405,7 +5408,7 @@ class TestJointWorkDivision(unittest.TestCase):
 
         op.iteration_space_ownership = MagicMock()
         allocation = [
-            box(
+            make_node(
                 name=op.name,
                 size=128,
                 uses=[0],
@@ -5523,7 +5526,7 @@ class TestJointWorkDivision(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = box(
+        buf = make_node(
             name="buf0",
             size=1024,
             uses=[0, 1],
@@ -5820,7 +5823,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             before = list(iteration_space_from_op(op))
             graph = MagicMock(operations=[op], get_buffer={op.name: op}.__getitem__)
             allocation = [
-                box(
+                make_node(
                     name=op.name,
                     size=2 * math.prod(sizes),
                     uses=[0],
@@ -6210,7 +6213,7 @@ class TestScanAxisUnsplit(unittest.TestCase):
     """SCAN_AXIS_UNSPLIT keeps the dim a scan runs along on one core."""
 
     def _split(self, scan_var, it_space):
-        node = ScanNode(name="scan_out", size=0, uses=[], scan_var=scan_var)
+        node = ScanNode(MemoryBlock("scan_out", 0, []), scan_var=scan_var)
         ctx = _make_context(
             _computed_buffer((4, 8), name="scan_out"),
             _tensor_dep("scan_out", (4, 8), tuple(it_space)),
@@ -7014,14 +7017,14 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             ({self.x: 2}, {self.r: 4}, False),
         ]
         with self._geometry():
-            parent = box(
+            parent = make_node(
                 name="p",
                 size=1024,
                 uses=[0, 1],
                 core_divisions=[CoreDivisionAndTiling()],
             )
             parent.division_space = parent_space
-            consumer = box(
+            consumer = make_node(
                 name="cons",
                 size=1024,
                 uses=[1, 2],
@@ -7245,7 +7248,8 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
         )
         if node is None:
             node = ComputeNode(
-                name="buf0", size=0, uses=[], coarse_tile_local=coarse_tile_local_of(op)
+                MemoryBlock(name="buf0", size=0, uses=[]),
+                coarse_tile_local=coarse_tile_local_of(op),
             )
         return rules_module.splits_while_stuck(
             node, Restriction.COARSE_TILE_LOCAL_UNSPLIT, ctx
@@ -7270,14 +7274,16 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
             hinted_dims=("rows",),
             loop_var_dims={d0: ["rows"]},
         )
-        node = Restickify(name="buf0", size=0, uses=[], coarse_tile_local=local)
+        node = Restickify(
+            MemoryBlock(name="buf0", size=0, uses=[]), coarse_tile_local=local
+        )
         self.assertEqual(self._pins(MagicMock(), node), {})
 
     def test_a_restickify_gets_its_tiled_dims_from_the_ir(self):
         op = _computed_buffer((64,), name="restickify_copy")
         found = CoarseTileLocal(tiled=(), hinted_dims=(), loop_var_dims={})
         with (
-            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch.object(OpFactory, "node_class", return_value=Restickify),
             patch(
                 "torch_spyre._inductor.optimizer.nodes.coarse_tile_local_of",
                 return_value=found,

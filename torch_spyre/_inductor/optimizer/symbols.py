@@ -26,7 +26,7 @@ here, and nothing else spells these names. A buffer is named by its op's buffer 
   reduction axis and ``o`` for an output axis.
 * ``padding_<buffer>_o<dim>``: the chosen padding on one output dim.
 
-The box-level functions hand out the symbols one box's menus declare.
+The node-level functions hand out the symbols one node's menus declare.
 """
 
 import itertools
@@ -36,7 +36,7 @@ from typing import Any, TYPE_CHECKING
 import sympy
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.optimizer.graph import Box
+    from torch_spyre._inductor.optimizer.graph import GraphNode
 
 
 class Sym:
@@ -68,27 +68,27 @@ class Sym:
         )
 
     @staticmethod
-    def core_divs(box: "Box") -> dict[Any, sympy.Symbol]:
+    def core_divs(node: "GraphNode") -> dict[Any, sympy.Symbol]:
         """Symbolic stand-in for a chosen ``op_it_space_splits``: one split symbol
-        per stride coefficient seen across ``box``'s candidate divisions, so the
+        per stride coefficient seen across ``node``'s candidate divisions, so the
         cost model can carry an undecided split as an unknown rather than a
         concrete value."""
         keys = dict.fromkeys(
-            itertools.chain.from_iterable(cd.splits for cd in box.core_divisions)
+            itertools.chain.from_iterable(cd.splits for cd in node.core_divisions)
         )
-        return {key: Sym.split(box.name, key) for key in keys}
+        return {key: Sym.split(node.name, key) for key in keys}
 
     @staticmethod
-    def cores(box: "Box") -> sympy.Expr:
-        """The cores ``box``'s chosen division runs on: the product of its splits
+    def cores(node: "GraphNode") -> sympy.Expr:
+        """The cores ``node``'s chosen division runs on: the product of its splits
         (:meth:`core_divs`)."""
-        return math.prod(Sym.core_divs(box).values())
+        return math.prod(Sym.core_divs(node).values())
 
     @staticmethod
-    def tile_counts(box: "Box") -> dict[tuple[int, bool], sympy.Symbol]:
+    def tile_counts(node: "GraphNode") -> dict[tuple[int, bool], sympy.Symbol]:
         """Symbolic stand-in for a chosen ``tiling``, the coarse-tiling sibling of
         :meth:`core_divs`: one symbol per tiled axis (a ``(host_dim,
-        is_reduction)`` pair) seen across ``box``'s candidate divisions, bound to
+        is_reduction)`` pair) seen across ``node``'s candidate divisions, bound to
         that candidate's count on the axis, 1 where it leaves the axis untiled.
         Keyed on the axis rather than the nesting level, so the symbols do not
         depend on how a candidate orders its levels -- the cost of a nest (a
@@ -100,22 +100,22 @@ class Sym:
         is declared too."""
         keys = dict.fromkeys(
             (axis.host_dim, axis.is_reduction)
-            for cd in box.core_divisions
+            for cd in node.core_divisions
             for axis in cd.tiling.axes
         )
-        space = box.division_space
+        space = node.division_space
         if space is not None and space.tiling is not None:
             keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
         return {
-            (dim, is_red): Sym.tile_count(box.name, dim, is_red)
+            (dim, is_red): Sym.tile_count(node.name, dim, is_red)
             # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
             for (dim, is_red) in keys  # NOSONAR
         }
 
     @staticmethod
-    def paddings(box: "Box") -> dict[int, sympy.Symbol]:
-        """Symbolic stand-in for ``box.padding`` under the chosen division: one
+    def paddings(node: "GraphNode") -> dict[int, sympy.Symbol]:
+        """Symbolic stand-in for ``node.padding`` under the chosen division: one
         symbol per output range in ``padded_extents``, bound like the tile counts
         (:meth:`tile_counts`) are. The cost model scales the op's output work by
         ``1 + padding / device extent``."""
-        return {dim: Sym.padding(box.name, dim) for dim in box.padded_extents}
+        return {dim: Sym.padding(node.name, dim) for dim in node.padded_extents}

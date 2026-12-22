@@ -146,13 +146,13 @@ class CandidateDivisionTest(TestCase):
         stage 2). The builder hands the extractor that as ``sym_padding``:
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
-        from sog_boxes import box
+        from sog_nodes import make_node
         from torch_spyre._inductor.optimizer.builder import node_features
         from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
-        buffer = box(
+        buffer = make_node(
             "out",
             640,
             [0, 1],

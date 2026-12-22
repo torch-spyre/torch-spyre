@@ -16,7 +16,7 @@ lowering: the boxes are handcrafted."""
 
 import sympy
 
-from inductor.sog_boxes import box
+from inductor.sog_nodes import make_node
 from torch_spyre._inductor.optimizer.symbols import Sym
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -48,7 +48,7 @@ def test_symbol_names_are_the_scheme():
 
 def test_a_box_hands_out_the_scheme_symbols():
     tiling = TileSpec((TileAxis(host_dim=1, count=2, is_reduction=True),))
-    p = box(
+    p = make_node(
         "P",
         64,
         [0, 2],

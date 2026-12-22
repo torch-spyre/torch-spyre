@@ -1111,7 +1111,7 @@ boundaries.
 Four suites cover the planner:
 
 - `tests/inductor/test_scratchpad_solver.py`: solver-level unit tests.
-  Boxes are built directly (`box()` in `tests/inductor/sog_boxes.py`)
+  Boxes are built directly (`make_node()` in `tests/inductor/sog_nodes.py`)
   and fed to each greedy routine and solver family.
 - `tests/inductor/test_scratchpad_use.py`: end-to-end op-level checks
   that LX is actually used for representative graphs.

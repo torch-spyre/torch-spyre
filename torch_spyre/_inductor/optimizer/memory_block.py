@@ -20,11 +20,8 @@ Plain data types. This module imports no solver.
 from dataclasses import dataclass, field
 from typing import Optional, TYPE_CHECKING
 
-import sympy
-
 if TYPE_CHECKING:
     from torch_spyre._inductor.pass_utils import PerCoreView
-    from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 
 @dataclass
@@ -62,7 +59,6 @@ class MemoryBlock:
     uses: list[int]
     first_use_is_read: bool = False
     address: Optional[int] = None
-    in_place_parents: list[str] = field(default_factory=list)
     # define the reason for excluding the buffer based on allocator
     # or solver logic paths.
     residency_reason: Optional[str] = None
@@ -79,15 +75,6 @@ class MemoryBlock:
     # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
     # the uses given at construction).
     lifetime: Optional[tuple[int, int]] = None
-    # Buffers that must be placed atomically with this one. Despite the name,
-    # this is one-to-many: only the group root carries the complete partner list.
-    paired_with: list["MemoryBlock"] = field(
-        default_factory=list, repr=False, compare=False
-    )
-    # LX relayout plans for which this buffer is the source.
-    lx_relayout_plans: list["LXRelayoutPlan"] = field(
-        default_factory=list, repr=False, compare=False
-    )
     # The physical per-core ownership accepted by the residency judge. Placement
     # writes this beside the LX address; it must never derive another view.
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
@@ -171,15 +158,6 @@ class MemoryBlock:
             return self.lifetime[1]
         return self.uses[-1] + 1
 
-    @property
-    def min_footprint(self) -> int:
-        """Smallest LX footprint the buffer can take, for the capacity check"""
-        return self.size
-
     def overlaps_in_time(self, other: "MemoryBlock") -> bool:
         """Returns true iff self and other overlap in time."""
         return self.start_time < other.end_time and other.start_time < self.end_time
-
-    @property
-    def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)

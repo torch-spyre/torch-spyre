@@ -67,7 +67,7 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .nonstick_dim_order import redirect_deferred_reorders
-from .optimizer.graph import Box, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -98,7 +98,7 @@ def _has_indirect_access(op, indirect_names) -> bool:
     )
 
 
-def _committed_layout(node: Box) -> FixedTiledLayout | None:
+def _committed_layout(node: GraphNode) -> FixedTiledLayout | None:
     """The layout ``finalize_layouts`` committed for ``node``'s output, as its
     op (or graph input) holds it; through a mutation, its target's."""
     layout = node.op.get_layout()
@@ -107,18 +107,18 @@ def _committed_layout(node: Box) -> FixedTiledLayout | None:
     return layout if isinstance(layout, FixedTiledLayout) else None
 
 
-def _committed_stl(node: Box) -> SpyreTensorLayout | None:
+def _committed_stl(node: GraphNode) -> SpyreTensorLayout | None:
     layout = _committed_layout(node)
     return None if layout is None else layout.device_layout
 
 
-def _operands(sog: SpyreOptimizationGraph, node: Box) -> dict[str, Box]:
+def _operands(sog: SpyreOptimizationGraph, node: GraphNode) -> dict[str, GraphNode]:
     """The node each read of ``node`` reads, by the name its op loads."""
     return {dep.name: parent for parent, dep in sog.reads(node)}
 
 
 def _operand_stls(
-    sog: SpyreOptimizationGraph, node: Box, indirect_names
+    sog: SpyreOptimizationGraph, node: GraphNode, indirect_names
 ) -> dict[str, SpyreTensorLayout]:
     """Committed layout of each non-indirect operand of ``node``, in read order."""
     stls: dict[str, SpyreTensorLayout] = {}
@@ -146,7 +146,7 @@ def _with_ea(layout: FixedTiledLayout, ea: ElementArrangement) -> FixedTiledLayo
     )
 
 
-def _get_compact_buf_info(node: Box, stl: SpyreTensorLayout | None) -> str:
+def _get_compact_buf_info(node: GraphNode, stl: SpyreTensorLayout | None) -> str:
     """Returns compact string: name:shape:ea[flags] for easy grep debugging."""
     layout = _committed_layout(node)
     if stl is None and layout is not None:
@@ -212,7 +212,7 @@ def _no_log(*args, **kwargs) -> None:
 
 def _insert_shuffle_op(
     graph: GraphLowering,
-    source: Box,
+    source: GraphNode,
     target_ea: ElementArrangement,
     before_op,
 ) -> ComputedBuffer:
@@ -457,7 +457,7 @@ def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[s
 
 
 def _copies_into_partial_stick_pair(
-    node: Box, stls: dict[str, SpyreTensorLayout]
+    node: GraphNode, stls: dict[str, SpyreTensorLayout]
 ) -> bool:
     """True if ``op`` copies a DL16_TO_FP32 operand into a mutation target that
     ends inside a write group (``write_group_elems``), e.g. at an odd FP32 stick.
@@ -528,7 +528,7 @@ def _matmul_shuffle_targets(
 
 
 def _staggered_index_targets(
-    operands: dict[str, Box], indirect_names
+    operands: dict[str, GraphNode], indirect_names
 ) -> dict[str, ElementArrangement]:
     """Staggered index operands of an indirect access, mapped to STANDARD.
 
@@ -582,7 +582,7 @@ def _stick_moving_pointwise_targets(
 
 
 def _without_constants(
-    operands: dict[str, Box], stls: dict[str, SpyreTensorLayout]
+    operands: dict[str, GraphNode], stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
     return {
         n: s
@@ -593,7 +593,7 @@ def _without_constants(
 
 def _mark_mismatched_ea(
     sog: SpyreOptimizationGraph, graph: GraphLowering, log: bool = True
-) -> list[tuple[Box, dict[str, ElementArrangement]]]:
+) -> list[tuple[GraphNode, dict[str, ElementArrangement]]]:
     """Mark the nodes with operands whose EA must be shuffled to the output EA,
     walking the optimization graph: each operand's layout is its parent's.
 

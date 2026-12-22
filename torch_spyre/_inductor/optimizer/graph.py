@@ -25,6 +25,7 @@ from enum import Enum
 from typing import Any, Generic, Optional, TYPE_CHECKING, TypeVar
 
 
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 if TYPE_CHECKING:
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.optimizer.nodes import ComputeNode
     from torch_spyre._inductor.optimizer.steps import Restickify
-    from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -145,26 +145,26 @@ def ceil_div(a: int, b: int) -> int:
 
 @dataclass(eq=False)
 class OutPort:
-    """A box's output: one edge per read of it."""
+    """A node's output: one edge per read of it."""
 
-    node: "Box" = field(repr=False)
+    node: "GraphNode" = field(repr=False)
     edges: list["DataEdge"] = field(default_factory=list, repr=False)
 
 
 @dataclass(eq=False)
 class InPort:
-    """One read a box's op makes, joined to the output it reads by ``edge``."""
+    """One read a node's op makes, joined to the output it reads by ``edge``."""
 
-    node: "Box" = field(repr=False)
+    node: "GraphNode" = field(repr=False)
     edge: Optional["DataEdge"] = field(default=None, repr=False)
 
 
 @dataclass(eq=False)
 class DataEdge:
-    """A value passing from one box's output to a read of another's.
+    """A value passing from one node's output to a read of another's.
 
     ``drained`` marks a read that happens after the source's post-loop drain,
-    from HBM: it is no parent edge (:meth:`Box.parents`).
+    from HBM: it is no parent edge (:meth:`GraphNode.parents`).
 
     ``division_pairs`` holds the ``(parent division, child division)`` index
     pairs that induce the *same per-core slicing of the parent*, precomputed by
@@ -178,7 +178,7 @@ class DataEdge:
     LX-resident by RELAYING OUT to this read's slicing: division pairs whose
     views differ but are relayout-compatible (a permutation), priced by the
     fitted relayout law. They sit on the parent's first undrained read
-    (:meth:`Box.read_of`), only on the co-optimizing graph. ``chosen_relayout`` is the one the solve fired, with the address of
+    (:meth:`GraphNode.read_of`), only on the co-optimizing graph. ``chosen_relayout`` is the one the solve fired, with the address of
     its group's copy (:class:`Relayout`), written back on that same read;
     every consumer one copy serves carries the same address.
 
@@ -205,15 +205,17 @@ class DataEdge:
     dep: Optional["Dep"] = None
 
     @property
-    def parent(self) -> "Box":
+    def parent(self) -> "GraphNode":
         return self.src.node
 
     @property
-    def child(self) -> "Box":
+    def child(self) -> "GraphNode":
         return self.dst.node
 
 
-def connect(parent: "Box", child: "Box", *, drained: bool = False) -> DataEdge:
+def connect(
+    parent: "GraphNode", child: "GraphNode", *, drained: bool = False
+) -> DataEdge:
     """Add a read of ``parent``'s output to ``child``'s reads."""
     port = InPort(child)
     edge = DataEdge(parent.out, port, drained)
@@ -224,73 +226,27 @@ def connect(parent: "Box", child: "Box", *, drained: bool = False) -> DataEdge:
 
 
 @dataclass(eq=False)
-class Box:
+class GraphNode:
     """
-    What the solve places: one LX allocation, with its lifetime and residency.
+    What the solve plans over: an op node or a step, the base of both.
 
-    The base of every graph object the solve sees (an op node or a step). A
-    plain ``Box`` is a solver-side scratch footprint (a packer or gap probe).
+    ``memory_block`` is the LX space its output asks for and what the solve
+    decided for it. The rest is what joins the node to the graph and what the
+    solve chooses for its op: its ports, its divisions and its pins. A plain
+    ``GraphNode`` is a solver-side scratch footprint (a packer or gap probe).
 
-    ``uses`` is the strictly increasing list of operation indices at which the
-    buffer is accessed (the program's uses, as returned by ``liveness``).  It is
-    normally non-empty, and callers that read ``start_time``/``end_time`` require that,
-    since those properties index into it; the FirstFit/BestFit scoring divides
-    by ``len(uses)`` plus a write bonus, which is non-zero for a computed buffer
-    even when ``uses`` is empty.  Emptiness is nevertheless allowed at
-    construction -- see :meth:`__post_init__` for the registration state that
-    needs it.  ``first_use_is_read`` is True for graph inputs (all accesses are
-    reads) and False for computed buffers (first access is a write, all
-    subsequent accesses are reads).
-
-    Both properties of ``uses`` are asserted in ``__post_init__``.  Strictness
-    is what makes ``read_count`` trustworthy: one entry per accessing op means
-    that for a computed buffer ``read_count == 0`` is exactly "written, never
-    read", which the in-place invariants rely on (see
-    :func:`check_in_place_parent_is_read`).  A repeated index would describe a
-    buffer written and read by the same op, i.e. with a single live tick, and
-    would let such a buffer pass as an in-place parent.
-
-    ``start_time`` and ``end_time`` are convenience properties: the bounds of
-    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
-    past ``uses``), and otherwise the span of ``uses`` itself.
-
-    A box is a graph object, so it compares and hashes by identity (``eq=False``
-    on it and on every subclass): a solver keys its per-box state by the box.
+    It compares and hashes by identity (``eq=False`` on it and on every
+    subclass): a solver keys its per-node state by the node.
     """
 
-    name: str
-    size: int
-    uses: list[int]
-    first_use_is_read: bool = False
-    address: Optional[int] = None
-    # The in-edges whose parent's LX slot this box may take in place, in the
+    memory_block: MemoryBlock
+    # The in-edges whose parent's LX slot this node may take in place, in the
     # order the allocator found them (CP-SAT creates its ``merge_*`` variables
     # in it, and first-fit reuses the first parent that fits).
     in_place: tuple[DataEdge, ...] = field(default=(), repr=False, compare=False)
-    # define the reason for excluding the buffer based on allocator
-    # or solver logic paths.
-    residency_reason: Optional[str] = None
-    # Why the buffer cannot reside while its op is untiled, set instead of
-    # ``residency_reason`` when the solve may tile the op: the solver keeps the
-    # buffer out of LX unless it chooses a tiling for it.
-    untiled_bar: Optional[str] = None
-    # The buffer's lifetime as ``(first tick, exclusive end)``, which a counted
-    # loop can widen past ``uses`` (a value read inside a loop stays alive
-    # through it). ``None`` means the lifetime is the uses' own span. Keep it
-    # separate from ``uses``: it changes address overlap, but must not
-    # manufacture reads or inflate residency/spill benefit. The lifetime must
-    # contain ``uses``: whoever reassigns ``uses`` must rebuild ``lifetime``
-    # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
-    # the uses given at construction).
-    lifetime: Optional[tuple[int, int]] = None
-    # The physical per-core ownership accepted by the residency judge. Placement
-    # writes this beside the LX address; it must never derive another view.
-    lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
-    # Written by the solver: why it left the buffer out of LX, when it says.
-    spill_reason: Optional[str] = field(default=None, compare=False)
     # The post-loop drain of a loop carry, when one was planned before the
     # solve: one of the two fields that hold IR objects, which ``apply_plan``
-    # needs to insert the drain. A copy of the box shares it.
+    # needs to insert the drain. A copy of the node shares it.
     drain: Optional["DrainPlan"] = field(default=None, repr=False, compare=False)
     # The other writers of a loop carry (e.g. the copy-back of an all_reduce_
     # into the loop result), each with the storage's ownership edge.
@@ -298,15 +254,10 @@ class Box:
     # Set by ``apply_plan`` on a spilled matmul result it stages in otherwise
     # unused LX: its in-place collective (first) and every later access, which
     # move onto the result's HBM drain. The other field holding IR objects; a
-    # copy of the box shares it.
+    # copy of the node shares it.
     collective_stage: Optional[tuple["Operation", ...]] = field(
         default=None, repr=False, compare=False
     )
-    # The reads residency would serve, loop trips included
-    # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
-    # ``None`` (a buffer not built by the allocator) falls back to the flat count;
-    # see :attr:`residency_reads`.
-    served_reads: Optional[int] = field(default=None, compare=False)
     # The core divisions the solve chooses among, each with its tiling: one,
     # the committed division, where work division was not left to the solve.
     # Empty on a scratch footprint, whose footprint is then ``size``.
@@ -338,7 +289,7 @@ class Box:
     # ``count * ceil(extent / count)`` along that dim, not the device extent
     # (:meth:`padded_extent`). Filled by the allocator.
     padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
-    # The box's output and its reads, joined by ``connect``. A copy
+    # The node's output and its reads, joined by ``connect``. A copy
     # made by ``dataclasses.replace`` shares them.
     out: OutPort = field(  # type: ignore[assignment]
         default=None, repr=False, compare=False
@@ -346,70 +297,52 @@ class Box:
     in_ports: list[InPort] = field(default_factory=list, repr=False, compare=False)
     # The op (or graph input) the node stands for, and what the optimizer
     # decided for it before the solve (``SpyreOptimizationGraph.node``). A copy
-    # of the box shares both.
+    # of the node shares both.
     op: Any = field(default=None, repr=False, compare=False)
     pins: Pins = field(default_factory=Pins, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.out is None:
             self.out = OutPort(self)
-        # Not also asserted non-empty: buffers are sometimes registered before
-        # their uses are known and filled in afterwards (see
-        # ``make_buffer_registry`` in tests/inductor/test_scratchpad_patterns.py),
-        # and an empty list is vacuously strictly increasing. Callers that read
-        # ``start_time``/``end_time`` still require a non-empty list.
-        #
-        # This runs at construction only, so it does not see later mutation of
-        # ``uses``; the in-place invariants therefore test the property they need
-        # directly rather than inferring it from ``read_count``.
-        assert all(a < b for a, b in zip(self.uses, self.uses[1:])), (
-            f"buffer {self.name} has uses={self.uses}, which is not strictly "
-            "increasing; uses carries one distinct index per accessing operation"
-        )
-        if self.lifetime is not None and self.uses:
-            start, end = self.lifetime
-            assert start <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after nominal start {self.uses[0]}"
-            )
-            assert end >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before nominal exclusive end {self.uses[-1] + 1}"
-            )
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> "Box":
-        """Copy this box with every box its edges reach, joined as they are.
+    @property
+    def name(self) -> str:
+        """The buffer name of the node's op, which its block goes by."""
+        return self.memory_block.name
 
-        Edges point both ways, so the default copy would recurse once per box
+    def __deepcopy__(self, memo: dict[int, Any]) -> "GraphNode":
+        """Copy this node with every node its edges reach, joined as they are.
+
+        Edges point both ways, so the default copy would recurse once per node
         along a chain of them and overflow the stack on a long one.  This finds
-        the boxes first, copies each without its ports, then joins the copies
+        the nodes first, copies each without its ports, then joins the copies
         by copies of the edges, keeping every port and ``in_place`` order.
         """
         found = {id(self): self}
         stack = [self]
         while stack:
-            box = stack.pop()
-            for edge in (*box.out.edges, *(p.edge for p in box.in_ports if p.edge)):
-                for node in (edge.parent, edge.child):
-                    if id(node) not in found:
-                        found[id(node)] = node
-                        stack.append(node)
+            node = stack.pop()
+            for edge in (*node.out.edges, *(p.edge for p in node.in_ports if p.edge)):
+                for end in (edge.parent, edge.child):
+                    if id(end) not in found:
+                        found[id(end)] = end
+                        stack.append(end)
         ports = ("out", "in_ports", "in_place")
-        for box in found.values():
-            memo[id(box)] = object.__new__(type(box))
+        for node in found.values():
+            memo[id(node)] = object.__new__(type(node))
             # The drain, the stage and the op hold IR objects: the copy shares
             # them, and the pins.
-            for shared in (box.drain, box.collective_stage, box.op, box.pins):
+            for shared in (node.drain, node.collective_stage, node.op, node.pins):
                 memo[id(shared)] = shared
-        for box in found.values():
-            state = {k: v for k, v in vars(box).items() if k not in ports}
-            new = memo[id(box)]
+        for node in found.values():
+            state = {k: v for k, v in vars(node).items() if k not in ports}
+            new = memo[id(node)]
             vars(new).update(copy.deepcopy(state, memo))
             new.out = OutPort(new)
-            new.in_ports = [InPort(new) for _ in box.in_ports]
+            new.in_ports = [InPort(new) for _ in node.in_ports]
         edges: dict[int, DataEdge] = {}
-        for box in found.values():
-            for i, port in enumerate(box.in_ports):
+        for node in found.values():
+            for i, port in enumerate(node.in_ports):
                 if port.edge is None:
                     continue
                 edge = port.edge
@@ -417,13 +350,13 @@ class Box:
                 new_edge = object.__new__(DataEdge)
                 vars(new_edge).update(copy.deepcopy(state, memo))
                 new_edge.src = memo[id(edge.parent)].out
-                new_edge.dst = memo[id(box)].in_ports[i]
+                new_edge.dst = memo[id(node)].in_ports[i]
                 new_edge.dst.edge = new_edge
                 edges[id(edge)] = new_edge
-        for box in found.values():
-            new = memo[id(box)]
-            new.out.edges = [edges[id(e)] for e in box.out.edges]
-            new.in_place = tuple(edges[id(e)] for e in box.in_place)
+        for node in found.values():
+            new = memo[id(node)]
+            new.out.edges = [edges[id(e)] for e in node.out.edges]
+            new.in_place = tuple(edges[id(e)] for e in node.in_place)
         return memo[id(self)]
 
     @functools.cached_property
@@ -434,13 +367,13 @@ class Box:
         return divisible(self.op)
 
     def reads(self) -> list[DataEdge]:
-        """This box's reads, in read order, drained ones included, as the
+        """This node's reads, in read order, drained ones included, as the
         solve's build joined them. Before that build a node has none:
         :meth:`SpyreOptimizationGraph.reads` reads them off its op."""
         return [port.edge for port in self.in_ports if port.edge is not None]
 
     def read_of(self, name: str) -> Optional[DataEdge]:
-        """This box's read of the box named ``name``: the first the drain
+        """This node's read of the node named ``name``: the first the drain
         leaves alone, else the first; ``None`` when it reads none."""
         reads = [edge for edge in self.reads() if edge.parent.name == name]
         return next(
@@ -448,64 +381,13 @@ class Box:
         )
 
     def parents(self) -> list[DataEdge]:
-        """The producer->consumer edges the residency gate weighs: this box's
+        """The producer->consumer edges the residency gate weighs: this node's
         reads in read order, but the ones after a drain, which read HBM."""
         return [
             port.edge
             for port in self.in_ports
             if port.edge is not None and not port.edge.drained
         ]
-
-    @property
-    def read_count(self) -> int:
-        """Number of reads.  For a computed buffer the first use is the producing
-        write, so every use but that one is a read; when ``first_use_is_read``
-        (a graph input) every use is a read.  Exact because ``uses`` holds one
-        distinct index per accessing op.
-
-        This counts the accessing ops, not the reads residency would save: it
-        counts an input's clone-in, and a read inside a loop once however many
-        trips it runs. The cost models price :attr:`residency_reads` instead.
-        The ``max`` only guards the transient empty-``uses`` state described in
-        :meth:`__post_init__`.
-        """
-        return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
-
-    @property
-    def residency_reads(self) -> int:
-        """The reads residency would serve from LX: :attr:`served_reads` when the
-        allocator set it (a read inside a loop counts each trip it re-reads the
-        same data), else :attr:`read_count` less an input's clone-in, which
-        pinning cannot avoid."""
-        if self.served_reads is not None:
-            return self.served_reads
-        return max(0, self.read_count - (1 if self.first_use_is_read else 0))
-
-    @property
-    def start_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[0] <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after its first use {self.uses[0]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[0]
-        return self.uses[0]
-
-    @property
-    def end_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[1] >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before its last use {self.uses[-1]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[1]
-        return self.uses[-1] + 1
-
-    def overlaps_in_time(self, other: "Box") -> bool:
-        """Returns true iff self and other overlap in time."""
-        return self.start_time < other.end_time and other.start_time < self.end_time
 
     def padded_extent(self, host_dim: int, tiling: TileSpec) -> int:
         """How far ``tiling`` makes this buffer's op run along the device dim
@@ -537,7 +419,7 @@ class Box:
         (``padded_full_device_layout``), so the copy op that fills it from the
         tiles moves this many bytes; a consumer that reads it reads only its
         own extent, :attr:`size`."""
-        size = self.size
+        size = self.memory_block.size
         for dim, (_, device) in self.padded_extents.items():
             padded = self.padded_extent(dim, tiling)
             if padded != device:
@@ -552,7 +434,9 @@ class Box:
         cd = self.core_divisions[division]
         if cd.tiling in self.tile_sizes:
             return ceil_div(self.tile_sizes[cd.tiling], cd.output_partition)
-        return ceil_div(self.size, cd.output_partition * cd.tiling.output_tile_count)
+        return ceil_div(
+            self.memory_block.size, cd.output_partition * cd.tiling.output_tile_count
+        )
 
     @property
     def min_footprint(self) -> int:
@@ -561,14 +445,14 @@ class Box:
         no candidates there is nothing to divide by, so it falls back to
         ``size`` (a scratch footprint, sized per core)."""
         if not self.core_divisions:
-            return self.size
+            return self.memory_block.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
 
 
 @dataclass
 class SpyreOptimizationGraph:
     """The optimization graph of ``lowering``: a node per op, given by
-    :meth:`node`, which holds what was decided for it (``Box.pins``), and what
+    :meth:`node`, which holds what was decided for it (``GraphNode.pins``), and what
     one solve plans over. ``divides_later`` is set once work division is left to
     the joint solve; ``tiling_groups`` counts the planner groups pinned.
 
@@ -576,7 +460,7 @@ class SpyreOptimizationGraph:
     reads: :attr:`nodes` and :meth:`reads` look at the lowering each time, so a
     pass that edits the lowering has nothing to update here.
 
-    ``boxes`` are the nodes a solve plans over, plus the relayout copies it may
+    ``planned`` are the nodes a solve plans over, plus the relayout copies it may
     fire, in the order the builder made them, which is the order every solver
     visits them in (CP-SAT creates its variables in it). ``capacity`` is the
     per-core LX budget in bytes. ``hardware`` is by default the target card.
@@ -587,9 +471,9 @@ class SpyreOptimizationGraph:
     built. ``bundles`` is None where nothing was priced.
     """
 
-    # None on a graph of boxes alone (:meth:`of_boxes`), which has no nodes.
+    # None on a graph for a solver alone (:meth:`of_nodes`).
     lowering: "GraphLowering | None" = field(repr=False)
-    boxes: list[Box] = field(default_factory=list)
+    planned: list[GraphNode] = field(default_factory=list)
     capacity: int = 0
     hardware: "Hardware" = None  # type: ignore[assignment]
     bundles: "tuple[tuple[ComputeNode | Restickify, ...], ...] | None" = None
@@ -597,7 +481,7 @@ class SpyreOptimizationGraph:
     divides_later: bool = False
     tiling_groups: int = 0
     # Each node by ``id`` of its op, which the node holds and so keeps alive.
-    _nodes: dict[int, Box] = field(default_factory=dict, repr=False)
+    _nodes: dict[int, GraphNode] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.hardware is None:
@@ -606,33 +490,33 @@ class SpyreOptimizationGraph:
             self.hardware = target_hardware()
 
     @classmethod
-    def of_boxes(
+    def of_nodes(
         cls,
-        boxes: Iterable[Box],
+        nodes: Iterable[GraphNode],
         capacity: int,
         hardware: "Hardware",
         *,
         divides_later: bool = False,
     ) -> "SpyreOptimizationGraph":
-        """A graph of ``boxes`` alone, of no lowering, for a solver to place."""
-        return cls(None, list(boxes), capacity, hardware, divides_later=divides_later)
+        """A graph of ``planned`` alone, of no lowering, for a solver to place."""
+        return cls(None, list(nodes), capacity, hardware, divides_later=divides_later)
 
     @property
-    def nodes(self) -> list[Box]:
+    def nodes(self) -> list[GraphNode]:
         """The node of each op the lowering has now, in program order."""
         from torch_spyre._inductor.loop_node import all_ops
 
-        assert self.lowering is not None, "a graph of boxes alone has no op nodes"
+        assert self.lowering is not None, "a graph of no lowering has no op nodes"
         return [self.node(op) for op in all_ops(self.lowering.operations)]
 
-    def reads(self, node: Box) -> "list[tuple[Box, Dep]]":
+    def reads(self, node: GraphNode) -> "list[tuple[GraphNode, Dep]]":
         """Each read ``node``'s op makes now of a buffer or graph input, in read
         order, with the node it reads. A read of a lowering constant has no
         node and is left out."""
         from torch_spyre._inductor.pass_utils import op_read_writes
 
         lowering = self.lowering
-        assert lowering is not None, "a graph of boxes alone has no op nodes"
+        assert lowering is not None, "a graph of no lowering has no op nodes"
         reads = []
         for dep in op_read_writes(node.op).reads:
             source = lowering.name_to_buffer.get(dep.name)
@@ -642,7 +526,7 @@ class SpyreOptimizationGraph:
                 reads.append((self.node(source), dep))
         return reads
 
-    def node(self, op: Any, cls: "type[Box] | None" = None) -> Box:
+    def node(self, op: Any, cls: "type[GraphNode] | None" = None) -> GraphNode:
         """``op``'s node, made when it has none (of ``cls``, by default the
         class the card's factory gives ``op``). Asked for another ``cls``, a
         node of it replaces the one there, keeping its pins and edges."""
@@ -651,8 +535,8 @@ class SpyreOptimizationGraph:
         node = self._nodes.get(id(op))
         if node is not None and cls in (None, type(node)):
             return node
-        cls = cls or OpFactory(self.hardware).box_class(op)
-        new = cls(op.get_name(), 0, [], pins=Pins(), op=op)
+        cls = cls or OpFactory(self.hardware).node_class(op)
+        new = cls(MemoryBlock(op.get_name(), 0, []), pins=Pins(), op=op)
         if node is not None:
             new.pins, new.out, new.in_ports = node.pins, node.out, node.in_ports
             new.out.node = new
@@ -663,61 +547,64 @@ class SpyreOptimizationGraph:
 
     def start_solve(self) -> None:
         """Make the graph ready for a solve's build, taking the last one's off
-        it: no boxes, each node with only its op and pins, and the nodes of the
+        it: nothing planned, each node with only its op and pins, and the nodes of the
         lowering's ops joined by an edge per read, in program order."""
-        self.boxes = []
+        self.planned = []
         for node in self._nodes.values():
-            type(node).__init__(node, node.name, 0, [], op=node.op, pins=node.pins)
+            block = MemoryBlock(node.name, 0, [])
+            type(node).__init__(node, block, op=node.op, pins=node.pins)
         for node in self.nodes:
             for parent, dep in self.reads(node):
                 connect(parent, node).dep = dep
 
-    def find(self, op: Any) -> Optional[Box]:
+    def find(self, op: Any) -> Optional[GraphNode]:
         """``op``'s node, ``None`` while it has none."""
         return self._nodes.get(id(op))
 
-    def excluded(self, box: Box, *, lift_untiled_bar: bool) -> Optional[str]:
-        """Why ``box`` may not reside in LX, or ``None`` if it may.
+    def excluded(self, node: GraphNode, *, lift_untiled_bar: bool) -> Optional[str]:
+        """Why ``node`` may not reside in LX, or ``None`` if it may.
         ``lift_untiled_bar`` is for a solver that chooses among the menu's
         tilings, the only one that can lift an ``untiled_bar``."""
-        if box.residency_reason is not None:
-            return box.residency_reason
-        if box.untiled_bar is not None and not lift_untiled_bar:
-            return box.untiled_bar
-        if box.min_footprint > self.capacity:
+        if node.memory_block.residency_reason is not None:
+            return node.memory_block.residency_reason
+        if node.memory_block.untiled_bar is not None and not lift_untiled_bar:
+            return node.memory_block.untiled_bar
+        if node.min_footprint > self.capacity:
             return (
-                f"min footprint {box.min_footprint} B > LX capacity {self.capacity} B"
+                f"min footprint {node.min_footprint} B > LX capacity {self.capacity} B"
             )
         return None
 
     def record_exclusions(self, *, lift_untiled_bar: bool) -> dict[str, str]:
-        """Write each box's :meth:`excluded` verdict to its ``spill_reason``
-        and return the ``name -> reason`` map of the boxes barred from LX."""
+        """Write each node's :meth:`excluded` verdict to its ``spill_reason``
+        and return the ``name -> reason`` map of the nodes barred from LX."""
         reasons: dict[str, str] = {}
-        for box in self.boxes:
-            box.spill_reason = self.excluded(box, lift_untiled_bar=lift_untiled_bar)
-            if box.spill_reason is not None:
-                reasons[box.name] = box.spill_reason
+        for node in self.planned:
+            node.memory_block.spill_reason = self.excluded(
+                node, lift_untiled_bar=lift_untiled_bar
+            )
+            if node.memory_block.spill_reason is not None:
+                reasons[node.name] = node.memory_block.spill_reason
         return reasons
 
     @property
     def under_constrained(self) -> bool:
-        """Whether a decision is still open, so a solve has work to do: a box
+        """Whether a decision is still open, so a solve has work to do: a node
         that nothing has placed or given a ``spill_reason`` yet, or, where work
-        division was left to the solve (``divides_later``), a box that has to
+        division was left to the solve (``divides_later``), a node that has to
         choose among several divisions and has not."""
         return any(
-            (b.address is None and b.spill_reason is None)
+            (b.memory_block.address is None and b.memory_block.spill_reason is None)
             or (
                 self.divides_later
                 and b.chosen_division is None
                 and len(b.core_divisions) > 1
             )
-            for b in self.boxes
+            for b in self.planned
         )
 
 
-def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
+def check_in_place_parent_is_read(parent: MemoryBlock, child_name: str) -> None:
     """Reject an in-place parent whose storage is never read before handover.
 
     The child takes the parent's storage over at the parent's last use, so that
@@ -751,7 +638,7 @@ def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
 
 
 def check_in_place_edges(
-    buffers: Sequence[Box],
+    buffers: Sequence[GraphNode],
 ) -> None:
     """Reject any declared in-place pair that violates a required invariant."""
     buf_by_name = {b.name: b for b in buffers}
@@ -760,21 +647,21 @@ def check_in_place_edges(
             parent_name = edge.parent.name
             parent = buf_by_name.get(parent_name)
             if parent:
-                if parent.end_time != child.start_time + 1:
+                if parent.memory_block.end_time != child.memory_block.start_time + 1:
                     raise ValueError(
-                        f"In-place parent {parent_name}.end_time={parent.end_time} "
+                        f"In-place parent {parent_name}.end_time={parent.memory_block.end_time} "
                         f"must equal child {child.name}.start_time+1="
-                        f"{child.start_time + 1}"
+                        f"{child.memory_block.start_time + 1}"
                     )
-                check_in_place_parent_is_read(parent, child.name)
+                check_in_place_parent_is_read(parent.memory_block, child.name)
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
                 # chosen division in ``OrToolsFamily._add_inplace_relaxation``. Only
-                # the division-fixed case (plain ``Box``, no
+                # the division-fixed case (plain ``GraphNode``, no
                 # ``core_divisions``) keeps the static check.
                 if not (parent.core_divisions or child.core_divisions):
-                    if child.size > parent.size:
+                    if child.memory_block.size > parent.memory_block.size:
                         raise ValueError(
-                            f"In-place child {child.name}.size={child.size} "
-                            f"must be <= parent {parent_name}.size={parent.size}"
+                            f"In-place child {child.name}.size={child.memory_block.size} "
+                            f"must be <= parent {parent_name}.size={parent.memory_block.size}"
                         )

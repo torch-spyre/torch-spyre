@@ -27,7 +27,7 @@ from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_node import flat_view
 from torch_spyre._inductor.optimizer import cost
 from torch_spyre._inductor.optimizer.cost import relayout_charge
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.symbols import Sym
@@ -35,7 +35,7 @@ from torch_spyre._inductor.optimizer.symbols import Sym
 logger = get_inductor_logger("optimizer.cost_record")
 
 
-def solved_bindings(buffers: Sequence[Box]) -> dict:
+def solved_bindings(buffers: Sequence[GraphNode]) -> dict:
     """The objective's symbols as the solved plan fixes them: ``is_lx`` is 1
     for a placed buffer and 0 for a spilled one; a core-division buffer with a
     chosen division binds its ``division`` index and each per-axis split
@@ -45,7 +45,7 @@ def solved_bindings(buffers: Sequence[Box]) -> dict:
     same reading the annealer applies to a candidate plan."""
     bindings: dict = {}
     for buf in buffers:
-        bindings[Sym.is_lx(buf.name)] = 1 if buf.address is not None else 0
+        bindings[Sym.is_lx(buf.name)] = 1 if buf.memory_block.address is not None else 0
         chosen = buf.chosen_division
         divisions = buf.core_divisions
         if chosen is None or not divisions or not 0 <= chosen < len(divisions):
@@ -72,7 +72,7 @@ def _evaluate(expr: sympy.Expr, bindings: dict) -> float | None:
 def cost_expr_record(
     cost_expr: sympy.Expr,
     bundle_terms: Sequence[tuple[list[str], sympy.Expr]],
-    buffers: Sequence[Box],
+    buffers: Sequence[GraphNode],
     params: object = None,
     off_expression_ns: Mapping[str, float] | None = None,
     score_ns: float | None = None,
@@ -129,7 +129,7 @@ def cost_expr_record(
             "source": copy.relayout_parent,
             "expr": sympy.srepr(relayout_charge(copy)),
             "value_ns": _evaluate(relayout_charge(copy), bindings),
-            "resident": copy.address is not None,
+            "resident": copy.memory_block.address is not None,
         }
         for copy in copies
     ]
@@ -163,7 +163,7 @@ def cost_expr_record(
         # Buffer sizes in bytes: with the names, a key that tells kernels apart
         # even though every kernel numbers its buffers from buf0.
         "buffer_sizes": {
-            b.name: b.size for b in buffers if not isinstance(b, Relayout)
+            b.name: b.memory_block.size for b in buffers if not isinstance(b, Relayout)
         },
         "params": dataclasses.asdict(params)
         if params is not None
@@ -209,7 +209,7 @@ def cost_expr_record(
                 # means it DID reach the solver, and ``bindings`` says what the
                 # solve then decided -- three outcomes a reader must not
                 # conflate: excluded, weighed and declined, or resident.
-                "reason": b.residency_reason,
+                "reason": b.memory_block.residency_reason,
                 "matches": {
                     edge.parent.name: [list(pair) for pair in edge.division_pairs]
                     for edge in b.parents()
@@ -248,7 +248,9 @@ def cost_expr_record(
     return record
 
 
-def dump_solve(engine: Any, result: Sequence[Box], lowering: GraphLowering) -> None:
+def dump_solve(
+    engine: Any, result: Sequence[GraphNode], lowering: GraphLowering
+) -> None:
     """Append the record of ``engine``'s solve, which returned ``result``, to
     ``config.dump_cost_expr_file``: the objective as solved, with its terms, the
     chosen symbol values and the evaluated prices, for the summarize-sdsc skill."""

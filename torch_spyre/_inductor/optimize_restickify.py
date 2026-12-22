@@ -38,7 +38,7 @@ from .constants import (
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
 )
 from .loop_node import all_ops
-from .optimizer.graph import Box, Pin, PinSource, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, Pin, PinSource, SpyreOptimizationGraph
 from .pass_utils import (
     compute_restickify_needed,
     compute_size1_restickify_target,
@@ -581,11 +581,11 @@ class Frontier:
 
     def __init__(self, K: int):
         self.K = K
-        self.nodes: list[Box] = []  # parallel index for BeamState.assignments
+        self.nodes: list[GraphNode] = []  # parallel index for BeamState.assignments
         self._buf_idx: dict[str, int] = {}  # name -> index into nodes
         self.states: list[BeamState] = [BeamState(assignments=(), cost=0.0)]
 
-    def add_buf(self, node: Box) -> None:
+    def add_buf(self, node: GraphNode) -> None:
         self._buf_idx[node.name] = len(self.nodes)
         self.nodes.append(node)
 

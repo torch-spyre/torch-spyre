@@ -70,7 +70,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     RelayoutCandidate,
 )
 from torch_spyre._inductor.optimizer.cost import relayout_charge
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 from torch_spyre._inductor.optimizer.builder import (
     add_relayout_copies,
     build_relayout_copy,
@@ -80,7 +80,7 @@ from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.symbols import Sym
 from test_sa_cooptimizer import _live_state  # noqa: E402
-from sog_boxes import box, chosen_relayouts, edge, graph_of, solve_with_cost
+from sog_nodes import make_node, chosen_relayouts, edge, graph_of, solve_with_cost
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -269,9 +269,9 @@ def _candidate(
     )
 
 
-def _producer(uses, divisions=1) -> Box:
+def _producer(uses, divisions=1) -> GraphNode:
     """P with ``divisions`` 4-way divisions (index 0 splits dim 1, index 1 dim 0)."""
-    return box(
+    return make_node(
         "P",
         64,
         uses,
@@ -281,8 +281,8 @@ def _producer(uses, divisions=1) -> Box:
     )
 
 
-def _consumer(producer, name, start, end, candidates, *, matches=()) -> Box:
-    consumer = box(
+def _consumer(producer, name, start, end, candidates, *, matches=()) -> GraphNode:
+    consumer = make_node(
         name,
         64,
         [start, end],
@@ -292,7 +292,7 @@ def _consumer(producer, name, start, end, candidates, *, matches=()) -> Box:
     return consumer
 
 
-def _with_copies(*buffers) -> list[Box]:
+def _with_copies(*buffers) -> list[GraphNode]:
     """The buffer set the planner hands the solver: the graph buffers plus
     one copy per relayout group, built by the planner's own builder."""
     boxes = list(buffers)
@@ -355,7 +355,7 @@ def test_relayout_solve_presolves_by_default(monkeypatch, priced):
     monkeypatch.setattr(cp_model.CpSolver, "Solve", solve)
     result = _solve("cpsat", buffers, expr=_objective(buffers) if priced else None)
     assert parameters and all(parameters)
-    assert (_copy(result).address is not None) == priced
+    assert (_copy(result).memory_block.address is not None) == priced
 
 
 @pytest.mark.parametrize(
@@ -630,8 +630,12 @@ def test_copy_buffer_is_the_destination_the_allocator_would_build():
     assert copy.consumers == ("C1", "C2")
     # Live from the first consumer's tick to the last's; the per-core footprint
     # is the destination view's measured span, sliced num_cores ways.
-    assert (copy.start_time, copy.end_time) == (1, 3)
-    assert copy.size == 64 and copy.num_cores == 4 and copy.min_footprint == 16
+    assert (copy.memory_block.start_time, copy.memory_block.end_time) == (1, 3)
+    assert (
+        copy.memory_block.size == 64
+        and copy.num_cores == 4
+        and copy.min_footprint == 16
+    )
     assert copy.parents() == []
     assert copy.cost_by_source_division == {0: 5000.0}
 
@@ -645,7 +649,7 @@ def test_copy_is_sized_by_the_destination_span_not_the_source_share():
     c1 = _consumer(p, "C1", 1, 2, [_candidate("C1", 0, 5000.0, destination_span=48)])
     c2 = _consumer(p, "C2", 2, 3, [_candidate("C2", 0, 5000.0, destination_span=48)])
     (copy,) = add_relayout_copies([p, c1, c2])
-    assert copy.size == 48 * 4 and copy.min_footprint == 48, (
+    assert copy.memory_block.size == 48 * 4 and copy.min_footprint == 48, (
         "per-core footprint must be the destination span, not size / num_cores"
     )
     # Members of one group land on one view, so they were measured alike; a
@@ -668,7 +672,11 @@ def test_a_broadcast_copy_lives_on_the_destination_cores():
         [_candidate("C", 0, 5000.0, destination_span=48, destination_cores=8)],
     )
     (copy,) = add_relayout_copies([p, c])
-    assert copy.num_cores == 8 and copy.size == 48 * 8 and copy.min_footprint == 48
+    assert (
+        copy.num_cores == 8
+        and copy.memory_block.size == 48 * 8
+        and copy.min_footprint == 48
+    )
     (group,) = FiredRelayoutGroup.from_chosen(
         [ChosenRelayout(_candidate("C", 0, 5000.0, destination_cores=8), 16)]
     )
@@ -713,7 +721,7 @@ def test_one_destination_may_be_fed_from_sources_on_different_core_counts():
         ],
     )
     (copy,) = add_relayout_copies([p, c])
-    assert copy.num_cores == 8 and copy.size == 16 * 8
+    assert copy.num_cores == 8 and copy.memory_block.size == 16 * 8
     assert copy.cost_by_source_division == {0: 5000.0, 1: 3000.0}
 
 
@@ -792,21 +800,23 @@ def _pc(relayout_cost_ns):
 def test_relayout_fires_when_cheaper_than_the_spill(engine):
     r = _solve(engine, _pc(5000.0))
     p, c, copy = r["P"], r["C"], _copy(r)
-    assert p.address is not None, "P must reside: relayout beats the spill"
-    assert copy.address is not None, "the copy IS the decision"
+    assert p.memory_block.address is not None, "P must reside: relayout beats the spill"
+    assert copy.memory_block.address is not None, "the copy IS the decision"
     chosen = chosen_relayouts(c)["P"]
     assert chosen.candidate == _candidate("C", 0, 5000.0)
-    assert chosen.destination_address == copy.address
+    assert chosen.destination_address == copy.memory_block.address
     # The copy is real LX space, disjoint from P's per-core footprint (both
     # are alive at C's tick): [addr, addr+16) each, 64-byte capacity.
-    assert 0 <= copy.address <= 64 - _PER_CORE
-    assert _disjoint(copy.address, p.address), "copy overlaps its source"
+    assert 0 <= copy.memory_block.address <= 64 - _PER_CORE
+    assert _disjoint(copy.memory_block.address, p.memory_block.address), (
+        "copy overlaps its source"
+    )
 
 
 def test_relayout_declines_when_dearer_than_the_spill(engine):
     r = _solve(engine, _pc(50000.0))
-    assert r["P"].address is None, "spilling is cheaper: P must not reside"
-    assert _copy(r).address is None and chosen_relayouts(r["C"]) == {}
+    assert r["P"].memory_block.address is None, "spilling is cheaper: P must not reside"
+    assert _copy(r).memory_block.address is None and chosen_relayouts(r["C"]) == {}
 
 
 def test_capacity_vetoes_a_profitable_relayout(engine):
@@ -814,8 +824,8 @@ def test_capacity_vetoes_a_profitable_relayout(engine):
     # with P at C's tick. The copy stays out no matter how profitable, and P
     # without a serving copy cannot reside (gate: match or served).
     r = _solve(engine, _pc(5000.0), size=16)
-    assert _copy(r).address is None and chosen_relayouts(r["C"]) == {}
-    assert r["P"].address is None
+    assert _copy(r).memory_block.address is None and chosen_relayouts(r["C"]) == {}
+    assert r["P"].memory_block.address is None
 
 
 def test_fallback_objective_never_decides_a_relayout(engine):
@@ -823,8 +833,8 @@ def test_fallback_objective_never_decides_a_relayout(engine):
     # would look free; every copy must be pinned out, restoring the old gate:
     # no match pair -> P spilled.
     r = _solve(engine, _pc(5000.0), expr=None)
-    assert r["P"].address is None
-    assert _copy(r).address is None and chosen_relayouts(r["C"]) == {}
+    assert r["P"].memory_block.address is None
+    assert _copy(r).memory_block.address is None and chosen_relayouts(r["C"]) == {}
 
 
 def test_copy_never_resides_without_its_source(engine):
@@ -832,11 +842,11 @@ def test_copy_never_resides_without_its_source(engine):
     # profitable price and room to spare, but a copy needs its source
     # resident: it must stay out.
     p = _producer([0, 1])
-    p.residency_reason = "barred for the test"
+    p.memory_block.residency_reason = "barred for the test"
     bufs = _with_copies(p, _consumer(p, "C", 1, 2, [_candidate("C", 0, 1.0)]))
     r = _solve(engine, bufs)
-    assert r["P"].address is None
-    assert _copy(r).address is None and chosen_relayouts(r["C"]) == {}
+    assert r["P"].memory_block.address is None
+    assert _copy(r).memory_block.address is None and chosen_relayouts(r["C"]) == {}
 
 
 def test_gate_without_a_relayout_table_is_unchanged(engine):
@@ -847,7 +857,7 @@ def test_gate_without_a_relayout_table_is_unchanged(engine):
     bufs = _with_copies(p, _consumer(p, "C", 1, 2, []))
     assert not any(isinstance(b, Relayout) for b in bufs)
     r = _solve(engine, bufs)
-    assert r["P"].address is None and chosen_relayouts(r["C"]) == {}
+    assert r["P"].memory_block.address is None and chosen_relayouts(r["C"]) == {}
 
 
 def _fanout(relayout_cost_ns, same_view: bool):
@@ -878,12 +888,15 @@ def test_two_consumers_on_one_view_share_one_copy_and_one_charge(engine):
     assert sum(isinstance(b, Relayout) for b in bufs) == 1
     r = _solve(engine, bufs)
     copy = _copy(r)
-    assert r["P"].address is not None, "one shared shuffle beats the spill"
-    assert (copy.start_time, copy.end_time) == (1, 3) and copy.address is not None
+    assert r["P"].memory_block.address is not None, "one shared shuffle beats the spill"
+    assert (copy.memory_block.start_time, copy.memory_block.end_time) == (
+        1,
+        3,
+    ) and copy.memory_block.address is not None
     a1, a2 = chosen_relayouts(r["C1"])["P"], chosen_relayouts(r["C2"])["P"]
     assert a1.candidate.group == a2.candidate.group == 0
-    assert a1.destination_address == a2.destination_address == copy.address
-    assert _disjoint(copy.address, r["P"].address)
+    assert a1.destination_address == a2.destination_address == copy.memory_block.address
+    assert _disjoint(copy.memory_block.address, r["P"].memory_block.address)
 
 
 def test_two_consumers_on_different_views_get_two_copies(engine):
@@ -891,19 +904,31 @@ def test_two_consumers_on_different_views_get_two_copies(engine):
     12000 each the pair (24000) loses to the 20000 spill, so P is spilled;
     at 8000 each (16000) both fire, each copy alive at its own tick."""
     r = _solve(engine, _fanout(12000.0, same_view=False))
-    assert r["P"].address is None
-    assert _copy(r, 0).address is None and _copy(r, 1).address is None
+    assert r["P"].memory_block.address is None
+    assert (
+        _copy(r, 0).memory_block.address is None
+        and _copy(r, 1).memory_block.address is None
+    )
     assert chosen_relayouts(r["C1"]) == {} == chosen_relayouts(r["C2"])
 
     r = _solve(engine, _fanout(8000.0, same_view=False))
-    assert r["P"].address is not None
-    assert _copy(r, 0).address is not None and _copy(r, 1).address is not None
+    assert r["P"].memory_block.address is not None
+    assert (
+        _copy(r, 0).memory_block.address is not None
+        and _copy(r, 1).memory_block.address is not None
+    )
     assert (
         chosen_relayouts(r["C1"])["P"].candidate.group == 0
         and chosen_relayouts(r["C2"])["P"].candidate.group == 1
     )
-    assert chosen_relayouts(r["C1"])["P"].destination_address == _copy(r, 0).address
-    assert chosen_relayouts(r["C2"])["P"].destination_address == _copy(r, 1).address
+    assert (
+        chosen_relayouts(r["C1"])["P"].destination_address
+        == _copy(r, 0).memory_block.address
+    )
+    assert (
+        chosen_relayouts(r["C2"])["P"].destination_address
+        == _copy(r, 1).memory_block.address
+    )
 
 
 def _distant(relayout_cost_ns, blocker_size):
@@ -917,7 +942,7 @@ def _distant(relayout_cost_ns, blocker_size):
         p,
         _consumer(p, "C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns)]),
         _consumer(p, "C2", 8, 9, [_candidate("C2", 0, relayout_cost_ns)]),
-        box(
+        make_node(
             "B",
             blocker_size,
             [3, 7],
@@ -933,16 +958,23 @@ def test_one_copy_per_group_spans_the_gap_or_the_source_spills(engine):
     stays. Cheap B (1000): the copy is held, both consumers read it, B
     spills."""
     r = _solve(engine, _distant(5000.0, blocker_size=40), B=30000.0)
-    assert r["P"].address is None and r["B"].address is not None
-    assert _copy(r).address is None
+    assert (
+        r["P"].memory_block.address is None and r["B"].memory_block.address is not None
+    )
+    assert _copy(r).memory_block.address is None
     assert chosen_relayouts(r["C1"]) == {} == chosen_relayouts(r["C2"])
 
     r = _solve(engine, _distant(5000.0, blocker_size=40), B=1000.0)
     copy = _copy(r)
-    assert r["P"].address is not None and r["B"].address is None
-    assert (copy.start_time, copy.end_time) == (1, 9) and copy.address is not None
+    assert (
+        r["P"].memory_block.address is not None and r["B"].memory_block.address is None
+    )
+    assert (copy.memory_block.start_time, copy.memory_block.end_time) == (
+        1,
+        9,
+    ) and copy.memory_block.address is not None
     a1, a2 = chosen_relayouts(r["C1"])["P"], chosen_relayouts(r["C2"])["P"]
-    assert a1.destination_address == a2.destination_address == copy.address
+    assert a1.destination_address == a2.destination_address == copy.memory_block.address
 
 
 def test_copy_spans_a_consumer_outside_the_group(engine):
@@ -960,12 +992,15 @@ def test_copy_spans_a_consumer_outside_the_group(engine):
     r = _solve(engine, bufs)
     copy = _copy(r)
     assert copy.consumers == ("C1", "C3")
-    assert r["P"].address is not None and copy.address is not None
+    assert (
+        r["P"].memory_block.address is not None
+        and copy.memory_block.address is not None
+    )
     assert chosen_relayouts(r["C2"]) == {}
     assert (
         chosen_relayouts(r["C1"])["P"].destination_address
         == chosen_relayouts(r["C3"])["P"].destination_address
-        == copy.address
+        == copy.memory_block.address
     )
 
 
@@ -982,10 +1017,10 @@ def test_charge_follows_the_chosen_source_division(engine):
         ),
     )
     r = _solve(engine, bufs, P=4000.0)
-    assert r["P"].address is not None and r["P"].chosen_division == 1
+    assert r["P"].memory_block.address is not None and r["P"].chosen_division == 1
     chosen = chosen_relayouts(r["C"])["P"]
     assert chosen.candidate == _candidate("C", 1, 3000.0), "cheaper division wins"
-    assert chosen.destination_address == _copy(r).address
+    assert chosen.destination_address == _copy(r).memory_block.address
 
 
 def test_a_consumer_reads_the_copy_only_under_a_priced_pair(engine):
@@ -999,8 +1034,8 @@ def test_a_consumer_reads_the_copy_only_under_a_priced_pair(engine):
         _consumer(p, "C", 1, 2, [_candidate("C", 0, 50000.0)]),
     )
     r = _solve(engine, bufs)
-    assert r["P"].address is None and chosen_relayouts(r["C"]) == {}
-    assert _copy(r).address is None
+    assert r["P"].memory_block.address is None and chosen_relayouts(r["C"]) == {}
+    assert _copy(r).memory_block.address is None
 
 
 def _chain(relayout_cost_ns):
@@ -1010,7 +1045,7 @@ def _chain(relayout_cost_ns):
     of M's divisions. Both links fire only with M at division 1: M is the
     consumer of one copy and the source of the next."""
     p = _producer([0, 1])
-    m = box(
+    m = make_node(
         "M",
         64,
         [1, 2],
@@ -1019,7 +1054,7 @@ def _chain(relayout_cost_ns):
         ],
     )
     edge(p, m, pairs=[], relayouts=[_candidate("M", 0, relayout_cost_ns, j=1)])
-    c = box(
+    c = make_node(
         "C",
         64,
         [2, 3],
@@ -1041,12 +1076,15 @@ def test_a_chain_of_relayouts_fires_both_links(engine):
     """Spilling P or M costs 20000 each, a shuffle 1000: both links fire, with
     M at the one division both are priced for."""
     r = _solve(engine, _chain(1000.0), M=20000.0)
-    assert r["P"].address is not None and r["M"].address is not None
+    assert (
+        r["P"].memory_block.address is not None
+        and r["M"].memory_block.address is not None
+    )
     assert r["M"].chosen_division == 1
     assert chosen_relayouts(r["M"])["P"].candidate.consumer_division == 1
     assert chosen_relayouts(r["C"])["M"].candidate.source_division == 1
-    assert _copy(r).address is not None
-    assert r[relayout_copy_name("M", 0)].address is not None
+    assert _copy(r).memory_block.address is not None
+    assert r[relayout_copy_name("M", 0)].memory_block.address is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1112,7 +1150,7 @@ def test_annealer_drops_a_placed_source_whose_copy_did_not_fit():
     resident = solver._resident_addresses()
     assert resident[p] is None and resident[copy] is None
     solver._write_back()
-    assert solver._bufs[p].address is None
+    assert solver._bufs[p].memory_block.address is None
     assert chosen_relayouts(solver._bufs[_index(solver, "C")]) == {}
 
 
@@ -1172,7 +1210,13 @@ def test_annealer_parallel_restarts_carry_the_copies_switched_on():
             out = solve_with_cost(family, _objective(buffers, {"M": 20000.0}))
         solver = family.model
         view = [
-            (b.name, b.chosen_division, b.address, b.spill_reason, chosen_relayouts(b))
+            (
+                b.name,
+                b.chosen_division,
+                b.memory_block.address,
+                b.memory_block.spill_reason,
+                chosen_relayouts(b),
+            )
             for b in out
         ]
         stats = dict(solver.last_solve_stats)
@@ -1312,7 +1356,7 @@ def _sibling(relayout_cost_ns):
     no division of P and reads it only through a copy priced
     ``relayout_cost_ns``. Moving C1 changes no edge into C2."""
     p = _producer([0, 3])
-    c1 = box(
+    c1 = make_node(
         "C1",
         64,
         [1, 2],
@@ -1344,7 +1388,7 @@ def _seam(relayout_cost_ns):
     """P feeds C, which matches P at its division 0 and reads it through a copy
     priced ``relayout_cost_ns`` at its division 1."""
     p = _producer([0, 3])
-    c = box(
+    c = make_node(
         "C",
         64,
         [1, 2],
@@ -1394,7 +1438,7 @@ def test_annealer_moves_a_sibling_of_a_spilled_source(
     expr = _objective(bufs) + 5000 * (1 - Sym.division(c1.name))
     r = _solve("annealer", bufs, size=1024, expr=expr)
     assert r["C1"].chosen_division == 1
-    assert r["P"].address is None and _copy(r).address is None
+    assert r["P"].memory_block.address is None and _copy(r).memory_block.address is None
     assert chosen_relayouts(r["C2"]) == {}
 
 
@@ -1402,7 +1446,9 @@ def test_annealer_never_draws_a_copy_whose_source_is_pinned_out():
     """A copy whose source can never be resident can never fire: the relayout
     move must not draw it, so it does not move divisions for nothing."""
     bufs = _pc(5000.0)
-    next(b for b in bufs if b.name == "P").residency_reason = "pinned to HBM"
+    next(
+        b for b in bufs if b.name == "P"
+    ).memory_block.residency_reason = "pinned to HBM"
     solver = _primed_annealer(bufs)
     assert solver._relayout_source and solver._relayout_copy_list == []
     assert "relayout" not in solver._applicable_moves()
@@ -1415,7 +1461,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
     no copy reads for D. D reads no P, so the copy is built by hand."""
     p = _producer([0, 3])
     c = _consumer(p, "C", 1, 2, [_candidate("C", 0, 5000.0)])
-    d = box(
+    d = make_node(
         "D",
         64,
         [2, 3],
@@ -1424,7 +1470,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
         ],
     )
     candidates = [_candidate("C", 0, 5000.0), _candidate("D", 0, 5000.0, j=1)]
-    ticks = {b.name: b.start_time for b in (p, c, d)}
+    ticks = {b.name: b.memory_block.start_time for b in (p, c, d)}
     s = _primed_annealer([p, c, d, build_relayout_copy(p, 0, candidates, ticks)])
     copy = _index(s, relayout_copy_name("P", 0))
     assert s._relayout_consumers[copy] == [_index(s, "C")]
@@ -1436,7 +1482,7 @@ def _unread_copy():
     """P and C with one copy whose only candidate names the edge P -> C, which
     the solve does not carry: C does not list P as a parent. With no read to
     carry the candidate, the copy is built by hand."""
-    reader = box(
+    reader = make_node(
         "C",
         64,
         [1, 2],
@@ -1458,7 +1504,7 @@ def test_annealer_never_draws_a_copy_no_edge_in_the_solve_reads():
     assert solver._relayout_copy_list == []
     assert "relayout" not in solver._applicable_moves()
     r = _solve("annealer", bufs)
-    assert r[relayout_copy_name("P", 0)].address is None
+    assert r[relayout_copy_name("P", 0)].memory_block.address is None
 
 
 def _crowded(consumers=3):
@@ -1594,7 +1640,7 @@ def test_annealer_switches_off_a_copy_a_division_change_strands():
 def _two_way(name, uses, reads=(), relayouts=None):
     """A buffer with two 4-way divisions (0 splits dim 1, 1 dim 0) reading
     each ``(parent, division pairs)`` of ``reads``."""
-    made = box(
+    made = make_node(
         name,
         64,
         list(uses),
@@ -1733,10 +1779,10 @@ def test_annealer_write_back_raises_on_drifted_eligibility():
     s = _primed_annealer(_mixed(), size=1024)
     p = _index(s, "P")
     s._eligible_mask[p] = not s._eligible_mask[p]
-    before = [(b.chosen_division, b.address) for b in s._bufs]
+    before = [(b.chosen_division, b.memory_block.address) for b in s._bufs]
     with pytest.raises(RuntimeError, match="drifted from a recount: \\['P'\\]"):
         s._write_back()
-    assert [(b.chosen_division, b.address) for b in s._bufs] == before
+    assert [(b.chosen_division, b.memory_block.address) for b in s._bufs] == before
 
 
 def test_annealer_restore_rewinds_the_relayout_state():

@@ -37,7 +37,7 @@ from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
 from ..pass_utils import op_out_coords, host_coordinates, indirect_info_from_op
 from ..ir import FixedTiledLayout
-from ..optimizer.graph import Box, SpyreOptimizationGraph, TilingPin
+from ..optimizer.graph import GraphNode, SpyreOptimizationGraph, TilingPin
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
@@ -366,7 +366,7 @@ def _dims_to_hints(
 # because a Reduction producer's output dim numbering need not match its
 # consumer's.  The reduction-join branch is identical for both -- it always runs
 # the correspondence check -- which is what makes BMM -> BMM and BMM -> sum work.
-def span_overflow_groups(graph: SpyreOptimizationGraph) -> list[list[Box]]:
+def span_overflow_groups(graph: SpyreOptimizationGraph) -> list[list[GraphNode]]:
     """Decide the coarse-tile groups of automatic span-overflow plans over
     ``graph``'s nodes, in program order, and pin each member's tiling on its
     node (:class:`TilingPin`). Returns the groups, in the order decided.
@@ -446,7 +446,7 @@ def span_overflow_groups(graph: SpyreOptimizationGraph) -> list[list[Box]]:
         len(nodes),
         config.sencores,
     )
-    groups: list[list[Box]] = []
+    groups: list[list[GraphNode]] = []
     next_hint_id = _SPAN_OVERFLOW_HINT_ID
     auto_tiled_producers: set[str] = set()
     # Output-range-tiled producers whose group was closed by a Reduction consumer joining it (see

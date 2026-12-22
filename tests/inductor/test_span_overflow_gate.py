@@ -60,6 +60,7 @@ from torch._inductor.exc import InductorError
 from torch._inductor.utils import run_and_get_code
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor import config
 from torch_spyre._inductor import work_division
 from torch_spyre._inductor.optimizer import hardware
@@ -71,7 +72,7 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.divisions import DivisionCandidates, DivisionMap
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     SpyreOptimizationGraph,
     TilingPin,
 )
@@ -628,7 +629,7 @@ def _menu_of(candidates, *, op_refusal=None, tiling_refusals=None):
             lambda op, spec, ctx, *, planned: tiling_refusals.get(spec),
         ),
     ):
-        node = Box("buf0", 0, [], op=_stand_in("buf0"))
+        node = GraphNode(MemoryBlock("buf0", 0, []), op=_stand_in("buf0"))
         node.pins.tiling = TilingPin(0, 0, [], [])
         return coarse_tiling._span_overflow_menu(node, None)
 

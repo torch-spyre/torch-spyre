@@ -23,22 +23,23 @@ import os
 
 import torch
 
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import GraphNode, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import spyre_v1_lx_capacity
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     best_fit,
     first_fit,
 )
-from sog_boxes import box, edge, graph_of
+from sog_nodes import make_node, edge, graph_of
 
 AVAILABLE_LX_SIZE = spyre_v1_lx_capacity()
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 
 
-def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Box]:
+def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, GraphNode]:
     return {
-        name: box(name=name, size=size, uses=[]) for (name, size) in names_sizes.items()
+        name: make_node(name=name, size=size, uses=[])
+        for (name, size) in names_sizes.items()
     }
 
 
@@ -47,7 +48,7 @@ class Operation:
     name: str
     inputs: list[str]
     output: str
-    _buffer_registry: dict[str, Box]
+    _buffer_registry: dict[str, GraphNode]
 
     @property
     def outputs(self):
@@ -56,7 +57,7 @@ class Operation:
 
 def make_operations(
     names_inputs_outputs: Iterable[tuple[str, str | list[str], str]],
-    buffers: dict[str, Box],
+    buffers: dict[str, GraphNode],
 ) -> list[Operation]:
     result = []
     for name, ins, out in names_inputs_outputs:
@@ -89,7 +90,7 @@ AllocationResult = list[dict[str, Allocation]]
 
 
 def make_nonevicting_allocation_result(
-    buffers: dict[str, Box], addresses: dict[str, int], ops: list[Operation]
+    buffers: dict[str, GraphNode], addresses: dict[str, int], ops: list[Operation]
 ) -> AllocationResult:
     """Simple way to create an allocation result if buffers don't move around and stay in memory
     from their first to their last op."""
@@ -128,13 +129,13 @@ def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationR
     return [{alloc.buffer: alloc for alloc in lst} for lst in lists]
 
 
-def _in_place_names(buffer: Box) -> list[str]:
+def _in_place_names(buffer: GraphNode) -> list[str]:
     return [e.parent.name for e in buffer.in_place]
 
 
 @dataclass
 class Pattern:
-    buffers: dict[str, Box]
+    buffers: dict[str, GraphNode]
     operations: list[Operation]
     # A "good" allocation pattern that we want to compare to. The test verifies that this pattern
     # is valid and that the current result is at least as good -- that is, the HBM usage of the
@@ -146,13 +147,13 @@ class Pattern:
         for i, op in enumerate(self.operations):
             for buffer_name in op.inputs + op.outputs:
                 buffer = self.buffers[buffer_name]
-                if i not in buffer.uses:
-                    buffer.uses.append(i)
+                if i not in buffer.memory_block.uses:
+                    buffer.memory_block.uses.append(i)
 
         self.inputs, self.outputs = self.determine_inputs_outputs()
 
         for input_name in self.inputs:
-            self.buffers[input_name].first_use_is_read = True
+            self.buffers[input_name].memory_block.first_use_is_read = True
 
         for i, op in enumerate(self.operations):
             output_buffer = self.buffers[op.outputs[0]]
@@ -160,9 +161,9 @@ class Pattern:
                 buffer = self.buffers[buffer_name]
                 if (
                     buffer_name not in self.inputs + self.outputs
-                    and buffer.uses
-                    and buffer.uses[-1] == i
-                    and buffer.size == output_buffer.size
+                    and buffer.memory_block.uses
+                    and buffer.memory_block.uses[-1] == i
+                    and buffer.memory_block.size == output_buffer.memory_block.size
                 ):
                     edge(buffer, output_buffer, in_place=True)
 
@@ -330,7 +331,7 @@ class PatternTests:
                     addr_j = sorted_allocations[j].address
                     buffer_name_next = sorted_allocations[j + 1].buffer
                     addr_next = sorted_allocations[j + 1].address
-                    size_j = op._buffer_registry[buffer_name_j].size
+                    size_j = op._buffer_registry[buffer_name_j].memory_block.size
                     self.assertLessEqual(
                         addr_j + size_j,
                         addr_next,
@@ -340,13 +341,17 @@ class PatternTests:
 
                 self.assertLessEqual(
                     sorted_allocations[-1].address
-                    + op._buffer_registry[sorted_allocations[-1].buffer].size,
+                    + op._buffer_registry[
+                        sorted_allocations[-1].buffer
+                    ].memory_block.size,
                     AVAILABLE_LX_SIZE,
                     f"Buffer {sorted_allocations[-1].buffer} exceeds scratch pad size during "
                     f"operation {op.name}",
                 )
 
-    def verify_actual_run(self, pattern: Pattern, planned_buffers: dict[str, Box]):
+    def verify_actual_run(
+        self, pattern: Pattern, planned_buffers: dict[str, GraphNode]
+    ):
         # Verify that the actual run's allocation is valid. We assume that any allocation is "live"
         # during the entire liveness of the corresponding buffer.
         liveness_start = {}
@@ -366,7 +371,7 @@ class PatternTests:
             if buffer_name not in planned_buffers:
                 # This buffer is a graph input or output.
                 continue
-            addr = planned_buffers[buffer_name].address
+            addr = planned_buffers[buffer_name].memory_block.address
             if addr is None:
                 # This buffer resides in HBM.
                 continue
@@ -381,21 +386,21 @@ class PatternTests:
                 if buffer_name not in planned_buffers:
                     # This buffer is a graph input or output.
                     continue
-                addr = planned_buffers[buffer_name].address
+                addr = planned_buffers[buffer_name].memory_block.address
                 if addr is None:
                     # This buffer resides in HBM.
                     continue
-                size = planned_buffers[buffer_name].size
+                size = planned_buffers[buffer_name].memory_block.size
                 self.assertLessEqual(
                     addr + size,
                     AVAILABLE_LX_SIZE,
                     f"Buffer {buffer_name} exceeds scratch pad size during operation {op.name}",
                 )
                 for other_buffer_name in live_buffers:
-                    other_addr = planned_buffers[other_buffer_name].address
+                    other_addr = planned_buffers[other_buffer_name].memory_block.address
                     if other_buffer_name == buffer_name or other_addr is None:
                         continue
-                    other_size = planned_buffers[other_buffer_name].size
+                    other_size = planned_buffers[other_buffer_name].memory_block.size
                     if addr == other_addr:
                         self.assertTrue(
                             other_buffer_name
@@ -421,7 +426,7 @@ class PatternTests:
             live_buffers.difference_update(deallocate_at[i + 1])
 
     def hbm_usage_for_good_allocation(
-        self, pattern: Pattern, planned_buffers: dict[str, Box]
+        self, pattern: Pattern, planned_buffers: dict[str, GraphNode]
     ) -> int:
         hbm_usage = 0
         allocation = pattern.good_allocation
@@ -429,12 +434,12 @@ class PatternTests:
         for op, alloc in zip(pattern.operations, allocation, strict=True):
             for buffer_name in op.inputs + op.outputs:
                 if alloc[buffer_name].component == Component.HBM:
-                    hbm_usage += pattern.buffers[buffer_name].size
+                    hbm_usage += pattern.buffers[buffer_name].memory_block.size
 
         return hbm_usage
 
     def hbm_usage_for_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, Box]
+        self, pattern: Pattern, planned_buffers: dict[str, GraphNode]
     ) -> int:
         hbm_usage = 0
 
@@ -443,17 +448,17 @@ class PatternTests:
             for buffer_name in op.inputs + op.outputs:
                 if (
                     buffer_name not in planned_buffers
-                    or planned_buffers[buffer_name].address is None
+                    or planned_buffers[buffer_name].memory_block.address is None
                 ):
                     # This buffer is not allocated in the scratch pad, so it
                     # must be loaded from HBM.
-                    hbm_usage += pattern.buffers[buffer_name].size
+                    hbm_usage += pattern.buffers[buffer_name].memory_block.size
 
         return hbm_usage
 
     def run_pattern(
         self,
-        place: Callable[[SpyreOptimizationGraph], list[Box]],
+        place: Callable[[SpyreOptimizationGraph], list[GraphNode]],
         pattern: Pattern,
     ):
         buffers_to_plan = [

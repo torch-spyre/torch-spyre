@@ -51,7 +51,7 @@ from torch_spyre._inductor.work_division import (
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import (
@@ -536,8 +536,8 @@ def _drop_read_distance_violations(
     return surviving
 
 
-def uneven_tile_sizes(op: ComputedBuffer, buffer: Box) -> dict[TileSpec, int]:
-    """``Box.tile_sizes`` for ``op``'s output: the device bytes
+def uneven_tile_sizes(op: ComputedBuffer, buffer: GraphNode) -> dict[TileSpec, int]:
+    """``GraphNode.tile_sizes`` for ``op``'s output: the device bytes
     of one tile under each tiling the solve may choose -- one on the menu, or
     one the SA co-optimizer may generate from the division space -- whose count
     does not divide the output range it tiles (#741 stage 2). Each tile is
@@ -559,7 +559,7 @@ def uneven_tile_sizes(op: ComputedBuffer, buffer: Box) -> dict[TileSpec, int]:
     return sizes
 
 
-def _solvable_tilings(buffer: Box) -> list[TileSpec]:
+def _solvable_tilings(buffer: GraphNode) -> list[TileSpec]:
     """Every tiling the solve may choose for ``buffer``: one on its menu, or
     one the SA co-optimizer may generate from its division space (every spec
     the space admits, nested ones included)."""
@@ -571,9 +571,9 @@ def _solvable_tilings(buffer: Box) -> list[TileSpec]:
 
 
 def uneven_padded_extents(
-    op: ComputedBuffer, buffer: Box
+    op: ComputedBuffer, buffer: GraphNode
 ) -> dict[int, tuple[int, int]]:
-    """``Box.padded_extents`` for ``op``'s output: for each
+    """``GraphNode.padded_extents`` for ``op``'s output: for each
     output range a tiling the solve may choose divides unevenly (#741 stage 2),
     the range's extent and the device extent of the dim it tiles. That dim is
     the one ``padded_full_device_layout`` grows (``_uneven_output_dim``); a

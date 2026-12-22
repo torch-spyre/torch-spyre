@@ -28,10 +28,10 @@ import sympy
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.optimizer.cost_record import solved_bindings
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.symbols import Sym
-from inductor.sog_boxes import box, graph_of, solve_with_cost
+from inductor.sog_nodes import make_node, graph_of, solve_with_cost
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -39,11 +39,11 @@ needs_ortools = pytest.mark.skipif(
 )
 
 
-def _buffers() -> list[Box]:
+def _buffers() -> list[GraphNode]:
     """A buffer whose two divisions use 8 and 32 cores, and one whose residency the
     objective prices."""
     return [
-        box(
+        make_node(
             "reduction_out",
             128,
             [0, 1],
@@ -53,11 +53,11 @@ def _buffers() -> list[Box]:
             ],
             residency_reason="no consumer reads it from LX",
         ),
-        box("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
+        make_node("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
     ]
 
 
-def _cost(buffers: list[Box]) -> sympy.Expr:
+def _cost(buffers: list[GraphNode]) -> sympy.Expr:
     first, second = buffers
     return 32_000 / Sym.cores(first) + 4000 * (1 - Sym.is_lx(second.name))
 
@@ -78,7 +78,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
 
 
 def _failing(
-    failure: str, buffers: list[Box]
+    failure: str, buffers: list[GraphNode]
 ) -> tuple[sympy.Expr, contextlib.AbstractContextManager]:
     """A cost the lowering fails on, and the patch to lower it under: a node of a
     class the numpy core has no function for ("refusal"), or a ValueError raised
@@ -129,7 +129,10 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
 
     def plan(planned):
         # Residency, not the address: two workers may place equal plans apart.
-        return [(b.name, b.address is not None, b.chosen_division) for b in planned]
+        return [
+            (b.name, b.memory_block.address is not None, b.chosen_division)
+            for b in planned
+        ]
 
     ladder = OrToolsFamily(graph_of(_buffers(), 1 << 20, 1))
     expected = plan(ladder.plan_layout_and_core_divisions())

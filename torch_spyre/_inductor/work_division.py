@@ -95,7 +95,7 @@ from .optimizer.division_frame import (
     DivisionFrame,
     has_qfp8wt_tensor,
 )
-from .optimizer.graph import Box, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
 from .optimizer.hardware import span_limit
 from .optimizer.nodes import MatmulNode
 from .optimizer.rules import constraints_for_op
@@ -2416,7 +2416,7 @@ def _pool_batch_var(
     return first
 
 
-def default_division(node: Box, max_cores: int) -> dict[Symbol, int]:
+def default_division(node: GraphNode, max_cores: int) -> dict[Symbol, int]:
     """The default division of ``node``'s op: distribute the cores to maximize
     parallelism, seeing the op's input layout overrides.
 
@@ -3214,7 +3214,7 @@ def _apply_input_layout_overrides(
     ]
 
 
-def cost_model_division(node: Box, max_cores: int) -> Optional[dict[Symbol, int]]:
+def cost_model_division(node: GraphNode, max_cores: int) -> Optional[dict[Symbol, int]]:
     """Re-price the split of ``node``, a matmul, with the analytic cost model.
 
     Starts from the op's span floors. Computes the split
@@ -3317,7 +3317,7 @@ def cost_model_division(node: Box, max_cores: int) -> Optional[dict[Symbol, int]
     return pinned
 
 
-def division(node: Box) -> Optional[dict[Symbol, int]]:
+def division(node: GraphNode) -> Optional[dict[Symbol, int]]:
     """The division work division gives ``node``'s op: the cost model's for a
     matmul it re-prices, else the default one."""
     max_cores = _validate_max_cores()

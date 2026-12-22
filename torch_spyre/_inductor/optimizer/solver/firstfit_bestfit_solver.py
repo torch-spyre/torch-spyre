@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     SpyreOptimizationGraph,
     check_in_place_edges,
 )
@@ -34,9 +34,9 @@ class Gap:
 
 
 def _topological_sort(
-    buffers: list[Box],
-    f: Callable[[Box], float] = lambda b: 0,
-) -> list[Box]:
+    buffers: list[GraphNode],
+    f: Callable[[GraphNode], float] = lambda b: 0,
+) -> list[GraphNode]:
     """Topological sort via Kahn's algorithm; ties broken by (f, original_index)."""
     name_to_idx = {b.name: i for i, b in enumerate(buffers)}
     in_degree = [0] * len(buffers)
@@ -59,7 +59,7 @@ def _topological_sort(
         if in_degree[i] == 0:
             heapq.heappush(heap, (f(buf), i))
 
-    result: list[Box] = []
+    result: list[GraphNode] = []
     while heap:
         _, i = heapq.heappop(heap)
         result.append(buffers[i])
@@ -103,8 +103,8 @@ def _all_minus(
 
 
 def free_gaps(
-    buffer: Box,
-    placed: list[Box],
+    buffer: GraphNode,
+    placed: list[GraphNode],
     limit: int,
     *,
     reuse_in_place_parents: bool = True,
@@ -126,16 +126,22 @@ def free_gaps(
     )
 
     for other in placed:
-        if other.address is None:
+        if other.memory_block.address is None:
             continue
         if other.name in parent_names:
             continue
         if not (
-            other.start_time < buffer.end_time and buffer.start_time < other.end_time
+            other.memory_block.start_time < buffer.memory_block.end_time
+            and buffer.memory_block.start_time < other.memory_block.end_time
         ):
             continue
         gaps = _all_minus(
-            gaps, (other.address, other.address + other.size), buffer.size
+            gaps,
+            (
+                other.memory_block.address,
+                other.memory_block.address + other.memory_block.size,
+            ),
+            buffer.memory_block.size,
         )
 
     placed_by_name = {b.name: b for b in placed}
@@ -147,10 +153,10 @@ def free_gaps(
         for edge in buffer.in_place:
             parent_name = edge.parent.name
             parent = placed_by_name.get(parent_name)
-            if parent is None or parent.address is None:
+            if parent is None or parent.memory_block.address is None:
                 continue
-            addr_p = parent.address
-            if gap.start <= addr_p and addr_p + parent.size <= gap.end:
+            addr_p = parent.memory_block.address
+            if gap.start <= addr_p and addr_p + parent.memory_block.size <= gap.end:
                 new_parents.append(parent_name)
         gaps[i] = replace(gap, in_place_parents=new_parents)
 
@@ -180,42 +186,42 @@ def tightest_gap(gaps: list[Gap], size: int, alignment: int) -> Optional[Gap]:
     return best_gap
 
 
-def note_no_room(boxes: list[Box]) -> None:
-    """Give every spilled box that has no reason the capacity one: it did not
+def note_no_room(nodes: list[GraphNode]) -> None:
+    """Give every spilled node that has no reason the capacity one: it did not
     fit once the higher-value buffers were placed."""
-    for b in boxes:
-        if b.address is None and not b.spill_reason:
-            b.spill_reason = (
-                f"no room on scratchpad (t={b.start_time}-{b.end_time},"
-                f" size={b.size // 1024} KB)"
+    for b in nodes:
+        if b.memory_block.address is None and not b.memory_block.spill_reason:
+            b.memory_block.spill_reason = (
+                f"no room on scratchpad (t={b.memory_block.start_time}-{b.memory_block.end_time},"
+                f" size={b.memory_block.size // 1024} KB)"
             )
 
 
 def _fit(
     graph: SpyreOptimizationGraph,
     pick_gap: Callable[[list[Gap], int, int], Optional[Gap]],
-) -> list[Box]:
-    """Pin an LX address on each box of ``graph`` by priority score, in the gap
-    ``pick_gap`` chooses, and return its boxes.
+) -> list[GraphNode]:
+    """Pin an LX address on each node of ``graph`` by priority score, in the gap
+    ``pick_gap`` chooses, and return its nodes.
 
-    Boxes are sorted topologically (parents before children) with ties broken by
+    Nodes are sorted topologically (parents before children) with ties broken by
     ascending ``(end_time - start_time - discount) / (len(uses) + write_bonus)``.
-    ``discount`` is 0.25 for each in-place relationship the box participates in
+    ``discount`` is 0.25 for each in-place relationship the node participates in
     (as a child, as a parent, or both, capped at 0.5); ``write_bonus`` is 0.5 when
-    the box's first use is a write (i.e. ``not first_use_is_read``) and 0
-    otherwise, since pinning such a box also saves the more expensive first write
-    to HBM. Lower score = higher priority = placed first. For each box, free
-    address gaps during its lifetime are computed, and the box is placed at the
+    the node's first use is a write (i.e. ``not first_use_is_read``) and 0
+    otherwise, since pinning such a node also saves the more expensive first write
+    to HBM. Lower score = higher priority = placed first. For each node, free
+    address gaps during its lifetime are computed, and the node is placed at the
     start of the chosen gap (rounded up to alignment). In-place reuse is
     attempted first: if a declared parent has already been placed and its address
-    falls within a free gap, the child inherits that address. Boxes barred from
+    falls within a free gap, the child inherits that address. Nodes barred from
     LX, or that do not fit within the graph's capacity, are left spilled
     (``address=None``) with their reason (:func:`note_no_room`).
     """
-    buffers = list(graph.boxes)
+    buffers = list(graph.planned)
     if not buffers:
         return []
-    assert all(buf.address is None for buf in buffers), (
+    assert all(buf.memory_block.address is None for buf in buffers), (
         "Buffers cannot be previously or partially planned"
     )
     check_in_place_edges(buffers)
@@ -228,12 +234,13 @@ def _fit(
     buffers_filtered = [
         buffer
         for buffer in buffers
-        if buffer.name not in excluded and buffer.end_time >= buffer.start_time + 1
+        if buffer.name not in excluded
+        and buffer.memory_block.end_time >= buffer.memory_block.start_time + 1
     ]
     parent_names = {e.parent.name for b in buffers_filtered for e in b.in_place}
 
-    def _sort_key(b: Box) -> tuple[float, int]:
-        span = b.end_time - b.start_time
+    def _sort_key(b: GraphNode) -> tuple[float, int]:
+        span = b.memory_block.end_time - b.memory_block.start_time
         discount = 0.25 * bool(b.in_place) + 0.25 * (b.name in parent_names)
         # A buffer whose first use is a write (not first_use_is_read) also
         # saves a *write* to HBM on its first step when pinned in LX, on top
@@ -243,7 +250,9 @@ def _fit(
         # TODO(#6905 follow-up): weigh by b.residency_reads, as the spill
         # costs do; len(uses) counts a read inside a loop once, however
         # many trips re-read it.
-        uses = len(b.uses) + (0.0 if b.first_use_is_read else 0.5)
+        uses = len(b.memory_block.uses) + (
+            0.0 if b.memory_block.first_use_is_read else 0.5
+        )
         return (span - discount) / uses, span
 
     buffers_filtered.sort(key=_sort_key)
@@ -254,42 +263,46 @@ def _fit(
         placed = buffers_sorted[:i]
         gaps = free_gaps(buffer, placed, limit)
         gap = pick_gap(
-            [gap for gap in gaps if gap.in_place_parents], buffer.size, alignment
+            [gap for gap in gaps if gap.in_place_parents],
+            buffer.memory_block.size,
+            alignment,
         )
         if gap is not None:
             parent = gap.in_place_parents[0]
-            buffer.address = names_to_addresses[parent]
-            names_to_addresses[buffer.name] = buffer.address
+            buffer.memory_block.address = names_to_addresses[parent]
+            names_to_addresses[buffer.name] = buffer.memory_block.address
         else:
             # Exact parent-slot reuse was not legal, usually because a third
             # live buffer occupies part of that slot. Rebuild the ordinary
             # gaps with the parent treated as a conflict; otherwise a shifted
             # placement can partially overlap the still-live parent.
             gaps = free_gaps(buffer, placed, limit, reuse_in_place_parents=False)
-            gap = pick_gap(gaps, buffer.size, alignment)
+            gap = pick_gap(gaps, buffer.memory_block.size, alignment)
             if gap is not None:
-                buffer.address = round_up_to_alignment(gap.start, alignment)
-                names_to_addresses[buffer.name] = buffer.address
+                buffer.memory_block.address = round_up_to_alignment(
+                    gap.start, alignment
+                )
+                names_to_addresses[buffer.name] = buffer.memory_block.address
 
     note_no_room(buffers)
     return buffers
 
 
-def first_fit(graph: SpyreOptimizationGraph) -> list[Box]:
-    """Pin each box of ``graph`` in the first gap that fits (:func:`_fit`)."""
+def first_fit(graph: SpyreOptimizationGraph) -> list[GraphNode]:
+    """Pin each node of ``graph`` in the first gap that fits (:func:`_fit`)."""
     return _fit(graph, first_gap)
 
 
-def best_fit(graph: SpyreOptimizationGraph) -> list[Box]:
-    """Pin each box of ``graph`` in the gap that leaves the smallest remainder
+def best_fit(graph: SpyreOptimizationGraph) -> list[GraphNode]:
+    """Pin each node of ``graph`` in the gap that leaves the smallest remainder
     (:func:`_fit`)."""
     return _fit(graph, tightest_gap)
 
 
 def fit_permutation(
-    placement: Callable[[SpyreOptimizationGraph], list[Box]],
+    placement: Callable[[SpyreOptimizationGraph], list[GraphNode]],
     graph: SpyreOptimizationGraph,
-    buffers: list[Box],
+    buffers: list[GraphNode],
 ) -> list[int]:
     """Lay out ``graph`` with ``placement``, then sort ``buffers`` by the
     resulting addresses (looked up by name). Any non-allocated buffers come
@@ -299,15 +312,24 @@ def fit_permutation(
     equivalent one, or occasionally even a better one.
 
     ``buffers`` need not be (and, to protect them from mutation, should not be)
-    the boxes of ``graph`` -- only their names need to match, which is how the
+    the nodes of ``graph`` -- only their names need to match, which is how the
     resulting addresses are looked up."""
     allocated_buffers = placement(graph)
 
     max_address = max(
-        (b.address for b in allocated_buffers if b.address is not None), default=0
+        (
+            b.memory_block.address
+            for b in allocated_buffers
+            if b.memory_block.address is not None
+        ),
+        default=0,
     )
     name_to_address = {
-        b.name: (b.address if b.address is not None else max_address + 1)
+        b.name: (
+            b.memory_block.address
+            if b.memory_block.address is not None
+            else max_address + 1
+        )
         for b in allocated_buffers
     }
     return sorted(

@@ -20,7 +20,7 @@ churn. There was a test suite asserting that this substrate conformed to the
 protocols that defined it. When the real buffer type landed, the test suite
 turned into this file, which pins the engine to the real classes:
 
-* the captured graphs rehydrate into real :class:`Box` objects
+* the captured graphs rehydrate into real :class:`GraphNode` objects
   that are well-formed, self-consistent, and a valid seed state (every op at
   division index 0);
 * the engine accepts those objects;
@@ -33,11 +33,11 @@ import unittest
 from collections import Counter
 from unittest import TestCase
 
-from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.graph import GraphNode, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily, SAModel
 
-from sog_boxes import box, graph_of
+from sog_nodes import make_node, graph_of
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
     LARGE_CAPTURE_PATH,
@@ -58,7 +58,7 @@ def _all_captures():
 
 
 class CaptureRehydrationTest(TestCase):
-    """Captures load into real, well-formed ``Box`` objects."""
+    """Captures load into real, well-formed ``GraphNode`` objects."""
 
     def test_captures_load_and_are_non_empty(self):
         tags = list(_all_captures())
@@ -69,15 +69,23 @@ class CaptureRehydrationTest(TestCase):
     def test_buffers_are_the_real_class(self):
         for tag, g in _all_captures():
             for b in g.buffers:
-                self.assertIsInstance(b, Box, f"{tag} {b.name}")
+                self.assertIsInstance(b, GraphNode, f"{tag} {b.name}")
 
     def test_buffers_are_well_formed(self):
         for tag, g in _all_captures():
             for b in g.buffers:
                 ctx = f"{tag} {b.name}"
-                self.assertGreater(len(b.uses), 0, f"{ctx}: empty uses")
-                self.assertEqual(b.uses, sorted(b.uses), f"{ctx}: unsorted uses")
-                self.assertLess(b.start_time, b.end_time, f"{ctx}: bad lifetime")
+                self.assertGreater(len(b.memory_block.uses), 0, f"{ctx}: empty uses")
+                self.assertEqual(
+                    b.memory_block.uses,
+                    sorted(b.memory_block.uses),
+                    f"{ctx}: unsorted uses",
+                )
+                self.assertLess(
+                    b.memory_block.start_time,
+                    b.memory_block.end_time,
+                    f"{ctx}: bad lifetime",
+                )
                 self.assertGreater(
                     len(b.core_divisions), 0, f"{ctx}: no candidate divisions"
                 )
@@ -118,7 +126,8 @@ class CaptureRehydrationTest(TestCase):
                 if sol["resident"]:
                     self.assertIsNotNone(sol["address"], f"{ctx}: resident, no addr")
                     self.assertIsNone(
-                        b.residency_reason, f"{ctx}: resident but pinned out"
+                        b.memory_block.residency_reason,
+                        f"{ctx}: resident but pinned out",
                     )
 
     def test_seed_is_a_valid_state(self):
@@ -127,7 +136,7 @@ class CaptureRehydrationTest(TestCase):
                 self.assertGreater(len(b.core_divisions), SEED_DIVISION_INDEX)
                 b.chosen_division = SEED_DIVISION_INDEX
                 self.assertEqual(b.chosen_division, SEED_DIVISION_INDEX)
-                self.assertIsNone(b.address)
+                self.assertIsNone(b.memory_block.address)
 
 
 class CaptureAssumptionsTest(TestCase):
@@ -192,7 +201,7 @@ class CaptureAssumptionsTest(TestCase):
         ``read_count`` itself: ``read_count`` counts every read, and for a graph
         input the first one is the clone-in that pinning cannot avoid. Both
         engines discount it -- ``SACoOptimizer.spill_cost`` and
-        ``_BoxVars.spill_cost`` -- so the equivalence this test
+        ``_NodeVars.spill_cost`` -- so the equivalence this test
         protects is against the discounted count.
         """
         for tag, g in _all_captures():
@@ -203,7 +212,9 @@ class CaptureAssumptionsTest(TestCase):
                     if read.parent.name in by_name:
                         kids[read.parent.name] += 1
             for b in g.buffers:
-                reads_served = b.read_count - (1 if b.first_use_is_read else 0)
+                reads_served = b.memory_block.read_count - (
+                    1 if b.memory_block.first_use_is_read else 0
+                )
                 self.assertEqual(
                     reads_served,
                     kids[b.name],
@@ -218,21 +229,21 @@ class EngineBindingTest(TestCase):
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
 
-        A solve over unmodified rehydrated ``Box`` objects must
+        A solve over unmodified rehydrated ``GraphNode`` objects must
         write both solver outputs back without touching any field the real class
         does not have.
         """
         _, graph = next(_all_captures())
-        footprint = sum(max(0, b.size) for b in graph.buffers)
+        footprint = sum(max(0, b.memory_block.size) for b in graph.buffers)
         solver = SAFamily(graph_of(graph.buffers, max(1024, footprint // 2)))
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
-            self.assertIsInstance(b, Box)
+            self.assertIsInstance(b, GraphNode)
             self.assertIsNotNone(b.chosen_division)
             self.assertTrue(0 <= b.chosen_division < len(b.core_divisions))
-            if b.address is None:
-                self.assertIsNotNone(b.spill_reason)
+            if b.memory_block.address is None:
+                self.assertIsNotNone(b.memory_block.spill_reason)
 
     def test_pinned_buffers_are_never_resident(self):
         """The fixed pin gate, asserted on the returned layout.
@@ -241,16 +252,18 @@ class EngineBindingTest(TestCase):
         suite green; this is the assertion that catches it.
         """
         for tag, g in _all_captures():
-            pinned = [b.name for b in g.buffers if b.residency_reason is not None]
+            pinned = [
+                b.name for b in g.buffers if b.memory_block.residency_reason is not None
+            ]
             if not pinned:
                 continue
-            footprint = sum(max(0, b.size) for b in g.buffers)
+            footprint = sum(max(0, b.memory_block.size) for b in g.buffers)
             solver = SAFamily(graph_of(g.buffers, max(1024, footprint // 2)))
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
                 self.assertIsNone(
-                    by_name[name].address,
+                    by_name[name].memory_block.address,
                     f"{tag} {name}: pinned out of LX but given an address",
                 )
 
@@ -263,7 +276,7 @@ class SpillCostTest(TestCase):
         # One candidate division: the annealer only sees co-optimized boxes,
         # which always carry divisions, and those are the boxes whose
         # ``boundary`` the CP-SAT formula reads.
-        return box(
+        return make_node(
             name="x",
             size=size,
             uses=list(uses),
@@ -293,7 +306,7 @@ class SpillCostTest(TestCase):
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
                 for served in (None, 0, 4):
                     b = self._buf(2048, uses, boundary)
-                    b.served_reads = served
+                    b.memory_block.served_reads = served
                     mine = SAModel._spill_cost(b)
                     # Alignment 1: the CP-SAT units are bytes.
                     graph = graph_of([b], 4096, alignment=1)
@@ -306,7 +319,7 @@ class SpillCostTest(TestCase):
         # One flat read, inside a 4-trip loop at a fixed index: 4 reads served,
         # plus the producer write.
         b = self._buf(2048, [0, 1], BufferType.Intermediate)
-        b.served_reads = 4
+        b.memory_block.served_reads = 4
         self.assertEqual(SAModel._spill_cost(b), 5 * 2048)
 
 

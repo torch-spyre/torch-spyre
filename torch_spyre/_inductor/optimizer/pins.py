@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """The decisions taken before the solve: pinned on the nodes of the
-optimization graph (``Box.pins``), and applied to the lowering. A pin replaces
+optimization graph (``GraphNode.pins``), and applied to the lowering. A pin replaces
 the one before it.
 
 The optimizer (:func:`~.optimizer.optimize`) makes a graph of the lowering and
@@ -28,7 +28,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Iterable, Optional
 
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     Pin,
     PinSource,
     SpyreOptimizationGraph,
@@ -54,7 +54,7 @@ def pinned_layout(
 
 
 def pin_restickify(
-    node: Box,
+    node: GraphNode,
     read: "Dep",
     target: "FixedTiledLayout",
     source: PinSource,
@@ -65,17 +65,21 @@ def pin_restickify(
     """Pin on ``node`` a restickify into ``target`` of the buffer its op's
     ``read`` reads, for the ``occurrence``-th load at ``index``, or for every
     load when that is ``None``; return the step."""
+    from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
     from torch_spyre._inductor.optimizer.steps import Restickify
 
     step = Restickify(
-        read.name, 0, [], target=target, index=index, occurrence=occurrence
+        MemoryBlock(read.name, 0, []),
+        target=target,
+        index=index,
+        occurrence=occurrence,
     )
     step.pins.layout = Pin(target.device_layout, source)
     node.pins.restickifies.append((read, step))
     return step
 
 
-def divide_later(graph: SpyreOptimizationGraph, nodes: Iterable[Box]) -> None:
+def divide_later(graph: SpyreOptimizationGraph, nodes: Iterable[GraphNode]) -> None:
     """Leave the division of ``nodes`` to the joint solve, and of every op a
     tiling adds from here on."""
     graph.divides_later = True
@@ -83,7 +87,7 @@ def divide_later(graph: SpyreOptimizationGraph, nodes: Iterable[Box]) -> None:
         node.pins.divide_later = True
 
 
-def pin_division(node: Box, splits: Optional[dict["sympy.Symbol", int]]) -> None:
+def pin_division(node: GraphNode, splits: Optional[dict["sympy.Symbol", int]]) -> None:
     """Pin ``splits`` as ``node``'s division (``None``: it has none) and apply
     it to the node's op."""
     node.pins.divide_later = False
@@ -91,7 +95,7 @@ def pin_division(node: Box, splits: Optional[dict["sympy.Symbol", int]]) -> None
     apply_division(node)
 
 
-def apply_division(node: Box) -> None:
+def apply_division(node: GraphNode) -> None:
     """Commit ``node``'s pinned division to its op's iteration space."""
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
 
@@ -99,7 +103,7 @@ def apply_division(node: Box) -> None:
         commit_iteration_space_ownership(node.op, node.pins.division)
 
 
-def decide_division(node: Box) -> None:
+def decide_division(node: GraphNode) -> None:
     """Divide ``node``'s op now if its division was left to the solve and
     nothing has decided it since, as work division would have
     (``work_division.division``)."""

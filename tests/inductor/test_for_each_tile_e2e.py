@@ -995,10 +995,12 @@ class TestForEachTileE2E(_DynamoResetTestCase):
 
         def record_build(self, graph, *args, **kwargs):
             orig_build(self, graph, *args, **kwargs)
-            built.update({b.name: b.served_reads for b in graph.boxes})
+            built.update({b.name: b.memory_block.served_reads for b in graph.planned})
 
         def record_push(graph, *args, **kwargs):
-            placed.update(b.name for b in graph.boxes if b.address is not None)
+            placed.update(
+                b.name for b in graph.planned if b.memory_block.address is not None
+            )
             return orig_push(graph, *args, **kwargs)
 
         torch._dynamo.reset()

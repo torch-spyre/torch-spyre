@@ -2106,7 +2106,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
     def solve(engine, lowering):
         allocation = real_solve(engine, lowering)
         source_residency.extend(
-            (buffer.name, buffer.address)
+            (buffer.name, buffer.memory_block.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )

@@ -24,7 +24,7 @@ exercise only the **shape-invariant** SA guarantees (output contract,
 >= baseline, determinism, region flood, recolor-finds-regions), never the
 empirical schedule-quality assertions calibrated on the real corpus.
 
-Each graph is a plain list of ``Box`` built to isolate one
+Each graph is a plain list of ``GraphNode`` built to isolate one
 structure the captures under-cover:
 
 * ``chain_long`` / ``chain_short`` -- one uniform region of very different
@@ -52,9 +52,9 @@ structure the captures under-cover:
 from __future__ import annotations
 
 from cooptimization_capture_loader import CapturedGraph
-from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.graph import GraphNode, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from sog_boxes import box, edge
+from sog_nodes import make_node, edge
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 
@@ -83,20 +83,20 @@ _STD_MENU = [_trivial(), _osplit(2), _osplit(4)]
 
 def _buf(
     name: str,
-    parents: list[tuple[Box, list[tuple[int, int]]]],
+    parents: list[tuple[GraphNode, list[tuple[int, int]]]],
     *,
     lifetime: tuple[int, int],
     menu: list[CoreDivisionAndTiling] | None = None,
     size: int = _SIZE,
     residency_reason: str | None = None,
-) -> Box:
+) -> GraphNode:
     """One synthetic buffer. ``lifetime`` is ``(first_use, last_use)`` -- adjacent
     buffers are given overlapping windows so a tight capacity forces real packing
     pressure (spills / eligibility toggles), mirroring the captures' rolling
     ``uses``. ``parents`` pairs each parent with its ``(parent_idx, child_idx)``
     compatible menu-index pairs."""
     first, last = lifetime
-    made = box(
+    made = make_node(
         name=name,
         size=size,
         uses=[first, last],
@@ -119,7 +119,7 @@ _BOUNDARY = [(0, 0)]  # only the trivial tiling crosses -> region boundary
 
 
 # --- graph builders --------------------------------------------------------- #
-def _chain(prefix: str, length: int) -> list[Box]:
+def _chain(prefix: str, length: int) -> list[GraphNode]:
     """A uniform pointwise chain ``b0 -> b1 -> ... `` of ``length`` ops; every edge
     propagates any tiling (one region spanning the whole chain)."""
     bufs = [_buf(f"{prefix}0", [], lifetime=(0, 1))]
@@ -128,15 +128,15 @@ def _chain(prefix: str, length: int) -> list[Box]:
     return bufs
 
 
-def chain_long() -> list[Box]:
+def chain_long() -> list[GraphNode]:
     return _chain("c", 12)
 
 
-def chain_short() -> list[Box]:
+def chain_short() -> list[GraphNode]:
     return _chain("c", 3)
 
 
-def wide_join() -> list[Box]:
+def wide_join() -> list[GraphNode]:
     """``root`` fans out to ``m0..m5``, which all feed one ``sink``. Each middle is
     compatible with the root on the uniform relation, but the sink only matches
     each middle on a *distinct* tiling, so no single sink coloring satisfies every
@@ -151,11 +151,11 @@ def wide_join() -> list[Box]:
     return [root, *middles, sink]
 
 
-def multi_region() -> list[Box]:
+def multi_region() -> list[GraphNode]:
     """Three uniform 3-op chains joined by boundary edges (only the trivial pair
     crosses), so a split tiling floods within a region and stops at each boundary
     -- three distinct regions, not one."""
-    bufs: list[Box] = []
+    bufs: list[GraphNode] = []
     t = 0
     for r in range(3):
         for j in range(3):
@@ -171,7 +171,7 @@ def multi_region() -> list[Box]:
     return bufs
 
 
-def k_split_consumers() -> list[Box]:
+def k_split_consumers() -> list[GraphNode]:
     """A clean ``producer`` read by two K-split consumers via the PSUM ring, plus a
     reduction-split ``kprod`` whose partial-write index never appears on its child
     edge -- so ``kprod`` is gated out of LX whenever it selects that division
@@ -192,7 +192,7 @@ def k_split_consumers() -> list[Box]:
     return [producer, c0, c1, kprod, tail]
 
 
-def pinned_heavy() -> list[Box]:
+def pinned_heavy() -> list[GraphNode]:
     """Resident ops interleaved with several pinned buffers spanning distinct
     ``residency_reason`` values. Pins still gate neighbors via
     ``division_pairs`` and contribute always-HBM traffic."""
@@ -212,10 +212,10 @@ def pinned_heavy() -> list[Box]:
     return bufs
 
 
-def big_chain() -> list[Box]:
+def big_chain() -> list[GraphNode]:
     """~48 buffers across several regions -- compile-time-budget / burst-scaling
     exercise and a heavier determinism load."""
-    bufs: list[Box] = []
+    bufs: list[GraphNode] = []
     t = 0
     for r in range(8):
         for j in range(6):
@@ -248,7 +248,9 @@ def synthetic_graphs() -> dict[str, list[CapturedGraph]]:
 if __name__ == "__main__":
     for case, graphs in synthetic_graphs().items():
         g = graphs[0]
-        pinned = sum(1 for b in g.buffers if b.residency_reason is not None)
+        pinned = sum(
+            1 for b in g.buffers if b.memory_block.residency_reason is not None
+        )
         anchors = sum(
             1
             for b in g.buffers

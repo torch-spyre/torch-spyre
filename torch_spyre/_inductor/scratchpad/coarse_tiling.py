@@ -71,7 +71,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from ..optimizer.graph import Box, SpyreOptimizationGraph
+from ..optimizer.graph import GraphNode, SpyreOptimizationGraph
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -840,10 +840,12 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
+def chosen_tilings(
+    graph: GraphLowering, planned: Sequence[GraphNode]
+) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume). Only an op's box carries a tiling:
+    :func:`derive_tiling_groups` consume). Only an op's node carries a tiling:
     the division of a graph input's clone or a relayout copy is untiled."""
     choices: dict[str, TileSpec] = {}
     for buf in planned:
@@ -856,13 +858,13 @@ def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, Ti
 
 
 def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> bool:
-    """Apply to ``graph`` the coarse tilings ``sog``'s boxes chose; whether any
+    """Apply to ``graph`` the coarse tilings ``sog``'s nodes chose; whether any
     was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
     divides it, so it joins the ops whose work division is still to do.
     """
-    choices = chosen_tilings(graph, sog.boxes)
+    choices = chosen_tilings(graph, sog.planned)
     if not choices:
         return False
     for name, spec in choices.items():
@@ -885,7 +887,7 @@ def apply_chosen_tilings(sog: SpyreOptimizationGraph, graph: GraphLowering) -> b
 
 
 def _divide_added_later(
-    sog: SpyreOptimizationGraph, before: set[Box], admits: Callable
+    sog: SpyreOptimizationGraph, before: set[GraphNode], admits: Callable
 ) -> None:
     """When work division is left to the solve, leave it the division of the
     ops a tiling added, those whose node is not in ``before``: of the pointwise
@@ -930,7 +932,7 @@ def splits_on_tile(
 
 
 def planned_splits(
-    graph: GraphLowering, planned: Sequence[Box]
+    graph: GraphLowering, planned: Sequence[GraphNode]
 ) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
     """The core division each op of ``graph`` takes from the solve's plan, as
     split factors keyed by the symbols the op iterates now, and one line for
@@ -1001,8 +1003,8 @@ class SpanOverflowTilings:
     """
 
     menus: dict[str, tuple[TileSpec, ...]]
-    left: list[list[Box]]
-    kept: list[list[Box]]
+    left: list[list[GraphNode]]
+    kept: list[list[GraphNode]]
 
 
 class _SolveTilingContext:
@@ -1178,7 +1180,7 @@ def _tiling_refusal(
 
 
 def _span_overflow_menu(
-    node: Box, ctx: _SolveTilingContext
+    node: GraphNode, ctx: _SolveTilingContext
 ) -> tuple[list[TileSpec], list[str]]:
     """The tilings of ``node``'s op the solve picks from, and why each other
     candidate was dropped. The planner's tiling is the one pinned on the node.
@@ -1241,8 +1243,8 @@ def span_overflow_tilings(
         )
     ctx = _SolveTilingContext(graph)
     menus: dict[str, tuple[TileSpec, ...]] = {}
-    left: list[list[Box]] = []
-    kept: list[list[Box]] = []
+    left: list[list[GraphNode]] = []
+    kept: list[list[GraphNode]] = []
     for nodes in groups:
         group_menus: dict[str, tuple[TileSpec, ...]] = {}
         for node in nodes:
@@ -1265,7 +1267,7 @@ def span_overflow_tilings(
     return SpanOverflowTilings(menus, left, kept)
 
 
-def _planned_group(nodes: Sequence[Box]) -> tuple[list[Operation], Any]:
+def _planned_group(nodes: Sequence[GraphNode]) -> tuple[list[Operation], Any]:
     """The planner group of ``nodes``, as ``tile_groups`` takes it: their ops
     and their pinned levels."""
     pin = nodes[0].pins.tiling
@@ -1311,7 +1313,7 @@ def apply_pinned_tilings(
     solve, or, once that solve failed, those too. The ops the tiling adds are
     left to the solve to divide, as the ops the pass added were, if work
     division was left to it."""
-    members: dict[int, list[tuple[int, Box]]] = {}
+    members: dict[int, list[tuple[int, GraphNode]]] = {}
     for node in sog.nodes:
         pin = node.pins.tiling
         if pin is not None and not pin.applied and (solve_failed or not pin.solve):

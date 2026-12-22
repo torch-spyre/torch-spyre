@@ -17,7 +17,7 @@
 ``SAFamily`` is a third co-optimization engine alongside the substrate's
 CP-SAT and DFS solvers. :meth:`SAFamily.encode` builds an :class:`SAModel`
 over the graph, :meth:`SAFamily.solve` anneals the model's joint state
-``(pi, W)``, and :meth:`SAFamily.read_back` writes the winner onto the boxes:
+``(pi, W)``, and :meth:`SAFamily.read_back` writes the winner onto the nodes:
 
 * ``pi`` -- the layout permutation, held in a *composed* (not subclassed)
   :class:`NativePermutationLayoutSolver` packer, because this loop mixes move
@@ -97,13 +97,14 @@ from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
 )
 from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     BufferType,
     ceil_div,
     connect,
     DataEdge,
     SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.steps import Relayout, RelayoutCharge
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
@@ -986,7 +987,7 @@ class SAFamily:
 
     Args:
         graph: what to plan; see :class:`SAModel`. **Mutated in place**: the
-            returned list is its boxes with ``chosen_division`` and
+            returned list is its nodes with ``chosen_division`` and
             ``address`` written back, so a caller needing the input preserved
             must copy first. Single-use: construct a fresh one per graph.
     """
@@ -1002,13 +1003,13 @@ class SAFamily:
 
     @classmethod
     def generates_divisions(cls) -> bool:
-        """Generates each box's divisions (and, under auto coarse tiling, its
+        """Generates each node's divisions (and, under auto coarse tiling, its
         tilings, ranked by the cost) from its split space."""
         return True
 
-    def plan_layout_and_core_divisions(self) -> list[Box]:
+    def plan_layout_and_core_divisions(self) -> list[GraphNode]:
         """:meth:`encode`, :meth:`solve` and :meth:`read_back` over this
-        solver's graph. Returns its boxes."""
+        solver's graph. Returns its nodes."""
         self.model = self.encode(self.graph)
         self.solve(self.model)
         return self.read_back(self.model, self.graph)
@@ -1036,14 +1037,16 @@ class SAFamily:
         model._install(results[0])
         model._record_restarts(results, wall_s)
 
-    def read_back(self, model: SAModel, graph: SpyreOptimizationGraph) -> list[Box]:
+    def read_back(
+        self, model: SAModel, graph: SpyreOptimizationGraph
+    ) -> list[GraphNode]:
         """Write ``model``'s solved ``chosen_division`` / ``address`` /
-        ``spill_reason`` (and fired relayouts) onto ``graph``'s boxes, and
+        ``spill_reason`` (and fired relayouts) onto ``graph``'s nodes, and
         return them."""
         if model._bufs:
             model._log_tilings()
             model._write_back()
-        return list(graph.boxes)
+        return list(graph.planned)
 
     @property
     def last_solve_stats(self) -> dict:
@@ -1059,11 +1062,11 @@ class SAFamily:
 
 
 class SAModel:
-    """The annealer's state over one graph: index arrays over its boxes, the
+    """The annealer's state over one graph: index arrays over its nodes, the
     packer, the division vector ``W``, and the restarts.
 
     Args:
-        graph: what to plan. Its ``boxes`` are in the allocator's order,
+        graph: what to plan. Its ``planned`` are in the allocator's order,
             and every one must carry candidate divisions -- the engine
             reads each one's ``core_divisions``, its residency relation to each
             parent (``division_space`` and the edges' ``residency`` where the
@@ -1072,7 +1075,7 @@ class SAModel:
 
             **Its order is an index.** Position ``i`` is the index used by
             ``chosen``, by the packer's permutation, and by the cost objective.
-            Nothing here holds a box past the solve: a forked restart sends back
+            Nothing here holds a node past the solve: a forked restart sends back
             plain values (:class:`_ChildResult`), and the packer reads
             :class:`PackerRecord` values.
     """
@@ -1084,7 +1087,7 @@ class SAModel:
         self.graph = graph
         self.limit = graph.capacity
         self.alignment = graph.hardware.alignment
-        self._bufs: Sequence[Box] = list(graph.boxes)
+        self._bufs: Sequence[GraphNode] = list(graph.planned)
         # Built from ``cost_expr`` in :meth:`_prepare` (see
         # :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
@@ -1625,8 +1628,10 @@ class SAModel:
         assert it rather than depend on the three staying in lockstep.
         """
         for b in self._bufs:
-            assert b.size >= 0 or b.residency_reason is not None, (
-                f"buffer {b.name} is unsized (size={b.size}) but carries no "
+            assert (
+                b.memory_block.size >= 0 or b.memory_block.residency_reason is not None
+            ), (
+                f"buffer {b.name} is unsized (size={b.memory_block.size}) but carries no "
                 "residency_reason, so nothing gates it out of LX residency; its "
                 "per-core footprint would clamp to 0 and the buffer placed above "
                 "it would land on the same address"
@@ -1771,7 +1776,7 @@ class SAModel:
         # and a per-core span that fits. Constant, since a copy's one division
         # is never moved.
         self._relayout_fits = {
-            idx: self._bufs[idx].residency_reason is None
+            idx: self._bufs[idx].memory_block.residency_reason is None
             and self._per_core_size(idx, self._sources[idx].seed()) <= self.limit
             for idx in self._relayout_source
         }
@@ -1784,7 +1789,7 @@ class SAModel:
             idx
             for idx, source in self._relayout_source.items()
             if self._relayout_fits[idx]
-            and self._bufs[source].residency_reason is None
+            and self._bufs[source].memory_block.residency_reason is None
             and self._relayout_consumers[idx]
         )
         self._relayout_buyable = frozenset(self._relayout_copy_list)
@@ -1809,7 +1814,7 @@ class SAModel:
             )
 
     def _build_operation_positions(self) -> None:
-        """Index the buffers by ``Box.op_position``, both ways.
+        """Index the buffers by ``GraphNode.op_position``, both ways.
 
         A position with no buffer is untiled: nothing can carry a tiling to it.
         A buffer with no position is in no run, so it can hold no tiling:
@@ -1999,8 +2004,8 @@ class SAModel:
         """Per-core footprint of buffer ``idx`` under ``config``:
         ``ceil_div(total_size, output_partition * output_tile_count)``, or the
         predicted tile over ``output_partition`` for an uneven tiling
-        (``Box.tile_sizes``), as
-        :meth:`Box.per_core_size` computes for a menu position.
+        (``GraphNode.tile_sizes``), as
+        :meth:`GraphNode.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
 
@@ -2025,7 +2030,7 @@ class SAModel:
             # An uneven tile is ceil(extent / count) long (#741 stage 2).
             return max(0, ceil_div(buf.tile_sizes[tiling], config.output_partition))
         divisor = config.output_partition * config.output_tile_count
-        return max(0, ceil_div(buf.size, divisor))
+        return max(0, ceil_div(buf.memory_block.size, divisor))
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
@@ -2042,7 +2047,7 @@ class SAModel:
         # Not ``SpyreOptimizationGraph.excluded()``: that folds in a
         # ``min_footprint > limit`` test, which is division-dependent and is the
         # next gate down.
-        if b.residency_reason is not None:
+        if b.memory_block.residency_reason is not None:
             return False
         if isinstance(b, Relayout):
             return self._relayout_copy_eligible(idx)
@@ -2307,8 +2312,8 @@ class SAModel:
             for i, b in enumerate(self._bufs)
         ]
 
-    def _seed_boxes(self, sizes: list[int]) -> list[Box]:
-        """Plain lifetime boxes for the FirstFit seed pass, at ``sizes``, joined
+    def _seed_nodes(self, sizes: list[int]) -> list[GraphNode]:
+        """Plain lifetime nodes for the FirstFit seed pass, at ``sizes``, joined
         in place among themselves only.
 
         ``residency_reason`` is carried so ``SpyreOptimizationGraph.excluded()``
@@ -2318,14 +2323,16 @@ class SAModel:
         pass only (an unsized parent clamps to 0 here).
         """
         out = [
-            Box(
-                name=b.name,
-                size=sizes[i],
-                uses=list(b.uses),
-                first_use_is_read=b.first_use_is_read,
-                residency_reason=b.residency_reason,
-                lifetime=b.lifetime,
-                served_reads=b.served_reads,
+            GraphNode(
+                MemoryBlock(
+                    name=b.name,
+                    size=sizes[i],
+                    uses=list(b.memory_block.uses),
+                    first_use_is_read=b.memory_block.first_use_is_read,
+                    residency_reason=b.memory_block.residency_reason,
+                    lifetime=b.memory_block.lifetime,
+                    served_reads=b.memory_block.served_reads,
+                )
             )
             for i, b in enumerate(self._bufs)
         ]
@@ -2355,7 +2362,7 @@ class SAModel:
         # index-for-index with the packer's ``eligible`` mask. Transient,
         # division-dependent ineligibility is deliberately *not* expressed here: it
         # must keep its slot so it can re-enter coherently.
-        ff_bufs = self._seed_boxes(sizes)
+        ff_bufs = self._seed_nodes(sizes)
         # Every copy starts off, so ineligible, and an ineligible occupant is
         # transparent to the packer. Left in this pass it would still take an
         # address, and so shape the order of the buffers around it; pinned
@@ -2363,11 +2370,13 @@ class SAModel:
         # the solve without relayouts starts from.
         for idx in range(n):
             if isinstance(self._bufs[idx], Relayout):
-                ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
+                ff_bufs[
+                    idx
+                ].memory_block.residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
         # solver mutates; fit_permutation reads addresses back by name.
         pi = fit_permutation(
-            first_fit, replace(self.graph, boxes=copy.deepcopy(ff_bufs)), ff_bufs
+            first_fit, replace(self.graph, planned=copy.deepcopy(ff_bufs)), ff_bufs
         )
 
         return NativePermutationLayoutSolver(
@@ -2381,7 +2390,7 @@ class SAModel:
     # -- scoring (lower is better) -------------------------------------------
 
     @staticmethod
-    def _spill_cost(buffer: Box) -> int:
+    def _spill_cost(buffer: GraphNode) -> int:
         """Differential HBM traffic a spill adds over residency, in bytes.
 
         Duplicates :meth:`_LifetimeBufferWithCpVars.spill_cost` in
@@ -2396,8 +2405,10 @@ class SAModel:
         without an input's clone-in, which pinning cannot avoid.
         """
         is_intermediate = buffer.boundary == BufferType.Intermediate
-        reads_served = buffer.residency_reads
-        return (reads_served + (1 if is_intermediate else 0)) * max(0, buffer.size)
+        reads_served = buffer.memory_block.residency_reads
+        return (reads_served + (1 if is_intermediate else 0)) * max(
+            0, buffer.memory_block.size
+        )
 
     def _companion_bytes(self, resident: AbstractSet[int]) -> int:
         """HBM bytes the apply's companion buffers move that the rest of the
@@ -2426,7 +2437,7 @@ class SAModel:
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
         run, the difference between the applied graph and the extracted one is
         as follows, where the copy op's two terms are of the padded size instead
-        under an uneven tiling (``Box.padded_size``, #741):
+        under an uneven tiling (``GraphNode.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
@@ -2483,7 +2494,7 @@ class SAModel:
                 # Nothing escapes: the apply keeps the buffer as loop-internal
                 # scratch and allocates no full buffer at all.
                 continue
-            size = max(0, buf.size)
+            size = max(0, buf.memory_block.size)
             # An uneven tiling pads the full buffer, and the copy op moves the
             # padding with each tile; an outside consumer reads only its own
             # extent of the padded buffer.
@@ -3552,9 +3563,9 @@ class SAModel:
             # solve's reads are recorded below.
             for read_edge in b.reads():
                 read_edge.chosen_relayout = None
-            b.address = addr
-            spilled = b.residency_reason or _SOLVER_CHOSE_SPILL
-            b.spill_reason = spilled if addr is None else None
+            b.memory_block.address = addr
+            spilled = b.memory_block.residency_reason or _SOLVER_CHOSE_SPILL
+            b.memory_block.spill_reason = spilled if addr is None else None
         for source, consumer, copy_idx, candidate in reads:
             served = self._bufs[consumer].read_of(self._bufs[source].name)
             assert served is not None, "a relayout read is one of the consumer's reads"

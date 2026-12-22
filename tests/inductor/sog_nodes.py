@@ -12,15 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Boxes and graphs for solver tests, as the allocator builds them."""
+"""Nodes and graphs for solver tests, as the allocator builds them."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, Optional, TYPE_CHECKING
 
 from torch_spyre._inductor.optimizer.builder import connect, set_division_pairs
-from torch_spyre._inductor.optimizer.graph import Box, DataEdge, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import (
+    GraphNode,
+    DataEdge,
+    SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
 
 if TYPE_CHECKING:
@@ -32,38 +37,44 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import ResidencyEdge
 
 
-def box(*args, **fields) -> Box:
-    """A box with :class:`Box`'s fields: a graph input's (:class:`InputNode`)
-    when ``first_use_is_read``, else an op output's (:class:`ComputeNode`)."""
-    cls = InputNode if fields.get("first_use_is_read") else ComputeNode
-    return cls(*args, **fields)
+_BLOCK_FIELDS = frozenset(f.name for f in fields(MemoryBlock))
+
+
+def make_node(name: str, size: int, uses: list[int], **given: Any) -> GraphNode:
+    """A node with a :class:`MemoryBlock` of ``name``, ``size`` and ``uses``: a
+    graph input's (:class:`InputNode`) when ``first_use_is_read``, else an op
+    output's (:class:`ComputeNode`). Each of ``given`` goes to the block or to the
+    node, whichever has that field."""
+    block = {k: given.pop(k) for k in list(given) if k in _BLOCK_FIELDS}
+    cls = InputNode if block.get("first_use_is_read") else ComputeNode
+    return cls(MemoryBlock(name, size, uses, **block), **given)
 
 
 Pairs = Sequence[tuple[int, int]]
 
 
 def connect_names(
-    child: Box,
+    child: GraphNode,
     names: Iterable[str],
-    nodes: dict[str, Box],
+    nodes: dict[str, GraphNode],
     *,
     drained: Iterable[str] = (),
 ) -> None:
     """Connect a read of each of ``names`` to ``child``, in order. ``nodes``
-    holds the boxes by name; a read of one it lacks gets an :class:`InputNode`
-    there that is no box, as a graph input the solve does not place. A name in
+    holds the nodes by name; a read of one it lacks gets an :class:`InputNode`
+    there that is no node, as a graph input the solve does not place. A name in
     ``drained`` is read after its post-loop drain."""
     drained = set(drained)
     for name in names:
         parent = nodes.get(name)
         if parent is None:
-            parent = nodes[name] = InputNode(name, 0, [], first_use_is_read=True)
+            parent = nodes[name] = make_node(name, 0, [], first_use_is_read=True)
         connect(parent, child, drained=name in drained)
 
 
 def edge(
-    parent: Box,
-    child: Box,
+    parent: GraphNode,
+    child: GraphNode,
     *,
     pairs: Optional[Pairs] = None,
     in_place: bool = False,
@@ -88,22 +99,22 @@ def edge(
 
 
 def wire(
-    boxes: Iterable[Box], reads: Mapping[str, Mapping[str, Optional[Pairs]]]
+    nodes: Iterable[GraphNode], reads: Mapping[str, Mapping[str, Optional[Pairs]]]
 ) -> None:
-    """Join ``boxes`` by name as the allocator does: each child in ``reads``
+    """Join ``nodes`` by name as the allocator does: each child in ``reads``
     reads the parents named there, in order, with the division pairs given for
-    each (``None``: the gate built no edge for it). A name no box has is a graph
+    each (``None``: the gate built no edge for it). A name no node has is a graph
     input outside the solve."""
-    nodes = {b.name: b for b in boxes}
+    by_name = {b.name: b for b in nodes}
     for child, by_parent in reads.items():
-        connect_names(nodes[child], by_parent, nodes)
+        connect_names(by_name[child], by_parent, by_name)
         set_division_pairs(
-            nodes[child],
+            by_name[child],
             {name: pairs for name, pairs in by_parent.items() if pairs is not None},
         )
 
 
-def chosen_relayouts(child: Box) -> dict[str, "ChosenRelayout"]:
+def chosen_relayouts(child: GraphNode) -> dict[str, "ChosenRelayout"]:
     """The relayouts a solve fired for ``child``'s reads, by parent name."""
     return {
         read.parent.name: read.chosen_relayout
@@ -112,7 +123,7 @@ def chosen_relayouts(child: Box) -> dict[str, "ChosenRelayout"]:
     }
 
 
-def in_place(child: Box, *parents: Box) -> Box:
+def in_place(child: GraphNode, *parents: GraphNode) -> GraphNode:
     """``child`` reading each of ``parents`` and allowed to take its slot in
     place, in that order. Returns ``child``."""
     for parent in parents:
@@ -121,17 +132,17 @@ def in_place(child: Box, *parents: Box) -> Box:
 
 
 def graph_of(
-    boxes: Iterable[Box],
+    nodes: Iterable[GraphNode],
     size: int,
     alignment: Optional[int] = None,
     *,
     lowering: Any = None,
 ) -> SpyreOptimizationGraph:
-    """A graph of ``boxes`` with ``size`` bytes of LX, on the Spyre card, or
+    """A graph of ``planned`` with ``size`` bytes of LX, on the Spyre card, or
     on one like it with another ``alignment``. A step that reads or edits the
     program needs its ``lowering`` too."""
     hardware = SPYRE_V1 if alignment is None else replace(SPYRE_V1, alignment=alignment)
-    return SpyreOptimizationGraph(lowering, list(boxes), size, hardware)
+    return SpyreOptimizationGraph(lowering, list(nodes), size, hardware)
 
 
 def solve_with_cost(solver, cost_expr):

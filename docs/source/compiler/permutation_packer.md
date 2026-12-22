@@ -12,7 +12,7 @@ The packer and the routines around it are in the following files.
 - **`torch_spyre/_inductor/optimizer/solver/firstfit_bestfit_solver.py`** — the `first_fit`
   and `best_fit` gap engine. The co-optimizer's seed order comes from it, and the
   greedy placement routines in `torch_spyre/_inductor/optimizer/solver/greedy.py` pack with
-  it. The boxes they place (`Box`, `ComputeNode`, `InputNode`) live in
+  it. The nodes they place (`GraphNode`, `ComputeNode`, `InputNode`) live in
   `torch_spyre/_inductor/optimizer/`.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of

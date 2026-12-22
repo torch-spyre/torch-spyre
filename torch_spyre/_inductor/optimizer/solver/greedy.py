@@ -15,19 +15,19 @@
 """The greedy placement routines, :func:`first_fit` and :func:`best_fit`
 (``config.layout_solver`` ``"firstfit"`` and ``"bestfit"``).
 
-Each decides every box of the planner's graph where every work division is
-committed (not ``divides_later``): an LX address for each box it places, and a
+Each decides every node of the planner's graph where every work division is
+committed (not ``divides_later``): an LX address for each node it places, and a
 ``spill_reason`` for each other one, so the graph leaves nothing open
 (``under_constrained``) and no family solves.
 
-A routine places each box by its committed division: an op output takes its
+A routine places each node by its committed division: an op output takes its
 per-core footprint, a cloned graph input its device size over the cores its
-readers split it across. A box may reside only when it passes the residency
+readers split it across. A node may reside only when it passes the residency
 checks for a committed division (``division_is_fixed``): a core-division
 mismatch between its users, a read by a restickify that could cross cores,
 and, for an input, a clone that cannot own the view its readers accepted, each
-keep it in HBM. A box takes a parent's slot in place only when both may reside,
-their footprints match and its users agree on its division. The boxes are then
+keep it in HBM. A node takes a parent's slot in place only when both may reside,
+their footprints match and its users agree on its division. The nodes are then
 packed by :func:`~torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver._fit`
 in the order of the graph's op outputs, then its inputs.
 """
@@ -38,10 +38,11 @@ from typing import TYPE_CHECKING, Any, Optional
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.optimizer.carries import mutation_target_names
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     SpyreOptimizationGraph,
     connect,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.residency import (
     input_residency_reason,
@@ -69,7 +70,7 @@ if TYPE_CHECKING:
 
 __all__ = ["best_fit", "first_fit"]
 
-#: The ``spill_reason`` of a box nothing accesses, which no routine places.
+#: The ``spill_reason`` of a node nothing accesses, which no routine places.
 NOT_ACCESSED = "not accessed"
 #: The ``spill_reason`` of a relayout copy: a greedy routine fires none.
 NO_RELAYOUT = "relayout copy (fired only by a solve)"
@@ -80,7 +81,7 @@ def first_fit(
     lowering: "GraphLowering",
     program: "LoopProgram",
 ) -> None:
-    """Decide every box of ``graph``, placing each in the first gap that fits."""
+    """Decide every node of ``graph``, placing each in the first gap that fits."""
     _place(graph, lowering, program, fit.first_fit)
 
 
@@ -89,7 +90,7 @@ def best_fit(
     lowering: "GraphLowering",
     program: "LoopProgram",
 ) -> None:
-    """Decide every box of ``graph``, placing each in the gap that leaves the
+    """Decide every node of ``graph``, placing each in the gap that leaves the
     smallest remainder."""
     _place(graph, lowering, program, fit.best_fit)
 
@@ -98,25 +99,27 @@ def _place(
     graph: SpyreOptimizationGraph,
     lowering: "GraphLowering",
     program: "LoopProgram",
-    pack: Callable[[SpyreOptimizationGraph], list[Box]],
+    pack: Callable[[SpyreOptimizationGraph], list[GraphNode]],
 ) -> None:
-    """Pack a footprint for each box of ``graph`` that may reside with
-    ``pack``, and pin each box's address or ``spill_reason``."""
+    """Pack a footprint for each node of ``graph`` that may reside with
+    ``pack``, and pin each node's address or ``spill_reason``."""
     assert not graph.divides_later, (
         "a greedy routine places committed divisions; work division was left "
         "to the solve"
     )
     reasons, sizes = _committed_residency(graph, lowering, program)
     mem_usage = mem_usage_by_buf(lowering)
-    ops = [b for b in graph.boxes if b.name in mem_usage and b.uses]
-    inputs = [b for b in graph.boxes if isinstance(b, InputNode)]
+    ops = [b for b in graph.planned if b.name in mem_usage and b.memory_block.uses]
+    inputs = [b for b in graph.planned if isinstance(b, InputNode)]
     footprints = {
-        b.name: Box(
-            b.name,
-            sizes[b.name],
-            list(b.uses),
-            first_use_is_read=b.first_use_is_read,
-            lifetime=b.lifetime,
+        b.name: GraphNode(
+            MemoryBlock(
+                b.name,
+                sizes[b.name],
+                list(b.memory_block.uses),
+                first_use_is_read=b.memory_block.first_use_is_read,
+                lifetime=b.memory_block.lifetime,
+            )
         )
         for b in (*ops, *inputs)
         if reasons[b.name] is None
@@ -129,21 +132,25 @@ def _place(
             connect(footprints[edge.parent.name], child)
             for edge in b.in_place
             if edge.parent.name in footprints
-            and footprints[edge.parent.name].size == child.size
+            and footprints[edge.parent.name].memory_block.size
+            == child.memory_block.size
         )
     pack(
-        SpyreOptimizationGraph.of_boxes(
+        SpyreOptimizationGraph.of_nodes(
             footprints.values(), graph.capacity, graph.hardware
         )
     )
-    for b in graph.boxes:
+    for b in graph.planned:
         placed = footprints.get(b.name)
         if placed is not None:
-            b.address, b.spill_reason = placed.address, placed.spill_reason
+            b.memory_block.address, b.memory_block.spill_reason = (
+                placed.memory_block.address,
+                placed.memory_block.spill_reason,
+            )
         elif isinstance(b, Relayout):
-            b.spill_reason = NO_RELAYOUT
+            b.memory_block.spill_reason = NO_RELAYOUT
         else:
-            b.spill_reason = reasons.get(b.name) or NOT_ACCESSED
+            b.memory_block.spill_reason = reasons.get(b.name) or NOT_ACCESSED
 
 
 def _committed_residency(
@@ -171,7 +178,7 @@ def _committed_residency(
     # so its footprint is never used; clamp it so a nonsense size can never
     # look placeable.
     sizes = {name: max(0, info["size_per_core"]) for name, info in mem_usage.items()}
-    inputs = [b.name for b in graph.boxes if isinstance(b, InputNode)]
+    inputs = [b.name for b in graph.planned if isinstance(b, InputNode)]
     if not inputs:
         return reasons, sizes
     mutated_buffers = mutation_target_names(lowering)

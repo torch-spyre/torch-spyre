@@ -1203,7 +1203,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     ``start_time``/``end_time``, inflates ``read_count``, and would let a buffer
     written and read by the same op pass as an in-place parent -- so
     ``liveness`` collapses it and
-    :class:`Box` asserts the result is strictly increasing.
+    :class:`GraphNode` asserts the result is strictly increasing.
 
     That assertion is exercised elsewhere over hand-built lists, which proves it
     fires but not that the producer satisfies it. Only a real lowering can show
@@ -1245,7 +1245,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
         )
         for name, uses in seen.items():
             # Distinct *and* ascending in one assertion: exactly what
-            # Box requires of ``uses``.
+            # GraphNode requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
         # No loops here, so each use is an accessing op's position.
         self.assertEqual({n: u for n, u in seen.items() if u}, oracle)
@@ -1849,10 +1849,14 @@ class TestInplaceEdgeGate(unittest.TestCase):
         build.lowering = SimpleNamespace(get_buffer=buffers.__getitem__)
         build.handoff_ranges = ranges
         build.live_ranges = live_ranges or ranges
-        nodes = {id(buffers["p"]): SimpleNamespace(size=parent_size)}
+        nodes = {
+            id(buffers["p"]): SimpleNamespace(
+                memory_block=SimpleNamespace(size=parent_size)
+            )
+        }
         build.graph = SimpleNamespace(node=lambda op: nodes[id(op)])
         build.mem_usage = {"c": {"core_div_mismatch": mismatch}}
-        child = SimpleNamespace(name="c", size=128)
+        child = SimpleNamespace(name="c", memory_block=SimpleNamespace(size=128))
         return build._in_place_edge_ok(child, list(reads), "p")
 
     def test_all_conditions_met(self):
@@ -2147,7 +2151,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         with patch.object(Builder, "build_pass", spy):
             # This test targets the build over committed divisions; with
@@ -2163,7 +2167,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         edge_found = False
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
-            input_clone_names = {b.name for b in bufs if b.first_use_is_read}
+            input_clone_names = {
+                b.name for b in bufs if b.memory_block.first_use_is_read
+            }
             if any(
                 {e.parent.name for e in b.in_place} & input_clone_names for b in bufs
             ):
@@ -2198,7 +2204,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
@@ -2430,7 +2436,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2508,7 +2514,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2575,7 +2581,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2710,7 +2716,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         def spy(self, graph, *a, **k):
             orig(self, graph, *a, **k)
-            captured.append(list(graph.boxes))
+            captured.append(list(graph.planned))
 
         with patch.object(Builder, "build_pass", spy):
             # As in the positive sibling: this targets the build over committed
@@ -2724,23 +2730,23 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         self.assertTrue(captured, "Builder.build_pass was not called")
         bound = [b for bufs in captured for b in bufs]
         # Input clones are exactly the buffers whose first access is a read.
-        input_clones = [b for b in bound if b.first_use_is_read]
+        input_clones = [b for b in bound if b.memory_block.first_use_is_read]
         self.assertTrue(
             input_clones,
             "the input clone was never bound, so there is no candidate whose "
             "in-place edges this test could check",
         )
         self.assertTrue(
-            all(b.residency_reason is None for b in input_clones),
+            all(b.memory_block.residency_reason is None for b in input_clones),
             "the input clone may not reside, so no in-place edge could be offered "
             "and this test would check nothing; "
-            f"{[(b.name, b.residency_reason) for b in input_clones]}",
+            f"{[(b.name, b.memory_block.residency_reason) for b in input_clones]}",
         )
         input_clone_names = {b.name for b in input_clones}
         resident_children = {
             b.name
             for b in bound
-            if b.residency_reason is None
+            if b.memory_block.residency_reason is None
             and {e.parent.name for e in b.in_place} & input_clone_names
         }
         self.assertEqual(
@@ -2864,7 +2870,7 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
 
         def spy(inner_self, graph, *args, **kwargs):
             orig(inner_self, graph, *args, **kwargs)
-            self._check_buffers(graph.boxes, checked)
+            self._check_buffers(graph.planned, checked)
 
         with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(

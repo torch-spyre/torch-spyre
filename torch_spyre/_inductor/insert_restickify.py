@@ -28,7 +28,7 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
-from .optimizer.graph import Box, PinSource, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, PinSource, SpyreOptimizationGraph
 from .optimizer.pins import pin_restickify, pinned_layout
 from .optimizer.steps import Restickify
 from .loop_node import OpsView, flat_view, move_after, move_before
@@ -583,7 +583,7 @@ def insert_restickify_on_node_inputs(
         )
 
 
-def insert_pinned_restickifies(node: Box, operations: OpsView) -> None:
+def insert_pinned_restickifies(node: GraphNode, operations: OpsView) -> None:
     """Insert the restickifies pinned on ``node``'s reads, and take them off:
     each is an op of the lowering now."""
     steps, node.pins.restickifies = node.pins.restickifies, []

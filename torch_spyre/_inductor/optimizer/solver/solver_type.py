@@ -39,7 +39,7 @@ logger = get_inductor_logger("scratchpad.allocator")
 #: An instance is single-use, built over the graph it solves.
 Family: TypeAlias = "type[OrToolsFamily] | type[SAFamily]"
 #: A greedy placement routine (:mod:`torch_spyre._inductor.optimizer.solver.greedy`):
-#: it decides every box of the graph of a lowering, whose loops the program
+#: it decides every node of the graph of a lowering, whose loops the program
 #: describes, leaving nothing to a family.
 Placement: TypeAlias = Callable[
     [SpyreOptimizationGraph, GraphLowering, LoopProgram], None
@@ -56,7 +56,7 @@ class SolverType:
 
     #: The family that solves the graph.
     family: Family | None = None
-    #: The greedy routine that places every box instead.
+    #: The greedy routine that places every node instead.
     placement: Placement | None = None
     #: Whether work division is left to the solve (``divide_later``) wherever
     #: the solve can enumerate it; otherwise every division is pinned first.
@@ -83,7 +83,7 @@ class SolverType:
     def generates_divisions(self) -> bool:
         """Whether the solve generates divisions from each op's split space
         rather than choosing among an enumerated menu, so the graph must carry
-        the space (``Box.division_space``). The annealer does.
+        the space (``GraphNode.division_space``). The annealer does.
 
         A family that indexes the menu ignores the space, and building it costs
         a span probe and a coordinate query per op, so it is built only for one
@@ -159,7 +159,7 @@ def configured_solver() -> SolverType | None:
     """The solver type config asks for, or None when LX planning is off.
 
     * Without ``co_optimizing_lx_planning`` every work division is pinned
-      before planning: the configured greedy routine places every box, or else
+      before planning: the configured greedy routine places every node, or else
       the family solves over the pinned divisions.
     * With it the family also chooses the work divisions left to it. A greedy
       routine cannot, so asking it to raises ``ValueError``.

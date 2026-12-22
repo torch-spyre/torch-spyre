@@ -44,9 +44,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from torch_spyre._inductor.optimizer.builder import set_division_pairs, set_in_place
-from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.graph import GraphNode, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from sog_boxes import box, connect_names
+from sog_nodes import make_node, connect_names
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
@@ -56,11 +56,11 @@ LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json
 class CapturedGraph:
     """One captured graph: the solver INPUT (buffers) + the SOLVED reference."""
 
-    buffers: list[Box]
+    buffers: list[GraphNode]
     # name -> {"chosen_division": int|None, "address": int|None, "resident": bool}
     solved: dict[str, dict] = field(default_factory=dict)
 
-    def by_name(self) -> dict[str, Box]:
+    def by_name(self) -> dict[str, GraphNode]:
         return {b.name: b for b in self.buffers}
 
 
@@ -73,13 +73,13 @@ def _cd(d: dict) -> CoreDivisionAndTiling:
     )
 
 
-def _buf(d: dict) -> Box:
+def _buf(d: dict) -> GraphNode:
     # A nonzero boundary_cost marks the graph output, whose write-out happens
     # whether or not it is resident; everything else is an intermediate whose
     # producer write residency turns into a free LX write. That distinction is
     # exactly what ``BufferType`` encodes for the landed spill-cost formula.
     boundary = BufferType.Output if d["boundary_cost"] else BufferType.Intermediate
-    return box(
+    return make_node(
         name=d["name"],
         size=d["size"],
         uses=list(d["uses"]),
@@ -90,13 +90,13 @@ def _buf(d: dict) -> Box:
     )
 
 
-def _bufs(ds: list[dict]) -> list[Box]:
+def _bufs(ds: list[dict]) -> list[GraphNode]:
     """The captured buffers, each joined to its parents with their division
     pairs and to its in-place parents (a parent the capture lacks is a source
     node outside it; an in-place parent that is no parent was read after a
     drain)."""
     buffers = [_buf(d) for d in ds]
-    nodes: dict[str, Box] = {b.name: b for b in buffers}
+    nodes: dict[str, GraphNode] = {b.name: b for b in buffers}
     for b, d in zip(buffers, ds):
         drained = [p for p in d["in_place_parents"] if p not in d["parents"]]
         connect_names(b, d["parents"], nodes)
@@ -144,7 +144,9 @@ if __name__ == "__main__":
     print(f"{'case':8} {'graphs':>6} {'buffers':>7} {'pinned':>6} {'resident*':>9}")
     for case, graphs in cases.items():
         for gi, g in enumerate(graphs):
-            pinned = sum(1 for b in g.buffers if b.residency_reason is not None)
+            pinned = sum(
+                1 for b in g.buffers if b.memory_block.residency_reason is not None
+            )
             resident = sum(1 for s in g.solved.values() if s["resident"])
             assert set(g.solved) <= set(g.by_name()), (
                 f"{case}[{gi}] solved/name mismatch"

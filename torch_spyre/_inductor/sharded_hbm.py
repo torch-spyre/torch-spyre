@@ -84,7 +84,7 @@ from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
-from .optimizer.graph import Box, ShardPin, SpyreOptimizationGraph
+from .optimizer.graph import GraphNode, ShardPin, SpyreOptimizationGraph
 from .views import compute_coordinates
 from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
@@ -728,7 +728,7 @@ def _check_reduction_family(
         )
 
 
-def _apply_shard(graph: GraphLowering, node: Box) -> None:
+def _apply_shard(graph: GraphLowering, node: GraphNode) -> None:
     """Apply ``node``'s shard pin to its op and to the graph's shard plan:
     the op's work split (``shard_pinned_splits``, and ``shard_ring_reduction``
     for a cross-shard ring reduction), where work division and its rules read
@@ -743,7 +743,7 @@ def _apply_shard(graph: GraphLowering, node: Box) -> None:
 
 
 def _plan_cross_shard_reduction(
-    node: Box,
+    node: GraphNode,
     in_size: list[int],
     reduced: list[int],
     dim_symbol: dict[int, sympy.Symbol],
@@ -787,7 +787,7 @@ def _plan_cross_shard_reduction(
 
 def _plan_row_parallel_matmul(
     graph: GraphLowering,
-    node: Box,
+    node: GraphNode,
     reads: list[MemoryDep],
     placements: list[ShardedPlacement],
     write: MemoryDep,
@@ -861,7 +861,7 @@ def _plan_row_parallel_matmul(
 
 def _plan_row_parallel_with_replica(
     graph: GraphLowering,
-    node: Box,
+    node: GraphNode,
     reads: list[MemoryDep],
     unsharded_reads: list[MemoryDep],
     per_read: list[tuple],
@@ -934,7 +934,7 @@ def _plan_row_parallel_with_replica(
 
 def _plan_shard_local_reduction(
     graph: GraphLowering,
-    node: Box,
+    node: GraphNode,
     reads: list[MemoryDep],
     unsharded_reads: list[MemoryDep],
     write: MemoryDep,

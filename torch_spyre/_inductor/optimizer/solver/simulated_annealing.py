@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Optional
 
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 
 
 @dataclass(eq=False)
@@ -29,9 +29,9 @@ class PackerRecord:
     footprint, its lifetime and its in-place parents (by name), and the
     ``address`` its ``finalize`` writes back.
 
-    Plain values, no graph object: the annealers build these from their boxes
+    Plain values, no graph object: the annealers build these from their nodes
     (the co-optimizer at the per-core sizes it chooses), so a packer never
-    holds a box.
+    holds a node.
     """
 
     name: str
@@ -46,21 +46,21 @@ class PackerRecord:
     @classmethod
     def of(
         cls,
-        box: Box,
+        node: GraphNode,
         *,
         size: Optional[int] = None,
         in_place_parents: Optional[Iterable[str]] = None,
     ) -> "PackerRecord":
-        """``box``'s record, at ``size`` (default ``box.size``) and with
-        ``in_place_parents`` (default: every parent of ``box.in_place``)."""
+        """``node``'s record, at ``size`` (default ``node.size``) and with
+        ``in_place_parents`` (default: every parent of ``node.in_place``)."""
         if in_place_parents is None:
-            in_place_parents = (edge.parent.name for edge in box.in_place)
+            in_place_parents = (edge.parent.name for edge in node.in_place)
         return cls(
-            box.name,
-            box.size if size is None else size,
-            box.uses,
-            box.first_use_is_read,
-            box.start_time,
-            box.end_time,
+            node.name,
+            node.memory_block.size if size is None else size,
+            node.memory_block.uses,
+            node.memory_block.first_use_is_read,
+            node.memory_block.start_time,
+            node.memory_block.end_time,
             list(in_place_parents),
         )

@@ -345,12 +345,12 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
-    from sog_boxes import box, graph_of
+    from sog_nodes import make_node, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = box(
+    buffer = make_node(
         "buf1",
         ELEMS,
         [0, 1],
@@ -737,7 +737,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
-    from sog_boxes import box, graph_of
+    from sog_nodes import make_node, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     p = CostParams()
@@ -746,7 +746,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         "is_lx_reader0 is_lx_reader1", integer=True, nonnegative=True
     )
     buffers = [
-        box(
+        make_node(
             f"reader{i}",
             ELEMS,
             [0, 1],
@@ -838,12 +838,12 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
-    from sog_boxes import box, graph_of
+    from sog_nodes import make_node, graph_of
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = box(
+    buffer = make_node(
         "buf42",
         ELEMS,
         [0, 1],

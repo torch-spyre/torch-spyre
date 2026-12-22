@@ -14,7 +14,7 @@
 
 
 """How the planner's graph is built (:class:`Builder`): the lowering's
-optimization graph, with a box per cloned graph input and per op output. Its
+optimization graph, with a node per cloned graph input and per op output. Its
 reads are the graph's data edges, which the build gives the division pairs the
 residency gate admits, the residency relations, tile reads and priced relayouts
 built for them, and in-place permissions name those edges. The relayout copies
@@ -48,7 +48,7 @@ from torch_spyre._inductor.optimizer.divisions import (
     uneven_tile_sizes,
 )
 from torch_spyre._inductor.optimizer.graph import (
-    Box,
+    GraphNode,
     BufferType,
     DataEdge,
     SpyreOptimizationGraph,
@@ -60,6 +60,7 @@ from torch_spyre._inductor.optimizer.matches import (
     parent_matches,
     parent_residency_edges,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
 from torch_spyre._inductor.optimizer.pricing import (
     direct_read_candidates_priced,
@@ -117,7 +118,7 @@ logger = get_inductor_logger("optimizer.builder")
 cost_logger = get_inductor_logger("scratchpad.allocator")
 
 
-def set_in_place(child: Box, parents: Iterable[str]) -> None:
+def set_in_place(child: GraphNode, parents: Iterable[str]) -> None:
     """Let ``child`` take each of ``parents``' LX slot in place, in that order:
     through its first read of the parent the drain leaves alone, else its first.
 
@@ -136,7 +137,7 @@ def set_in_place(child: Box, parents: Iterable[str]) -> None:
 
 
 def _undrained_reads(
-    child: Box, names: Iterable[str], what: str
+    child: GraphNode, names: Iterable[str], what: str
 ) -> dict[str, list[DataEdge]]:
     """``child.parents()`` by parent name. Raises ``RuntimeError`` for a name
     in ``names`` that is none of them: ``what`` is computed over the op's
@@ -153,7 +154,7 @@ def _undrained_reads(
 
 
 def set_division_pairs(
-    child: Box, pairs: Mapping[str, Sequence[tuple[int, int]]]
+    child: GraphNode, pairs: Mapping[str, Sequence[tuple[int, int]]]
 ) -> None:
     """Put each parent's ``(parent division, child division)`` pairs on every
     read of it in ``child.parents()``. A parent ``pairs`` leaves out keeps
@@ -168,7 +169,7 @@ def set_division_pairs(
             edge.division_pairs = tuple((a, b) for a, b in matches)
 
 
-def set_residency(child: Box, relations: Mapping[str, "ResidencyEdge"]) -> None:
+def set_residency(child: GraphNode, relations: Mapping[str, "ResidencyEdge"]) -> None:
     """Put each parent's residency relation on every read of it in
     ``child.parents()``. Raises ``RuntimeError`` as :func:`set_division_pairs`
     does."""
@@ -179,10 +180,10 @@ def set_residency(child: Box, relations: Mapping[str, "ResidencyEdge"]) -> None:
 
 
 def set_relayouts(
-    child: Box, candidates: Mapping[str, Sequence["RelayoutCandidate"]]
+    child: GraphNode, candidates: Mapping[str, Sequence["RelayoutCandidate"]]
 ) -> None:
     """Put each parent's priced relayout candidates on ``child``'s first read of
-    it the drain leaves alone (:meth:`Box.read_of`): a parent with candidates
+    it the drain leaves alone (:meth:`GraphNode.read_of`): a parent with candidates
     is read once (``solver_relayout_edge_context``). Raises ``RuntimeError`` as
     :func:`set_division_pairs` does."""
     reads = _undrained_reads(child, candidates, "relayout candidates")
@@ -190,7 +191,7 @@ def set_relayouts(
         reads[name][0].relayouts = tuple(priced)
 
 
-def set_tile_reads(child: Box, tile_reads: Mapping[str, "TileReads"]) -> None:
+def set_tile_reads(child: GraphNode, tile_reads: Mapping[str, "TileReads"]) -> None:
     """Put each parent's :class:`TileReads` on every read of it, the drained
     ones included. Raises ``RuntimeError`` for a parent ``child`` does not read:
     they are computed over the op's reads."""
@@ -218,7 +219,7 @@ def relayout_copy_name(parent: str, group: int) -> str:
 
 
 def build_relayout_copy(
-    parent: Box,
+    parent: GraphNode,
     group: int,
     candidates: Sequence["RelayoutCandidate"],
     consumer_ticks: dict[str, int],
@@ -254,9 +255,11 @@ def build_relayout_copy(
     )
     num_cores = cores.pop()
     return Relayout(
-        name=relayout_copy_name(parent.name, group),
-        size=spans.pop() * num_cores,
-        uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
+        MemoryBlock(
+            name=relayout_copy_name(parent.name, group),
+            size=spans.pop() * num_cores,
+            uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
+        ),
         # A copy has no reduction axis.
         core_divisions=[
             CoreDivisionAndTiling.create(
@@ -270,12 +273,12 @@ def build_relayout_copy(
 
 
 def add_relayout_copies(
-    boxes: list[Box], capacity: int | None = None
+    nodes: list[GraphNode], capacity: int | None = None
 ) -> list[Relayout]:
     """Append one :class:`Relayout` per relayout group enumerated on the reads
-    of ``boxes`` and return them: the destination the solver places, live from
+    of ``planned`` and return them: the destination the solver places, live from
     the group's first consumer to its last, carrying every priced candidate
-    that lands on it. A group whose source is not among the boxes has nothing
+    that lands on it. A group whose source is not among the nodes has nothing
     to shuffle from and gets no copy; the solver then ignores its candidates.
 
     ``capacity`` is the planner's per-core LX budget. A group whose
@@ -285,13 +288,13 @@ def add_relayout_copies(
     group has none). On the 304-op decode attention graph these copies are a
     measurable share of a model whose presolve alone outlived the time limit.
     """
-    by_name = {b.name: b for b in boxes}
+    by_name = {b.name: b for b in nodes}
     groups: dict[tuple[str, int], list["RelayoutCandidate"]] = {}
-    for consumer in boxes:
+    for consumer in nodes:
         for read in consumer.parents():
             for candidate in read.relayouts:
                 groups.setdefault(candidate.group_key, []).append(candidate)
-    ticks = {b.name: b.start_time for b in boxes}
+    ticks = {b.name: b.memory_block.start_time for b in nodes}
     copies: list[Relayout] = []
     oversized = 0
     for (parent, group), candidates in sorted(groups.items()):
@@ -316,7 +319,7 @@ def add_relayout_copies(
             oversized,
             capacity,
         )
-    boxes.extend(copies)
+    nodes.extend(copies)
     return copies
 
 
@@ -334,7 +337,7 @@ def node_features(
     the node's *symbolic* core-division vars (``Sym.core_divs``) instead of
     concrete values, so the resulting features price over the solver's own
     decision variables. The extractor reads each arg's symbolic residency from
-    ``is_lx`` (built once over the graph's boxes, not per op); the node supplies
+    ``is_lx`` (built once over the graph's nodes, not per op); the node supplies
     its own candidate divisions.
 
     Candidate coarse tilings enter the same way: each tiled axis's symbolic
@@ -438,12 +441,12 @@ def price_nodes(
             solver.name,
         )
         return
-    boxes = {box.name: box for box in graph.boxes}
+    planned = {node.name: node for node in graph.planned}
     # Built once here, not per op: every op's residency lookup is against this
-    # same whole-graph map, and rebuilding it per op turns an O(boxes) cost
-    # into O(ops * boxes) on the full graph.
-    is_lx = {name: Sym.is_lx(name) for name in boxes}
-    pricing_ops = pricing_operations(lowering, graph.boxes)
+    # same whole-graph map, and rebuilding it per op turns an O(nodes) cost
+    # into O(ops * nodes) on the full graph.
+    is_lx = {name: Sym.is_lx(name) for name in planned}
+    pricing_ops = pricing_operations(lowering, graph.planned)
     pricing_by_name = {op.get_name(): op for op in pricing_ops}
     # The pricing view swaps a projected direct read in for its consumer
     # (``project_transport_read_copies``). The program holds the graph's op,
@@ -458,7 +461,7 @@ def price_nodes(
         name
         for name in mem_usage_by_buf(lowering)
         if isinstance(lowering.get_buffer(name), ComputedBuffer)
-        and name in boxes
+        and name in planned
         and name in pricing_by_name
     ]
     # Logged, not asserted: dropping a node from the objective changes what
@@ -473,7 +476,7 @@ def price_nodes(
         )
     nodes: dict[str, ComputeNode | Restickify] = {}
     for name in names:
-        node = boxes[name]
+        node = planned[name]
         assert isinstance(node, (ComputeNode, Restickify)), name
         nodes[name] = node
     # A candidate tiling can raise Unsupported (an axis with no resolvable loop
@@ -503,7 +506,7 @@ class Builder:
     """Builds what the planner solves over, on the
     :class:`SpyreOptimizationGraph` of a lowering.
 
-    Every box carries its candidate divisions and is sized by its *total*
+    Every node carries its candidate divisions and is sized by its *total*
     device footprint plus its producer edges; the solver picks a division and
     divides by its ``output_partition``. Where work division was not left to
     the solve (``divides_later``), each op's one candidate is the division it
@@ -530,7 +533,7 @@ class Builder:
         drain_plans: "Mapping[str, DrainPlan] | None" = None,
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
     ) -> None:
-        """Give ``graph``, the graph of ``lowering``, its boxes, over the
+        """Give ``graph``, the graph of ``lowering``, its planned, over the
         division menus the solver type takes (``menus`` adds span-overflow
         tilings), and price them. ``program`` describes ``lowering``'s loops;
         ``drain_plans`` are the validated post-loop drains, by the name of their
@@ -579,7 +582,7 @@ class Builder:
             )
             if not pending:
                 break
-            buffers = graph.boxes
+            buffers = graph.planned
             pricing = {
                 op.get_name(): op for op in pricing_operations(lowering, buffers)
             }
@@ -644,8 +647,8 @@ class Builder:
 
 
 class BuildPass:
-    """One build of the boxes on ``graph``, the graph of ``lowering``: the
-    facts its steps share. The boxes of an op output or a graph input are the
+    """One build of the planned on ``graph``, the graph of ``lowering``: the
+    facts its steps share. The planned of an op output or a graph input are the
     graph's nodes, built anew for the solve, and their reads are the graph's.
 
     ``builder`` supplies the card and the solver type; ``division_map`` each
@@ -674,7 +677,7 @@ class BuildPass:
         self.enumerated = division_map.enumerated
         self.factory = OpFactory(self.hardware)
         self.graph = graph
-        self.boxes: list[Box] = []
+        self.planned: list[GraphNode] = []
         self.prep_cache: dict = {}
         # Per-plan interning of relayout destination views, per parent (see
         # parent_relayouts): group ids are only meaningful within one plan.
@@ -693,35 +696,37 @@ class BuildPass:
         self.last_consumer_clones: dict[str, list[str]] = {}
 
     def run(self) -> None:
-        """Put on the graph every box, with the facts of its reads, then the
+        """Put on the graph every node, with the facts of its reads, then the
         relayout copies the solve may fire."""
         graph = self.graph
         graph.start_solve()
-        self.add_boxes()
-        boxes = {box.name: box for box in self.boxes}
+        self.add_nodes()
+        planned = {node.name: node for node in self.planned}
         for name in self.mem_usage:
-            if name in boxes:
-                self._connect(boxes[name])
-        add_relayout_copies(self.boxes, self.capacity)
-        graph.boxes, graph.capacity = self.boxes, self.capacity
+            if name in planned:
+                self._connect(planned[name])
+        add_relayout_copies(self.planned, self.capacity)
+        graph.planned, graph.capacity = self.planned, self.capacity
         graph.hardware, graph.bundles, graph.cost_error = self.hardware, None, None
 
-    def _node(self, cls: type[Box], name: str, *args: Any, **fields: Any) -> Box:
-        """The optimization graph's node of buffer ``name``, of ``cls``, built
-        for this solve from ``args`` and ``fields``; it keeps its op, pins and
-        edges."""
-        node = self.graph.node(self.lowering.get_buffer(name), cls)
+    def _node(
+        self, cls: type[GraphNode], block: MemoryBlock, **fields: Any
+    ) -> GraphNode:
+        """The optimization graph's node of the buffer ``block`` is for, of
+        ``cls``, built for this solve from ``block`` and ``fields``; it keeps its
+        op, pins and edges."""
+        node = self.graph.node(self.lowering.get_buffer(block.name), cls)
         fields.update(
             op=node.op,
             pins=node.pins,
             out=node.out,
             in_ports=node.in_ports,
         )
-        cls.__init__(node, name, *args, **fields)
+        cls.__init__(node, block, **fields)
         return node
 
-    def add_boxes(self) -> None:
-        """Every box: an :class:`InputNode` per cloned graph input, then per op
+    def add_nodes(self) -> None:
+        """Every node: an :class:`InputNode` per cloned graph input, then per op
         output the class :class:`OpFactory` picks."""
         self._set_lifetimes()
         self._set_residency()
@@ -861,7 +866,7 @@ class BuildPass:
         )
 
     def _add_clones(self) -> None:
-        """An :class:`InputNode` box per graph input the planner clones into LX."""
+        """An :class:`InputNode` node per graph input the planner clones into LX."""
         for input_name, reason in self._input_reasons().items():
             if reason is None:
                 self._add_clone(input_name, list(self.buffer_users.get(input_name, [])))
@@ -894,23 +899,25 @@ class BuildPass:
         self.residency_by_buf[input_name] = None
         self._note_last_consumer(input_name)
         dev_layout = lowering.get_buffer(input_name).layout.device_layout
-        self.boxes.append(
+        self.planned.append(
             self._node(
                 InputNode,
-                input_name,
-                get_device_size_in_bytes(dev_layout),
-                self.uses_by_buffer[input_name],
-                first_use_is_read=True,
+                MemoryBlock(
+                    input_name,
+                    get_device_size_in_bytes(dev_layout),
+                    self.uses_by_buffer[input_name],
+                    first_use_is_read=True,
+                    residency_reason=None,
+                    lifetime=self.live_ranges[input_name],
+                    served_reads=self.served_reads.get(input_name, 0),
+                ),
                 core_divisions=divs,
-                residency_reason=None,
-                lifetime=self.live_ranges[input_name],
                 boundary=BufferType.Input,
-                served_reads=self.served_reads.get(input_name, 0),
             )
         )
 
     def _add_nodes(self) -> None:
-        """A box per op output, of the class :class:`OpFactory` picks."""
+        """A node per op output, of the class :class:`OpFactory` picks."""
         position_by_name = {op.name: index for index, op in enumerate(self.flat_ops)}
         served_reads, outputs = self.served_reads, self.graph_output_names
         readers_by_name: dict[str, list[ComputedBuffer]] = {}
@@ -920,26 +927,28 @@ class BuildPass:
                     for read in {r.name for r in reader.get_read_writes().reads}:
                         readers_by_name.setdefault(read, []).append(reader)
         for name, info in self.mem_usage.items():
-            box = self._node(
-                self.factory.box_class(self.lowering.get_buffer(name)),
-                name,
-                info["size"],  # total footprint; solver divides per chosen cd
-                self.uses_by_buffer[name],
-                # An op output is a computed buffer: ``uses[0]`` is the
-                # producing write. (Only an input clone sets this True.)
-                first_use_is_read=False,
-                core_divisions=self.divisions[name],
-                residency_reason=self.residency_by_buf[name],
-                untiled_bar=untiled_residency_bar(
+            node = self._node(
+                self.factory.node_class(self.lowering.get_buffer(name)),
+                MemoryBlock(
                     name,
+                    info["size"],  # total footprint; solver divides per chosen cd
+                    self.uses_by_buffer[name],
+                    # An op output is a computed buffer: ``uses[0]`` is the
+                    # producing write. (Only an input clone sets this True.)
+                    first_use_is_read=False,
+                    residency_reason=self.residency_by_buf[name],
+                    untiled_bar=untiled_residency_bar(
+                        name,
+                        served_reads=served_reads.get(name, 0),
+                        graph_output_names=outputs,
+                    )
+                    if name in self.tileable
+                    else None,
+                    lifetime=self.live_ranges[name],
                     served_reads=served_reads.get(name, 0),
-                    graph_output_names=outputs,
-                )
-                if name in self.tileable
-                else None,
-                lifetime=self.live_ranges[name],
+                ),
+                core_divisions=self.divisions[name],
                 op_position=position_by_name.get(name),
-                served_reads=served_reads.get(name, 0),
                 boundary=BufferType.Output
                 if name in outputs
                 else BufferType.Intermediate,
@@ -947,45 +956,45 @@ class BuildPass:
                 carry_writers=tuple(self.carry_writers.get(name, ())),
             )
             self._set_division_menus(
-                box, self.op_by_name.get(name), readers_by_name.get(name, ())
+                node, self.op_by_name.get(name), readers_by_name.get(name, ())
             )
             if name in self.menus:
-                assert isinstance(box, (ComputeNode, Restickify)), name
-                box.span_overflow_menu = self.menus[name]
-            self.boxes.append(box)
+                assert isinstance(node, (ComputeNode, Restickify)), name
+                node.span_overflow_menu = self.menus[name]
+            self.planned.append(node)
 
     def _set_division_menus(
-        self, box: Box, op: Any, readers: Sequence[ComputedBuffer]
+        self, node: GraphNode, op: Any, readers: Sequence[ComputedBuffer]
     ) -> None:
         """The op's split space (``readers`` read its output), for a solver
         that generates divisions from it; ``core_divisions`` is the menu."""
         if (
             op is not None
-            and box.name in self.enumerated
+            and node.name in self.enumerated
             and self.solver.generates_divisions
         ):
-            box.division_space = self.candidates.division_space(op, readers)
+            node.division_space = self.candidates.division_space(op, readers)
 
-    def _connect(self, box: Box) -> None:
-        """The facts of the reads of op output ``box``: which come after a
+    def _connect(self, node: GraphNode) -> None:
+        """The facts of the reads of op output ``node``: which come after a
         drain, and a read of each carry storage a carry update or read reaches
         through an alias; per read the division pairs the residency gate
         admits, the residency relation and the priced relayouts; its in-place
         parents; and its tile facts."""
-        name, op = box.name, self.op_by_name.get(box.name)
-        op_inputs = [read.parent.name for read in box.reads()]
-        for read in box.reads():
+        name, op = node.name, self.op_by_name.get(node.name)
+        op_inputs = [read.parent.name for read in node.reads()]
+        for read in node.reads():
             read.drained = name in self.drained_accesses.get(read.parent.name, ())
-        parent_proj = [read.parent.name for read in box.parents()]
+        parent_proj = [read.parent.name for read in node.parents()]
         relations, pairs, carry_storages = self._division_pairs(name, op, parent_proj)
         for storage in carry_storages:
             if storage not in parent_proj:
-                connect(self.graph.node(self.lowering.get_buffer(storage)), box)
-        set_division_pairs(box, pairs)
-        set_residency(box, relations)
-        self._set_relayouts(box, op, parent_proj, carry_storages, pairs)
-        set_in_place(box, self._in_place_parents(box, op, op_inputs))
-        self._set_tile_facts(box, op)
+                connect(self.graph.node(self.lowering.get_buffer(storage)), node)
+        set_division_pairs(node, pairs)
+        set_residency(node, relations)
+        self._set_relayouts(node, op, parent_proj, carry_storages, pairs)
+        set_in_place(node, self._in_place_parents(node, op, op_inputs))
+        self._set_tile_facts(node, op)
 
     def _division_pairs(
         self, name: str, op: Any, parent_proj: list[str]
@@ -1097,7 +1106,7 @@ class BuildPass:
 
     def _set_relayouts(
         self,
-        box: Box,
+        node: GraphNode,
         op: Any,
         parent_proj: list[str],
         carry_storages: list[str],
@@ -1105,11 +1114,11 @@ class BuildPass:
     ) -> None:
         """The priced relayouts of each read the carries leave alone."""
         set_relayouts(
-            box,
+            node,
             parent_relayouts(
                 self.lowering,
                 op,
-                self.divisions[box.name],
+                self.divisions[node.name],
                 [parent for parent in parent_proj if parent not in carry_storages],
                 self.divisions,
                 self.op_by_name,
@@ -1124,9 +1133,11 @@ class BuildPass:
             ),
         )
 
-    def _in_place_parents(self, box: Box, op: Any, op_inputs: list[str]) -> list[str]:
-        """The parents whose LX slot ``box`` may take in place, in order: the op
-        outputs among ``op_inputs``, then each input clone ``box``'s op is the
+    def _in_place_parents(
+        self, node: GraphNode, op: Any, op_inputs: list[str]
+    ) -> list[str]:
+        """The parents whose LX slot ``node`` may take in place, in order: the op
+        outputs among ``op_inputs``, then each input clone ``node``'s op is the
         last reader of (the reverse-parent edge, #3212), each kept when
         :meth:`_in_place_edge_ok`. Only a clone that may reside is listed
         (``last_consumer_clones``).
@@ -1146,16 +1157,16 @@ class BuildPass:
         ]
         return [
             parent
-            for parent in (*outputs, *self.last_consumer_clones.get(box.name, ()))
-            if self._in_place_edge_ok(box, reads, parent)
+            for parent in (*outputs, *self.last_consumer_clones.get(node.name, ()))
+            if self._in_place_edge_ok(node, reads, parent)
         ]
 
-    def _in_place_edge_ok(self, box: Box, reads: list[str], parent: str) -> bool:
-        """Whether ``box`` may reuse ``parent``'s storage in place:
+    def _in_place_edge_ok(self, node: GraphNode, reads: list[str], parent: str) -> bool:
+        """Whether ``node`` may reuse ``parent``'s storage in place:
 
         - ``parent`` is one of ``reads``, its op's in-place-eligible reads;
         - both have a device layout, the same one, so the storage can alias;
-        - the parent dies on the tick ``box`` is born, over each buffer's
+        - the parent dies on the tick ``node`` is born, over each buffer's
           lifetime loops included (so a buffer kept live across a loop never
           qualifies), both before and after the drain extension: the single
           handoff tick the solvers' in-place relaxation relies on (see
@@ -1167,7 +1178,10 @@ class BuildPass:
         """
         # Multi-output ops carry a MultiOutputLayout with no device_layout.
         source = self.lowering.get_buffer(parent)
-        out_layout, in_layout = self.lowering.get_buffer(box.name).layout, source.layout
+        out_layout, in_layout = (
+            self.lowering.get_buffer(node.name).layout,
+            source.layout,
+        )
         if not (
             parent in reads
             and hasattr(out_layout, "device_layout")
@@ -1177,17 +1191,17 @@ class BuildPass:
             return False
         # A lifetime's end is exclusive: the parent's last tick is end - 1.
         return all(
-            ranges[parent][1] - 1 == ranges[box.name][0]
+            ranges[parent][1] - 1 == ranges[node.name][0]
             for ranges in (self.handoff_ranges, self.live_ranges)
         )
 
-    def _set_tile_facts(self, box: Box, op: Any) -> None:
+    def _set_tile_facts(self, node: GraphNode, op: Any) -> None:
         """An uneven tiling's per-tile bytes and padded extents, and the tile
         reads of a solver that picks tilings, off its split space or off the
         menu: where a run of one nest breaks."""
         if not isinstance(op, ComputedBuffer):
             return
-        box.tile_sizes = uneven_tile_sizes(op, box)
-        box.padded_extents = uneven_padded_extents(op, box)
+        node.tile_sizes = uneven_tile_sizes(op, node)
+        node.padded_extents = uneven_padded_extents(op, node)
         if self.solver.chooses_tilings or self.solver.tilings_from_menu:
-            set_tile_reads(box, tile_reads(self.lowering, op, self.op_by_name))
+            set_tile_reads(node, tile_reads(self.lowering, op, self.op_by_name))

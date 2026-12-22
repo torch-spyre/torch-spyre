@@ -59,7 +59,7 @@ _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 def _capture_extract(self, solver, bufs):
     result = _ORIGINAL_EXTRACT(self, solver, bufs)
-    # The model places boxes in slots (2*i is operation i's write, 2*i+1
+    # The model places nodes in slots (2*i is operation i's write, 2*i+1
     # its optional copy), not in the original buffer's operation indices.
     self._capture_slot_spans = {
         sb.name: tuple(
@@ -351,7 +351,7 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
     plans_by_destination = {
         plan.destination_name: plan for plan in accepted_lx_relayouts
     }
-    # CP-SAT boxes use solver slots: operation i writes at 2*i and a cut's
+    # CP-SAT nodes use solver slots: operation i writes at 2*i and a cut's
     # optional copy executes at 2*i+1. These are not buffer.uses indices.
     if spans is None or set(spans) != {buffer.name for buffer in allocation}:
         raise ValueError("CP-SAT solved slot spans unavailable for capture")
@@ -361,7 +361,9 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
     for buffer in allocation:
         division = getattr(buffer, "chosen_division", None)
         reserved_size = (
-            buffer.per_core_size(division) if division is not None else buffer.size
+            buffer.per_core_size(division)
+            if division is not None
+            else buffer.memory_block.size
         )
         synthetic = buffer.name.startswith("__spyre_lx_relayout__")
         candidates = getattr(buffer, "candidates", ())
@@ -379,7 +381,7 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
                     for accepted in accepted_lx_relayouts
                     if accepted.source_name == source_name
                     and accepted.destination_view == candidates[0].destination_view
-                    and accepted.destination_address == buffer.address
+                    and accepted.destination_address == buffer.memory_block.address
                 ),
                 None,
             )
@@ -406,7 +408,7 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
             lx_view = (
                 plan.destination_view
                 if plan is not None
-                else getattr(buffer, "lx_view", None)
+                else buffer.memory_block.lx_view
             )
         else:
             metadata = _tensor_metadata(graph, buffer.name)
@@ -418,7 +420,7 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
             consumer_indices = (
                 sorted(consumers.get(buffer.name, ())) if readable else None
             )
-            lx_view = getattr(buffer, "lx_view", None)
+            lx_view = buffer.memory_block.lx_view
             if lx_view is None:
                 lx_view = next(
                     (
@@ -431,19 +433,19 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
         record = {
             "name": buffer.name,
             # Legacy v2 name: this is solver allocation footprint, NOT logical bytes.
-            "logical_size_bytes": buffer.size,
-            "allocated_size_bytes": buffer.size,
+            "logical_size_bytes": buffer.memory_block.size,
+            "allocated_size_bytes": buffer.memory_block.size,
             "reserved_size_bytes": reserved_size,
             "start_time": spans[buffer.name][0],
             "end_time": spans[buffer.name][1],
-            "uses": [2 * tick for tick in buffer.uses],
-            "address_bytes": buffer.address,
+            "uses": [2 * tick for tick in buffer.memory_block.uses],
+            "address_bytes": buffer.memory_block.address,
             "chosen_division": division,
             "chosen_division_label": (
                 buffer.core_divisions[division].label if division is not None else None
             ),
-            "spill_reason": buffer.spill_reason,
-            "residency_reason": buffer.residency_reason,
+            "spill_reason": buffer.memory_block.spill_reason,
+            "residency_reason": buffer.memory_block.residency_reason,
             "is_synthetic_relayout": synthetic,
             **metadata,
             "producer_op_index": producer_index,
@@ -465,7 +467,7 @@ def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts)
             "lx_view": _lx_view(lx_view),
         }
         buffers.append(record)
-        if buffer.address is not None:
+        if buffer.memory_block.address is not None:
             resident.append(record)
 
     timeline = []

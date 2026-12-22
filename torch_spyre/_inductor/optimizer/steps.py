@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Steps: boxes that sit on a data edge instead of being an op of their own."""
+"""Steps: nodes that sit on a data edge instead of being an op of their own."""
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import sympy
 
 from torch_spyre._inductor.optimizer.flags import Restriction
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import GraphNode
 
 if TYPE_CHECKING:
     from torch._inductor.dependencies import MemoryDep
@@ -34,8 +34,8 @@ if TYPE_CHECKING:
 
 
 @dataclass(eq=False)
-class Step(Box):
-    """A box on the data edge from a producer to the consumers that read it.
+class Step(GraphNode):
+    """A node on the data edge from a producer to the consumers that read it.
     Never instantiated: every step is a concrete subclass."""
 
     #: The work-division rules of ``optimizer/rules.py`` the step is held to.
@@ -45,7 +45,7 @@ class Step(Box):
 @dataclass(eq=False)
 class Restickify(Step):
     """A restickify the pre-pass inserted (``insert_restickify``). Its
-    ``name`` is the op's, for the commit and the logs; as a box it is placed
+    ``name`` is the op's, for the commit and the logs; as a node it is placed
     and divided like a node's. It is a kernel, so the rules every kernel is held
     to hold for it too.
 

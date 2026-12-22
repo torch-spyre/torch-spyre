@@ -24,7 +24,7 @@ import sympy
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import GraphNode, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.optimizer.steps import Relayout, RelayoutCharge, Restickify
 from torch_spyre._inductor.optimizer.symbols import Sym
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 # logger it was raised under.
 logger = get_inductor_logger("scratchpad.allocator")
 
-#: The boxes the builder prices: a kernel's output.
+#: The nodes the builder prices: a kernel's output.
 Kernel = Union[ComputeNode, Restickify]
 
 
@@ -90,15 +90,15 @@ def bundle_terms(graph: SpyreOptimizationGraph) -> list[tuple[list[str], sympy.E
     ]
 
 
-def idle_core_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
-    """``CostParams.idle_core_tiebreak_ns`` for every core each of ``boxes``'
+def idle_core_tiebreak(nodes: Sequence[GraphNode]) -> sympy.Expr:
+    """``CostParams.idle_core_tiebreak_ns`` for every core each of ``planned``'
     ops leaves idle, over the same split symbols the cost model prices.
 
     The cost model has no core-count term for most ops, so plans that differ
     only in an op's cores tie and the solver could return any of them. This
     term is too small to outweigh a difference the model does price, so it
     only orders those ties, toward more cores. An op whose division is
-    already decided contributes a constant, and a box with no division
+    already decided contributes a constant, and a node with no division
     to choose contributes nothing."""
     from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
@@ -107,16 +107,16 @@ def idle_core_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
         return sympy.Integer(0)
     return sympy.sympify(
         sum(
-            per_core * (config.sencores - Sym.cores(box))
-            for box in boxes
-            if box.core_divisions
+            per_core * (config.sencores - Sym.cores(node))
+            for node in nodes
+            if node.core_divisions
         )
     )
 
 
-def extra_tile_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
+def extra_tile_tiebreak(nodes: Sequence[GraphNode]) -> sympy.Expr:
     """``CostParams.extra_tile_tiebreak_ns`` for every trip past the first of
-    each tiled axis of ``boxes``' ops, over the tile-count symbols the cost
+    each tiled axis of ``planned``' ops, over the tile-count symbols the cost
     model prices.
 
     The cost model is flat in the tile count where every input follows the
@@ -125,7 +125,7 @@ def extra_tile_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
     difference the model does price, or the idle-core term, so it only orders
     those ties, toward fewer tiles. It is for the span-overflow menus, which
     never offer untiled: under ``auto_coarse_tiling`` it would also favour
-    leaving an op untiled. A box with no tiling to choose contributes a
+    leaving an op untiled. A node with no tiling to choose contributes a
     constant, or nothing."""
     from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
 
@@ -135,8 +135,8 @@ def extra_tile_tiebreak(boxes: Sequence[Box]) -> sympy.Expr:
     return sympy.sympify(
         sum(
             per_trip * (count - 1)
-            for box in boxes
-            for count in Sym.tile_counts(box).values()
+            for node in nodes
+            for count in Sym.tile_counts(node).values()
         )
     )
 
@@ -175,7 +175,9 @@ def planner_tiling_tiebreak(nodes: Sequence[Kernel]) -> sympy.Expr:
 
 
 def _kernels(graph: SpyreOptimizationGraph) -> list[Kernel]:
-    return [box for box in graph.boxes if isinstance(box, (ComputeNode, Restickify))]
+    return [
+        node for node in graph.planned if isinstance(node, (ComputeNode, Restickify))
+    ]
 
 
 def core_tiebreak(graph: SpyreOptimizationGraph) -> sympy.Expr:
@@ -241,8 +243,8 @@ def spyre_v1_cost(graph: SpyreOptimizationGraph) -> sympy.Expr | None:
     # division), so the objective stays self-describing and the rewrite passes
     # never expand it.
     for copy in sorted(
-        (box for box in graph.boxes if isinstance(box, Relayout)),
-        key=lambda box: box.name,
+        (node for node in graph.planned if isinstance(node, Relayout)),
+        key=lambda node: node.name,
     ):
         cost = cost + relayout_charge(copy)
     return cost + core_tiebreak(graph) + tile_tiebreak(graph)

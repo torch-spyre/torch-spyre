@@ -35,14 +35,14 @@ from tests.inductor.reference_perm_layout import (
     ReferencePermutationBasedLayoutSolver,
 )
 from torch_spyre._inductor.optimizer.solver.simulated_annealing import PackerRecord
-from tests.inductor.sog_boxes import box as sog_box
+from tests.inductor.sog_nodes import make_node as sog_node
 
 ALIGNMENT = 128
 
 
-def box(*args, in_place_parents=(), **fields) -> PackerRecord:
+def make_node(*args, in_place_parents=(), **fields) -> PackerRecord:
     """The packer's record of a fresh box, naming ``in_place_parents``."""
-    return PackerRecord.of(sog_box(*args, **fields), in_place_parents=in_place_parents)
+    return PackerRecord.of(sog_node(*args, **fields), in_place_parents=in_place_parents)
 
 
 # Exhaustive randomized differential runs: thousands of seeds, larger problems,
@@ -92,9 +92,9 @@ def _buf(name, size, start, end, in_place_parents=None):
     # A lifetime of [start, end) is expressed as a write at start and a read at
     # end - 1. When end == start + 1 those are the same operation, so the buffer
     # has a single use: uses carries one distinct index per accessing op (see
-    # Box), and such a buffer is written without being read.
+    # MemoryBlock), and such a buffer is written without being read.
     uses = [start] if end - 1 == start else [start, end - 1]
-    return box(
+    return make_node(
         name=name,
         size=size,
         uses=uses,
@@ -158,17 +158,17 @@ class ReferenceSkeletonTests(TestCase):
     def test_single_use_input_in_place_parent_allowed(self):
         # The same shape is legal when the parent is a graph input: all its uses
         # are reads, so one use still means a genuine read before the handoff.
-        parent = box("a", 64, [0], first_use_is_read=True)
-        child = box("b", 64, [0, 2], in_place_parents=["a"])
+        parent = make_node("a", 64, [0], first_use_is_read=True)
+        child = make_node("b", 64, [0, 2], in_place_parents=["a"])
         plan = self.make_plan([parent, child], [0, 1], capacity=256)
         self.assertEqual(plan._inplace_partners, [{1}, {0}])
 
     def test_in_place_chain_allowed(self):
         # Chains are explicitly supported: "b" is both a child of "a" and the
         # parent of "c". Every parent here has a read, so nothing is rejected.
-        a = box("a", 64, [0, 2])
-        b = box("b", 64, [2, 4], in_place_parents=["a"])
-        c = box("c", 64, [4, 6], in_place_parents=["b"])
+        a = make_node("a", 64, [0, 2])
+        b = make_node("b", 64, [2, 4], in_place_parents=["a"])
+        c = make_node("c", 64, [4, 6], in_place_parents=["b"])
         plan = self.make_plan([a, b, c], [0, 1, 2], capacity=256)
         self.assertEqual(plan._inplace_partners, [{1}, {0, 2}, {1}])
 
@@ -969,13 +969,13 @@ class NativeSolverDifferentialTests(TestCase):
         self._assert_equal(plan, ref, "pokethrough fast path")
 
     def test_native_solver_honors_an_extended_lifetime_end(self):
-        persistent = box(
+        persistent = make_node(
             "persistent",
             64,
             [0, 1],
             lifetime=(0, 5),
         )
-        later = box("later", 64, [2, 3])
+        later = make_node("later", 64, [2, 3])
         buffers = [persistent, later]
         permutation = [0, 1]
 
@@ -986,13 +986,13 @@ class NativeSolverDifferentialTests(TestCase):
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
     def test_loop_widened_start_does_not_change_unrelated_preloop_plan(self):
-        loop_carry = box(
+        loop_carry = make_node(
             "loop_carry",
             64,
             [2, 3],
             lifetime=(1, 5),
         )
-        preloop = box("preloop", 64, [0])
+        preloop = make_node("preloop", 64, [0])
         buffers = [loop_carry, preloop]
         permutation = [0, 1]
 
@@ -1269,7 +1269,7 @@ class ConstructorGuardTestsMixin(MixinBase):
 
     def test_last_use_at_int64_max_raises(self):
         # end_time is uses[-1] + 1, which overflows the native packer's int64.
-        huge = box(name="x", size=64, uses=[0, 2**63 - 1], in_place_parents=[])
+        huge = make_node(name="x", size=64, uses=[0, 2**63 - 1], in_place_parents=[])
         with self.assertRaises(ValueError):
             self.plan_class([huge], [0], 10_000, 128)
 

@@ -274,7 +274,7 @@ def build_options(
     menus: Mapping[str, tuple[TileSpec, ...]],
 ) -> LoopProgram:
     """Build on the graph what the solver decides over (:class:`Builder`): the
-    boxes with their divisions, tilings and residency, and the relayout copies.
+    nodes with their divisions, tilings and residency, and the relayout copies.
     Return the loop program they were built from.
     """
     # The canonical owner order of the LX-relayout sources.
@@ -320,7 +320,7 @@ def decide(
     program: LoopProgram,
 ) -> None:
     """Decide every open choice of ``graph``: the greedy routine places every
-    box, or the family solves what the pins left open."""
+    node, or the family solves what the pins left open."""
     if solver.placement is not None:
         solver.placement(graph, lowering, program)
     elif graph.under_constrained:
@@ -333,7 +333,7 @@ def decide(
 
 def solve(engine: Any, lowering: GraphLowering) -> Any:
     """Run ``engine``, a family built over ``lowering``'s graph. Return its
-    boxes."""
+    nodes."""
     result = engine.plan_layout_and_core_divisions()
     if config.dump_cost_expr_file and engine.cost_expr is not None:
         dump_solve(engine, result, lowering)

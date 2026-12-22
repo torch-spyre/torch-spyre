@@ -183,6 +183,7 @@ from torch_spyre._inductor.optimizer.graph import (
     BufferType, SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.optimizer.tiling import (
@@ -195,7 +196,7 @@ import _spyre_allocation_capture as hook
 
 def one_output(divides_later):
     buffer = ComputeNode(
-        name="cut_tile", size=8192, uses=[0, 2],
+        MemoryBlock("cut_tile", 8192, [0, 2]),
         core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
         op_position=0, boundary=BufferType.Output,
     )
@@ -208,7 +209,7 @@ def one_output(divides_later):
         operations=[op], graph_input_names=[], env={},
         try_get_buffer=lambda _: None,
     )
-    graph = SpyreOptimizationGraph.of_boxes(
+    graph = SpyreOptimizationGraph.of_nodes(
         [buffer], 8192, SPYRE_V1, divides_later=divides_later
     )
     return OrToolsFamily(graph), lowering
@@ -247,7 +248,7 @@ allocation = engine.plan_layout_and_core_divisions()
 hook._capture_pre_commit(
     engine, lowering, allocation, engine._capture_slot_spans, []
 )
-print(engine.graph.boxes[0].end_time)
+print(engine.graph.planned[0].memory_block.end_time)
 """
     stdout = _run_with_hook(script, tmp_path)
     capture = next(tmp_path.glob("allocations.*.jsonl"))
