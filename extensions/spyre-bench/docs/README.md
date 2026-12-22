@@ -278,12 +278,19 @@ spyre-bench plan --catalog benchmarks --central shared --purpose nightly --subje
 Flags (each with its `BENCH_*` env twin): `--catalog` (`BENCH_DIR`), `--central` (`BENCH_CENTRAL`), `--pack`
 (`BENCH_PACK`), `--purpose` (`BENCH_PURPOSE`), `--environment` (`BENCH_ENVIRONMENT`), `--select`/`--selection`
 (`BENCH_SELECTION`), `--cases` (`BENCH_CASES`), `--tier` (`BENCH_TIER`), `--suite` (`BENCH_SUITES`), `--type`
-(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--reuse` (`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
+(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--subject-attr` (`BENCH_SUBJECT_ATTRS`), `--reuse`
+(`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
 (`BENCH_MAX_AGE`), `--set` (`BENCH_SET`), `--budget` (`BENCH_BUDGET`), `--arch` (`BENCH_ARCH`), `--devices`
 (`BENCH_DEVICES`), `--nodes` (`BENCH_NODES`), `--reference-node` (`BENCH_REFERENCE_NODE`), `--env-id`
 (`BENCH_ENV_ID`), `--store` (`BENCH_STORE`), `--request` (`BENCH_REQUEST`), `--out` (`BENCH_PLAN_OUT`), `--json`.
 Precedence: flag, env twin, request file (`--request`, the engine request shape), default. `--select` and `--cases`
 work as a pair: a flag of either beats both env twins, which are not merged with it.
+
+- **The subject** is the artifact under test. `--subject-id` is its id; `--subject-attr subject.dep.<name>=<version>`
+  (repeatable) records what was *in* it. The id alone does not say which versions a store should attribute a change to,
+  and attrs reach one only as run props: they are written under the class's own root (`subject.id`,
+  `subject.dep.<name>`, `subject.lineage`), carried into the Result's `run_props`, and kept there by the ingest, which
+  preserves the `subject.` namespace. A key outside that root belongs to another class and is refused.
 
 - **Reuse** needs the same subject artifact, the same `env_id` (or the Selection's label keys), the same pinning label,
   validity at least the purpose floor, enough repeats and an age within `--max-age`. A stored row that lacks `env.id` or
@@ -418,7 +425,7 @@ results/bench/
   Resolution: `--ingest-cmd`, else the case's `run.ingest`, else the profile default (`python -I -m
   spyre_clickhouse_ingest results ...`): `kernel`/`perf-kernel` use `--xml-dir` and thread `--run-id <the engine's run id>`;
   `serve`/`vllm` and their `-sweep` twins use `--vllm-results-dir`, and `generic`/engine mode uses `--benchmarks-dir
-  --component <plan component>`, both with `--trigger-type perf` and `--jenkins-run-key
+  --component <plan component>`, both with `--trigger-type <the Suite's tier>` and `--jenkins-run-key
   manual:spyre-bench:<engine run id>-<16 hex of the case name>`. The default vLLM argv also passes the case's
   dataset (its workload's `input.*.dataset`) and its environment name as `--bundle-prop dataset=... --bundle-prop
   machine_config=...`; the ingest records them as unhashed props on the benchmark and its run rows, so they are
@@ -435,7 +442,7 @@ results/bench/
   `--force-new-run`. A run that ingests refuses a `--run-id` an earlier run in the same `--out` may have ingested
   under; a run that does not ingest repeats ids freely; two runs in different directories that share `RUN_ID` are not
   detected. Tokens: `{python} {run_id} {run_key} {subject_id} {arch} {component} {raw_dir} {out_dir} {case}
-  {profile} {test_type}` (`perf` or `quality`). Tests drive the real bundle-ingest code with 2 and 3 cases per profile and a mixed plan (warehouse
+  {profile} {test_type}` (the Suite's tier; see [Suite tiers](#suite-tiers)). Tests drive the real bundle-ingest code with 2 and 3 cases per profile and a mixed plan (warehouse
   faked), build real offline bundles from the defaults and parse all four with the ingest's own argument parser when
   it is importable. The engine's tests do not run the ingest against a live ClickHouse.
 - **Rows landed.** With `--ingest` and `--store clickhouse`, the engine polls `benchmark_runs` for each stored run id (up
@@ -523,8 +530,26 @@ dashboard accepts a browser login only.
 |---|---|
 | `--seal-trust lab\|external` | where the results came from (default `external`); the receiving channel records the trust and a label can only lower it |
 | `--redact-host`, `--redact-user` | leave the sealing host and user out of the bundle |
-| `--ended-at`, `--arch`, `--test-type perf\|quality` | end time (ISO-8601 with a zone), where it ran (default `run.json`; required when it records none: it is never guessed from the host), the tier |
+| `--ended-at`, `--arch`, `--test-type <tier>` | end time (ISO-8601 with a zone), where it ran (default `run.json`; required when it records none: it is never guessed from the host), the tier: `perf` (default), `quality`, `bench`, `bench-quality`, or an `fvt*`/`svt*` stage — see [Suite tiers](#suite-tiers) |
 | `--out` | where to write the sealed bundle (default `RESULTS_DIR/upload/bundle.tgz`) |
+
+### Suite tiers
+
+A `Suite`'s `spec.type` is the tier its results are stored under, and the core pack registers
+`perf`, `quality` and the suite stages `fvt`, `fvt-static`, `fvt-dynamic`, `svt`, `svt-static`,
+`svt-dynamic`. Use a stage when the suite is an SVT or FVT leg that **measures** — many prompts
+and batch/shape combinations reporting TTFT, ITL and throughput — rather than asserting pass/fail.
+
+The tier travels with the results: a non-`perf` Suite type becomes the case's `test_type`, which
+the ingest hand-off passes as `--trigger-type` and `upload` takes as `--test-type`. The ingest
+records such a run as `test_type: svt` with `result_kind: performance`, so it reads as SVT
+performance instead of another row in the generic `perf` class. A stage's metrics are checked
+against the same categories as `perf` (`performance`, `efficiency`, `diagnostic`).
+
+Two limits to know: the `kernel`/`perf-kernel` ingest profile still hands off `--trigger-type
+perf`, as it does for a `quality` Suite, so a stage tier reaches the store through the
+`serve`/`vllm`/`generic` profiles and through `upload`; and a `Selection` without an explicit
+`type` selects `perf` cases only, so name the tier in the selection.
 
 Rules that follow from the receiving side:
 

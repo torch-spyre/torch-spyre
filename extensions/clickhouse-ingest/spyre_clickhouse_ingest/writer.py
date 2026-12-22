@@ -1180,9 +1180,17 @@ class ArtifactWriter:
         )
 
     @classmethod
-    def latest_result(cls, client, db: str, artifact_id, run_id, test_type: str):
-        """(state, duration_s) of the run's latest published verdict at this key, else None."""
-        kind = cls._result_kind(test_type)
+    def latest_result(
+        cls, client, db: str, artifact_id, run_id, test_type: str, result_kind: str = ""
+    ):
+        """(state, duration_s) of the run's latest published verdict at this key, else None.
+
+        `result_kind` is the kind the caller WROTE. A benchmark kind records
+        'performance' at every tier, including those _result_kind derives as
+        functional (quality, the fvt*/svt* stages), so deriving it here would
+        read the wrong key and report no prior round.
+        """
+        kind = cls._result_kind(test_type, result_kind)
         where, params = cls._verdict_key(artifact_id, run_id, kind, test_type)
         rows = client.query(
             f"SELECT state, duration_s FROM {db}.v_artifact_results_published WHERE {where} "
@@ -1192,10 +1200,14 @@ class ArtifactWriter:
         return (rows[0][0], float(rows[0][1] or 0)) if rows else None
 
     @classmethod
-    def over_prior(cls, client, db, artifact_id, run_id, test_type, state, duration_s):
+    def over_prior(
+        cls, client, db, artifact_id, run_id, test_type, state, duration_s, result_kind=""
+    ):  # fmt: skip
         """(state, duration_s) of a round's verdict over the whole run: durations add, and a
         failed or error round before it is not undone by a passing one."""
-        prior = cls.latest_result(client, db, artifact_id, run_id, test_type)
+        prior = cls.latest_result(
+            client, db, artifact_id, run_id, test_type, result_kind
+        )
         if not prior:
             return state, duration_s
         worst = next((s for s in ("error", "failed") if s in (state, prior[0])), state)
