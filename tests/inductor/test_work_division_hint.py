@@ -869,7 +869,9 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
     """With LX planning off there is no plan to apply, and so no ``apply_plan`` to
     remove the proven read copies; the optimizer does it itself."""
     graph = SimpleNamespace()
-    sog = SimpleNamespace()
+    # What ``build_options`` reads off the optimization graph: the annealer
+    # divides the work, so the divisions are left to the solve.
+    sog = SimpleNamespace(divides_later=True)
     with (
         # The annealer needs neither ortools nor the span-overflow planner.
         config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
