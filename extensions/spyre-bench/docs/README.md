@@ -278,19 +278,12 @@ spyre-bench plan --catalog benchmarks --central shared --purpose nightly --subje
 Flags (each with its `BENCH_*` env twin): `--catalog` (`BENCH_DIR`), `--central` (`BENCH_CENTRAL`), `--pack`
 (`BENCH_PACK`), `--purpose` (`BENCH_PURPOSE`), `--environment` (`BENCH_ENVIRONMENT`), `--select`/`--selection`
 (`BENCH_SELECTION`), `--cases` (`BENCH_CASES`), `--tier` (`BENCH_TIER`), `--suite` (`BENCH_SUITES`), `--type`
-(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--subject-attr` (`BENCH_SUBJECT_ATTRS`), `--reuse`
-(`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
+(`BENCH_TYPE`), `--subject-id` (`BENCH_SUBJECT_ID`), `--reuse` (`BENCH_REUSE`), `--force` (`BENCH_FORCE`), `--max-age`
 (`BENCH_MAX_AGE`), `--set` (`BENCH_SET`), `--budget` (`BENCH_BUDGET`), `--arch` (`BENCH_ARCH`), `--devices`
 (`BENCH_DEVICES`), `--nodes` (`BENCH_NODES`), `--reference-node` (`BENCH_REFERENCE_NODE`), `--env-id`
 (`BENCH_ENV_ID`), `--store` (`BENCH_STORE`), `--request` (`BENCH_REQUEST`), `--out` (`BENCH_PLAN_OUT`), `--json`.
 Precedence: flag, env twin, request file (`--request`, the engine request shape), default. `--select` and `--cases`
 work as a pair: a flag of either beats both env twins, which are not merged with it.
-
-- **The subject** is the artifact under test. `--subject-id` is its id; `--subject-attr subject.dep.<name>=<version>`
-  (repeatable) records what was *in* it. The id alone does not say which versions a store should attribute a change to,
-  and attrs reach one only as run props: they are written under the class's own root (`subject.id`,
-  `subject.dep.<name>`, `subject.lineage`), carried into the Result's `run_props`, and kept there by the ingest, which
-  preserves the `subject.` namespace. A key outside that root belongs to another class and is refused.
 
 - **Reuse** needs the same subject artifact, the same `env_id` (or the Selection's label keys), the same pinning label,
   validity at least the purpose floor, enough repeats and an age within `--max-age`. A stored row that lacks `env.id` or

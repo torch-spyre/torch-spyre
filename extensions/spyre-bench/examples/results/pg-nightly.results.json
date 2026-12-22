@@ -210,9 +210,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -427,9 +425,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -644,9 +640,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -865,9 +859,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -1086,9 +1078,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -1307,9 +1297,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  },
@@ -1528,9 +1516,7 @@
     "run.validity": "valid",
     "run.validity_policy": "8d61f6f0-203c-57e3-ae1a-7e8ab4ad00e5",
     "run.purpose": "nightly",
-    "run.trust": "internal",
-    "subject.dep.postgres": "16.6",
-    "subject.lineage": "main"
+    "run.trust": "internal"
    }
   }
  }
