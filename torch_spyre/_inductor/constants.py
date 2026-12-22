@@ -229,8 +229,8 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
-# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane:
-# every operand (int32 or fp32) is described as fp32, whatever the data.
+# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane.
+# The operands they take are checked in spyre_kernel._require_bitwise_operands.
 SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
     {
         "bitwiseand",
@@ -241,6 +241,7 @@ SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
         "bitwiserightshift",
     }
 )
+SPYRE_SHIFT_OPS: frozenset[str] = frozenset({"bitwiseleftshift", "bitwiserightshift"})
 # Dtypes a same-width view(dtype) may join. The device holds each at PyTorch's
 # element size, so the view reads the device's bytes unchanged. For float32 and
 # int32 these are PyTorch's bits. float16 is held as DLFloat16, so a view of

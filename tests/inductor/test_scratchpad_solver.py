@@ -53,6 +53,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     solved_bindings,
 )
 from torch_spyre._inductor.optimizer.tiling import (
+    Axis,
+    CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -106,7 +108,7 @@ def _signature_key(cd: CoreDivisionAndTiling):
 class TestCoreDivisionAndTiling(TestCase):
     def test_symbol_keys_are_sortable_for_signature_and_label(self):
         x, y, rx, ry = sympy.symbols("x y rx ry")
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.create(
             splits={y: 2, x: 4, ry: 8, rx: 16}, reduction_syms=frozenset({rx, ry})
         )
 
@@ -116,9 +118,48 @@ class TestCoreDivisionAndTiling(TestCase):
         )
         self.assertIsNone(_signature_key(division))
         self.assertEqual(
-            _signature_key(CoreDivisionAndTiling(splits={y: 2, x: 4})),
+            _signature_key(CoreDivisionAndTiling.create(splits={y: 2, x: 4})),
             ((x, 4), (y, 2)),
         )
+
+    def test_create_keeps_every_split_in_its_order(self):
+        """The solvers key their variables by ``splits`` in its order, a factor
+        of 1 included, so ``create`` changes neither."""
+        x, y, k = sympy.symbols("x y k")
+        division = CoreDivisionAndTiling.create(
+            splits={k: 2, y: 1, x: 4}, reduction_syms=frozenset({k})
+        )
+
+        self.assertEqual(
+            division.core_division,
+            CoreDivision(
+                (
+                    (Axis(k, None, reduction=True), 2),
+                    (Axis(y, None), 1),
+                    (Axis(x, None), 4),
+                )
+            ),
+        )
+        self.assertEqual(list(division.splits.items()), [(k, 2), (y, 1), (x, 4)])
+        self.assertEqual(division.reduction_syms, frozenset({k}))
+        self.assertEqual(division.output_splits, {y: 1, x: 4})
+        self.assertEqual(division.reduction_splits, {k: 2})
+        self.assertEqual(division.cores_used, 8)
+
+    def test_holds_the_core_division_of_an_ops_axes(self):
+        x, k = sympy.symbols("x k")
+        rows = Axis(x, sympy.Integer(64))
+        depth = Axis(k, sympy.Integer(32), reduction=True)
+        division = CoreDivisionAndTiling(CoreDivision.over((rows, depth), {x: 4, k: 2}))
+
+        self.assertEqual(division.splits, {x: 4, k: 2})
+        self.assertEqual(division.reduction_syms, frozenset({k}))
+        self.assertEqual(division.label, "sx/4 ~sk/2")
+
+    def test_create_rejects_a_reduction_axis_with_no_split(self):
+        x, k = sympy.symbols("x k")
+        with self.assertRaisesRegex(ValueError, "reduction axes with no split"):
+            CoreDivisionAndTiling.create(splits={x: 4}, reduction_syms=frozenset({k}))
 
 
 class TestAllocatorSpillReasons(TestCase):
@@ -315,7 +356,7 @@ def _relayout_candidate_costs(place_parent_in_body):
         else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
     )
     program = LoopProgram(tree, input_names=())
-    division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
+    division = CoreDivisionAndTiling.create(splits={sympy.Symbol("m"): 8})
     allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
@@ -485,7 +526,7 @@ def _divs():
     # Two valid loop divisions: split output stride-256 axis four ways
     # (per-core footprint = total / 4), or keep the buffer whole.
     return [
-        CoreDivisionAndTiling(splits={256: 4}),
+        CoreDivisionAndTiling.create(splits={256: 4}),
         CoreDivisionAndTiling(),
     ]
 
@@ -1498,8 +1539,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 1, "h": 4, "q": 2}),
-                CoreDivisionAndTiling(splits={"b": 2, "h": 4, "q": 4}),
+                CoreDivisionAndTiling.create(splits={"b": 1, "h": 4, "q": 2}),
+                CoreDivisionAndTiling.create(splits={"b": 2, "h": 4, "q": 4}),
             ],
             residency_reason="no consumer reads it from LX",
         )
@@ -1633,13 +1674,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             residency_reason="no consumer reads it from LX",
         )
         big = CoreDivisionBuffer(
-            "big", 1000, [0, 1], core_divisions=[CoreDivisionAndTiling(splits={256: 4})]
+            "big",
+            1000,
+            [0, 1],
+            core_divisions=[CoreDivisionAndTiling.create(splits={256: 4})],
         )
         C = CoreDivisionBuffer(
             "C",
             100,
             [1, 2],
-            core_divisions=[CoreDivisionAndTiling(splits={256: 4})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={256: 4})],
             parents=["big"],
             residency_reason="no consumer reads it from LX",
         )
@@ -1656,8 +1700,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_balance_prefers_balanced_division(self):
         # verify the solver prefers the balanced core split
-        unbalanced = CoreDivisionAndTiling(splits={256: 4})  # 4 cores, cost 16
-        balanced = CoreDivisionAndTiling(splits={256: 2, 128: 2})  # 4 cores, cost 8
+        unbalanced = CoreDivisionAndTiling.create(splits={256: 4})  # 4 cores, cost 16
+        balanced = CoreDivisionAndTiling.create(
+            splits={256: 2, 128: 2}
+        )  # 4 cores, cost 8
         self.assertEqual(unbalanced.cores_used, balanced.cores_used)
         a = CoreDivisionBuffer(
             "a",
@@ -1731,7 +1777,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # the more parallel division, which the parallelism stage would take
         # if the cut went uncounted.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        parallel = CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec)
+        parallel = CoreDivisionAndTiling.create(
+            splits={sympy.Symbol("x"): 2}, tiling=spec
+        )
         out = CoreDivisionBuffer(
             "out",
             128,
@@ -1781,7 +1829,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             [1, 2],
             core_divisions=[
                 CoreDivisionAndTiling(),
-                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
+                    splits={sympy.Symbol("x"): 2}, tiling=spec
+                ),
             ],
             parents=["a"],
             cd_parent_matches={"a": [(0, 0)]},
@@ -1812,7 +1862,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             [0, 2],
             core_divisions=[
                 CoreDivisionAndTiling(),
-                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
+                    splits={sympy.Symbol("x"): 2}, tiling=spec
+                ),
             ],
             residency_reason=barred,
         )
@@ -1924,9 +1976,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     size,
                     [0, 1],
                     core_divisions=[
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=d8),
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=d4),
-                        CoreDivisionAndTiling(splits={x: 1}, tiling=d2),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=d8),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=d4),
+                        CoreDivisionAndTiling.create(splits={x: 1}, tiling=d2),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -2012,8 +2064,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     128,
                     [0, 1],
                     core_divisions=[
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=tiling),
-                        CoreDivisionAndTiling(splits={x: 1}, tiling=tiling),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=tiling),
+                        CoreDivisionAndTiling.create(splits={x: 1}, tiling=tiling),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -2176,8 +2228,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={out: 2}, tiling=spec),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(splits={out: 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
                     splits={out: 2, red: 2},
                     reduction_syms=frozenset({red}),
                     tiling=spec,
@@ -2403,8 +2455,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 4, "m": 8}),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(splits={"b": 4, "m": 8}),
+                CoreDivisionAndTiling.create(
                     splits={"b": 4, "m": 4, "k": 2}, reduction_syms=frozenset({"k"})
                 ),
             ],
@@ -3166,7 +3218,10 @@ def _core_ladder(name, start):
         64,
         [start, start + 1],
         core_divisions=[CoreDivisionAndTiling()]
-        + [CoreDivisionAndTiling(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        + [
+            CoreDivisionAndTiling.create(splits={1: cores})
+            for cores in (2, 4, 8, 16, 32)
+        ],
         residency_reason="no consumer reads it from LX",
     )
 
@@ -3336,7 +3391,7 @@ class TestPaddingSymbol(TestCase):
             extent * cols * 2,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(
                     splits={0: split},
                     tiling=TileSpec((TileAxis(host_dim=0, count=count),))
                     if count > 1

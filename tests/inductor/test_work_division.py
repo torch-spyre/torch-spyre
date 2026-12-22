@@ -102,6 +102,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
 )
 from torch_spyre._inductor.optimizer.tiling import (
+    Axis,
+    CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -130,8 +132,6 @@ from torch_spyre._inductor.work_division import (
     deferred_work_division,
     enumerate_work_division_candidates,
     multi_dim_iteration_space_split,
-    Axis,
-    CoreDivision,
     op_axes,
     op_core_division,
     span_floors,
@@ -3983,7 +3983,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         def _div(splits, reduction=None):
             output = dict(splits)
             reduction = dict(reduction or {})
-            return CoreDivisionAndTiling(
+            return CoreDivisionAndTiling.create(
                 splits={**output, **reduction}, reduction_syms=frozenset(reduction)
             )
 
@@ -4541,8 +4541,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             "plain": self.parent_divs,
             "update": self.parent_divs,
             "consumer": self.consumer_divs[:2],
-            "all_reduce": [CoreDivisionAndTiling(splits={})],
-            "wait": [CoreDivisionAndTiling(splits={})],
+            "all_reduce": [CoreDivisionAndTiling.create(splits={})],
+            "wait": [CoreDivisionAndTiling.create(splits={})],
             "tail": self.parent_divs[:1],
             "out": self.parent_divs[:1],
         }
@@ -4828,9 +4828,9 @@ class TestCarryWriterEdges(unittest.TestCase):
         )
         return [
             CoreDivisionAndTiling(),
-            CoreDivisionAndTiling(splits={rows: 4}),
-            CoreDivisionAndTiling(splits={sticks: 2}),
-            CoreDivisionAndTiling(splits={rows: 2}),
+            CoreDivisionAndTiling.create(splits={rows: 4}),
+            CoreDivisionAndTiling.create(splits={sticks: 2}),
+            CoreDivisionAndTiling.create(splits={rows: 2}),
         ]
 
     def test_copy_back_owns_the_storage_like_its_producer(self):
@@ -4951,9 +4951,9 @@ class TestCloneDivisionMatching(unittest.TestCase):
         # the input does not carry, so the split contracts out of the view and
         # all four cores read the whole buffer.
         self.consumer_divs = [
-            CoreDivisionAndTiling(splits={x: 4}),
-            CoreDivisionAndTiling(splits={y: 4}),
-            CoreDivisionAndTiling(splits={x: 2}),
+            CoreDivisionAndTiling.create(splits={x: 4}),
+            CoreDivisionAndTiling.create(splits={y: 4}),
+            CoreDivisionAndTiling.create(splits={x: 2}),
         ]
         self.views = [
             _physical_view((0, 4)),
@@ -5027,7 +5027,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
-        fixed = CoreDivisionAndTiling(splits={head: 2, sequence: 16})
+        fixed = CoreDivisionAndTiling.create(splits={head: 2, sequence: 16})
 
         with (
             patch(
@@ -5093,7 +5093,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         ):
             with self.assertRaises(Unsupported) as caught:
                 allocator_module._legal_fixed_division(
-                    op, [CoreDivisionAndTiling(splits=splits)], "pinned"
+                    op, [CoreDivisionAndTiling.create(splits=splits)], "pinned"
                 )
             message = str(caught.exception)
             self.assertIn("fixed split {i0: 4, i1: 1} violates hard domain", message)
@@ -5164,7 +5164,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
-        self.assertEqual(divisions, [CoreDivisionAndTiling(splits={m: 8})])
+        self.assertEqual(divisions, [CoreDivisionAndTiling.create(splits={m: 8})])
         self.assertEqual(is_legal.call_args_list[0].args[1], safe)
         self.assertEqual(is_legal.call_args_list[1].args[1], unsafe)
 
@@ -5174,7 +5174,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 name=op.name,
                 size=128,
                 uses=[0],
-                core_divisions=[CoreDivisionAndTiling(splits={batch: 4})],
+                core_divisions=[CoreDivisionAndTiling.create(splits={batch: 4})],
                 chosen_division=0,
             )
         ]
@@ -5269,7 +5269,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         self.assertEqual(
             division_map.divisions[op.name],
-            [CoreDivisionAndTiling(splits={i2: 4})],
+            [CoreDivisionAndTiling.create(splits={i2: 4})],
         )
 
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
@@ -5293,7 +5293,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         rw.reads = []
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
 
-        fixed = CoreDivisionAndTiling(splits={1: 2})
+        fixed = CoreDivisionAndTiling.create(splits={1: 2})
         with (
             patch(
                 "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
@@ -5664,7 +5664,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
                     size=2 * math.prod(sizes),
                     uses=[0],
                     core_divisions=[
-                        CoreDivisionAndTiling(
+                        CoreDivisionAndTiling.create(
                             splits={
                                 before[p]: f for p, f in splits_by_position.items()
                             },
@@ -5835,7 +5835,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             patch.multiple(
                 allocator_module,
                 op_read_writes=lambda op: rw[op.name],
-                _fixed_core_division=lambda op: CoreDivisionAndTiling(fixed[op.name]),
+                _fixed_core_division=lambda op: CoreDivisionAndTiling.create(
+                    fixed[op.name]
+                ),
                 _split_option_is_legal=lambda _, splits: splits != {n: 7},
             ),
             # The edge (build_residency_edge, match_pairs) is in work_division.
@@ -5847,7 +5849,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             patch.object(
                 self.allocator,
                 "_enumerate_core_divisions",
-                return_value=([CoreDivisionAndTiling(s) for s in menu], True),
+                return_value=([CoreDivisionAndTiling.create(s) for s in menu], True),
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
@@ -5881,8 +5883,8 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         reason keep their pin."""
         ops = {k: _computed_buffer((1, 4096), k) for k in ("mm", "mul", "mul2", "kbi")}
         fixed, aligned = (
-            CoreDivisionAndTiling({self.n: 32}),
-            CoreDivisionAndTiling({self.n: 28}),
+            CoreDivisionAndTiling.create({self.n: 32}),
+            CoreDivisionAndTiling.create({self.n: 28}),
         )
         group = dict.fromkeys(("mm", "mul", "mul2"), "fp8 matmul layout group")
         group["kbi"] = "keep_by_index layout group"  # reads mm too, keeps its pin
@@ -6567,7 +6569,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         consumer_space = self._tiled_consumer_space({0: [2]})
         with self._geometry():
             division = self._edge().consumer_division_for(
-                CoreDivisionAndTiling({self.x: 4}, tiling=tiled), consumer_space
+                CoreDivisionAndTiling.create({self.x: 4}, tiling=tiled), consumer_space
             )
         self.assertIsNotNone(division)
         self.assertEqual(division.tiling, tiled)
@@ -6581,7 +6583,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         self.assertFalse(consumer_space.admits_tiling(tiled))  # non-vacuity
         with self._geometry():
             division = self._edge().consumer_division_for(
-                CoreDivisionAndTiling({self.x: 4}, tiling=tiled), consumer_space
+                CoreDivisionAndTiling.create({self.x: 4}, tiling=tiled), consumer_space
             )
         self.assertIsNotNone(division)
         self.assertTrue(division.tiling.is_untiled)
@@ -6619,8 +6621,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
 
     def test_inverse_builds_the_other_end_of_the_edge(self):
         cases = [
-            (CoreDivisionAndTiling({self.x: 4}), {"r": 4}),
-            (CoreDivisionAndTiling({self.x: 4, self.y: 2}), {"r": 4, "c": 2}),
+            (CoreDivisionAndTiling.create({self.x: 4}), {"r": 4}),
+            (CoreDivisionAndTiling.create({self.x: 4, self.y: 2}), {"r": 4, "c": 2}),
             (CoreDivisionAndTiling(), {}),
         ]
         with self._geometry():
@@ -6649,7 +6651,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         with self._geometry():
             self.assertIsNone(
                 self._edge().consumer_division_for(
-                    CoreDivisionAndTiling(
+                    CoreDivisionAndTiling.create(
                         splits={self.x: 4, self.k: 2},
                         reduction_syms=frozenset({self.k}),
                     ),
@@ -6662,8 +6664,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         slicing -- so the edge asks ``same_partition``, not ``==``. Here the
         consumer's view is restated with its dims in the other order, which
         ``==`` calls a mismatch and the buffer's geometry does not."""
-        parent_division = CoreDivisionAndTiling({self.x: 4, self.y: 2})
-        consumer_division = CoreDivisionAndTiling({self.r: 4, self.c: 2})
+        parent_division = CoreDivisionAndTiling.create({self.x: 4, self.y: 2})
+        consumer_division = CoreDivisionAndTiling.create({self.r: 4, self.c: 2})
         with self._geometry():
             edge = self._edge()
             view = edge.consumer_view(consumer_division)
@@ -6706,11 +6708,11 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         ):
             edge = self._edge()
             edge.parent_division_for(
-                CoreDivisionAndTiling({self.r: 4}), self.parent_space
+                CoreDivisionAndTiling.create({self.r: 4}), self.parent_space
             )
             up = captured.pop()
             edge.consumer_division_for(
-                CoreDivisionAndTiling({self.x: 4}), self.consumer_space
+                CoreDivisionAndTiling.create({self.x: 4}), self.consumer_space
             )
             down = captured.pop()
             self.assertTrue(up({self.x: 4, self.y: 1, self.k: 1}))
@@ -6730,10 +6732,14 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         with self._geometry():
             edge = self._edge()
             self.assertIsNone(
-                edge.consumer_division_for(CoreDivisionAndTiling({self.x: 4}), space)
+                edge.consumer_division_for(
+                    CoreDivisionAndTiling.create({self.x: 4}), space
+                )
             )
             self.assertIsNotNone(
-                edge.consumer_division_for(CoreDivisionAndTiling({self.x: 2}), space)
+                edge.consumer_division_for(
+                    CoreDivisionAndTiling.create({self.x: 2}), space
+                )
             )
 
     def test_a_tiled_pair_split_apart_on_its_tiled_axis_shares_no_residency(self):
@@ -6781,10 +6787,10 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             for parent_splits, consumer_splits, resident in cases:
                 solver.chosen = [
                     parent_source.config_for(
-                        CoreDivisionAndTiling(parent_splits, tiling=tiled)
+                        CoreDivisionAndTiling.create(parent_splits, tiling=tiled)
                     ),
                     consumer_source.config_for(
-                        CoreDivisionAndTiling(consumer_splits, tiling=tiled)
+                        CoreDivisionAndTiling.create(consumer_splits, tiling=tiled)
                     ),
                 ]
                 self.assertEqual(

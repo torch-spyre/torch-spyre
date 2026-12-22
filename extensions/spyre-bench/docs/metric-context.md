@@ -19,8 +19,8 @@ numbers are compared only when their context agrees.
   infinity (including numpy scalars), and empty containers. `clean=unknown` is missing, because the design reads
   `unknown` as "not determined".
 - **`none`** is a value only for facets that list it in `values` (`clean`, `cpu_pinning`) or set `none_ok: true`
-  (`device_type`, `quant_scheme`, `baseline`, `mem_alloc_policy`). For every other facet, `model` included, `none` and
-  `n/a` are placeholders.
+  (`device_type`, `quant_scheme`, `baseline`, `mem_alloc_policy`, `speculative_decoding`). For every other facet,
+  `model` included, `none` and `n/a` are placeholders.
 - **Conditional facets** (`when: backend=spyre`) apply unless the condition key is known and differs. In `compare`, a conditional facet applies if it applies to either side, so the result does not depend on the order
   of the two numbers. With the backend
   unknown, both the backend and the conditional facet are listed as missing.
@@ -81,7 +81,8 @@ A reader that ports the vocabulary (the dashboard) must apply these:
   `unknown` (it is a recorded raw value); a raw `unknown` maps to the facet being missing. There is no `clean?` chip.
 - `prefix_cache` has the values `off`, `on_cold`, `on_warm`; boolean `false` is `off`.
 - `none_ok: true` marks facets where `none` is a real answer: `device_type`, `quant_scheme`, `baseline`,
-  `mem_alloc_policy`. `none` is also legal for facets that list it in `values`.
+  `mem_alloc_policy`, `speculative_decoding` (`none` unset, `enabled` no method named, `invalid` unparsable).
+  `none` is also legal for facets that list it in `values`.
 - `profile_level` (`off`, `light`, `full`) is **required** on `latency_e2e`, `latency_ttft`, `latency_itl` and
   `throughput`, and optional on `kernel_time`, `startup_time`, `utilisation` and `roofline_pct`. It is always known
   (the engine supplies it and defaults it to `off`), so it never renders an empty chip; two numbers taken at
