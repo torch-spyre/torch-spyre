@@ -70,7 +70,7 @@ class CandidateDivisionTest(TestCase):
         """SA feature extraction neither encodes nor mutates Scheduler transport."""
         m, n, kk = sympy.symbols("m n kk")
         op = object()
-        division = CoreDivisionAndTiling.of(
+        division = CoreDivisionAndTiling.create(
             splits={m: 8, kk: 2}, reduction_syms=frozenset({kk})
         )
         expected = {m: 8, n: 1, kk: 2}
@@ -86,8 +86,8 @@ class CandidateDivisionTest(TestCase):
         m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
         divisions = [
-            CoreDivisionAndTiling.of(splits={m: 16}),
-            CoreDivisionAndTiling.of(splits={m: 8, n: 2}),
+            CoreDivisionAndTiling.create(splits={m: 16}),
+            CoreDivisionAndTiling.create(splits={m: 8, n: 2}),
         ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
         buffers = {

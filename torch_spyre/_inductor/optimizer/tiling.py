@@ -125,7 +125,7 @@ class Axis:
     """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
     extent; padding is derived from it, the core division and the tiling. It is
     ``None`` on an axis known by its symbol alone, as
-    :meth:`CoreDivisionAndTiling.of` builds one."""
+    :meth:`CoreDivisionAndTiling.create` builds one."""
 
     symbol: sympy.Symbol
     extent: sympy.Expr | None
@@ -171,7 +171,7 @@ class CoreDivision:
         return {axis.symbol: factor for axis, factor in self.factors}
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True)
 class CoreDivisionAndTiling:
     """One permissible core division of a buffer's producing op, with a tiling.
 
@@ -185,11 +185,6 @@ class CoreDivisionAndTiling:
     ``(iteration symbol, trip count)`` per level, outermost first. A tiling is
     a split in time the way a core division is a split in space, so a view can
     carry both and be matched the same way. Empty when untiled.
-
-    Two candidates are equal when they split the same symbols by the same
-    factors, in any order, and agree on the reduction axes, the tiling and the
-    tile splits. An axis's extent plays no part: candidates are compared within
-    one op, where a symbol has one extent.
     """
 
     core_division: CoreDivision = field(default_factory=CoreDivision)
@@ -197,7 +192,7 @@ class CoreDivisionAndTiling:
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
 
     @classmethod
-    def of(
+    def create(
         cls,
         splits: Mapping[sympy.Symbol, int] | None = None,
         reduction_syms: Collection[sympy.Symbol] = frozenset(),
@@ -226,24 +221,6 @@ class CoreDivisionAndTiling:
             ),
             tiling=TileSpec() if tiling is None else tiling,
             tile_splits=tile_splits,
-        )
-
-    def _identity(self) -> tuple:
-        return (self.splits, self.reduction_syms, self.tiling, self.tile_splits)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, CoreDivisionAndTiling):
-            return NotImplemented
-        return self._identity() == other._identity()
-
-    def __hash__(self) -> int:
-        return hash(
-            (
-                frozenset(self.splits.items()),
-                self.reduction_syms,
-                self.tiling,
-                self.tile_splits,
-            )
         )
 
     @cached_property

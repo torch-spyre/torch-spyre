@@ -91,7 +91,7 @@ def test_relayout_shortlist_prices_the_consumer(cap, costs, expected):
             _candidate("C", 0, 500, group=0, j=0),
             _candidate("C", 0, 1000, group=1, j=1),
         ]
-        divisions = [CoreDivisionAndTiling.of(splits={sympy.Symbol("d0"): 4})] * 2
+        divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 2
         kept = CoOptimizingAllocator._cap_relayout_groups(
             "P", "C", candidates, divisions, costs
         )
@@ -185,7 +185,7 @@ def test_relayout_full_replica_preserves_sibling_pins(cap, pinned, expected):
                 destination_footprint_bytes=64,
             ),
         ]
-        divisions = [CoreDivisionAndTiling.of(splits={sympy.Symbol("d0"): 4})] * 3
+        divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 3
         kept = CoOptimizingAllocator._cap_relayout_groups(
             "P",
             "C",
@@ -219,7 +219,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         _candidate("C", 0, 100, group=0, j=0),
         _candidate("C", 0, 200, group=1, j=1),
     ]
-    divisions = [CoreDivisionAndTiling.of(splits={sympy.Symbol("d0"): 4})] * 2
+    divisions = [CoreDivisionAndTiling.create(splits={sympy.Symbol("d0"): 4})] * 2
     kept = CoOptimizingAllocator._cap_relayout_groups(
         "P", "C", candidates, divisions, pinned_consumer_divisions=pinned
     )
@@ -271,7 +271,7 @@ def _producer(uses, divisions=1) -> CoreDivisionBuffer:
         64,
         uses,
         core_divisions=[
-            CoreDivisionAndTiling.of(splits={1 - d: 4}) for d in range(divisions)
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(divisions)
         ],
     )
 
@@ -281,7 +281,7 @@ def _consumer(name, start, end, candidates, *, matches=()) -> CoreDivisionBuffer
         name,
         64,
         [start, end],
-        core_divisions=[CoreDivisionAndTiling.of(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
         parents=["P"],
         cd_parent_matches={"P": list(matches)},
         cd_parent_relayouts={"P": list(candidates)} if candidates else {},
@@ -901,7 +901,7 @@ def _distant(relayout_cost_ns, blocker_size):
             "B",
             blocker_size,
             [3, 7],
-            core_divisions=[CoreDivisionAndTiling.of(splits={1: 1})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={1: 1})],
         ),
     )
 
@@ -988,7 +988,9 @@ def _chain(relayout_cost_ns):
         "M",
         64,
         [1, 2],
-        core_divisions=[CoreDivisionAndTiling.of(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(2)
+        ],
         parents=["P"],
         cd_parent_matches={"P": []},
         cd_parent_relayouts={"P": [_candidate("M", 0, relayout_cost_ns, j=1)]},
@@ -997,7 +999,7 @@ def _chain(relayout_cost_ns):
         "C",
         64,
         [2, 3],
-        core_divisions=[CoreDivisionAndTiling.of(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
         parents=["M"],
         cd_parent_matches={"M": []},
         cd_parent_relayouts={
@@ -1289,8 +1291,8 @@ def _sibling(relayout_cost_ns):
         64,
         [1, 2],
         core_divisions=[
-            CoreDivisionAndTiling.of(splits={1: 4}),
-            CoreDivisionAndTiling.of(splits={1: 2}),
+            CoreDivisionAndTiling.create(splits={1: 4}),
+            CoreDivisionAndTiling.create(splits={1: 2}),
         ],
         parents=["P"],
         cd_parent_matches={"P": [(0, 0), (0, 1)]},
@@ -1321,8 +1323,8 @@ def _seam(relayout_cost_ns):
         64,
         [1, 2],
         core_divisions=[
-            CoreDivisionAndTiling.of(splits={1: 4}),
-            CoreDivisionAndTiling.of(splits={0: 4}),
+            CoreDivisionAndTiling.create(splits={1: 4}),
+            CoreDivisionAndTiling.create(splits={0: 4}),
         ],
         parents=["P"],
         cd_parent_matches={"P": [(0, 0)]},
@@ -1392,7 +1394,9 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
         "D",
         64,
         [2, 3],
-        core_divisions=[CoreDivisionAndTiling.of(splits={1 - k: 4}) for k in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - k: 4}) for k in range(2)
+        ],
         cd_parent_relayouts={"P": [_candidate("D", 0, 5000.0, j=1)]},
     )
     s = _primed_annealer(_with_copies(_producer([0, 3]), c, d))
@@ -1409,7 +1413,7 @@ def _unread_copy():
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivisionAndTiling.of(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling.create(splits={1: 4})],
         cd_parent_relayouts={"P": [_candidate("C", 0, 5000.0)]},
     )
     return _with_copies(_producer([0, 1]), reader)
@@ -1565,7 +1569,9 @@ def _two_way(name, uses, parents=(), matches=None, relayouts=None):
         name,
         64,
         list(uses),
-        core_divisions=[CoreDivisionAndTiling.of(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[
+            CoreDivisionAndTiling.create(splits={1 - d: 4}) for d in range(2)
+        ],
         parents=list(parents),
         cd_parent_matches=matches or {},
         cd_parent_relayouts=relayouts or {},

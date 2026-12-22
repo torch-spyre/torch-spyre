@@ -1388,7 +1388,7 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivisionAndTiling.of(
+    return CoreDivisionAndTiling.create(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
         tiling=tiling,
@@ -1523,7 +1523,7 @@ class OpSplitSpace:
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivisionAndTiling.of(
+        return CoreDivisionAndTiling.create(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes

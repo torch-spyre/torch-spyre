@@ -867,7 +867,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivisionAndTiling.of(
+            CoreDivisionAndTiling.create(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],
