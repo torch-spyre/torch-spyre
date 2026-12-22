@@ -375,7 +375,7 @@ def test_runs_differing_in_any_dimension_are_not_repeats():
 
 
 def test_folding_means_the_metrics_and_sums_the_iterations():
-    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0))
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0), "mean")
     assert got["measurements"]["request_throughput"] == [3.0]
     assert got["iterations"] == 600  # three runs of 200 completed requests
     assert got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
@@ -385,6 +385,15 @@ def test_folding_keeps_every_repeats_value_as_samples():
     got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0), "samples")
     assert got["measurements"]["request_throughput"] == [1.0, 2.0, 6.0]
     assert got["iterations"] == 600
+
+
+def test_folding_keeps_the_samples_by_default():
+    """The default is `samples`, matching the envelope's own `fold`, so one configuration lands the
+    same whether it arrived through this converter or through `resolve-results`. A mean would show
+    the same headline number but throw the spread away, which is what `cv_pct` is computed from."""
+    assert convert_vllm.DEFAULT_REPEAT_METRICS == "samples"
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0))
+    assert got["measurements"]["request_throughput"] == [1.0, 2.0, 6.0]
 
 
 def test_a_lone_run_is_not_folded_and_claims_no_repeat_count():
@@ -500,22 +509,38 @@ def test_two_inputs_converging_on_one_filename_are_refused(tmp_path):
     assert code == 2 and "both convert to" in err
 
 
-def test_repeats_fold_identical_filenames_into_one_averaged_row(tmp_path):
-    """The reported case: one script run three times writes bench_all_seq_c5.json three times, so
-    the three uploads differ in nothing but their directory."""
+def _three_runs(tmp_path):
+    """One script run three times writes bench_all_seq_c5.json three times, so the three uploads
+    differ in nothing but their directory. The reported case behind --repeats."""
     inputs = []
     for i, throughput in enumerate((0.6, 0.7, 0.8), 1):
         run = tmp_path / f"run{i}"
         run.mkdir()
         inputs.append(str(write(run, {**SERVE, "request_throughput": throughput}, "bench_all_seq_c5.json")))
+    return inputs
+
+
+def test_repeats_fold_identical_filenames_into_one_row(tmp_path):
     out = tmp_path / "results.json"
+    inputs = _three_runs(tmp_path)
     code, _, _ = run_cli(*inputs, "--repeats", "--tensor-parallel", "4", "--arch", "s390x", "--out", str(out))
+    assert code == 0
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["measurements"]["request_throughput"] == [0.6, 0.7, 0.8]
+    assert got["iterations"] == 600
+    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3", **CONTEXT}
+    assert got["props"]["tensor_parallel"] == 4
+
+
+def test_repeat_metrics_mean_still_averages_in_the_file(tmp_path):
+    """`mean` is no longer the default, so the flag is the only way to get it: a row whose metric
+    is the one number the file states rather than the three the runs measured."""
+    out = tmp_path / "results.json"
+    code, _, _ = run_cli(*_three_runs(tmp_path), "--repeats", "--repeat-metrics", "mean", "--out", str(out))
     assert code == 0
     (got,) = json.loads(out.read_text())["benchmarks"]
     assert got["measurements"]["request_throughput"] == [pytest.approx(0.7)]
     assert got["iterations"] == 600
-    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3", **CONTEXT}
-    assert got["props"]["tensor_parallel"] == 4
 
 
 def test_repeats_fan_out_to_one_results_file_not_three(tmp_path):

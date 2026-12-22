@@ -1358,10 +1358,14 @@ stays context, and is never hashed.
    - Escalation when the SLA is missed is `x-<team>.`, which costs nothing and can be renamed once
      the entry lands. A team is never blocked on the registry.
 
-7. **`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.** Should
-   the shipped converter's default change to match? It alters the content of rows that command
-   writes — one sample becomes three — so it is a deliberate change, not a tidy-up. Recommendation:
-   change it, in the same release as the resolver, and say so in the release note.
+7. ~~**`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.**~~
+   **Settled: changed, in the resolver's own release.** `convert_vllm.DEFAULT_REPEAT_METRICS` is
+   now `samples`, so a folded row carries every repeat's value and one configuration lands the same
+   whether it arrived through the converter or through `resolve-results`. This alters the content
+   of rows that command writes — one sample becomes three — so it is called out as a behaviour
+   change, not a tidy-up, and `--repeat-metrics mean` restores the old output exactly. The store
+   means a multi-sample metric for display, so the headline number is unchanged and the spread now
+   survives as `cv_pct`; no identity moves, because `measurements` is not hashed.
 8. **Is the metric registry in scope here, or a follow-up?** It is the highest-value item in the
    review and the largest: writing a defensible one-line definition for every serving metric is the
    work, not the file format. A credible split is the *mechanism* here (registry file, alias
