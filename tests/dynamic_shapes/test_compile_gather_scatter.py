@@ -620,8 +620,9 @@ def test_index_fill():
         cfg,
         lambda a, idx: a.index_fill(0, idx.squeeze(1), -1.0),
         [x, i],
-        FP16_ATOL,
-        FP16_RTOL,
+        # index_fill only copies rows and writes -1.0, both exact in fp16.
+        atol=0,
+        rtol=0,
     )
 
 
@@ -843,7 +844,7 @@ def test_histogram_scatter_add_matches_bincount():
         )
 
 
-# TODO(#6163): the scalar is materialized (spyre_scatter_value), and the
+# TODO(#6730): the scalar is materialized (spyre_scatter_value), and the
 # restickify of the scatter.src rewrite cannot be padded in place; when fixed
 # remove the pytest.raises wrapper and @expects_raise.
 @expects_raise
