@@ -260,6 +260,23 @@ def _shard_device_bytes(
     )
 
 
+def _split_start(start: int, size: list[int]) -> list[int]:
+    """Per-dim starts of element ``start`` of a contiguous ``size``.
+
+    The planner (``_box_pointwise_index``) and codegen
+    (``shard_box_offset_bytes``) both split a box read's constant term this
+    way, and must agree: the one admits a box, the other places it. Nothing
+    is checked here; a start past the end carries into dim 0, where it is at
+    least ``size[0]``, and each caller rejects that itself.
+    """
+    starts: list[int] = []
+    rem = start
+    for stride in [math.prod(size[d + 1 :]) for d in range(len(size))]:
+        starts.append(rem // stride)
+        rem %= stride
+    return starts
+
+
 def shard_box_offset_bytes(
     name: str,
     size: list[int],
@@ -307,12 +324,7 @@ def shard_box_offset_bytes(
         )
     if const == 0:
         return 0
-    strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
-    starts: list[int] = []
-    rem = int(const)
-    for stride in strides:
-        starts.append(rem // stride)
-        rem %= stride
+    starts = _split_start(int(const), size)
     if int(const) < 0 or any(st >= n for st, n in zip(starts, size)):
         raise Unsupported(
             f"{name}: read of sharded storage {size} starts outside it ({index})"
@@ -1301,10 +1313,7 @@ def _box_pointwise_index(
     offset = sympy.expand(index - walk)
     starts: list[int] = []
     if offset.is_Integer and int(offset) >= 0:
-        rem = int(offset)
-        for stride in strides:
-            starts.append(rem // stride)
-            rem %= stride
+        starts = _split_start(int(offset), size)
     if (
         not starts
         or index.free_symbols != set(dim_symbol.values())

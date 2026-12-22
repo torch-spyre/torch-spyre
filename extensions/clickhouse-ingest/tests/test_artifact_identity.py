@@ -248,7 +248,9 @@ def test_result_kind_follows_the_test_type():
 
     aid = ArtifactIdentity.from_image(IMAGE, "s390x").artifact_id
     kinds = {}
-    for test_type in ("fvt", "perf", "model_ops"):
+    # svt stays functional here: a suite stage is a benchmark tier only when the leg carries
+    # benchmark rows, and that caller passes result_kind='performance' itself.
+    for test_type in ("fvt", "svt", "perf", "model_ops"):
         c = FakeClient(counts=[0])
         insert_artifact_result(
             c,
@@ -262,6 +264,7 @@ def test_result_kind_follows_the_test_type():
         kinds[test_type] = _rows(c, ARTIFACT_RESULTS)[0]["result_kind"]
     assert kinds == {
         "fvt": "functional",
+        "svt": "functional",
         "perf": "performance",
         "model_ops": "capability",
     }
