@@ -262,7 +262,6 @@ _RAW_BITS_FORMATS = {
 # TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
 # backend compiler's SENINT16 restickify and identity; until then they raise.
 _LANE_BITS = {
-    DataFormats.IEEE_FP32: 32,
     DataFormats.IEEE_INT32: 32,
 }
 
@@ -273,10 +272,13 @@ def _i16_to_fp32_format(is_input: bool) -> DataFormats:
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
-    """Refuse a bitwise op unless its operands are 32-bit tensors.
+    """Refuse a bitwise op unless every operand is held as int32 on the device.
 
-    A bitwise op only sees bits, so int32 and fp32 operands (through an int32
-    view) mix freely. bool takes the logical ops in the decompositions.
+    The back end binds every operand in the op's own format. fp32 data reaches a
+    bitwise op through an int32 view, which reads it as ``IEEE_INT32``; an
+    fp32-held int32 index (``is_fp32_held_index``) is int32 on the host but fp32
+    on the device, so its bits are a float's and it is refused. bool takes the
+    logical ops in the decompositions.
     """
     # A Python scalar operand (x & 0x7FFFFFFF) arrives as a TensorAccess too:
     # split_multi_ops materializes the constant as a 0-dim buffer before codegen.
@@ -284,6 +286,13 @@ def _require_bitwise_operands(op: str, *operands: RValue) -> None:
         x.layout.device_layout.device_dtype if isinstance(x, TensorAccess) else None
         for x in operands
     ]
+    if any(is_fp32_held_index(None, k) for k in kinds if k is not None):
+        # TODO: convert an fp32-held index to int32 (fp32toint32, exact below
+        # FLOAT32_EXACT_LIMIT) once a caller needs bitwise ops on one.
+        raise Unsupported(
+            f"{op} on an fp32-held int32 index (topkvalue(host_int32=True), "
+            "non_zero_pos_to_idx): its device bits are a float's"
+        )
     widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
     if None in widths or len(widths) != 1:
         # TODO: 8-bit integers and mixed formats have no device bitwise op;
