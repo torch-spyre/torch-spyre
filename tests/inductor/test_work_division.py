@@ -58,6 +58,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
+from sog_boxes import box
 
 from torch_spyre._C import (
     DataFormats,
@@ -99,7 +100,6 @@ from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolve
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
-    LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -4862,7 +4862,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         self.assertEqual(
             self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
         )
-        storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
+        storage = box("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
             self.allocator._warn_spilled_carries([storage])
         self.assertEqual(len(logs.output), 1)
@@ -4886,9 +4886,7 @@ class TestCarryWriterEdges(unittest.TestCase):
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries(
-                [LifetimeBoundBuffer("storage", 2048, [0, 1])]
-            )
+            self.allocator._warn_spilled_carries([box("storage", 2048, [0, 1])])
 
     def _relayout_sources_asked(self):
         """The parents that the relayout enumeration hands to the edge gate

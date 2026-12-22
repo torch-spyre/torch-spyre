@@ -21,12 +21,12 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 from enum import Enum
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.work_division import (
         OpSplitSpace,
@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     )
     from torch_spyre._inductor.scratchpad.lx_relayout import (
         ChosenRelayout,
-        LXRelayoutPlan,
         RelayoutCandidate,
     )
 
@@ -58,165 +57,8 @@ def ceil_div(a: int, b: int) -> int:
 
 
 @dataclass
-class LifetimeBoundBuffer:
-    """
-    Defines the data fields required for a plan solver.
-
-    ``uses`` is the strictly increasing list of operation indices at which the
-    buffer is accessed (the program's uses, as returned by ``liveness``).  It is
-    normally non-empty, and callers that read ``start_time``/``end_time`` require that,
-    since those properties index into it; the FirstFit/BestFit scoring divides
-    by ``len(uses)`` plus a write bonus, which is non-zero for a computed buffer
-    even when ``uses`` is empty.  Emptiness is nevertheless allowed at
-    construction -- see :meth:`__post_init__` for the registration state that
-    needs it.  ``first_use_is_read`` is True for graph inputs (all accesses are
-    reads) and False for computed buffers (first access is a write, all
-    subsequent accesses are reads).
-
-    Both properties of ``uses`` are asserted in ``__post_init__``.  Strictness
-    is what makes ``read_count`` trustworthy: one entry per accessing op means
-    that for a computed buffer ``read_count == 0`` is exactly "written, never
-    read", which the in-place invariants rely on (see
-    :func:`check_in_place_parent_is_read`).  A repeated index would describe a
-    buffer written and read by the same op, i.e. with a single live tick, and
-    would let such a buffer pass as an in-place parent.
-
-    ``start_time`` and ``end_time`` are convenience properties: the bounds of
-    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
-    past ``uses``), and otherwise the span of ``uses`` itself.
-    """
-
-    name: str
-    size: int
-    uses: list[int]
-    first_use_is_read: bool = False
-    address: Optional[int] = None
-    in_place_parents: list[str] = field(default_factory=list)
-    # define the reason for excluding the buffer based on allocator
-    # or solver logic paths.
-    residency_reason: Optional[str] = None
-    # Why the buffer cannot reside while its op is untiled, set instead of
-    # ``residency_reason`` when the solve may tile the op: the solver keeps the
-    # buffer out of LX unless it chooses a tiling for it.
-    untiled_bar: Optional[str] = None
-    # The buffer's lifetime as ``(first tick, exclusive end)``, which a counted
-    # loop can widen past ``uses`` (a value read inside a loop stays alive
-    # through it). ``None`` means the lifetime is the uses' own span. Keep it
-    # separate from ``uses``: it changes address overlap, but must not
-    # manufacture reads or inflate residency/spill benefit. The lifetime must
-    # contain ``uses``: whoever reassigns ``uses`` must rebuild ``lifetime``
-    # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
-    # the uses given at construction).
-    lifetime: Optional[tuple[int, int]] = None
-    # Buffers that must be placed atomically with this one. Despite the name,
-    # this is one-to-many: only the group root carries the complete partner list.
-    paired_with: list["LifetimeBoundBuffer"] = field(
-        default_factory=list, repr=False, compare=False
-    )
-    # LX relayout plans for which this buffer is the source.
-    lx_relayout_plans: list["LXRelayoutPlan"] = field(
-        default_factory=list, repr=False, compare=False
-    )
-    # The physical per-core ownership accepted by the residency judge. Placement
-    # writes this beside the LX address; it must never derive another view.
-    lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
-    # Written by the solver: why it left the buffer out of LX, when it says.
-    spill_reason: Optional[str] = field(default=None, compare=False)
-    # The reads residency would serve, loop trips included
-    # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
-    # ``None`` (a buffer not built by the allocator) falls back to the flat count;
-    # see :attr:`residency_reads`.
-    served_reads: Optional[int] = field(default=None, compare=False)
-
-    def __post_init__(self) -> None:
-        # Not also asserted non-empty: buffers are sometimes registered before
-        # their uses are known and filled in afterwards (see
-        # ``make_buffer_registry`` in tests/inductor/test_scratchpad_patterns.py),
-        # and an empty list is vacuously strictly increasing. Callers that read
-        # ``start_time``/``end_time`` still require a non-empty list.
-        #
-        # This runs at construction only, so it does not see later mutation of
-        # ``uses``; the in-place invariants therefore test the property they need
-        # directly rather than inferring it from ``read_count``.
-        assert all(a < b for a, b in zip(self.uses, self.uses[1:])), (
-            f"buffer {self.name} has uses={self.uses}, which is not strictly "
-            "increasing; uses carries one distinct index per accessing operation"
-        )
-        if self.lifetime is not None and self.uses:
-            start, end = self.lifetime
-            assert start <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after nominal start {self.uses[0]}"
-            )
-            assert end >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before nominal exclusive end {self.uses[-1] + 1}"
-            )
-
-    @property
-    def read_count(self) -> int:
-        """Number of reads.  For a computed buffer the first use is the producing
-        write, so every use but that one is a read; when ``first_use_is_read``
-        (a graph input) every use is a read.  Exact because ``uses`` holds one
-        distinct index per accessing op.
-
-        This counts the accessing ops, not the reads residency would save: it
-        counts an input's clone-in, and a read inside a loop once however many
-        trips it runs. The cost models price :attr:`residency_reads` instead.
-        The ``max`` only guards the transient empty-``uses`` state described in
-        :meth:`__post_init__`.
-        """
-        return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
-
-    @property
-    def residency_reads(self) -> int:
-        """The reads residency would serve from LX: :attr:`served_reads` when the
-        allocator set it (a read inside a loop counts each trip it re-reads the
-        same data), else :attr:`read_count` less an input's clone-in, which
-        pinning cannot avoid."""
-        if self.served_reads is not None:
-            return self.served_reads
-        return max(0, self.read_count - (1 if self.first_use_is_read else 0))
-
-    @property
-    def start_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[0] <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after its first use {self.uses[0]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[0]
-        return self.uses[0]
-
-    @property
-    def end_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[1] >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before its last use {self.uses[-1]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[1]
-        return self.uses[-1] + 1
-
-    @property
-    def min_footprint(self) -> int:
-        """Smallest LX footprint the buffer can take, for the capacity check"""
-        return self.size
-
-    def overlaps_in_time(self, other: "LifetimeBoundBuffer") -> bool:
-        """Returns true iff self and other overlap in time."""
-        return self.start_time < other.end_time and other.start_time < self.end_time
-
-    @property
-    def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
-
-
-@dataclass
-class CoreDivisionBuffer(LifetimeBoundBuffer):
-    """A :class:`LifetimeBoundBuffer` carrying the joint core-division metadata
+class CoreDivisionBuffer(Box):
+    """A :class:`Box` carrying the joint core-division metadata
 
     The placement-only solvers (first-fit/best-fit) never look at these
     fields, so they stay on this subclass rather than the shared base.
@@ -489,7 +331,7 @@ class RelayoutCharge(sympy.Function):
         )
 
 
-def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
+def solved_bindings(buffers: Sequence[Box]) -> dict:
     """The objective's symbols as the solved plan fixes them: ``is_lx`` is 1
     for a placed buffer and 0 for a spilled one; a core-division buffer with a
     chosen division binds its ``division`` index and each per-axis split
@@ -526,7 +368,7 @@ def _evaluate(expr: sympy.Expr, bindings: dict) -> float | None:
 def cost_expr_record(
     cost_expr: sympy.Expr,
     bundle_terms: Sequence[tuple[list[str], sympy.Expr]],
-    buffers: Sequence["LifetimeBoundBuffer"],
+    buffers: Sequence[Box],
     params: object = None,
     off_expression_ns: Mapping[str, float] | None = None,
     score_ns: float | None = None,
@@ -877,9 +719,7 @@ def build_relayout_copy(
     )
 
 
-def check_in_place_parent_is_read(
-    parent: "LifetimeBoundBuffer", child_name: str
-) -> None:
+def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
     """Reject an in-place parent whose storage is never read before handover.
 
     The child takes the parent's storage over at the parent's last use, so that
@@ -913,7 +753,7 @@ def check_in_place_parent_is_read(
 
 
 def _check_in_place_relationships(
-    buffers: Sequence["LifetimeBoundBuffer"],
+    buffers: Sequence[Box],
 ) -> None:
     """Reject any declared in-place pair that violates a required invariant."""
     buf_by_name = {b.name: b for b in buffers}
@@ -931,7 +771,7 @@ def _check_in_place_relationships(
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
                 # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
-                # the division-fixed case (plain ``LifetimeBoundBuffer``, no
+                # the division-fixed case (plain ``Box``, no
                 # ``core_divisions``) keeps the static check.
                 if not (
                     getattr(parent, "core_divisions", None)
@@ -967,7 +807,7 @@ class MemoryPlanSolver(ABC):
     @abstractmethod
     def supports_paired_buffers(cls) -> bool:
         """Places a committed LX relayout's source and destination as a pair
-        (``LifetimeBoundBuffer.paired_with``). The allocator collects committed
+        (``Box.paired_with``). The allocator collects committed
         relayout plans only for such a solver."""
 
     @classmethod
@@ -1048,19 +888,17 @@ class MemoryPlanSolver(ABC):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")
 
-    def __init__(
-        self, buffers: Sequence["LifetimeBoundBuffer"], size: int, alignment: int = 128
-    ):
+    def __init__(self, buffers: Sequence[Box], size: int, alignment: int = 128):
         """Initialize the solver with its buffers, a fixed scratchpad capacity,
         and alignment.
 
         ``buffers`` is a :class:`Sequence` (not ``list``) because ``Sequence`` is
         covariant in its element type: that lets a caller hand over a
-        ``list[CoreDivisionBuffer]`` -- a subtype of ``LifetimeBoundBuffer`` -- and
+        ``list[CoreDivisionBuffer]`` -- a subtype of ``Box`` -- and
         still type-check.
 
         Args:
-            buffers (Sequence[LifetimeBoundBuffer]): The set of candidate buffers
+            buffers (Sequence[Box]): The set of candidate buffers
                 for memory planning. A solver instance is single-use: construct a
                 fresh one for each buffer set to plan.
             size (int): Total scratchpad size in bytes. Buffers whose aligned
@@ -1070,14 +908,14 @@ class MemoryPlanSolver(ABC):
                 128 (one Spyre stick), which is also what every concrete solver
                 defaults to.
         """
-        self.buffers: list["LifetimeBoundBuffer"] = list(buffers)
+        self.buffers: list[Box] = list(buffers)
         assert self.supports_paired_buffers() or not any(
             buffer.paired_with for buffer in self.buffers
         ), f"{type(self).__name__} does not support paired-buffer placement"
         self.limit = size
         self.alignment = alignment
 
-    def excluded(self, buffer: "LifetimeBoundBuffer") -> Optional[str]:
+    def excluded(self, buffer: Box) -> Optional[str]:
         """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
         if buffer.residency_reason is not None:
             return buffer.residency_reason
@@ -1108,7 +946,7 @@ class MemoryPlanSolver(ABC):
 
     def partition(
         self,
-    ) -> tuple[list["LifetimeBoundBuffer"], list["LifetimeBoundBuffer"]]:
+    ) -> tuple[list[Box], list[Box]]:
         """Split :attr:`buffers` into ``(placeable, excluded)``, recording every
         exclusion on its buffer via :meth:`record_exclusions`.
         """
@@ -1118,7 +956,7 @@ class MemoryPlanSolver(ABC):
         return placeable, excluded
 
     @abstractmethod
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         """
         Utilizes an implementation defined algorithm to determine
         if and where :attr:`buffers` should be placed in scratchpad memory based
@@ -1128,7 +966,7 @@ class MemoryPlanSolver(ABC):
             log_lx_usage (bool): If True, emit per-timestep scratchpad usage at DEBUG level.
 
         Returns:
-            list[LifetimeBoundBuffer]: The set of buffers with their placements defined.
+            list[Box]: The set of buffers with their placements defined.
         """
 
 

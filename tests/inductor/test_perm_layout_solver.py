@@ -29,14 +29,12 @@ import unittest
 from unittest import TestCase
 from typing import TYPE_CHECKING
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
-)
 from torch_spyre._C import NativePermutationLayoutSolver
 
 from tests.inductor.reference_perm_layout import (
     ReferencePermutationBasedLayoutSolver,
 )
+from tests.inductor.sog_boxes import box
 
 ALIGNMENT = 128
 
@@ -87,9 +85,9 @@ def _buf(name, size, start, end, in_place_parents=None):
     # A lifetime of [start, end) is expressed as a write at start and a read at
     # end - 1. When end == start + 1 those are the same operation, so the buffer
     # has a single use: uses carries one distinct index per accessing op (see
-    # LifetimeBoundBuffer), and such a buffer is written without being read.
+    # Box), and such a buffer is written without being read.
     uses = [start] if end - 1 == start else [start, end - 1]
-    return LifetimeBoundBuffer(
+    return box(
         name=name,
         size=size,
         uses=uses,
@@ -153,17 +151,17 @@ class ReferenceSkeletonTests(TestCase):
     def test_single_use_input_in_place_parent_allowed(self):
         # The same shape is legal when the parent is a graph input: all its uses
         # are reads, so one use still means a genuine read before the handoff.
-        parent = LifetimeBoundBuffer("a", 64, [0], first_use_is_read=True)
-        child = LifetimeBoundBuffer("b", 64, [0, 2], in_place_parents=["a"])
+        parent = box("a", 64, [0], first_use_is_read=True)
+        child = box("b", 64, [0, 2], in_place_parents=["a"])
         plan = self.make_plan([parent, child], [0, 1], capacity=256)
         self.assertEqual(plan._inplace_partners, [{1}, {0}])
 
     def test_in_place_chain_allowed(self):
         # Chains are explicitly supported: "b" is both a child of "a" and the
         # parent of "c". Every parent here has a read, so nothing is rejected.
-        a = LifetimeBoundBuffer("a", 64, [0, 2])
-        b = LifetimeBoundBuffer("b", 64, [2, 4], in_place_parents=["a"])
-        c = LifetimeBoundBuffer("c", 64, [4, 6], in_place_parents=["b"])
+        a = box("a", 64, [0, 2])
+        b = box("b", 64, [2, 4], in_place_parents=["a"])
+        c = box("c", 64, [4, 6], in_place_parents=["b"])
         plan = self.make_plan([a, b, c], [0, 1, 2], capacity=256)
         self.assertEqual(plan._inplace_partners, [{1}, {0, 2}, {1}])
 
@@ -964,13 +962,13 @@ class NativeSolverDifferentialTests(TestCase):
         self._assert_equal(plan, ref, "pokethrough fast path")
 
     def test_native_solver_honors_an_extended_lifetime_end(self):
-        persistent = LifetimeBoundBuffer(
+        persistent = box(
             "persistent",
             64,
             [0, 1],
             lifetime=(0, 5),
         )
-        later = LifetimeBoundBuffer("later", 64, [2, 3])
+        later = box("later", 64, [2, 3])
         buffers = [persistent, later]
         permutation = [0, 1]
 
@@ -981,13 +979,13 @@ class NativeSolverDifferentialTests(TestCase):
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
     def test_loop_widened_start_does_not_change_unrelated_preloop_plan(self):
-        loop_carry = LifetimeBoundBuffer(
+        loop_carry = box(
             "loop_carry",
             64,
             [2, 3],
             lifetime=(1, 5),
         )
-        preloop = LifetimeBoundBuffer("preloop", 64, [0])
+        preloop = box("preloop", 64, [0])
         buffers = [loop_carry, preloop]
         permutation = [0, 1]
 
@@ -1246,7 +1244,7 @@ class ConstructorGuardTestsMixin(MixinBase):
                 self.plan_class(buffers, bad, 10_000, 128)
 
     def test_empty_uses_raises(self):
-        bad = LifetimeBoundBuffer(name="x", size=64, uses=[], in_place_parents=[])
+        bad = box(name="x", size=64, uses=[], in_place_parents=[])
         with self.assertRaises(ValueError):
             self.plan_class([bad], [0], 10_000, 128)
 
@@ -1263,9 +1261,7 @@ class ConstructorGuardTestsMixin(MixinBase):
 
     def test_last_use_at_int64_max_raises(self):
         # end_time is uses[-1] + 1, which overflows the native packer's int64.
-        huge = LifetimeBoundBuffer(
-            name="x", size=64, uses=[0, 2**63 - 1], in_place_parents=[]
-        )
+        huge = box(name="x", size=64, uses=[0, 2**63 - 1], in_place_parents=[])
         with self.assertRaises(ValueError):
             self.plan_class([huge], [0], 10_000, 128)
 

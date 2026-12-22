@@ -33,7 +33,7 @@ import random as rnd
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     peak_memory_load,
     ExponentialCoolingSchedule,
@@ -52,7 +52,7 @@ def _random_buffer(
     size_range: int,
     time_range: int,
     random: rnd.Random,
-) -> LifetimeBoundBuffer:
+) -> ComputeNode:
     """Generate a random buffer biased towards large sizes and short lifetimes."""
     duration = random.randrange((time_range - 1) // 2)
     duration = duration * duration // (time_range - 1)
@@ -62,7 +62,7 @@ def _random_buffer(
     size = max(1, math.isqrt(size * size_range))
     # Live at ticks [t_start, t_end] inclusive; uses records the first and last.
     uses = [t_start] if t_end == t_start else [t_start, t_end]
-    return LifetimeBoundBuffer(name, size, uses)
+    return ComputeNode(name, size, uses)
 
 
 random = rnd.Random(0)
