@@ -66,7 +66,7 @@ exclusion (edits to 50/52/55/60/62/70 plus migrations 025 and 029), verdict view
 | `90` | optional span-values table and its materialized view (the trace views' speed path) |
 
 Migration numbers: `025` is the reader exclusion; `028` (`ci_requests` accepts the `comment` channel), `029`
-(the HUD projection skips bench rows) and `031` (the HUD projection prefers run props for `dtype` and `args`) are rerunnable. `026` (the `reference` and `bench` upload formats) belongs
+(the HUD projection skips bench rows) and `031` (the HUD projection prefers run props for `dtype` and `tensor_parallel_size`) are rerunnable. `026` (the `reference` and `bench` upload formats) belongs
 to the bundle kinds and `027` is not used. The ledger is per file, so a gap in the numbers is harmless.
 
 Behaviour notes for consumers of the stack:

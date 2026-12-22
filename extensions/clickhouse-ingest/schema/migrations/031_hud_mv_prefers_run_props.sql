@@ -1,5 +1,5 @@
 -- RERUNNABLE
--- oss_ci_benchmark_v3_mv takes dtype and the args values (tensor_parallel, input_len, output_len) from the run's
+-- oss_ci_benchmark_v3_mv takes dtype and args.tensor_parallel_size from the run's
 -- props when set, else from the benchmark name's. Rows already projected are kept.
 -- Rerunning 023, 025 or 029 reinstalls the MV without this change; this migration is the way back.
 -- DROP then CREATE is not atomic: benchmark_runs inserts in the gap are not projected, so run it quiet.
@@ -37,8 +37,8 @@ SELECT
             'use_compile', b.props['use_compile'],
             'args', concat(
                 '{"tensor_parallel_size":"', if(r.props['tensor_parallel'] != '', r.props['tensor_parallel'], b.props['tensor_parallel']),
-                '","input_len":"', if(r.props['input_len'] != '', r.props['input_len'], b.props['input_len']),
-                '","output_len":"', if(r.props['output_len'] != '', r.props['output_len'], b.props['output_len']), '"}'
+                '","input_len":"', b.props['input_len'],
+                '","output_len":"', b.props['output_len'], '"}'
             )
         )
     )                                      AS benchmark,

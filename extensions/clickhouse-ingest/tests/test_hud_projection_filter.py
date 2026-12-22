@@ -207,13 +207,13 @@ NAME_PROPS = (
 )
 
 
-def test_the_hud_shows_run_props_when_the_run_sets_them():
+def test_the_hud_shows_run_tp_and_dtype_but_keeps_benchmark_lengths():
     dtype, args = _project(
-        "",
+        NAME_PROPS,
         ", 'tensor_parallel', '4', 'dtype', 'fp16', 'input_len', '256', 'output_len', '32'",
     )
     assert dtype == "fp16"
-    assert args == "{tensor_parallel_size:4,input_len:256,output_len:32}"
+    assert args == "{tensor_parallel_size:4,input_len:128,output_len:64}"
 
 
 def test_the_hud_falls_back_to_the_benchmark_name_when_the_run_sets_nothing():

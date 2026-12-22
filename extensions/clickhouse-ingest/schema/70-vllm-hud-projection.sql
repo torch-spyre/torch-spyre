@@ -82,7 +82,8 @@ ORDER BY (timestamp, head_branch, head_sha, workflow_id, job_id);
 --
 -- The props this reads (repo, head_branch, head_sha, workflow_id, arch, hardware_type) must be
 -- written onto benchmark_runs by the ingest: this view cannot see the CI coordinates itself.
--- dtype and the args values prefer the run's props over the benchmark name's; a Map miss is '', hence the != '' test.
+-- dtype and args.tensor_parallel_size prefer the run's props over the benchmark name's; a Map miss is '', hence the != '' test.
+-- input_len/output_len stay benchmark-level: run props hold measured means, not the requested lengths.
 CREATE MATERIALIZED VIEW IF NOT EXISTS oss_ci_benchmark_v3_mv TO oss_ci_benchmark_v3 AS
 SELECT
     r.run_id                               AS run_id,
@@ -115,8 +116,8 @@ SELECT
             'use_compile', b.props['use_compile'],
             'args', concat(
                 '{"tensor_parallel_size":"', if(r.props['tensor_parallel'] != '', r.props['tensor_parallel'], b.props['tensor_parallel']),
-                '","input_len":"', if(r.props['input_len'] != '', r.props['input_len'], b.props['input_len']),
-                '","output_len":"', if(r.props['output_len'] != '', r.props['output_len'], b.props['output_len']), '"}'
+                '","input_len":"', b.props['input_len'],
+                '","output_len":"', b.props['output_len'], '"}'
             )
         )
     )                                      AS benchmark,
