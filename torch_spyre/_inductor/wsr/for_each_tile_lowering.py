@@ -108,7 +108,15 @@ from torch._inductor.virtualized import V
 from .. import timing_recorder
 from ..deadcode_elimination import deadcode_elimination
 from ..logging_utils import get_inductor_logger
-from ..loop_node import OpsView, flat_view, remove_op, storage_id, top_level, walk_ops
+from ..loop_node import (
+    OpsView,
+    flat_view,
+    remove_buffer_op,
+    remove_op,
+    storage_id,
+    top_level,
+    walk_ops,
+)
 from ..pass_utils import (
     format_operations,
     identity_load,
@@ -3337,8 +3345,9 @@ def _contract_cross_scope_input_materializations(
                     None,
                 )
                 if dead_identity is not None:
-                    remove_op(operations, dead_identity)
-                    graph.removed_buffers.add(name)
+                    # The chain's work was absorbed into ``replacement`` (the
+                    # rebuilt final consumer, not ``final_consumer`` itself).
+                    remove_buffer_op(graph, dead_identity, taken_over_by=replacement)
             transformed = True
             break
 
