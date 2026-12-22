@@ -446,17 +446,16 @@ def test_scatter_non_leading_dim():
     _map_test(cfg, lambda a, idx, src: torch.scatter(a, 1, idx, src), [x, i, s])
 
 
-# TODO(#4472): store value of unexpected type Constant; when fixed remove the
-# pytest.raises wrapper and @expects_raise.
-@expects_raise
+# The scalar is materialized (spyre_scatter_value rewrites scatter.value to
+# scatter.src), so this is the dim-0 scatter of test_scatter_dim0_unique.
+@_xfail_gather_index_conversion("scatter with a scalar value")
 def test_scatter_scalar_value():
     """torch.scatter(x, 0, i, 2.5) — scatter with a scalar fill value."""
     cfg = _CFG["scatter_scalar_value"]
     torch.manual_seed(12)
     x = torch.zeros(cfg.max, COLS, DEPTH, dtype=F16)
     i = _perm_idx(cfg, COLS, DEPTH)
-    with pytest.raises(InductorError, match="store value of unexpected type"):
-        _map_test(cfg, lambda a, idx: torch.scatter(a, 0, idx, 2.5), [x, i])
+    _map_test(cfg, lambda a, idx: torch.scatter(a, 0, idx, 2.5), [x, i])
 
 
 @_xfail_gather_index_conversion("scatter with a float32 host dtype")
@@ -611,17 +610,19 @@ def test_index_copy():
     )
 
 
-# TODO(#4472): store value of unexpected type Constant; when fixed remove the
-# pytest.raises wrapper and @expects_raise.
-@expects_raise
 def test_index_fill():
     """x.index_fill(0, i, -1.0) — fill selected rows with a scalar."""
     cfg = _CFG["index_fill"]
     torch.manual_seed(33)
     x = torch.randn(cfg.max, COLS, DEPTH, dtype=F16)
     i = _perm_idx(cfg, 1)  # NOTE: 1-D -> 2-D
-    with pytest.raises(InductorError, match="store value of unexpected type"):
-        _map_test(cfg, lambda a, idx: a.index_fill(0, idx.squeeze(1), -1.0), [x, i])
+    _map_test(
+        cfg,
+        lambda a, idx: a.index_fill(0, idx.squeeze(1), -1.0),
+        [x, i],
+        FP16_ATOL,
+        FP16_RTOL,
+    )
 
 
 def test_index_put_set():
