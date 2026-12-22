@@ -135,6 +135,8 @@ _SPYRE_METADATA_ATTRS = (
     "iteration_space_ownership",
     "loop_member",
     "_input_layout_overrides",
+    # Marks the copy-in of a mutation relayout; see is_mutation_relayout_copy.
+    "_mutation_relayout_copy",
     "_emit_set_layout",
     # Links a tiled reduction op to its accumulation buffer; set by
     # loop_tiling_lowering.lower_loop_tiling, read by finalize_layouts in
@@ -288,6 +290,19 @@ def input_layout_for_operation(op: Operation, name: str, default: Any) -> Any:
     overrides = getattr(op, "_input_layout_overrides", {})
     override = overrides.get(name)
     return default if override is None else override
+
+
+def is_mutation_relayout_copy(op: Operation) -> bool:
+    """Whether ``op`` is the copy-in of a mutation relayout.
+
+    Both relayout paths set this on the copy-in they insert ahead of a mutation:
+    ``insert_post_mutation_restickify`` for a graph-input target and
+    ``_insert_mutation_relayout_copy`` (nonstick_dim_order) for an internal one.
+    Only the graph-input path also records an input-layout override, because only
+    there does the copy read its input with a layout other than the input's own,
+    so ask this rather than whether the op has an override.
+    """
+    return bool(getattr(op, "_mutation_relayout_copy", False))
 
 
 def _fixed_read_layout(buf) -> "FixedTiledLayout":
