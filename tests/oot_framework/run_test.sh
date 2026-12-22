@@ -2172,7 +2172,7 @@ _run_xdist_fallback() {
 #   3. Returns 0 (no device) before probing when PCIDEVICE_IBM_COM_AIU_PF is
 #      unset and /dev/vfio holds no device node besides "vfio": nothing for
 #      the probe to count, and running it would emit a RAS line the
-#      hw-diagnostics ingest records as a device fault (spyre-frameworks 3244).
+#      hw-diagnostics ingest records as a device fault.
 #   4. Falls back to 1 (serial) when devices exist but the probe fails. The 1
 #      is a parallelism lane count (run serially), not a claim a card exists.
 #      The probe's stderr is echoed so a real enumeration failure stays
