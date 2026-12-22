@@ -85,8 +85,6 @@ import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, Callable, Union
 
-import dataclasses
-
 import sympy
 from sympy import EmptySet, Expr, FiniteSet, Interval, S, Set, Symbol, oo
 import torch
@@ -179,6 +177,7 @@ from .pass_utils import (
     patch_env,
     prepend_dim_valid_elements,
     redirect_computed_buffer_reads,
+    reduced_loop_vars,
     replace_computed_buffer_body,
     try_device_coordinates,
 )
@@ -237,6 +236,14 @@ def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
     return fill == 0 and list(pads) == expected
 
 
+def _reads_k_on_dim0(matmul: ComputedBuffer, name: str, row_stride: int) -> bool:
+    """Whether FP8 matmul ``matmul`` reads its K along dim 0 of row-major ``name``."""
+    rw = matmul.get_read_writes()
+    deps = [d for d in rw.reads if isinstance(d, MemoryDep) and d.name == name]
+    k = reduced_loop_vars(deps, next(iter(rw.writes)))
+    return len(deps) == len(k) == 1 and deps[0].index.coeff(k.pop()) == row_stride
+
+
 def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
     """Pad K (dim -2) of every rank-2 FP8 matmul RHS at its producer (#2831).
 
@@ -251,8 +258,10 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
     readers then read one padded copy.  insert_bmm_padding skips a padded RHS
     (``_qfp8wt_padded_k``).
 
-    Only a static, row-major, rank-2 RHS that no for_each_tile loop produces is
-    padded here; the others keep the generic path (#7422, #7423, #7424).  An
+    Only a static, row-major, rank-2 RHS that no for_each_tile loop produces, and
+    that every FP8 matmul reading it reads with K along dim 0 (not transposed, as
+    in ``qfp8wt(w).t()``), is padded here; the others keep the generic path
+    (#7422, #7423, #7424).  An
     RHS with N > stick off a stick multiple is not padded: an FP8 matmul that
     would need its K padded refuses it (#5924).
     """
@@ -282,13 +291,17 @@ def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
         ):
             continue
         readers = [r for r in flat_view(graph.operations) if name in r.get_read_names()]
-        # A qfp8wt no FP8 matmul reads (an index_copy_ source, say) keeps its shape.
-        if not any(
-            isinstance(r, ComputedBuffer)
+        # Pad only for FP8 matmuls that all read K along dim 0. A qfp8wt no FP8
+        # matmul reads (an index_copy_ source), or one read transposed
+        # (qfp8wt(w).t()), keeps its shape.
+        matmuls = [
+            r
+            for r in readers
+            if isinstance(r, ComputedBuffer)
             and isinstance(r.data, Reduction)
             and r.data.reduction_type == BATCH_MATMUL_FP8_OP
-            for r in readers
-        ):
+        ]
+        if not matmuls or not all(_reads_k_on_dim0(m, name, n) for m in matmuls):
             continue
         # An extern kernel or fallback reads the buffer as it is: keep it [K, N],
         # like a graph output, and give the other readers the padded copy.
