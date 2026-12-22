@@ -51,6 +51,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
 from torch._inductor.utils import ceildiv
 from torch._inductor.virtualized import V
+from torch._ops import OpOverload
 
 from . import config
 from torch_spyre._C import (
@@ -96,7 +97,12 @@ from .ir import (
     SpyreEmptyFallback,
     SpyreArangeFallback,
 )
-from .loop_node import OpsView, all_ops, flat_view, remove_op
+from .loop_node import (
+    OpsView,
+    all_ops,
+    flat_view,
+    remove_op,
+)
 from .padding import carry_input_padding
 from .pass_utils import (
     collapse_valid_elements,
@@ -130,6 +136,7 @@ from .pass_utils import (
     sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
+from .split_multi_ops import lone_cast_target
 from .views import compute_coordinates, matching_dim
 
 # ---------------------------------------------------------------------------
@@ -242,8 +249,9 @@ def infer_bool_device_dtype(args: list[PropArg]) -> DataFormats:
     operand format because multi-arg pointwise ops require all args to share the
     same stick element size.
 
-    Type promotion guarantees that all pointwise operands share one format, so
-    any operand's device layout reveals the output format.
+    Type promotion gives numeric operands one format, but not bools: they share a
+    dtype whatever their format. ``unify_bool_formats`` widens mixed bool operands
+    before this runs. Any mix it leaves is rejected here with Unsupported.
     """
     formats = {stl.device_dtype for arg in args for stl in arg.layouts}
     if len(formats) != 1 or bool_equivalent_dtype(next(iter(formats))) is None:
@@ -1303,19 +1311,28 @@ def _single_arg_op_layout(
     dep: MemoryDep,
     in_layout: FixedLayout,
     stl: SpyreTensorLayout,
+    cast_target: OpOverload | None = None,
 ) -> list[SpyreTensorLayout]:
     """Compute output STL(s) for one candidate input STL of a single-arg pointwise op.
 
     Called once per candidate input STL to produce corresponding output STL(s).
     An empty result means this candidate cannot produce a supported output layout;
     callers continue trying the other input STLs and fail only if none are usable.
+    ``cast_target`` is ``lone_cast_target(op)``, computed once by the caller.
     """
     data = op.data
 
     # Reductions are laid out by _reduction_layouts.
     assert isinstance(data, Pointwise)
     aten_op = _origin_target(data)
-    match aten_op:
+    # A body whose one compute op is a cast is a conversion whatever lowering
+    # built it. split_multi_ops stamps the casts it splits out of multi-op bodies
+    # but leaves a single-op body with its lowering's origin, so name its op
+    # here. Laid out as a plain pointwise op, such a buffer was tagged STANDARD
+    # over its staggered values (copy_from_d2d's realized cast, #7288).
+    layout_op = cast_target or aten_op
+    match layout_op:
+        # A cast that changes the elements per stick.
         case (
             prims.convert_element_type.default
             | aten.copy.default
@@ -2499,6 +2516,7 @@ def _is_supported_pointwise_layout(
     ind_sizes: dict | None,
     stick_size: int,
     op: Operation,
+    relocated_index: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Return True if dim_order is a valid output layout for all pointwise inputs.
 
@@ -2524,6 +2542,10 @@ def _is_supported_pointwise_layout(
             output_ea,
         )
         coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
+        if coord is None and arg.dep.name in relocated_index:
+            # Restickified to a layout its read can use
+            # (``compute_restickify_needed``), so it takes no part in the output's.
+            continue
         if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
             return False
         # For indirect-access value tensors, the stick dimension cannot
@@ -2567,11 +2589,19 @@ def _multi_arg_pointwise_layouts(
         ]
 
     ea_args = []
+    # Index operands no candidate layout can serve a read of: they are
+    # restickified, so they do not constrain the output's layout.
+    relocated_index: set[str] = set()
     for arg in args:
         if arg.dep.name in ind_names:
             lane0 = _lane0_candidates(arg)
             if lane0:
                 arg.layouts[:] = lane0
+            elif all(
+                try_device_coordinates(stl, arg.dep, ind_sizes, op=op) is None
+                for stl in arg.layouts
+            ):
+                relocated_index.add(arg.dep.name)
         else:
             ea_args.append(arg)
 
@@ -2658,6 +2688,7 @@ def _multi_arg_pointwise_layouts(
             ind_sizes,
             stick_size,
             op,
+            relocated_index,
         ):
             # Built from the host size: carry the padding the inputs share.
             return carry_input_padding(
@@ -3181,9 +3212,10 @@ def compute_layouts(
 
     # All other single arg ops
     layouts = []
+    cast_target = lone_cast_target(op)
     for stl in args[0].layouts:
         result = _single_arg_op_layout(
-            op, output, output_dep, args[0].dep, args[0].layout, stl
+            op, output, output_dep, args[0].dep, args[0].layout, stl, cast_target
         )
         layouts.extend(result)
     if any(stride == 0 for stride in output.stride):
@@ -3365,6 +3397,28 @@ def _mutation_layout_dtype(
     if target_layout.dtype != torch.bool:
         return target_layout.dtype
     return bool_layout_dtype(target_stl.device_dtype, "mutation target")
+
+
+def _check_mutation_bool_formats(
+    op: ComputedBuffer, args: list[PropArg], target_stl: SpyreTensorLayout
+) -> None:
+    """Raise Unsupported if a bool op written in place mixes operand formats.
+
+    The op takes its target's layout, so ``infer_bool_device_dtype`` never sees its
+    operands, and the mix would abort the backend compiler instead.
+    """
+    if op.get_dtype() != torch.bool or not isinstance(op.data, Pointwise):
+        return
+    ind_names = indirect_info_from_op(op).layout_side.names
+    value_args = [arg for arg in args if arg.dep.name not in ind_names]
+    if len(value_args) < 2:  # noqa: PLR2004
+        return
+    formats = {stl.device_dtype for arg in value_args for stl in arg.layouts}
+    if formats != {target_stl.device_dtype}:
+        raise Unsupported(
+            f"torch.bool result written in place in device format "
+            f"{target_stl.device_dtype} from operands with device format(s) {formats}"
+        )
 
 
 def _is_substick_write(
@@ -4630,6 +4684,7 @@ def propagate_spyre_tensor_layouts(
                         target_buf.layouts = [qfp8wt_stl]
                     target_stl = qfp8wt_stl
 
+                _check_mutation_bool_formats(op, args, target_stl)
                 op.layouts = [target_stl]
                 split_stl = None
                 if alt_stl is None and len(args) == 1:
@@ -4676,6 +4731,14 @@ def propagate_spyre_tensor_layouts(
                 op.restick_cost_fn = AnyInNode.from_args()
             elif isinstance(op.data, (Pointwise, Reduction, Scan)):
                 op.layouts = compute_layouts(op, output, output_dep, args)
+                if getattr(op, "_bool_carry_widened", False):
+                    # unify_bool_formats widened the bool this copies for a loop
+                    # carry, which staggers it. Restore its order here, where it runs
+                    # once, not in the loop on every trip.
+                    op.layouts = [
+                        stl.with_element_arrangement(ElementArrangement.STANDARD)
+                        for stl in op.layouts
+                    ]
             else:
                 logger.warning(f"Warning: unhandled node type {type(op.data)}")
         elif isinstance(op, _CollectiveKernel):

@@ -145,6 +145,34 @@ class PlanTests(unittest.TestCase):
         want = json.loads((GOLDEN / "plan-run-demo.json").read_text())
         self.assertEqual(doc, want)
 
+    def test_subject_attrs_reach_the_request(self):
+        """What the subject WAS, for the store: the id alone does not say which versions were in it."""
+        doc = plan_doc(
+            "--purpose",
+            "nightly",
+            "--subject-id",
+            SUBJECT,
+            "--subject-attr",
+            "subject.dep.torch-spyre=main@b92d15f",
+            "--subject-attr",
+            "subject.lineage=main",
+        )
+        subject = doc["request"]["subject"]
+        self.assertEqual(subject["artifact_id"], SUBJECT)
+        self.assertEqual(subject["attrs"], {"subject.dep.torch-spyre": "main@b92d15f", "subject.lineage": "main"})
+
+    def test_a_subject_attr_outside_its_class_root_is_refused(self):
+        """`subject.` is the class's root; another prefix lands in another class's namespace."""
+        for bad in ("dep.torch-spyre=1", "run.purpose=nightly", "subject.dep.a"):
+            code, _, err = plan_main("--purpose", "nightly", "--subject-id", SUBJECT, "--subject-attr", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--subject-attr", err, bad)
+
+    def test_subject_attrs_come_from_the_env_twin_too(self):
+        with clean_env(BENCH_SUBJECT_ATTRS="subject.lineage=main"):
+            doc = plan_doc("--purpose", "nightly", "--subject-id", SUBJECT)
+        self.assertEqual(doc["request"]["subject"]["attrs"], {"subject.lineage": "main"})
+
     def test_table_and_counts(self):
         code, out, _ = plan_main("--purpose", "nightly", "--subject-id", SUBJECT)
         self.assertEqual(code, 0)
@@ -1729,13 +1757,15 @@ class VerdictTests(unittest.TestCase):
                 "suspected": 1,
                 "no_baseline": 1,
                 "worst": "regressed",
+                "reasons": {"single_run": 1},
             },
         )
         self.assertEqual(
             [v["status"] for v in doc["verdicts"]], ["pass", "regressed", "improved", "suspected", "no_baseline"]
         )
         self.assertEqual({b["name"]: b["status"] for b in doc["benchmarks"]}["op_b"], "regressed")
-        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored"})
+        # view_status is always present; the evidence fields only when the store reported any (it has none here).
+        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored", "view_status"})
 
     def test_per_benchmark_status_is_the_worst_metric(self):
         rows = [verdict_row(metric="m1"), verdict_row(metric="m2", status="suspected")]

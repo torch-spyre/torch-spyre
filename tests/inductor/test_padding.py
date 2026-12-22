@@ -608,13 +608,26 @@ class TestDomainRangeSolver(unittest.TestCase):
         self.assertEqual(
             self.s.indirect_indexing(FiniteSet(0), 4), padding._INDIRECT_INDEX_SYM
         )
+        # The second indirect_indexing call: arg_index is the call's ordinal.
         self.assertRaisesDomain(
             self.s.indirect_indexing,
             FiniteSet(0, 1),
             4,
             func="indirect_indexing",
             domain=FiniteSet(0),
+            arg_index=1,
         )
+
+    def test_indirect_indexing_blames_its_call_ordinal(self) -> None:
+        # index_put with several index tensors: the third call is the one
+        # whose operand is rejected, so arg_index names it, not operand 0.
+        self.s.indirect_calls = 0
+        self.s.indirect_indexing(FiniteSet(0), 4)
+        self.s.indirect_indexing(FiniteSet(0), 4)
+        with self.assertRaises(padding.InvalidDomain) as ctx:
+            self.s.indirect_indexing(FiniteSet(0, 1), 4)
+        self.assertEqual(ctx.exception.func, "indirect_indexing")
+        self.assertEqual(ctx.exception.arg_index, 2)
 
     def test_indirect_indexing_admits_a_computed_zero(self) -> None:
         # A zero computed by _evaluate is a sympy Float, not Integer(0).
@@ -1140,11 +1153,41 @@ class TestArgNameToIndexTracer(unittest.TestCase):
             tracer.get_inx2arg()
 
     def test_indirect_indexing(self) -> None:
+        # The index is an indirect operand, not an operand of the body's op.
         tracer = ArgNameToIndexTracer()
         with V.set_ops_handler(tracer):
             idx = ops.indirect_indexing(self._load("idx"), 4)
             self.assertEqual(idx, padding._INDIRECT_INDEX_SYM)
-        self.assertEqual(tracer.get_inx2arg(), ["idx"])
+        self.assertEqual(tracer.get_inx2arg(), [])
+        self.assertEqual(tracer.indirect_operands, ["idx"])
+
+    def test_several_index_tensors_are_mapped_in_call_order(self) -> None:
+        # index_put with three index tensors: each indirect_indexing call has
+        # its own ordinal, so none of them counts as an op taking operands.
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            for name in ("i0", "i1", "i2"):
+                ops.indirect_indexing(self._load(name), 8)
+            ops.store("out", _I, self._load("v"))
+        self.assertEqual(tracer.get_inx2arg(), [])
+        self.assertEqual(tracer.indirect_operands, ["i0", "i1", "i2"])
+
+    def test_gather_feeding_an_op_keeps_its_operand_positions(self) -> None:
+        # exp(x[idx]): the index does not take exp's operand slot 0.
+        tracer = ArgNameToIndexTracer()
+        with V.set_ops_handler(tracer):
+            ops.indirect_indexing(self._load("idx"), 4)
+            ops.exp(self._load("x"))
+        self.assertEqual(tracer.get_inx2arg(), ["x"])
+        self.assertEqual(tracer.indirect_operands, ["idx"])
+
+    def test_indirect_index_computed_by_an_op_is_refused(self) -> None:
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.indirect_indexing(
+                    ops.add(self._load("a"), self._load("b")), 4
+                )
+            )
 
     def test_buffer_passed_as_kwarg_is_rejected(self) -> None:
         with self.assertRaisesRegex(AssertionError, "kwargs"):

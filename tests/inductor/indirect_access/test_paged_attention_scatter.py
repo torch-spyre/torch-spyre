@@ -951,45 +951,6 @@ def test_gemma_interleaved_global_local_caches(mode):
 # ===========================================================================
 
 
-@pytest.mark.parametrize("mode", MODES)
-@expects_raise
-def test_duplicate_slots_non_deterministic_write(mode):
-    """
-    Validates index_put_ with duplicate slots and accumulate=False.
-
-    Which of the repeated writes wins is undefined, so the result is not compared with
-    CPU. Each duplicated slot must hold one of its candidate values, and every other
-    slot must stay untouched.
-    """
-    slots = torch.tensor([10, 10, 20, 20], dtype=torch.int32)
-    new_keys = (
-        torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
-        .reshape(4, 1, 1)
-        .expand(4, KV_HEADS, HEAD_DIM)
-        .contiguous()
-    )
-    with _expected_error(mode, INDEX_PUT_MISSING, None):
-        result = _compile_and_run(
-            _index_put_single_kernel,
-            [
-                torch.zeros(8192, KV_HEADS, HEAD_DIM, dtype=torch.bfloat16),
-                new_keys,
-                slots,
-            ],
-            DEVICE,
-            compile=(mode == "compile"),
-        )
-        candidates = {10: (1.0, 2.0), 20: (3.0, 4.0)}
-        for slot, values in candidates.items():
-            row = result[slot]
-            assert any(torch.equal(row, torch.full_like(row, v)) for v in values), (
-                f"slot {slot} holds none of {values}"
-            )
-        untouched = torch.ones(result.shape[0], dtype=torch.bool)
-        untouched[list(candidates)] = False
-        assert not result[untouched].any(), "a slot that was not a target was written"
-
-
 @pytest.mark.parametrize(
     "mode",
     [

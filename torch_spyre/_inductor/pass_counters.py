@@ -109,6 +109,11 @@ CPSAT_DIVISION_CANDIDATES = "cpsat.division_candidates"
 # (cost_features._committed_access): each is priced as re-transferred at every
 # level. Expected to stay 0; a nonzero count means some loop prices at its maximum.
 ACCESS_ADVANCE_REFUSALS = "cost_features.access_advance_refusals"
+
+# Reads whose advance loop_facts refused to read while the LX planner counted the
+# reads residency serves (scratchpad.utils.served_reads_by_buffer): each counts
+# as one read, the flat count. Expected to stay 0.
+SERVED_READS_REFUSALS = "scratchpad.served_reads_refusals"
 # Tile loops refused because an operand's per-trip advance cannot be addressed
 # (spyre_kernel._check_tile_advance_is_expressible), so that a model that starts
 # failing there can be traced to the check.
@@ -255,6 +260,7 @@ __all__ = [
     "READ_WRITES_EXTRACT_NS",
     "READ_WRITES_MISSES",
     "READ_WRITES_REQUESTS",
+    "SERVED_READS_REFUSALS",
     "TILE_ADVANCE_REFUSALS",
     "counted_region",
     "counting",

@@ -157,6 +157,7 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
+    padded_conv_spatial_blocked_vars,
     padded_pool_spatial_blocked_vars,
     qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
@@ -291,6 +292,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
+            served_reads=1,
         )
         with (
             allocator_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
@@ -350,6 +352,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
+                served_reads=1,
             )
             with (
                 self.subTest(lx_solver_relayout=enabled),
@@ -410,6 +413,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "graph": _residency_graph(op),
                     "name": "buf",
                     "uses": [0, 1],
+                    "served_reads": 1,
                     "span": (0, 1),
                     "op": op,
                     "mutated_buffers": set(),
@@ -484,6 +488,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                         )
                     else:
                         common["uses"] = [0]
+                        common["served_reads"] = 0
                 elif rule == "sized":
                     op.layout = FixedLayout(
                         torch.device("cpu"), torch.float16, [64, 64]
@@ -517,6 +522,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "buf",
             "uses": [0, 1],
+            "served_reads": 1,
             "op": op,
             "span": (0, 1),
             "mutated_buffers": set(),
@@ -595,6 +601,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
@@ -656,6 +663,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
@@ -728,6 +736,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "graph": _residency_graph(self.op),
             "name": "buf",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "op": self.op,
             "mutated_buffers": set(),
@@ -823,6 +832,8 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 graph,
                 "value",
                 [0, 1],
+                served_reads=1,
+                partial_lx_reads=frozenset(),
                 span=(0, 1),
                 mutated_buffers=set(),
                 division_is_fixed=False,
@@ -842,6 +853,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
+                served_reads=1,
             )
         self.assertEqual(reason, "empty tensor")
 
@@ -870,6 +882,8 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                             nonempty,
                             "value",
                             [0, 1],
+                            served_reads=1,
+                            partial_lx_reads=frozenset(),
                             span=(0, 1),
                             mutated_buffers={"value"},
                             division_is_fixed=division_is_fixed,
@@ -882,12 +896,112 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     empty,
                     "value",
                     [0, 1],
+                    served_reads=1,
+                    partial_lx_reads=frozenset(),
                     span=(0, 1),
                     mutated_buffers={"other"},
                     division_is_fixed=False,
                 ),
                 "empty tensor",
             )
+
+
+class TestServedReadsGate(unittest.TestCase):
+    """The count gate reads the reads residency serves, not the flat uses: one
+    flat use inside a loop can be served on every trip (issue #6905)."""
+
+    _GATE = "no consumer reads it from LX"
+
+    def test_an_input_read_every_trip_passes_the_count_gate(self):
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        graph = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+
+        def reason(served_reads):
+            return allocator._input_residency_reason(
+                graph,
+                "value",
+                [0],  # one flat use: the reader inside the loop
+                served_reads=served_reads,
+                partial_lx_reads=frozenset(),
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
+            )
+
+        # The check after the count gate answers, so the count gate passed.
+        with (
+            patch.object(
+                allocator_module, "clone_at_graph_boundaries", return_value=True
+            ),
+            patch.object(
+                allocator, "_is_index_or_indirectly_accessed", return_value=True
+            ),
+        ):
+            self.assertEqual(reason(3), "index tensor or indirectly accessed")
+            self.assertEqual(reason(0), self._GATE)
+
+    def test_a_partial_lx_read_refuses_only_what_the_served_count_admits(self):
+        """``partial_lx_reads`` (the judge's rule, until #7370) refuses an input
+        only when the served count admits it and the flat count would not, so
+        every input the flat count already admitted is judged as on main."""
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        graph = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+
+        def reason(uses, served_reads):
+            return allocator._input_residency_reason(
+                graph,
+                "value",
+                uses,
+                served_reads=served_reads,
+                partial_lx_reads={"value"},
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
+            )
+
+        # The check after the partial-read check answers, so it passed.
+        after = "read after in-place mutation"
+        with (
+            patch.object(
+                allocator_module, "clone_at_graph_boundaries", return_value=True
+            ),
+            patch.object(
+                allocator, "_is_index_or_indirectly_accessed", return_value=False
+            ),
+            patch.object(
+                allocator_module, "_extern_kernel_in_live_range", return_value=False
+            ),
+            patch.object(
+                allocator_module.GraphEditor,
+                "all_uses_are_rewritable",
+                return_value=True,
+            ),
+            patch.object(
+                allocator_module, "buffer_not_read_in_full", return_value=False
+            ),
+            patch.object(allocator_module, "_read_after_mutation", return_value=True),
+        ):
+            # One flat use, read on 4 trips: admitted by the served count only.
+            self.assertEqual(reason([0], 3), "partial/offset read")
+            # Two flat uses: the flat count already admits it.
+            self.assertEqual(reason([0, 1], 1), after)
+            self.assertEqual(reason([0, 1], 5), after)
+
+    def test_an_intermediate_read_every_trip_passes_the_untiled_bar(self):
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        bar = allocator._untiled_residency_bar
+        self.assertIsNone(bar("buf", served_reads=3, graph_output_names=set()))
+        self.assertEqual(
+            bar("buf", served_reads=0, graph_output_names=set()), self._GATE
+        )
 
 
 def _make_context(
@@ -3068,6 +3182,78 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
         ):
             self._run((2, 64, 8, 8), (1, 1))
+
+
+class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
+    """padded_conv_spatial_blocked_vars keeps a padded depthwise conv's channel
+    and padded spatial dims whole, and fails closed when it cannot tell which
+    write vars those are."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
+    _NAMES = ("mb", "out", "i", "j")
+
+    def _run(self, shape, pads, write_vars=None, writes=None, op=DEPTHWISE_CONV2D_OP):
+        # A rank-3 (conv1d) output is [N, C, W_out]: its last var is the width.
+        names = self._NAMES if len(shape) == 4 else ("mb", "out", "j")
+        syms = {n: _isym(n) for n in names}
+        conv = _computed_buffer(
+            shape, name="dwconv", reduction_type=op, reduction_ranges=(3, 3)
+        )
+        conv.data.get_size.return_value = list(shape)
+        conv.data.op_info = {"conv_params": {"pad_i": pads[0], "pad_j": pads[1]}}
+        if writes is None:
+            write = MagicMock(spec=MemoryDep)
+            if write_vars is None:
+                write_vars = [n for n, size in zip(names, shape) if size > 1]
+            write.ranges = {syms[n]: dict(zip(names, shape))[n] for n in write_vars}
+            writes = [write]
+        rw = MagicMock()
+        rw.writes = writes
+        ctx = _make_context(conv, self._PLACEHOLDER_TD, it_space={})
+        with patch(self._PATCH_TARGET, return_value=rw):
+            return padded_conv_spatial_blocked_vars(ctx), syms
+
+    def test_conv2d_blocks_channel_and_padded_axes(self):
+        result, s = self._run((2, 128, 8, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["out"], s["i"], s["j"]})
+        result, s = self._run((2, 128, 8, 8), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_conv1d_blocks_channel_and_width(self):
+        result, s = self._run((1, 128, 128), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_unpadded_conv_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (0, 0))
+        self.assertEqual(result.blocked, set())
+
+    def test_non_depthwise_op_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (1, 1), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, set())
+
+    def test_size_one_dims_have_nothing_to_block(self):
+        # One channel and H_out == 1 squeeze their vars out; only W is blocked.
+        result, s = self._run((2, 1, 1, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["j"]})
+
+    def test_non_memorydep_write_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), writes=[MagicMock()])
+
+    def test_var_count_mismatch_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), write_vars=("mb", "out", "i"))
+
+    def test_symbolic_size_fails_closed(self):
+        with (
+            patch(
+                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                side_effect=TypeError("dynamic"),
+            ),
+            self.assertRaisesRegex(Unsupported, "symbolic output size"),
+        ):
+            self._run((2, 128, 8, 8), (1, 1))
 
 
 class TestFinalMappingConstraints(unittest.TestCase):

@@ -107,6 +107,7 @@ from .scheduler import (
 )
 from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
+from .bool_formats import unify_bool_formats
 from .loop_carries import apply_loop_carries, elide_loop_carry_self_copies
 from .loop_checker import check_loops
 from .loop_node import (
@@ -612,6 +613,9 @@ class CustomPreSchedulingPasses:
             # after checking it the same way.
             apply_loop_carries,
             elide_loop_carry_self_copies,
+            # Bools are stored as fp16 or fp32; give each op's operands one format.
+            # Needs the in-place carries above, to widen a carry's storage.
+            unify_bool_formats,
             propagate_spyre_tensor_layouts,
             validate_ops,
             optimize_restickify_locations,
