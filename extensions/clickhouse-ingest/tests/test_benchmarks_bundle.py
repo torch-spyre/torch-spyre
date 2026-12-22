@@ -56,10 +56,17 @@ def test_a_quality_benchmarks_bundle_validates(tmp_path):
 
 @pytest.mark.parametrize("tier", offline.BENCHMARK_TEST_TYPES)
 def test_every_benchmark_tier_validates(tmp_path, tier):
-    """spyre-bench's own legs included: the DDL's chk_test_type and bundle.schema.json admit
-    bench and bench-quality, so the bundle check is the only thing that ever refused them."""
+    """spyre-bench's own legs and the fvt*/svt* stages included: the DDL's chk_test_type and
+    bundle.schema.json admit every one, so the bundle check is the only thing that refused them."""
     meta = offline.check(_bundle(tmp_path, test_type=tier))
     assert meta["test_type"] == tier
+
+
+def test_the_stage_tiers_are_the_ddls_suite_stages():
+    """offline.py imports no package, so it repeats the stage names as a literal; this is what
+    stops that copy drifting from the CHECK set the rows are written against."""
+    assert set(offline.SUITE_STAGE_TIERS) == schema.SUITE_STAGE_VALUES
+    assert set(offline.BENCHMARK_TEST_TYPES) <= schema.TEST_TYPE_VALUES
 
 
 @pytest.mark.parametrize(
@@ -68,7 +75,7 @@ def test_every_benchmark_tier_validates(tmp_path, tier):
         (
             {"test_type": "unit"},
             EVAL,
-            "test_type perf, quality, bench or bench-quality",
+            r"test_type perf, quality, bench, bench-quality or an fvt\*/svt\* stage",
         ),
         ({"component": None}, EVAL, "names its component"),
         ({}, {"benchmarks": []}, "non-empty"),
@@ -122,6 +129,35 @@ def test_a_benchmarks_bundle_writes_rows_and_a_quality_verdict(tmp_path, monkeyp
     assert len(c.rows[schema.BENCHMARKS.name]) == 2
     (verdict,) = c.rows[schema.ARTIFACT_RESULTS.name]
     assert (verdict["test_type"], verdict["result_kind"]) == ("quality", "performance")
+
+
+SVT = {
+    "benchmarks": [
+        {"name": "svt/serving/granite33-8b", "backend": "spyre", "iterations": 200,
+         "props": {"record_type": "model", "model": "org/m", "concurrency": "64"},
+         "measurements": {"ttft_ms": 41.2, "itl_ms": 7.9, "output_throughput": 1820.0}},
+    ]
+}  # fmt: skip
+
+
+def test_a_measuring_svt_leg_keeps_its_tier_on_a_performance_verdict(
+    tmp_path, monkeypatch
+):
+    """The point of torch-spyre#7437: the rows land, and the verdict is performance at svt, so
+    the run is SVT performance rather than another row of the generic perf class."""
+    monkeypatch.setattr(client, "tables_present", lambda *a, **k: True)
+    c = DryRunClient()
+    root = _bundle(tmp_path, SVT, test_type="svt")
+    meta = offline.check(root)
+    n = bundle.write_generic(c, "spyre_v2", root, meta, AID, RID, {"source": "upload"})
+    (run,) = c.rows[schema.BENCHMARK_RUNS.name]
+    assert n == 1 and set(run["measurements"]) == {
+        "ttft_ms",
+        "itl_ms",
+        "output_throughput",
+    }
+    (verdict,) = c.rows[schema.ARTIFACT_RESULTS.name]
+    assert (verdict["test_type"], verdict["result_kind"]) == ("svt", "performance")
 
 
 def test_quality_is_a_tier_the_ddl_admits():

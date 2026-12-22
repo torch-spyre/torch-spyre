@@ -5,7 +5,7 @@
   "producer": {
     "tool": "sglang",
     "tool_version": "0.4.6",
-    "command": "python -m sglang.bench_serving --num-prompts 200 --max-concurrency 8"
+    "command": "python -m sglang.benchmark.server_traffic --num-prompts 200 --max-concurrency 8"
   },
   "defaults": {
     "backend": "spyre",

@@ -40,6 +40,8 @@ spyre_bench = [
     "core/metric-context.yaml",
     "core/schemas/*.json",
     "core/schemas/tool-output/*.json",
+    # Dimension/metric registries and the envelope schema the resolver reads.
+    "core/registries/*.json",
     "packs/index.yaml",
     "packs/*/pack.yaml",
     "packs/*/schemas/*.json",

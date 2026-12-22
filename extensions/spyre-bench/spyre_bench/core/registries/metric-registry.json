@@ -1,0 +1,151 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "MetricRegistry",
+  "metadata": {
+    "version": "2026.12",
+    "description": "DRAFT seed. Canonical metric names, each with a unit, a direction and -- the part that actually prevents drift -- a written one-line definition. The resolver rewrites a known alias to its canonical name at write time; `unit_aliases` additionally carry `from_unit` and `factor`, so a cross-producer name in a different unit is converted, not just renamed. A name is aliased only ACROSS PRODUCERS, never over a name that already appears in the store: `requests_per_second`, `tokens_per_second`, `completed`, `failed` and `itl_ms` are therefore NOT aliases -- convert_vllm emits them and stored runs carry them, so rewriting them would rename live data. Unit, definition and direction are registry metadata read by the resolver and the dashboard: they are not new columns, and no stored row changes. `alias_rule` says when a name qualifies as an alias at all.",
+    "alias_rule": "An alias may only rename a name whose statistic AND unit are both known. If either is unknown, or the statistic differs (pooled vs per-request), or the vantage point differs (server-side vs client-side), it is not an alias and belongs in a per-harness adapter where the tool's semantics are known. OTel's gen_ai.server.time_to_first_token is server-side and in seconds, so it is prior art only; its client-side counterpart gen_ai.client.inference.time_to_first_chunk is the closer analogue to a vLLM TTFT, and is still not aliased because the statistic is a histogram. A `renamed_to` deprecation is not an alias and is not held to this rule: it renames a name THIS registry once published, so its statistic is known from the registry's own history rather than guessed at from another producer's output. That is why `time_to_first_token_s` is rewritten while the identically statistic-free `ttft_s` is refused."
+  },
+  "metrics": [
+    {
+      "name": "request_throughput",
+      "unit": "req/s",
+      "higher_is_better": true,
+      "stability": "stable",
+      "aliases": [
+        "req_per_sec",
+        "throughput_req_s"
+      ],
+      "definition": "Completed requests divided by the measured wall-clock window. Excludes requests that errored; a run reporting errors should also carry errored_requests.",
+      "alias_note": "Dropped alias(es) requests_per_second: already stored under that name, and aliasing would rename live data."
+    },
+    {
+      "name": "output_throughput",
+      "unit": "tok/s",
+      "higher_is_better": true,
+      "stability": "stable",
+      "aliases": [
+        "output_tokens_per_second",
+        "generation_throughput"
+      ],
+      "definition": "Generated (output) tokens per second across the measured window, counted by the token_count_source the load block names. Excludes prompt tokens."
+    },
+    {
+      "name": "total_token_throughput",
+      "unit": "tok/s",
+      "higher_is_better": true,
+      "stability": "stable",
+      "aliases": [
+        "total_tokens_per_second"
+      ],
+      "definition": "Prompt plus generated tokens per second across the measured window. Not comparable with output_throughput.",
+      "alias_note": "Dropped alias(es) tokens_per_second: already stored under that name, and aliasing would rename live data."
+    },
+    {
+      "name": "mean_ttft_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "stability": "stable",
+      "definition": "Mean time from request submission to its first output token, INCLUDING time queued at the server. Excludes client-side request construction.",
+      "alias_note": "No alias for `ttft_ms`, `mean_ttft`, `time_to_first_token_ms` or `ttft_s`: none of them states both a statistic and a unit, and a per-request or unit-less value does not become a mean in milliseconds by being renamed. A harness whose own spelling is unambiguous maps it in its ADAPTER, where the statistic is known from the tool.",
+      "unit_aliases": {
+        "mean_ttft_s": {
+          "from_unit": "s",
+          "factor": 1000
+        }
+      }
+    },
+    {
+      "name": "p99_ttft_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "stability": "stable",
+      "definition": "99th percentile of the same quantity, computed by the producer over its own requests. NEVER averaged across repeats: the mean of three p99s is not the p99 of the pooled set.",
+      "alias_note": "Per-harness percentile spellings belong in the adapter, not here: p90/p95/p99 vary by release."
+    },
+    {
+      "name": "mean_itl_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "stability": "stable",
+      "definition": "Mean of EVERY inter-token gap, pooled across all requests -- vLLM accumulates `itls += outputs[i].itl` into one flat list and takes np.mean over it, so a request with many tokens weighs more than a short one. NOT the mean of per-request averages. Contrast mean_tpot_ms, which is averaged per request first.",
+      "alias_note": "No global alias: BR reports this in s/token, and a harness that averages per request rather than pooling over gaps is reporting mean_tpot_ms's statistic, not this one. Adapters map it with the tool's semantics declared."
+    },
+    {
+      "name": "mean_tpot_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "stability": "stable",
+      "definition": "Mean over REQUESTS of (end-to-end latency minus TTFT) / (output tokens - 1). vLLM appends one tpot per request and means those, so every request weighs the same. Derived from totals, not measured between tokens -- which is why it differs from mean_itl_ms even on the same run.",
+      "alias_note": "No global alias: BR reports this in s/token, and a harness that pools over gaps rather than averaging per request is reporting mean_itl_ms's statistic, not this one. Adapters map it with the tool's semantics declared."
+    },
+    {
+      "name": "mean_e2el_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "stability": "stable",
+      "aliases": [
+        "mean_e2e_latency_ms"
+      ],
+      "definition": "Mean time from request submission to its last output token, including queueing.",
+      "alias_note": "mean_e2e_latency_ms is SGLang's spelling and states both statistic and unit, so it is a safe global alias."
+    },
+    {
+      "name": "count",
+      "unit": "1",
+      "higher_is_better": null,
+      "stability": "stable",
+      "aliases": [
+        "num_completed"
+      ],
+      "definition": "Number of requests behind the aggregates in this case. Carried so a true pooled mean can be recomputed later from count and sum, rather than averaging already-averaged values.",
+      "alias_note": "Dropped alias(es) completed: already stored under that name, and aliasing would rename live data."
+    },
+    {
+      "name": "errored_requests",
+      "unit": "1",
+      "higher_is_better": false,
+      "stability": "development",
+      "aliases": [
+        "num_errored"
+      ],
+      "definition": "Requests that returned an error. GuideLLM splits every metric by successful/incomplete/errored; this is the minimum version of that, expressible as metric names with no schema change.",
+      "alias_note": "Dropped alias(es) failed: already stored under that name, and aliasing would rename live data."
+    },
+    {
+      "name": "avg_latency",
+      "unit": "s",
+      "higher_is_better": false,
+      "stability": "stable",
+      "aliases": [
+        "average_latency_s"
+      ],
+      "definition": "`vllm bench latency` mean iteration latency, in SECONDS. Named without a unit suffix because that is how it is already stored; the unit here is what prevents it being read as milliseconds.",
+      "unit_aliases": {
+        "avg_latency_ms": {
+          "from_unit": "ms",
+          "factor": 0.001
+        }
+      }
+    },
+    {
+      "name": "elapsed_time",
+      "unit": "s",
+      "higher_is_better": false,
+      "stability": "stable",
+      "aliases": [
+        "duration_s",
+        "wall_clock_s"
+      ],
+      "definition": "Wall-clock duration of the measured window, in seconds."
+    },
+    {
+      "name": "time_to_first_token_s",
+      "unit": "s",
+      "higher_is_better": false,
+      "stability": "deprecated",
+      "renamed_to": "mean_ttft_ms",
+      "definition": "An early spelling in seconds, published by THIS registry -- which is what makes rewriting it sound where aliasing a foreign `ttft_s` is not: the statistic is known from its own history. The resolver rewrites it to mean_ttft_ms, converting the unit, and warns. Present to show how a correction works without a version break -- the gap this fills in BR's additive-only minor lines."
+    }
+  ]
+}

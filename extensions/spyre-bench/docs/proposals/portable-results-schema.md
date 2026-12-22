@@ -1,6 +1,7 @@
 # Proposal: a portable results schema for LLM serving benchmarks
 
-**Status:** Draft, for review
+**Status:** Draft, for review. The resolver, the two registries and the `run_mode` flip have since
+landed in this repository; the dashboard branch (precondition 6) has not.
 **Audience:** spyre-bench maintainers, spyre-dashboard maintainers, and any team uploading
 benchmark results (vLLM, SGLang, llm-d/BR producers, custom wrappers)
 **Scope:** the file a producing team writes, and what spyre-bench accepts. No store or table change.
@@ -83,15 +84,20 @@ and is the only extensible identity model we have. **This proposal standardises 
 
 ### llm-d Benchmark Report (BR) v0.2 — the closest thing that exists
 
-BR solves the same problem and is already emitted by `guidellm`, `inferencemax`, `inference-perf`,
-`vllm-benchmark` and others
-([README](https://github.com/llm-d/llm-d-benchmark/blob/main/benchmark-report/README.md)). It has a
-header shared by every artifact kind (`kind`, `version`, `run`, `producer`, `derived_from`); a
-`scenario.stack[]` whose components split into `metadata`, `standardized` (vendor-neutral `tool`,
-`role`, `replicas`, `model.name`, `accelerator{model,count,parallelism}`) and `native` (the tool's
-own CLI args and env); metrics as `Statistics` objects with a validated `units` string; `run.eid`
-grouping reports of one experiment; a `validate()` returning rule-based issues; and a published JSON
-Schema beside its Pydantic models.
+BR solves the same problem, and reports exist for `guidellm`, `inferencemax`, `inference-perf`,
+`vllm-benchmark` and others — produced, per its
+[README](https://github.com/llm-d/llm-d-benchmark/blob/main/benchmark-report/README.md), by the
+llm-d-benchmark harness or its converter from those tools' **native** output, not emitted by the
+tools themselves. That qualifies the interop claim below: "no team-written post-process" holds only
+once that converter has run.
+
+BR has a header shared by every artifact kind (`kind`, `version`, `run`, `producer`,
+`derived_from`); a `scenario.stack[]` whose components split into `metadata`, `standardized`
+(vendor-neutral `kind`, `tool`, `role`, `replicas`, `model.name`,
+`accelerator{model,count,parallelism}`) and `native` (the tool's own `args` and `envars`); metrics
+as `Statistics` objects with a validated `units` string; `run.eid` grouping the **stages** of one
+run; a `validate()` returning rule-based issues; and a published JSON Schema beside its Pydantic
+models.
 
 **Four things worth taking from it**, all adopted below: a typed system and load description
 rather than one flat bag; a `native` block so raw harness flags are kept without being
@@ -113,8 +119,10 @@ README — not a claim that BR could not be extended:
   line. Per-name stability levels let an early name be corrected without a version break.
 - **Stack-centric**, so op/kernel micro-benchmarks, training and accuracy evals are not obviously
   covered.
-- **Per-stage reports instead of folded repeats**: repeats are grouped by `run.eid` across separate
-  files, where `fold` keeps one file self-describing and therefore easier to upload.
+- **Per-stage reports instead of folded repeats**: a repeat is a separate report, and there is no
+  field that groups one benchmark's repeats -- `run.eid` groups the *stages* of a single run, so
+  folding on it would merge a prefill stage with a decode one. `fold` keeps one file
+  self-describing and therefore easier to upload.
 - **No alias mechanism** — nothing maps `tp` / `tp_size` to `tensor_parallel`, so every converter
   hard-codes its own.
 
@@ -159,7 +167,7 @@ of its own.
 ### The workflow this is designed for
 
 Nothing changes about how a team runs a benchmark. They run **native** `vllm bench` (or
-`sglang.bench_serving`), get its JSON, and then post-process it into their own shape — which is what
+`sglang.benchmark.server_traffic`), get its JSON, and then post-process it into their own shape — which is what
 they already do today, because the native output does not carry the dimensions they care about.
 
 **This proposal is a schema for that post-processed file.** Instead of each team inventing a shape
@@ -189,7 +197,9 @@ BenchmarkResults  ──spyre-bench resolves──>  {"benchmarks": [...]}  ─�
 (what a team writes)                         (internal intermediate)
 ```
 
-The resolved rows are shown in `portable-results-schema/examples/resolved/` **for review only**, so
+The rows in `portable-results-schema/examples/resolved/` are what `spyre-bench resolve-results`
+actually emits for the envelope beside each of them, regenerated from it rather than written by
+hand, and `tests/test_resolve_results.py` pins each pair. They are kept here **for review only**, so
 the correspondence can be checked. A team neither writes nor uploads one.
 
 Resolution belongs in spyre-bench rather than in each team's script, for two reasons that matter:
@@ -200,18 +210,22 @@ Resolution belongs in spyre-bench rather than in each team's script, for two rea
 - **`run.repeat_count` must not be self-reported.** It is trustworthy only because the resolver
   counts the cases that folded; this is why the schema forbids `run.*` in an authored file.
 
-#### Neither upload path accepts the envelope yet
+#### The CLI path resolves the envelope; the dashboard still does not
 
-Worth stating plainly, because it is the actual work item:
+Worth stating plainly, because what is left is now one work item rather than two:
 
 - The ingest's `offline.benchmark_entries` requires a top-level `{"benchmarks": [...]}` list and
-  **refuses** a `BenchmarkResults` file outright.
+  **refuses** a `BenchmarkResults` file outright. That refusal stays, and is why the resolver is a
+  pre-pass: `spyre-bench resolve-results` runs before the ingest sees anything, so what reaches
+  `benchmark_entries` is already generic rows.
 - The dashboard's `_json_kind` sniffer tests for `kind == "Result"` with a `bench/` apiVersion, then
   for a `benchmarks` list. An envelope matches neither, so it falls through to the `vllm` default
-  and is **misclassified**, silently.
+  and `check_vllm` then refuses it with a misleading error.
 
-So the minimum to make the envelope uploadable is: the resolver, plus one `_json_kind` branch that
-recognises `kind: BenchmarkResults`. Until both exist, the only uploadable form is the resolved one.
+So the resolver exists and the remaining gap is one `_json_kind` branch that recognises
+`kind: BenchmarkResults`. Until it lands, what a dashboard upload has to carry is the resolved form,
+which `spyre-bench resolve-results --out` writes. The full list, with the call sites named, is under
+"Preconditions" below; that remaining item is in another repository.
 
 ### Who performs the conversion is a deployment choice, not a schema one
 
@@ -362,10 +376,14 @@ name changes for anyone.
   `BenchmarkId.derive(component, name, tags, disc, disc_keys)` takes the name, so changing it changes
   the benchmark. Measured on the row in the store, with the props held constant throughout:
 
+  Both perturbations below are stated exactly, so they can be reproduced: the digest appended is
+  `_a1b2`, and the reorder moves the `tp4` token ahead of `ds-trace-db2-32k` and `mc-spyre-4card`.
+  The props are `examples/resolved/vllm-serve-single.json`'s throughout.
+
   ```text
   serve_…_tp4_c5_n200_len32768_seqs32_in200      a8cd9900-4e75-53a7-8efa-9a928f43b46f
-  …with a 4-char digest appended                 4c6c0fb9-0f46-5683-b188-fdf0a37c8b55
-  …same tokens in a different order              bb75661b-85d4-518b-a3e0-d15d70dbabf7
+  …with the 4-char digest `_a1b2` appended       4c6c0fb9-0f46-5683-b188-fdf0a37c8b55
+  …with `tp4` moved ahead of `ds-` and `mc-`     bb75661b-85d4-518b-a3e0-d15d70dbabf7
   ```
 
   Three consequences this proposal has to honour:
@@ -405,13 +423,15 @@ rejected or renamed existing kinds — those are now input aliases onto the decl
 `serving` is likewise accepted as input and written as `serve`. Every rewrite is write-time: rows
 already recorded under any of these values keep their id and history untouched.
 
-**Both write routes must change together, in the resolver's release.** `convert_vllm`'s default
-still writes `serving` (`RUN_MODE_OF_SCHEMA`), and the dashboard's run-mode select defaults to
-"Detected from the file", which takes that path. Until both write `serve`, the converter and an
-envelope produce different values for the same run — and the divergence is doubled, because
+**Both write routes must change together, in the resolver's release.** `convert_vllm`'s default now
+writes `serve` (`RUN_MODE_OF_SCHEMA`), flipped in the resolver's own change for exactly that reason;
+the dashboard's run-mode select still defaults to "Detected from the file", which takes that path,
+so it follows only once the dashboard picks the change up. Until both write `serve`, the converter
+and an envelope produce different values for the same run — and the divergence is doubled, because
 `run_mode` is both a hashed prop **and** the first token of the derived name, which is itself a hash
 input. Two ids, one configuration. One line in each, and a precondition of this proposal rather than
-a follow-up.
+a follow-up — items 3 and 6 under "Preconditions", where the second line turns out to live in
+another repository.
 
 Required dimensions are declared per kind, **and the schema enforces them** so prose and schema
 cannot drift. For `serve`: `system.model`, `load.model_type`, `load.token_count_source` and
@@ -420,12 +440,39 @@ no prop and cannot change an id — which is exactly why they can be required wi
 anything, and `examples/vllm-serve-single.json` still resolves onto
 `a8cd9900-4e75-53a7-8efa-9a928f43b46f` with all three declared.
 
-`system.accelerator.{model,count}` is **recommended, not required**: it has no safe default, so
-requiring it would change the id of every benchmark that does not already carry it. A new benchmark
-should state it; an existing one gains it only as a deliberate re-key.
+`system.accelerator.{model,count}` stays **recommended, not required**. That is a decision, not an
+omission, and it was taken by counting rather than by taste: of the seven `BenchmarkResults`
+examples in this folder only `vllm-serve-full.json` and `llm-d-br-imported.json` carry an
+accelerator at all. Neither `accelerator` nor `accelerator_count` has a registry default, so
+omit-if-default cannot absorb them the way it absorbs the three `load` fields — requiring them would
+add **two** props to `vllm-serve-single.json`, `vllm-serve-repeats-existing.json` and
+`vllm-serve-legacy-run-mode.json`, the three examples whose whole purpose is landing on
+`a8cd9900-4e75-53a7-8efa-9a928f43b46f`, the id already in the store. **"Required" and "ids do not
+change" cannot both hold for a field with no default.** The three `load` fields can be required
+only because they have one.
 
-The flat `props` form is a compatibility path and is **exempt** from per-kind requirements — a new
-producer uses the grouped form, where the contract is enforced.
+So the escalation is the same one unknown names get: the resolver **warns** when a `serve` file
+omits the accelerator, and **refuses under `--strict`**. CI uploads run strict, so a new benchmark
+states it from its first upload; an existing one gains it only as a deliberate re-key.
+
+The reviewer's objection to this is correct, and is accepted rather than argued away: a producer
+that states the accelerator and one that omits it **do** resolve to different `benchmark_id`s, so
+two teams measuring the same deployment can land on two series. That is the price of not re-keying
+every `serve` benchmark already recorded, and the warning is what makes the split visible instead of
+silent. The way out of it is item 1 of "what to do about it" below — state every dimension from a
+benchmark's first upload, whether or not it varies yet — not a required field that rewrites history.
+
+The flat `props` form is **no longer exempt** from the per-kind contract. For a flat-form `serve`
+file the schema requires `props.model`, `props.load_model_type`, `props.token_count_source` and
+`props.warmup_included`, under their flat canonical names, exactly as the grouped form requires
+their dotted spellings. Enforcing it costs nothing, which is why it is worth doing: all three load
+fields are omit-if-default, so stating them adds no resolved prop and changes no id.
+`examples/vllm-serve-sweep.json` gained the three fields and
+`examples/resolved/vllm-serve-sweep.json` carries none of them: each matches the registry default, so
+omit-if-default drops all three and the resolved props, the derived name and the id are the ones
+from before the fields were stated — that is the check. An
+exempt flat form would have become the way to avoid thinking about the semantics, which is the
+opposite of what the contract is for.
 
 #### Semantics, not just dimensions
 
@@ -460,8 +507,9 @@ matches the default keys exactly as before. Only a run that genuinely **differs*
 comparable with the series. The same rule removes the other re-keying trap: a dimension written as
 `1` in one file and omitted in another no longer splits a series.
 
-`system.accelerator.{model,count}` has no safe default, so it is required only for **new**
-benchmarks; adding it to an existing one re-keys that benchmark in the ordinary way.
+`system.accelerator.{model,count}` has no default to omit against, which is why it is warned about
+rather than required (above); adding it to an existing benchmark re-keys that benchmark in the
+ordinary way.
 
 The design decisions worth arguing about:
 
@@ -482,7 +530,7 @@ rule: `{run_mode}_{model}[_ds-…][_mc-…][_tp…][_c…][_n…][_len…][_seqs
 
 **Repeats are identity, not an index.** Two cases that resolve to the same props *are* the same
 benchmark measured twice; the file does not need a repeat field. `fold: mean | samples | separate`
-on the envelope says what to do with them, defaulting to the `--repeats` behaviour already shipped.
+on the envelope says what to do with them, **defaulting to `samples`** for the reason set out below.
 
 A producer therefore never writes the repeat count: `run.*` is rejected by the schema, and
 `run_props["run.repeat_count"]` appears only on the **emitted** row, derived from how many cases
@@ -510,6 +558,38 @@ further ways to keep the arithmetic recoverable, both optional:
 
 No histogram storage is proposed: that would need a new row shape, which the governing constraint
 rules out.
+
+**`fold: separate` keeps the repeats apart, and must do it the way the native path already does.**
+One `insert_benchmarks` call per repeat group, with the index carried as the `run.repeat` run prop
+(`REPEAT_PROP` in `spyre_clickhouse_ingest/vllm.py:104`, applied over the grouped entries at
+`vllm.py:553-580`). The index rides on the **entry**, never in `props` or `disc`, and
+`bench_entries` states why (`vllm.py:477-478`):
+
+> `repeat` rides on the entry, never in `props`/`disc`: disc_keys is positional, so adding a
+> key there would re-key every vLLM benchmark already stored.
+
+A resolver that put the index anywhere else would either re-key every stored vLLM benchmark or
+collapse a benchmark's repeats into one row, so `separate` is not a new mechanism — it is the
+existing one, reached from the envelope.
+
+One consequence is worth stating, because it is the one place the resolver's own safety check has to
+bend. A benchmark resolved twice is otherwise refused, rather than left for the writer to merge
+silently with its samples concatenated — but under `separate` the rows of one benchmark *do* share a
+`benchmark_id`, on purpose, and are told apart only by `run.repeat`. So the duplicate check runs per
+`run.repeat` cohort: two rows with the same identity and the same repeat index are still a mistake,
+two rows with the same identity and different indices are the fold working.
+
+**And here is what `samples` costs on the read side**, which this section previously did not say.
+The repeat-aware view `v_bench_results`
+(`extensions/clickhouse-ingest/schema/84-bench-views.sql:66-95`) collapses to one row per
+`(run, benchmark, repeat, metric)` and then derives `n_repeats` as `count()` and `cv_pct` as
+`stddevSamp(v) / abs(avg(v)) * 100` over those groups. A `samples`-folded benchmark **inserts once**,
+so that view reports `n_repeats = 1` and `cv_pct = NULL` however many repeats went into it, and
+whatever `run.repeat_count` says: the spread survives only inside the `samples` array, which no
+shipped view reads. So `samples` is right about the statistics and silent about the spread column,
+and `separate` is the only fold that populates `cv_pct`. Which of the two a team wants is a real
+choice between a correct percentile and a visible variance, not a default to be hidden — and
+closing it properly is the same read-side view named under "Known gaps".
 
 **Note this differs from `convert-vllm --repeats`, which defaults to `mean` and has shipped.** The
 two defaults should converge on `samples`; doing so changes the content of rows that command writes,
@@ -553,7 +633,7 @@ For teams who will not change their harness: drop one file beside the raw output
 }
 ```
 
-The launch script writes it once, next to `bench_all_seq_c5.json`. Upload both, and the nine form
+The launch script writes it once, next to `bench_all_seq_c5.json`. Upload both, and the typed form
 fields are never touched.
 
 #### Noted, but not recommended: vLLM's own `--metadata`
@@ -590,8 +670,30 @@ Why it is not the answer here:
 - **Every value arrives as a string** (`kvstring[1].strip()`), so declared types have to be coerced
   on our side anyway.
 
-It is worth supporting opportunistically — `convert-vllm` lifting unrecognised top-level keys into
-`props` is cheap, and it means a team that *has* used `--metadata` is not punished for it. But the
+It is worth supporting opportunistically — a team that *has* used `--metadata` should not be
+punished for it — but **only through an explicit allowlist, never by lifting unrecognised top-level
+keys**. A `--metadata` pair is indistinguishable from vLLM's own output fields once it has landed,
+because both are plain keys at the top level of the same object, and that output already carries
+`date`, `label`, `request_rate`, `burstiness`, `endpoint_type`, `tokenizer_id`, `duration`,
+`failed` and the `total_*` throughputs. **`date` alone would give every run its own prop and so its
+own `benchmark_id`** — a trend line destroyed by a convenience.
+
+The allowlist is therefore the registry's identity names, spelled out rather than inferred:
+
+```text
+tensor_parallel  pipeline_parallel  expert_parallel  data_parallel  replicas
+max_model_len  max_num_seqs  max_num_batched_tokens  quantization  kv_cache_dtype
+prefill_chunk_size  speculative_tokens  engine  attention_backend  role
+accelerator  accelerator_vendor  accelerator_count  accelerator_memory_gib
+model_revision  dataset  machine_config  load_model_type  token_count_source  warmup_included
+```
+
+plus any `x-<team>.` key, which cannot collide with a future standard name. A registered **alias**
+of one of these (`tp`, `tp_size`, …) is accepted and rewritten; anything else is dropped with a
+warning and refused under `--strict`. Note what the list deliberately excludes: `model`,
+`concurrency`, `num_prompts`, `input_len` and `output_len` are reported by the harness itself, so
+lifting a hand-typed `--metadata` copy of one could contradict the measured value. A pair a team
+wants kept as context goes to `run_props` by name, not by sweeping up what is left. But the
 contract teams write to is the envelope.
 
 ### C. The `ResultsAdapter` profile
@@ -633,6 +735,14 @@ This is the one thing in the proposal that cannot be fixed later, because it is 
 > **A fact goes in `props` if two runs differing in it are not comparable. It goes in `run_props`
 > if they are still comparable.**
 
+Where a fact is written is what decides which it becomes: a dimension stated under `system`, `load`
+or `props` resolves to a prop, and one stated under `run_props` resolves to run context. The
+registry's `role` field is therefore a **cross-check, not a router** — a dimension the registry calls
+`context` found in an identity position, or one it calls `identity` found under `run_props`, warns
+and is refused under `--strict`. Nothing is quietly moved to the side the registry prefers, because
+moving it would change the `benchmark_id` of a row whose author believed they had written something
+else; the producer is told it disagrees with the registry and decides.
+
 Applied:
 
 | Fact | Where | Why |
@@ -654,11 +764,13 @@ already shaped `{"benchmarks": [...]}`. An envelope carrying the same props reso
 
 **Rows written through the native vLLM bundle path do not.** `kind: vllm` is keyed *positionally*
 over `BENCH_ID_KEYS` / `SWEEP_ID_KEYS`, which include `record_type` and exclude `model`. The generic
-path hashes `sorted(props)` instead, so the same run keyed both ways gives two different ids:
+path hashes `sorted(props)` instead, so the same run keyed both ways gives two different ids. Taking
+the 10 props of `examples/resolved/vllm-serve-single.json` plus the `record_type: model` the native
+path also keys, under the same name:
 
 ```text
-native  (SWEEP_ID_KEYS)  1f0dae3b-7912-5a82-9acd-cfe66daa2be0
-generic (sorted props)   3bdf4202-0ec8-56dd-990a-1eb917607614
+native  (SWEEP_ID_KEYS)  19c92f74-621f-5f43-9663-62015e1e6ed0
+generic (sorted props)   1ec6fff3-5aad-5d63-976c-a4385ce7ea86
 ```
 
 So **a team moving from the native bundle to `BenchmarkResults` restarts every series.** Most
@@ -685,7 +797,7 @@ trend line restarts. Measured on the example in this folder:
 |---|---|
 | the 10 props of `vllm-serve-single.json` | `a8cd9900-4e75-53a7-8efa-9a928f43b46f` |
 | the same 10 **plus** `kv_cache_dtype: "fp8"` | `1914e503-d112-556b-87dc-bf9cc26c36c7` |
-| the same 10 **plus** `x-aiops.trace_window` | `21d22caf-a3b2-5649-8e3f-43cf17d4edef` |
+| the same 10 **plus** `x-aiops.trace_window: "2026-11-peak"` | `21d22caf-a3b2-5649-8e3f-43cf17d4edef` |
 
 So "a new dimension is a key in a file rather than a code change" is true of the **mechanism** — no
 flag, no form field, no release — but it is not free of consequence in the **data**. The cost simply
@@ -785,6 +897,19 @@ exists to stop. An unknown name warns by default, but a **`--strict` resolve fai
 name colliding with a `stable` one in a different spelling fails always. CI uploads should run
 strict; a person exploring should not be blocked.
 
+Which unknown `--strict` refuses is narrower than "unknown", and the asymmetry is deliberate. An
+unregistered **prop** name is the one it refuses, because an unregistered spelling in an identity
+position is how one dimension becomes three incomparable series. An unregistered **run prop** name
+only ever warns: run props are never hashed, so a spelling there cannot split anything, and refusing
+them would make `llm-d-br-imported.json` — whose `br_*` provenance fields belong to the importing
+harness, not to us — unresolvable under strict, which is the one file the import exists to prove.
+An unregistered **metric** name only ever warns for the same kind of reason: a run's
+`--metric-percentiles` decide which percentile names exist, so an unseen one is normal and keys
+nothing. What fails whatever `--strict` says is a value that cannot be keyed at all — a float in an
+`integer` dimension (`4.0`, which JSON Schema calls an integer, so only the resolver can catch it)
+and two spellings of one dimension in one block. `--strict --no-schema` is itself refused as
+contradictory: a strict resolve includes the schema by definition.
+
 ## A vocabulary, not a restriction
 
 Open props solve extensibility and create a new problem: three teams spelling one dimension
@@ -849,9 +974,15 @@ Seed dimension vocabulary: `run_mode`, `system.model.{name,revision}`,
 
 ### Provenance and validity
 
-Recorded as `run_props` keys, so none of it splits a series: `producer.{tool,tool_version}`, a
-**redacted** `command`, `seed`, `image` digest, `ci_run_url`, and `invalid_reasons` — a list of why a
-run should not be trusted, which AIPerf carries. GuideLLM's split of metrics
+Recorded as `run_props` keys, so none of it splits a series: `producer.{tool,tool_version}`, `seed`,
+`image` digest, `ci_run_url`, and `invalid_reasons` — a list of why a run should not be trusted,
+which AIPerf carries. The envelope's `producer.command` and `producer.adapter` are accepted in the
+authored file and deliberately **not** stamped onto a row. The schema tells a producer to redact
+secrets and hostnames from `command`, but that is an instruction, not an enforced rule: a command
+line carries filesystem paths and sometimes a token, nothing here specifies what redaction means, and
+a row is readable by everyone the store is. Stamping it would move the redacting onto whoever next
+reads the row, so it stays in the file the producer wrote, where they can still see it.
+GuideLLM's split of metrics
 by successful / incomplete / errored requests is the related idea on the measurement side; it is
 expressible today as metric names and needs no schema change.
 
@@ -880,7 +1011,8 @@ at all**.
 - **Import**: a `ResultsAdapter` for BR, mapping `scenario.stack[].standardized` to `system.*`,
   `scenario.load.standardized` to `load.*`, the `native` blocks to `native.*`, and BR `Statistics`
   to `measurements` with units converted through the metric registry. Repeats arrive as separate
-  reports sharing `run.eid`, so the adapter groups on it and folds.
+  reports and **cannot** be grouped by `run.eid`, which identifies the stages of one run; the adapter
+  groups them by matching resolved identity, which is what `fold` already does.
 - **Export**: emit BR from stored rows, so results measured here are usable by that ecosystem.
 - **The real design work is the identity mapping** — which BR fields are identity — because BR
   itself does not say. The table above is the answer for the fields that overlap; the rest is the
@@ -909,24 +1041,142 @@ pressure for per-dimension ones:
 - attach a `BenchmarkResults` or `RunMetadata` file alongside the results;
 - show the resolved props and run_props read-only, so a reviewer can see what identity will be
   recorded before uploading;
-- offer **one** free-form key/value editor for ad-hoc additions, replacing the nine typed inputs.
+- offer **one** free-form key/value editor for ad-hoc additions, replacing the typed inputs.
 
-The nine existing fields stay as a convenience for a one-off upload with no sidecar. They stop
+The existing typed fields stay as a convenience for a one-off upload with no sidecar. They stop
 being the only way in, which is what makes the next request a file rather than a pull request.
+
+## Preconditions: what has to exist before an envelope can be uploaded
+
+**Everything here is now implemented except item 6, which is not in this repository, and saying so
+precisely is still part of the proposal.** The resolver reads the envelope, so every claim above
+about what it does is a claim about shipped code, and the files in
+`portable-results-schema/examples/resolved/` are its output, regenerated from the envelope beside
+each of them. The call sites stay named below, because each one is the argument for why the item is
+shaped the way it is, and because item 6 still has to be found by whoever picks it up.
+
+### 1. The resolver, `spyre-bench resolve-results`
+
+`BenchmarkResults` → `{"benchmarks": [...]}`: merge `defaults` per flattened leaf, canonicalise each
+grouped path to its flat registry name, drop omit-if-default values, rewrite metric aliases, derive
+each `name`, fold repeats, and stamp the trust chain. Everything the sections above specify, in one
+place, because "name derivation must be one implementation" is the reason it is not in each team's
+script.
+
+Done, as `spyre_bench/resolve_results.py`, registered in `cli.py` as
+`spyre-bench resolve-results FILE [FILE ...] [--out PATH] [--strict] [--no-schema]`. Both registries
+and the envelope schema ship inside the package, at
+`spyre_bench/core/registries/{dimension-registry,metric-registry,results.schema}.json` — copies of
+this folder's `examples/well-known-names.json`, `examples/metric-registry.json` and
+`results.schema.json`, which a test holds byte-identical. They are copied rather than read out of
+the docs tree because an installed package has no docs tree, and the drift that copying risks is the
+worst kind there is: the registry is what decides which spelling is canonical, so a package
+resolving against a different one would write a different benchmark under the same name.
+
+### 2. The ingest refuses the envelope twice, and keeps doing so
+
+`spyre_clickhouse_ingest/offline.py:489-497` (`benchmark_entries`) hard-requires a non-empty
+top-level `"benchmarks"` list and raises `BundleError` otherwise, and `offline.py:506-516` then
+enforces a closed per-row key set — `{name, props, backend, measurements, iterations, run_props,
+tags}` — rejecting anything outside it. **Neither check is to be relaxed, and neither was.** The
+resolver produces generic rows *before* `benchmark_entries` ever sees the file, which is what fixed
+the shape of the work: a pre-pass in spyre-bench, not a second accepted shape in the ingest. Nothing
+under `extensions/clickhouse-ingest/` had to change for the envelope at all.
+
+### 3. `RUN_MODE_OF_SCHEMA` has flipped to `serve`, in the resolver's own release
+
+`convert_vllm.RUN_MODE_OF_SCHEMA` now maps the `serve` schema to the label `serve`
+(`spyre_bench/convert_vllm.py:76`, read at `:305`), flipped in the **same** change as the resolver,
+because `run_mode` is both a hashed prop **and** the first token of the derived name, which is itself
+a hash input. Flipping it alone would have given two ids for one configuration. `serving` stays an
+accepted *input* spelling (`_SCHEMA_OF_RUN_MODE`), so no file a producer already writes is rejected.
+
+The comment that justified the old value as matching "the sweep cases in the shared catalog
+(catalogs/llm, examples/real-vllm-bench)" was rewritten with the flip, because that justification
+did not hold:
+
+- the shared catalog it names, `spyre_bench/catalogs/llm`, declares no `run_mode` anywhere — it
+  holds datasets, models, environments and stores, not benchmark cases — so it cannot be what pins
+  the spelling;
+- every shipped suite case under `spyre_bench/suites/llm-serving/` already declares
+  `run_mode: serve` — `serve-aiops`, `serve-all-sequences`, `serve-cics`, `serve-db2`, `serve-ims`,
+  `serve-rag`, `serve-tls`, `serve-pooling` and both multimodal cases;
+- the only `run_mode: serving` left anywhere is the three
+  `examples/real-vllm-bench/decoder/serving-qwen05b-tp1-c{1,4,16}.yaml` identity blocks, and those
+  are `profile: vllm-sweep` — the **native** ingest path, whose discriminators are authored in the
+  YAML and are not read from a converter default.
+
+So the flip was one line in `convert_vllm.py` and no change to any shipped suite. Its other half is
+in the dashboard (item 6), and is the one part of this still outstanding.
+
+### 4. The golden test pinning the name builder
+
+The registry-driven name builder has to be proved **equal** to `convert_vllm.case_name`
+(`convert_vllm.py:277-286`), because the name is a hash input and a single changed token is a new
+`benchmark_id`. `case_name` is a pure token join over two hard-coded tables, `_NAME_SLUG_TOKENS` and
+`_NAME_TOKENS` (`convert_vllm.py:122-128`), so the test is cheap, and the registry's `name_token`,
+`name_token_style` and `name_order` fields are exactly those two tables restated as data. Until that
+test is green the registry is not allowed to own the name.
+
+Done, in `tests/test_resolve_results.py`, and over more than a sample: every subset of the ten
+dimensions that carry a token, against three models and three run modes, plus a check that the
+registry's token list *is* the converter's two tables in the converter's order — a strict superset by
+exactly one entry, `request_rate`, which the converter has no flag for. Anything else appearing there
+would change a derived name and so re-key a benchmark, which is why it is pinned as data equality and
+not only as output equality.
+
+### 5. `unit.<metric>` run props: yes, the resolver emits them
+
+Decided here rather than left open. The native path already writes one `unit.<metric>` run prop per
+metric from `metric_unit` (`vllm.py:496-499`, with the suffix rules at `vllm.py:184-195`), and the
+generic converter path writes none — `convert_vllm.build_run_props` (`convert_vllm.py:234-248`)
+emits only `arch`, the uploader's notes and the trust chain. The metric registry carries the unit
+per name anyway, so a resolver that emits nothing here is a gratuitous asymmetry: the same metric,
+uploaded two ways, would be labelled on the dashboard one way and not the other. Run props are never
+hashed, so adding them re-keys nothing and no existing row changes.
+
+Done, and the **source order matters**, because the two sources can disagree: the metric registry's
+own `unit` wins, and the suffix rules of `metric_unit` fill in only for a metric the registry does not
+know — `_ms` → ms, `latency` → s, `_pct_` → %, `_mb` → MB, nothing otherwise, in which case no
+`unit.<metric>` prop is written at all. That way a registered metric is labelled by the definition
+that was reviewed, an unregistered percentile is still labelled the way the native path labels it,
+and a name whose unit nobody knows is not guessed at. A metric whose registry unit contradicts its
+suffix is a registry bug to fix in the registry, not something for the resolver to arbitrate.
+
+### 6. Two items are in `spyre-dashboard` and cannot be done in this repository
+
+**The one precondition still open**, and the reason is that there is no dashboard code here. It
+lives in `spyre-dashboard`, referenced from
+`extensions/clickhouse-ingest/docs/table-formats.md:213`, so two of these items are out of reach
+from this repository:
+
+- the `_json_kind` sniffer needs a branch for `kind: BenchmarkResults`, or an envelope falls through
+  to the `vllm` default and `check_vllm` refuses it with a misleading error;
+- the run-mode select defaults to "Detected from the file", which takes `RUN_MODE_OF_SCHEMA`'s
+  value, so it has to flip to `serve` with item 3.
+
+**A companion issue must be filed in that repository and linked from this one**, and item 3 having
+landed here is what makes it urgent rather than hypothetical: until the dashboard picks the new
+default up, a converter writing `serve` and a dashboard still writing `serving` are two ids for one
+configuration, which is the exact failure the flip exists to remove. Nothing in the store moved — the
+rows already written under either spelling keep their id — but the window in which the two routes
+disagree is open now, and closing it is the dashboard's half.
 
 ## Migration
 
 1. **Nothing breaks.** The envelope converts to exactly the rows `convert-vllm` emits today; the
    store sees no new shape, so existing identities and trend lines are untouched.
-2. **First:** publish the schema and a reference post-processor, and teach `spyre-bench` to read a
-   `BenchmarkResults` file into ingest rows. A team's custom JSON becomes compliant by changing
-   their post-process step — the only thing that has to move for the first team to be unblocked.
+2. **First, and done:** publish the schema and teach `spyre-bench` to read a `BenchmarkResults` file
+   into ingest rows — `spyre-bench resolve-results`, with the schema and both registries shipped in
+   the package. A team's custom JSON becomes compliant by changing their post-process step, which is
+   the only thing that has to move for the first team to be unblocked. The reference post-processor
+   named here is still unwritten; the seven examples are what a team has to read from instead.
 3. `convert-vllm`'s output becomes `BenchmarkResults` (see review question 0), so the fallback route
    and the team route share one format and one resolver.
-4. `convert-vllm` gains `--props k=v` / `--run-props k=v`, making the nine flags a shorthand rather
-   than the vocabulary.
+4. `convert-vllm` gains `--props k=v` / `--run-props k=v`, making its 15 value flags a shorthand
+   rather than the vocabulary.
 5. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
-6. The nine dashboard fields stay; the free-form editor and the envelope attachment are added.
+6. The typed dashboard fields stay; the free-form editor and the envelope attachment are added.
 7. Optional, only if asked for: the `RunMetadata` sidecar, and lifting `--metadata` keys from raw
    files for teams that already used them.
 
@@ -935,7 +1185,12 @@ being the only way in, which is what makes the next request a file rather than a
 - **No table or store change.** `benchmarks` / `benchmark_runs` already take open prop maps.
 - **No change to the fixed-key profiles.** They cannot absorb new keys without re-keying history;
   new dimensions go through `generic`.
-- **No implementation.** This is the format, for review, before any code moves.
+- **No change to any stored row.** The resolver has since landed, so this is no longer a document
+  with no code behind it, but what it added is a pre-pass: an envelope becomes the generic rows the
+  ingest already took, and the two deliberate additions to those rows — a `unit.<metric>` prop per
+  metric and `registry_version` — are both run props, which are never hashed. No `benchmark_id`
+  moved. "Preconditions" still names the call sites, now as the record of what it touched and of the
+  one item left.
 
 ## Who writes each field
 
@@ -980,24 +1235,59 @@ Small, but each is something an earlier draft of this document asserted wrongly.
   can set `purpose: nightly` and so join baseline windows. That is deliberate, but it is an
   exception, and the receiving channel should be able to override it. `run.trust` stays unwritable,
   which is the part that cannot be relaxed.
-- **The native path writes `unit.<metric>` run props and the resolver does not.** Whether it should,
-  now that a metric registry carries the unit, is an open call.
+- **The native path writes `unit.<metric>` run props and the generic converter path does not.**
+  Settled and done: the resolver emits them, because the registry carries the unit anyway and run
+  props are not hashed. Precondition 5, which also states which of the two unit sources wins.
+- **`producer.command` is accepted but not recorded.** An earlier draft of this document said a
+  redacted `command` was recorded as a run prop. It is not, and neither is `producer.adapter`: see
+  "Provenance and validity" for why a command line is left in the authored file.
 
 ## Deferred to follow-ups
 
-Agreed as worth doing, not done here: typing integral dimensions as `integer` and matching reserved
-keys case-insensitively in the schema (`4.0`, `Run.trust`, `Upload_id` and a blank `name` are all
-still accepted); emitting a `run.repeat` index per repeat under `fold: separate`, as
-`vllm.write_benchmarks` does, so the repeat-aware views see them; re-deriving the BR adapter from
-the live `br_v0_2_example.yaml` and schema and using it as a test fixture; retargeting the SGLang
-adapter at `sglang.benchmark.server_traffic` (the old module was removed), including parsing its
-non-JSON `Infinity` and taking concurrency and prompt count from the run arguments rather than the
-measured output; and an explicit allowlist for any `--metadata` lifting, since vLLM's own top-level
-`date` would otherwise make every run its own benchmark.
+Done since the first draft, and no longer deferred: integral dimensions are typed (`4.5` and `"4"`
+are both refused); reserved keys match case-insensitively (`Run.trust`, `Upload_id`, `Round`,
+`Claim.x`); a blank `name` is refused; the per-kind `serve` contract is enforced on the flat form as
+well as the grouped one; the BR adapter is re-derived from the live BR schema and example; the
+SGLang adapter targets the current module and takes concurrency and prompt count from the run
+arguments rather than the measured output; the `run.repeat` index under `fold: separate` is
+specified above against the call sites that already emit it; and the `--metadata` allowlist is
+written out in full.
+
+Still deferred, each because it is work rather than a decision: a test fixture built from the live
+BR example and schema so a BR revision breaks the adapter loudly; `count`/`sum` beside the
+percentiles as ordinary metric names, so a pooled mean can be recomputed from stored rows; and the
+one-line written *definition* for every metric in the registry, which review question 8 splits from
+the mechanism.
+
+Note what is **not** on either list: the integral typing has a floor JSON Schema cannot lift. A JSON
+`4.0` validates as `integer`, so only the resolver can reject it, and `$defs.systemBlock` says so in
+its own description rather than implying the schema catches it.
+
+## How the schema is validated: settled, with `engine.SUBSET` left alone
+
+The earlier draft listed `gen-schemas` as an open problem. It is closed, and the answer is that the
+envelope keeps a **hand-maintained schema outside `gen-schemas`**, validated in CI by the full
+`jsonschema` library.
+
+- `results.schema.json` depends on `not`, `oneOf`, `propertyNames` and `minProperties` for the
+  reserved-key rules, the one-spelling-per-dimension rule and the boolean refusals. None of the four
+  is in the stdlib validator's keyword subset (`spyre_bench/engine.py:109-136`).
+- `gen-schemas` forces an `{apiVersion, kind, metadata, spec}` shape, and `BenchmarkResults` is not
+  one of its authored kinds, so it could not generate this schema even if the keywords were there.
+- **`engine.SUBSET` is therefore not extended.** Every shipped schema runs through that validator;
+  adding keywords to it to serve one document that it does not generate buys nothing and widens the
+  surface of the validator that does gate real resources.
+
+Instead `extensions/spyre-bench/tests/test_docs_proposal_results.py` validates the schema and all
+seven examples with `Draft202012Validator` and re-derives the figures and `benchmark_id`s this
+document quotes from the `resolved/` file each describes, and `tests/test_resolve_results.py` pins
+the resolver's own output against those same files. Both are wired into the `bench-conformance`
+workflow beside the other docs tests, so a claim in this document that stops reproducing fails CI.
+That is the part worth having: the counts and the ids are what rotted between review rounds.
 
 ## Known gaps in this draft
 
-Two remain, and neither can be settled inside this document.
+One remains, and it cannot be settled inside this document.
 
 - **"Percentiles never averaged" holds only up to the resolver.** The envelope stops *this* layer
   averaging them, but the read side still aggregates stored samples, so a headline p99 under
@@ -1005,11 +1295,6 @@ Two remain, and neither can be settled inside this document.
   surfaces the stored percentile instead of an average of it — out of scope here by the governing
   constraint, and stated so the claim is not read as wider than it is. `fold: separate` likewise
   still merges into one fact row at the writer.
-- **`spyre-bench gen-schemas` cannot generate this schema.** It forces
-  `{apiVersion, kind, metadata, spec}`, and the engine's fallback validator subset has no `not`,
-  `oneOf` or `propertyNames`, which the reserved-key and boolean rules depend on. Either the
-  envelope adopts that four-key shape, or it keeps a hand-maintained schema outside `gen-schemas`.
-  A decision, not a gap to close by writing more of this document.
 
 ### Reconciling with `core/metric-context.yaml`
 
@@ -1052,23 +1337,85 @@ stays context, and is never hashed.
    spelling of a `stable` name. Is that the right place to draw the line?
 4. Is `x-<team>.` the right escape hatch for private dimensions, or should everything be registered?
 5. Is `fold` right in the envelope, defaulting to `samples`, rather than a converter flag?
-6. Who owns the two registries, and what is the SLA for adding a name? The metric registry needs an
-   owner who can write the one-line *definitions*, which is the part that actually prevents drift
-   and the part nobody enjoys.
+6. **Who owns the two registries, and what is the SLA for adding a name?** The metric registry needs
+   an owner who can write the one-line *definitions*, which is the part that actually prevents drift
+   and the part nobody enjoys. A shape is proposed, **and it needs a named owner this document
+   cannot supply** — nobody has agreed to it, and inventing a name here would only make the gap
+   harder to see:
+   - **Dimension names** are review-only: a one-line entry in `well-known-names.json`, approved by
+     any spyre-bench maintainer, **two working days**. Low risk, because an unknown dimension
+     already warns rather than failing, so the registry entry is catching up with a prop that works
+     either way.
+   - **Metric names** need the owner, because the entry is not a name but a *definition* — what the
+     statistic is over, which vantage point it is measured from, and what it excludes. The SLA is
+     **five working days to a `development` entry** (unit, direction, aliases, a provisional
+     definition) and **no SLA at all for promotion to `stable`**, which happens when the owner is
+     satisfied the definition is right. That asymmetry is deliberate: `development` is cheap to
+     correct, `stable` freezes a meaning, and the stability levels exist precisely so the two can be
+     separated.
+   - **Both files move with a schema revision**, so an entry added between releases is read only by
+     resolvers at or after the `registry_version` the row records.
+   - Escalation when the SLA is missed is `x-<team>.`, which costs nothing and can be renamed once
+     the entry lands. A team is never blocked on the registry.
 
-7. **`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.** Should
-   the shipped converter's default change to match? It alters the content of rows that command
-   writes — one sample becomes three — so it is a deliberate change, not a tidy-up. Recommendation:
-   change it, in the same release as the resolver, and say so in the release note.
+7. ~~**`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.**~~
+   **Settled: changed, in the resolver's own release.** `convert_vllm.DEFAULT_REPEAT_METRICS` is
+   now `samples`, so a folded row carries every repeat's value and one configuration lands the same
+   whether it arrived through the converter or through `resolve-results`. This alters the content
+   of rows that command writes — one sample becomes three — so it is called out as a behaviour
+   change, not a tidy-up, and `--repeat-metrics mean` restores the old output exactly. The store
+   means a multi-sample metric for display, so the headline number is unchanged and the spread now
+   survives as `cv_pct`; no identity moves, because `measurements` is not hashed.
 8. **Is the metric registry in scope here, or a follow-up?** It is the highest-value item in the
    review and the largest: writing a defensible one-line definition for every serving metric is the
    work, not the file format. A credible split is the *mechanism* here (registry file, alias
    rewriting, `registry_version` on the row) with the *content* filled in incrementally.
+
+   **Proposed answer: the mechanism is in scope for the first implementation, the content is not.**
+   The mechanism has to be in, because a row that was resolved without `registry_version` cannot
+   later be told apart from one resolved against an early registry, and retrofitting that stamp
+   means guessing at rows already in the store — the one part of this that genuinely cannot be
+   deferred. The content cannot be in, because it is not sized: the first implementation ships
+   `development` entries for exactly the metrics the seven examples use, every other name resolving
+   to `development` with a warning as the stability rules already say. Nothing is promoted to
+   `stable` in the first release. The test of this split is that the first release can be reviewed
+   without anyone having to agree what `mean_itl_ms` excludes.
 9. **Canonical wire format: this envelope with a BR converter, or BR with an identity layer added?**
    The answer proposed here is the former, because BR has no identity model and a fixed schema — but if BR
    gains an identity layer upstream, that calculus changes, and taking their format would cost us
    less than maintaining ours.
+
+   **Proposed answer: this envelope, with BR as an import and export format, and the decision
+   revisited when BR ships an identity model.** The asymmetry is that an identity layer is the
+   expensive half and the open map is the cheap half: adding `props`/`run_props` keying on top of BR
+   means deciding for every BR field whether it is hashed (question 10), while adding BR's record
+   structure on top of this envelope is a converter. We are also not in a position to make BR
+   additive-only minor versions carry a per-name stability level, which is what lets an early unit
+   be corrected without a version break. So: build the import adapter first — it is the item with
+   the most leverage and it is the thing that would be needed under either answer — and treat the
+   choice of wire format as reversible rather than settled. What makes it reversible is that nothing
+   in the store is BR-shaped or envelope-shaped: both resolve to the same generic rows.
 10. **Which BR fields are identity**, beyond the overlap already decided above?
+
+    **Proposed answer**, to be checked against a live BR report rather than its README. The split
+    follows the same rule as everything else — would two runs differing in it be comparable?
+
+    | BR field | Where | Why |
+    |---|---|---|
+    | `scenario.stack[].standardized.{model.name,accelerator.{model,count},parallelism.*,replicas,role}` | `props` | already decided above; these are the fields that overlap |
+    | `scenario.stack[].standardized.tool` | `props`, as `engine` | two engines are two implementations |
+    | `scenario.load.standardized.*` | `props` | the workload is the benchmark |
+    | `scenario.stack[].native.*` | `run_props`, under `native.<tool>.*` | context, unless the registry knows the name and the adapter states the promotion |
+    | `scenario.stack[].metadata.*` | `run_props` | it is metadata in BR's own naming |
+    | `run.eid`, `run.*` timestamps | `run_props` | `run.eid` groups the **stages** of one run, so it is provenance; it is not a repeat index and must not be folded on |
+    | `producer.*`, `derived_from`, `version`, `kind` | `run_props` or dropped | which run produced the file, not which measurement |
+    | `validate()` issues | `run_props`, as `invalid_reasons` | the AIPerf pattern, already adopted |
+
+    The two that are genuinely arguable: **`replicas`** (identity here, because two replicas of a
+    model serve a different workload per replica) and **`role`** (identity here, because a prefill
+    number and a decode number are not one series). Both would be defensible as run context in a
+    deployment where they do not vary, which is exactly the "guessing wrong towards `props` costs a
+    re-key" trade-off above, and is why they are stated here rather than left to each adapter.
 11. **Should `image` really be run context?** It is called out as a judgement call because baselines
     (vllm-ascend) treat the build as identity while trend lines cannot. If both are wanted, the
     answer may be that a *baseline* pins the image in its own record, not that the row hashes it.

@@ -7,6 +7,7 @@
   "required": [
     "apiVersion",
     "kind",
+    "defaults",
     "cases"
   ],
   "additionalProperties": false,
@@ -89,14 +90,15 @@
   },
   "$defs": {
     "propValue": {
-      "description": "A string or a number; never a boolean (the ingest refuses them) and never null. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark. A default is compared after DerivedId.norm(str(v)), so 0, \"0\" and 0.0 are the same value for omit-if-default; a declared default is immutable once the registry is published, because changing it would start writing a prop that used to be omitted.",
+      "description": "A string or a number; never a boolean (the ingest refuses them), never null and never an empty string -- an empty value would add a bare `dataset=` prop that convert_vllm drops, so the two routes would key differently. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark. A default is compared after DerivedId.norm(str(v)), so 0, \"0\" and 0.0 are the same value for omit-if-default; a declared default is immutable once the registry is published, because changing it would start writing a prop that used to be omitted.",
       "type": [
         "string",
         "number"
       ],
       "not": {
         "type": "boolean"
-      }
+      },
+      "minLength": 1
     },
     "propTree": {
       "description": "A nested authoring block (system, load). The resolver flattens it AND canonicalises each path to the flat prop name the store already hashes: {\"parallelism\": {\"tensor\": 4}} under `system` is stored as the prop `tensor_parallel`, NOT as `system.parallelism.tensor`. A path the DimensionRegistry does not know cannot be canonicalised: it warns and is stored under its dotted path, and fails under --strict.",
@@ -117,11 +119,11 @@
       "maxProperties": 64
     },
     "propName": {
-      "description": "A well-known name from the registry, or any other name (warned, and refused under --strict). A team-private dimension takes an `x-<team>.` prefix. Refused outright: `run.*` (the engine's namespace), and the ingest's own reserved keys `upload_id`, `round` and the `claim.` prefix (spyre_clickhouse_ingest.offline RESERVED_RUN_KEYS / RESERVED_PREFIXES) -- a producer must not be able to assert its own provenance or trust.",
+      "description": "A well-known name from the registry, or any other name (warned, and refused under --strict). A team-private dimension takes an `x-<team>.` prefix. Refused outright, and matched case-insensitively so `Run.trust` and `Upload_id` cannot slip through: `run.*` (the engine's namespace), and the ingest's own reserved keys `upload_id`, `round` and the `claim.` prefix (spyre_clickhouse_ingest.offline RESERVED_RUN_KEYS / RESERVED_PREFIXES) -- a producer must not be able to assert its own provenance or trust.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^(?!run\\.)(?!claim\\.)(?!upload_id$)(?!round$)[A-Za-z0-9_][A-Za-z0-9_.:@/-]*$"
+      "pattern": "^(?![Rr][Uu][Nn]\\.)(?![Cc][Ll][Aa][Ii][Mm]\\.)(?![Uu][Pp][Ll][Oo][Aa][Dd]_[Ii][Dd]$)(?![Rr][Oo][Uu][Nn][Dd]$)[A-Za-z0-9_][A-Za-z0-9_.:@/-]*$"
     },
     "props": {
       "description": "Identity. Two cases differing in any prop are two benchmarks, because the ingest hashes every prop in sorted order. A fact belongs here when two runs differing in it are NOT comparable.",
@@ -164,62 +166,52 @@
           "maxItems": 32
         },
         "props": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/props"
-            },
-            {
-              "properties": {
-                "run_mode": {
-                  "enum": [
-                    "serve",
-                    "throughput",
-                    "latency",
-                    "prefill_only",
-                    "decode_only",
-                    "generate",
-                    "op_benchmark",
-                    "serving",
-                    "offline_throughput",
-                    "kernel"
-                  ]
-                }
-              },
-              "description": "A run_mode given in the flat props form takes the same values as the sibling field; a kind the registry does not know is refused, not guessed."
-            }
-          ]
+          "$ref": "#/$defs/propsBlock"
         },
         "run_props": {
           "$ref": "#/$defs/runProps"
         },
         "run_mode": {
-          "description": "The benchmark kind. The stored values are core/metric-context.yaml's enum (serve, throughput, latency, prefill_only, decode_only, generate, op_benchmark); `serving`, `offline_throughput` and `kernel` are accepted as input and rewritten to `serve`, `throughput` and `op_benchmark` by the resolver. Rewriting is write-time only; stored rows are untouched.",
-          "enum": [
-            "serve",
-            "throughput",
-            "latency",
-            "prefill_only",
-            "decode_only",
-            "generate",
-            "op_benchmark",
-            "serving",
-            "offline_throughput",
-            "kernel"
-          ]
+          "$ref": "#/$defs/runMode"
         },
         "system": {
-          "description": "What was measured: model, accelerator, parallelism, engine, limits. Flattened to `system.*` props -- identity.",
-          "$ref": "#/$defs/propTree"
+          "$ref": "#/$defs/systemBlock"
         },
         "load": {
-          "description": "The workload: load model, concurrency or rate, dataset, token-count source, warmup. Flattened to `load.*` props -- identity.",
-          "$ref": "#/$defs/propTree"
+          "$ref": "#/$defs/loadBlock"
         },
         "native": {
           "description": "Raw harness flags, kept verbatim. Flattened to `native.<tool>.<flag>` RUN props, never identity: nothing has to be promoted to a key just to survive.",
           "$ref": "#/$defs/nativeTree"
         }
-      }
+      },
+      "description": "Merged into every case; a case's own key wins. The merge is DEEP, per dotted leaf. Exactly one of `run_mode` or `props.run_mode` must be given: without it no per-kind contract fires and a file with no kind at all would validate.",
+      "oneOf": [
+        {
+          "required": [
+            "run_mode"
+          ],
+          "description": "The grouped form states the kind as a sibling field."
+        },
+        {
+          "required": [
+            "props"
+          ],
+          "properties": {
+            "props": {
+              "required": [
+                "run_mode"
+              ]
+            }
+          },
+          "description": "The flat form states it as a prop."
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/oneSpellingPerDimension"
+        }
+      ]
     },
     "case": {
       "type": "object",
@@ -229,10 +221,11 @@
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Optional override. Normally derived from the resolved props, so the name can never claim a dimension the props lack or omit one they carry. A name is not identity; the props are.",
+          "description": "Optional override. Normally derived from the resolved props, so the name can never claim a dimension the props lack or omit one they carry. A name is not identity on its own, but it IS a hash input (BenchmarkId.derive takes it), so an override changes the benchmark -- it is not cosmetic. Blank or whitespace-only is refused.",
           "type": "string",
           "minLength": 1,
-          "maxLength": 200
+          "maxLength": 200,
+          "pattern": "\\S"
         },
         "backend": {
           "type": "string",
@@ -247,30 +240,7 @@
           "maxItems": 32
         },
         "props": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/props"
-            },
-            {
-              "properties": {
-                "run_mode": {
-                  "enum": [
-                    "serve",
-                    "throughput",
-                    "latency",
-                    "prefill_only",
-                    "decode_only",
-                    "generate",
-                    "op_benchmark",
-                    "serving",
-                    "offline_throughput",
-                    "kernel"
-                  ]
-                }
-              },
-              "description": "A run_mode given in the flat props form takes the same values as the sibling field; a kind the registry does not know is refused, not guessed."
-            }
-          ]
+          "$ref": "#/$defs/propsBlock"
         },
         "run_props": {
           "$ref": "#/$defs/runProps"
@@ -313,25 +283,28 @@
           "minimum": 0
         },
         "system": {
-          "description": "What was measured: model, accelerator, parallelism, engine, limits. Flattened to `system.*` props -- identity.",
-          "$ref": "#/$defs/propTree"
+          "$ref": "#/$defs/systemBlock"
         },
         "load": {
-          "description": "The workload: load model, concurrency or rate, dataset, token-count source, warmup. Flattened to `load.*` props -- identity.",
-          "$ref": "#/$defs/propTree"
+          "$ref": "#/$defs/loadBlock"
         },
         "native": {
           "description": "Raw harness flags, kept verbatim. Flattened to `native.<tool>.<flag>` RUN props, never identity: nothing has to be promoted to a key just to survive.",
           "$ref": "#/$defs/nativeTree"
         }
-      }
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/oneSpellingPerDimension"
+        }
+      ]
     },
     "nativeName": {
-      "description": "A raw harness flag or env name, kept verbatim: leading dashes are expected ('--enable-chunked-prefill'). Still never a `run.` key, and these resolve into RUN props, so no native name can reach identity.",
+      "description": "A raw harness flag or env name, kept verbatim: leading dashes are expected ('--enable-chunked-prefill'). Still never a `run.` or `claim.` key, matched case-insensitively, and these resolve into RUN props, so no native name can reach identity.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^(?!run\\.)(?!claim\\.)[A-Za-z0-9_-][A-Za-z0-9_.:@/-]*$"
+      "pattern": "^(?![Rr][Uu][Nn]\\.)(?![Cc][Ll][Aa][Ii][Mm]\\.)[A-Za-z0-9_-][A-Za-z0-9_.:@/-]*$"
     },
     "nativeTree": {
       "description": "`native` only: the tool's own flags, nested by tool. Flattened to `native.<tool>.<flag>` run props.",
@@ -350,6 +323,344 @@
         ]
       },
       "maxProperties": 128
+    },
+    "runMode": {
+      "description": "The benchmark kind. The stored values are core/metric-context.yaml's enum (serve, throughput, latency, prefill_only, decode_only, generate, op_benchmark); `serving`, `offline_throughput` and `kernel` are accepted as input and rewritten to `serve`, `throughput` and `op_benchmark` by the resolver. Rewriting is write-time only; stored rows are untouched. One definition, referenced wherever run_mode appears, so the spellings cannot drift apart.",
+      "enum": [
+        "serve",
+        "throughput",
+        "latency",
+        "prefill_only",
+        "decode_only",
+        "generate",
+        "op_benchmark",
+        "serving",
+        "offline_throughput",
+        "kernel"
+      ]
+    },
+    "loadModelType": {
+      "description": "REQUIRED for serve. closed_loop fixes in-flight requests; open_loop fixes an arrival rate. The enum is the registry's, so a typo is refused instead of silently starting a new series.",
+      "enum": [
+        "closed_loop",
+        "open_loop"
+      ],
+      "default": "closed_loop"
+    },
+    "tokenCountSource": {
+      "description": "REQUIRED for serve. Whether token counts come from the server or from a client that re-tokenised. Enumerated for the same reason as load.model_type.",
+      "enum": [
+        "server",
+        "client_retokenized"
+      ],
+      "default": "server"
+    },
+    "warmupIncluded": {
+      "description": "REQUIRED for serve. 1 when the measured window includes warmup. An integer, not a bool: the ingest refuses booleans, and \"0\", 0.0 and \"false\" are not the same value for omit-if-default.",
+      "type": "integer",
+      "enum": [
+        0,
+        1
+      ],
+      "default": 0
+    },
+    "systemBlock": {
+      "description": "What was measured: model, accelerator, parallelism, engine, limits. Flattened AND canonicalised to the flat prop names the store already hashes -- identity. Typed because identity hashes the stringified value: 4 and \"4\" agree, 4.0 becomes \"4.0\" and is a different benchmark. JSON Schema counts 4.0 as an integer, so this rejects 4.5 and \"4\" but not 4.0; the ingest refuses 4.0 and the resolver must too.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/propTree"
+        },
+        {
+          "properties": {
+            "model": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "revision": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "accelerator": {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "memory_gib": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            },
+            "parallelism": {
+              "type": "object",
+              "properties": {
+                "tensor": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "pipeline": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "expert": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "data": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_model_len": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_num_seqs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_num_batched_tokens": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "prefill_chunk_size": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "speculative_tokens": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "loadBlock": {
+      "description": "The workload: load model, concurrency or rate, dataset, token-count source, warmup. Flattened AND canonicalised to the flat prop names -- identity. Typed because identity hashes the stringified value: 4 and \"4\" agree, 4.0 becomes \"4.0\" and is a different benchmark. JSON Schema counts 4.0 as an integer, so this rejects 4.5 and \"4\" but not 4.0; the ingest refuses 4.0 and the resolver must too.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/propTree"
+        },
+        {
+          "properties": {
+            "model_type": {
+              "$ref": "#/$defs/loadModelType"
+            },
+            "token_count_source": {
+              "$ref": "#/$defs/tokenCountSource"
+            },
+            "warmup_included": {
+              "$ref": "#/$defs/warmupIncluded"
+            },
+            "concurrency": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "request_rate": {
+              "type": "number",
+              "minimum": 0
+            },
+            "num_prompts": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "num_requests": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "input_len": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output_len": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "flatDimensions": {
+      "description": "Types and enums for the flat canonical names, so the flat form is held to the same values as the grouped one. Typed because identity hashes the stringified value: 4 and \"4\" agree, 4.0 becomes \"4.0\" and is a different benchmark. JSON Schema counts 4.0 as an integer, so this rejects 4.5 and \"4\" but not 4.0; the ingest refuses 4.0 and the resolver must too.",
+      "properties": {
+        "run_mode": {
+          "$ref": "#/$defs/runMode"
+        },
+        "load_model_type": {
+          "$ref": "#/$defs/loadModelType"
+        },
+        "token_count_source": {
+          "$ref": "#/$defs/tokenCountSource"
+        },
+        "warmup_included": {
+          "$ref": "#/$defs/warmupIncluded"
+        },
+        "accelerator_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "accelerator_memory_gib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tensor_parallel": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pipeline_parallel": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expert_parallel": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "data_parallel": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_model_len": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_num_seqs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_num_batched_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prefill_chunk_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "speculative_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_rate": {
+          "type": "number",
+          "minimum": 0
+        },
+        "num_prompts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "num_requests": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "input_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seed": {
+          "type": "integer"
+        }
+      }
+    },
+    "propsBlock": {
+      "description": "Identity, in the flat form: the open prop map plus the registry's declared types and enums.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/props"
+        },
+        {
+          "$ref": "#/$defs/flatDimensions"
+        }
+      ]
+    },
+    "oneSpellingPerDimension": {
+      "description": "A dimension is named once. When a file uses the grouped blocks, the flat `props` map may not also carry a dimension that has a grouped home, because the two resolve to one prop and the file would be saying it twice. The pure flat form is unaffected, and so is a team-private `x-<team>.` dimension, which has no grouped spelling. The list is every dimension the DimensionRegistry gives a dotted alias.",
+      "dependentSchemas": {
+        "props": {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "system"
+                ]
+              },
+              {
+                "required": [
+                  "load"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "props": {
+                "propertyNames": {
+                  "not": {
+                    "enum": [
+                      "accelerator",
+                      "accelerator_count",
+                      "accelerator_memory_gib",
+                      "accelerator_vendor",
+                      "attention_backend",
+                      "concurrency",
+                      "data_parallel",
+                      "dataset",
+                      "engine",
+                      "expert_parallel",
+                      "input_len",
+                      "input_len_distribution",
+                      "kv_cache_dtype",
+                      "load_model_type",
+                      "machine_config",
+                      "max_model_len",
+                      "max_num_batched_tokens",
+                      "max_num_seqs",
+                      "model",
+                      "model_revision",
+                      "num_prompts",
+                      "num_requests",
+                      "output_len",
+                      "output_len_distribution",
+                      "pipeline_parallel",
+                      "prefill_chunk_size",
+                      "quantization",
+                      "replicas",
+                      "request_rate",
+                      "role",
+                      "speculative_tokens",
+                      "tensor_parallel",
+                      "token_count_source",
+                      "warmup_included"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "examples": [
@@ -392,8 +703,14 @@
   "allOf": [
     {
       "if": {
+        "required": [
+          "defaults"
+        ],
         "properties": {
           "defaults": {
+            "required": [
+              "run_mode"
+            ],
             "properties": {
               "run_mode": {
                 "enum": [
@@ -401,19 +718,17 @@
                   "serving"
                 ]
               }
-            },
-            "required": [
-              "run_mode"
-            ]
+            }
           }
-        },
-        "required": [
-          "defaults"
-        ]
+        }
       },
       "then": {
         "properties": {
           "defaults": {
+            "required": [
+              "system",
+              "load"
+            ],
             "properties": {
               "system": {
                 "required": [
@@ -429,15 +744,61 @@
                 ],
                 "description": "serve requires the three semantics fields. Each has a registry default, so stating it adds no prop and cannot change an id -- which is why it can be required without breaking anything."
               }
-            },
-            "required": [
-              "system",
-              "load"
-            ]
+            }
           }
         }
       },
-      "_comment": "run_mode: serve must declare system.model and the three load semantics fields."
+      "_comment": "run_mode: serve must declare system.model and the three load semantics fields. system.accelerator.{model,count} is recommended and NOT required: it has no registry default, so requiring it would add two props to every serve benchmark that does not already carry it and re-key it. The resolver warns when a serve file omits it and refuses under --strict."
+    },
+    {
+      "if": {
+        "required": [
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {
+            "required": [
+              "props"
+            ],
+            "properties": {
+              "props": {
+                "required": [
+                  "run_mode"
+                ],
+                "properties": {
+                  "run_mode": {
+                    "enum": [
+                      "serve",
+                      "serving"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "defaults": {
+            "required": [
+              "props"
+            ],
+            "properties": {
+              "props": {
+                "required": [
+                  "model",
+                  "load_model_type",
+                  "token_count_source",
+                  "warmup_included"
+                ],
+                "description": "serve requires the model and the three semantics fields in the flat form too, under their flat canonical names."
+              }
+            }
+          }
+        }
+      },
+      "_comment": "The flat props form is no longer exempt from the per-kind contract. It costs nothing to require: all three load fields are omit-if-default, so stating them adds no resolved prop and changes no benchmark_id."
     }
   ]
 }

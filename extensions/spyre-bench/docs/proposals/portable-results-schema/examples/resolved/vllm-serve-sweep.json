@@ -53,8 +53,18 @@
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
         "producer.tool": "vllm",
+        "registry_version": "2026.12",
         "run.purpose": "upload",
-        "run.validity": "external"
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
       },
       "tags": []
     },
@@ -111,8 +121,18 @@
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
         "producer.tool": "vllm",
+        "registry_version": "2026.12",
         "run.purpose": "upload",
-        "run.validity": "external"
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
       },
       "tags": []
     },
@@ -169,8 +189,18 @@
         "machine": "spyre-node7",
         "machine_notes": "warm cache, exclusive node",
         "producer.tool": "vllm",
+        "registry_version": "2026.12",
         "run.purpose": "upload",
-        "run.validity": "external"
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
       },
       "tags": []
     }
