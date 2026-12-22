@@ -1,0 +1,24 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "RunMetadata",
+  "producer": {
+    "harness": "vllm",
+    "command": "vllm serve unsloth/gpt-oss-20b-BF16 --tensor-parallel-size 4 --max-model-len 32768 --max-num-seqs 32"
+  },
+  "defaults": {
+    "backend": "spyre",
+    "props": {
+      "tensor_parallel": 4,
+      "max_model_len": 32768,
+      "max_num_seqs": 32,
+      "dataset": "trace-aiops",
+      "machine_config": "spyre-4card",
+      "kv_cache_dtype": "fp8"
+    },
+    "run_props": {
+      "arch": "s390x",
+      "machine": "spyre-node7",
+      "machine_notes": "warm cache, exclusive node"
+    }
+  }
+}

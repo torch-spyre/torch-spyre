@@ -31,6 +31,8 @@ import time
 from json import JSONDecodeError
 from typing import Any
 
+import regex as re
+
 from .client import tables_present
 from .writer import benchmarks_already_ingested, insert_benchmarks
 from . import schema
@@ -67,6 +69,101 @@ CASE_PROPS = ("dataset", "machine_config")
 def case_props(props) -> dict:
     """The case facts among a bundle's props, or {}: recorded for reading, never hashed."""
     return {k: str(props[k]) for k in CASE_PROPS if (props or {}).get(k)}
+
+
+# Serving shape, recorded as run props only: never hash inputs, so no benchmark is re-keyed.
+# Names are the registered ones (metric-context.yaml facets; tensor_parallel is the stored spelling
+# of the `tp` facet). The runner writes SHAPE_CONFIG_KEYS under `serve_shape`; the rest is read off
+# vLLM's own record, the measured token means as actual_*_len, never as the hashed input_len/output_len.
+# A reader takes if(run.props[k] != '', run.props[k], bench.props[k]): a missing Map key is '', not NULL.
+SHAPE_CONFIG_KEYS = (
+    "tensor_parallel",
+    "spyre_devices",
+    "max_model_len",
+    "dtype",
+    "kv_cache_dtype",
+    "prefix_caching_enabled",
+    "speculative_decoding",
+)
+SHAPE_VALUE_MAX = 64
+SPYRE_DEVICES_MAX = 128
+_SHAPE_ENUMS = {
+    "dtype": {"fp32", "bf16", "fp16", "fp8", "fp4", "int8", "int4"},
+    "kv_cache_dtype": {"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2"},
+    "prefix_caching_enabled": {"true", "false"},
+}
+_DEVICE_LIST = re.compile(r"[0-9]+(,[0-9]+)*")
+_DROPPED: set[tuple[str, str]] = set()
+
+
+def _drop(key: str, why: str) -> None:
+    if (key, why) not in _DROPPED:
+        _DROPPED.add((key, why))
+        log.warning("serve_shape key %r dropped: %s", key, why)
+
+
+def _scalar(key: str, value: Any) -> str | None:
+    """A runner config value as a short string; None (logged once per key and reason per ingest) unless a
+    plain scalar the key accepts. spyre_devices is validated whole, never truncated."""
+    if isinstance(value, bool):
+        text = str(value).lower()
+    elif isinstance(value, (str, int, float)):
+        text = str(value)
+    else:
+        _drop(key, f"not a scalar ({type(value).__name__})")
+        return None
+    if key == "spyre_devices":
+        if len(text) > SPYRE_DEVICES_MAX or not _DEVICE_LIST.fullmatch(text):
+            _drop(key, "not a comma-separated device list within the length cap")
+            return None
+        return text
+    text = text[:SHAPE_VALUE_MAX]
+    if key in _SHAPE_ENUMS:
+        text = text.lower()
+    if not text:
+        _drop(key, "empty")
+    elif key in _SHAPE_ENUMS and text not in _SHAPE_ENUMS[key]:
+        _drop(key, f"{text!r} is not one of the registered values")
+    else:
+        return text
+    return None
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _is_serve(record: dict[str, Any]) -> bool:
+    return "request_throughput" in record or "output_throughput" in record
+
+
+def shape_props(record: dict[str, Any]) -> dict[str, str]:
+    """The serving shape of one native serve record, {} for any other record: the runner's
+    `serve_shape` block plus num_prompts, concurrency (the client cap, absent when unbounded) and
+    the mean input/output tokens per completed request."""
+    if not _is_serve(record):
+        return {}
+    given = record.get("serve_shape")
+    shape = {
+        k: text
+        for k, v in (given if isinstance(given, dict) else {}).items()
+        if k in SHAPE_CONFIG_KEYS and (text := _scalar(k, v)) is not None
+    }
+    for key, field in (
+        ("num_prompts", "num_prompts"),
+        ("concurrency", "max_concurrency"),
+    ):
+        if (n := _count(record.get(field))) is not None:
+            shape[key] = str(n)
+    done = _count(record.get("completed"))
+    for key, field in (
+        ("actual_input_len", "total_input_tokens"),
+        ("actual_output_len", "total_output_tokens"),
+    ):
+        total = record.get(field)
+        if done and isinstance(total, (int, float)) and not isinstance(total, bool):
+            shape[key] = f"{total / done:.1f}"
+    return shape
 
 
 # Scalar metrics per vLLM bench schema; list fields (latencies, itls, ttfts, ...) are the raw
@@ -156,7 +253,7 @@ def extract_vllm_metrics(record: dict[str, Any]) -> list[tuple[str, float]]:
         for key in _THROUGHPUT_METRICS:
             if key in record:
                 _add(key, record[key])
-    elif "request_throughput" in record or "output_throughput" in record:
+    elif _is_serve(record):
         for key in _SERVE_METRICS:
             if key in record:
                 _add(key, record[key])
@@ -171,7 +268,7 @@ def sample_count(record: dict[str, Any]) -> int:
         return len(latencies) if isinstance(latencies, list) else 0
     if "requests_per_second" in record or "tokens_per_second" in record:
         return 1
-    if "request_throughput" in record or "output_throughput" in record:
+    if _is_serve(record):
         completed = record.get("completed")
         return (
             completed
@@ -301,6 +398,7 @@ def extract_rows(
     stack's, which is what v_benchmark_backend_compare joins on.
     """
     rows = []
+    _DROPPED.clear()
     ts = int(time.time() * 1000)
     native_files, pytorch_files, host_resource_files = results_json(results_dir)
     log.info(
@@ -356,6 +454,7 @@ def extract_rows(
     pytorch_metrics: dict[str, set[str]] = {}
     # Kept apart from the rows: a native record whose metrics all dedup away still has an n.
     samples_by_test: dict[str, int] = {}
+    shape_by_test: dict[tuple[str, str], dict[str, str]] = {}
 
     for file, extractor in [
         *[(f, extract_pytorch_metrics) for f in sorted(pytorch_files)],
@@ -409,6 +508,8 @@ def extract_rows(
             # each repeat is its own measurement, so one must not dedup away against another.
             covered = pytorch_metrics.setdefault((effective_test_name, repeat), set())
             n = 0 if (is_pytorch or is_host_resource) else sample_count(record)
+            if not (is_pytorch or is_host_resource) and (shape := shape_props(record)):
+                shape_by_test[(effective_test_name, repeat)] = shape
             if n:
                 samples_by_test.setdefault((effective_test_name, repeat), n)
             for metric_name, value in extractor(record):
@@ -441,8 +542,10 @@ def extract_rows(
         key = (extra.get("test_name"), extra.get("repeat", ""))
         if key in samples_by_test and key not in counted:
             extra["iterations"] = samples_by_test[key]
-            r["extra"] = json.dumps(extra)
             counted.add(key)
+        if shape := shape_by_test.get(key):
+            extra["shape"] = shape
+        r["extra"] = json.dumps(extra)
 
     log.info("Total rows extracted: %d", len(rows))
     return rows
@@ -479,6 +582,7 @@ def bench_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     entries = []
     counted: set[tuple[str, str]] = set()
+    mismatched: set[tuple[str, str]] = set()
     for r in rows:
         extra = json.loads(r["extra"])
         name = extra.get("test_name") or ""
@@ -493,6 +597,18 @@ def bench_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             props["model"] = model
         run_props = {k: str(r.get(k, "")) for k in _RUN_PROP_COLUMNS}
         run_props.update({k: str(extra.get(k, "")) for k in _RUN_PROP_EXTRA_KEYS})
+        shape = extra.get("shape") or {}
+        run_props.update(shape)
+        for k in props.keys() & shape.keys():
+            if props[k] != shape[k] and (name, k) not in mismatched:
+                mismatched.add((name, k))
+                log.warning(
+                    "%s: the name says %s=%s, the run reports %s; the benchmark keeps the name's",
+                    name,
+                    k,
+                    props[k],
+                    shape[k],
+                )
         # One key per metric: the writer merges run_props by update.
         unit = metric_unit(r["metric"])
         if unit:

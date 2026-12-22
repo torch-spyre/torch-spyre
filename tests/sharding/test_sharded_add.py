@@ -1382,8 +1382,13 @@ def test_shard_box_offset_bytes_is_shard_local(size, shard_dim, index, want):
         ("256*r + c + 512", "on shard dim 0"),
         # Starts half a stick in.
         ("256*r + c + 32", "inside a stick"),
+        # Starts at row 16 of 16, or before the tensor.
+        ("256*r + c + 4096", "starts outside it"),
+        ("256*r + c - 256", "starts outside it"),
+        # No constant start to split.
+        ("256*r + Mod(c, 64)", "affine read"),
     ],
-    ids=["shard_dim", "inside_stick"],
+    ids=["shard_dim", "inside_stick", "past_the_end", "negative", "non_affine"],
 )
 def test_shard_box_offset_bytes_rejects_non_chunk_local_starts(index, match):
     from torch_spyre._inductor.errors import Unsupported
@@ -1400,6 +1405,24 @@ def test_shard_box_offset_bytes_rejects_non_chunk_local_starts(index, match):
             ShardedPlacement(0, 8, 0),
             sympy.sympify(index),
         )
+
+
+@pytest.mark.parametrize(
+    "start,size,want",
+    [
+        (64, [32, 256], [0, 64]),
+        (2048 + 128, [4, 16, 128], [1, 1, 0]),
+        (512 + 128, [16, 4, 128], [1, 1, 0]),
+        # Past the end: the carry lands in dim 0, which both callers bound.
+        (16 * 256, [16, 256], [16, 0]),
+    ],
+    ids=["column", "outer", "middle", "past_the_end"],
+)
+def test_split_start(start, size, want):
+    """The planner and codegen split a box's start with the same helper."""
+    from torch_spyre._inductor.sharded_hbm import _split_start
+
+    assert _split_start(start, size) == want
 
 
 @pytest.mark.parametrize(
@@ -2861,8 +2884,9 @@ def _d2h_bytes(fn):
 
 
 # (shape builder, shard dim, view, dtype, expected bytes from the shard's
-# device bytes, the shard count and the view). Each shard is k = 4 sticks
-# wide in the last dim, so a column or a row of a shard spans 1/k of it.
+# device bytes, the shard count and the view). In the fp16 cases each shard
+# is k = 4 sticks wide in the last dim, so a column or a row of a shard spans
+# 1/k of it.
 _K = 4
 _BOX_TRANSFERS = {
     # A column touches one stick column of every shard.
