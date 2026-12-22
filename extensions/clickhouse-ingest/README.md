@@ -61,6 +61,7 @@ to change an id; if it ever does, those tests are the thing that must stop it.
 | `results.py` | the JUnit/benchmark XML ingest (`python -m spyre_clickhouse_ingest results`) |
 | `vllm.py` | vLLM bench JSON -> `benchmarks`/`benchmark_runs` (`report_kind=vllm`): spyre-inference's live perf ingest and vLLM bundles |
 | `sendnn.py` | the perf suite's report_sendnn.txt -> `benchmark_runs` on backend `sendnn` (`report_kind=perf-suite-sendnn-txt`): sendnn bundles |
+| `multi_aiu.py` | the perf suite's Multi-AIU report XMLs (`generate_multi_aiu_report.py`) -> `benchmark_runs`, a benchmark per card, step and kernel (`report_kind=perf-suite-multi-aiu-xml`): `results --xml-file` / `--xml-dir` ([below](#multi-aiu-reports)) |
 | `offline.py`, `bundle.schema.json` | `results --offline` / `--upload` / `--validate-only`: write, check and upload a results bundle, standard library only ([below](#offline-results-bundles)) |
 | `reference.py` | `bench-reference` bundles: file format and validation, identity, approval rules, lifecycle, and the writer that runs at approval (docs/references.md) |
 | `bundle.py` | `results --from-bundle`: record a bundle in spyre_v2 (the relay, and a connected vllm / sendnn / benchmarks run) |
@@ -186,6 +187,65 @@ python -m spyre_clickhouse_ingest dispatch request --subscription <id> --artifac
 `request` prints the request and the `dispatch_id` its outcome will be recorded under in
 `artifact_dispatches`; the dispatcher picks it up within one 5-minute run. A request skips the
 subscription's conditions, exclusions, rate limits and coalescing.
+
+## Multi-AIU reports
+
+`results --xml-file` / `--xml-dir` recognises the four files the perf suite's
+`generate_multi_aiu_report.py` writes, by their `<testsuites name>`: `report_rank_N.xml`
+(`spyre-perf-suite`, with a `card_rank` suite property, which separates it from CI's `report.xml`),
+`spyre_kernel_report_rank_N.xml`, `cpu_kernel_report_rank_N.xml` and `multi_aiu_summary.xml`.
+
+```bash
+python -m spyre_clickhouse_ingest results --xml-dir xml_reports --schema v2 \
+  --trigger-type perf --artifact <spec> --arch <arch> --jenkins-run-key <key>
+```
+
+A testcase is a benchmark named `multi_aiu/<suite>/<testcase without _rank_N>`, whose `time` (ms)
+is `duration_ms` (`n_flex`, a span count, is stored as `n_flex`). Its `card_rank`, `step`, `scope`,
+`metric` and `kernel` tags are identity, so each card and step has its own trend and a card is
+never averaged into another. CPU kernels are backend `cpu`, the rest `spyre`. v2 only: without
+`--schema v2` and `CLICKHOUSE_DB_V2` nothing is written. Pass the same run coordinate
+(`--run-id`, `--gha-run-id` or `--jenkins-run-key`) for every file of a run. Without one, the run
+id is derived from the files: a digest of every rank suite's `timestamp`, `card_rank`,
+`source_trace` and `pid`, plus the card count and the model. Ingesting the same report directory
+again is therefore the same run (rows already stored are skipped), while two runs that differ in
+any rank's trace or process, in card count or in model are two runs. The derived id covers only
+the files it is given: a retry that is given a subset of the files is a different run, so pass a
+run coordinate whenever a run's files can be ingested in more than one invocation.
+
+The files given are one run, and input that shows otherwise is refused, not merged:
+
+- Files that declare different card counts (`total_cards` / `num_cards`), one card's report of the
+  same kind in two files, or more than one summary file exit 2 with the reason, before anything
+  is written. Two runs of the same size with one file per card cannot be told apart by their
+  content, so keep one run per directory, or pass `--run-id` for each.
+- A file that is not well-formed XML is skipped with a warning, and the other files are still
+  written; `--strict` then exits 1.
+- The run's model is the one the reports declare, else `--model`. A run with neither exits 2 under
+  `--strict`, before anything is written, and otherwise warns and writes rows with no model: those
+  rows get different ids from a later ingest of the same data that does name one.
+- A perf leg whose device layers are all 0 records an `incomplete` reason for every such file. It
+  makes the leg `error` only when no case failed; a failed case keeps the leg `failed`.
+
+## The model is part of a benchmark's identity (history break)
+
+A model record is named for the model it measured: its `model` tag, else the model in a
+`granite_<model>_bs..` op name (everything between `granite_` and `_bs<N>`, underscores included),
+else `granite-8b-fms` for the FMS run's `granite_bs<N>_..` names, which carry no model. An op name
+that matches none of these keeps its own name, so it is its own series and is never filed under
+another model. The bare family `granite` is no longer written, because it put every granite model
+of a report into one series.
+
+**A benchmark id derives from that name, so every id written under the bare `granite` name stops
+receiving points, and the same measurement starts a new series under a new id.** Nothing migrates
+or aliases the old ids: a verdict, trend or baseline read on an old id ends at the last run written
+before the switch, and the new id starts with no history. The old rows are not deleted and stay
+readable by their old id. Changing this needs a migration (see
+[Changing an identity function](#changing-an-identity-function)); this change does not make one.
+
+A reader that names a model record by hand must use the ingest's name.
+`benchmarks/tools/run_kernel_case.py` does, and still accepts the family `granite` for a report
+that names no model.
 
 ## Moving off ingest_xml.py
 
@@ -337,8 +397,11 @@ A **connected** run records every kind directly with the same flags, no `--offli
 | junit | `results --schema v2 --xml-dir <dir> <the usual flags>` |
 | vllm | `results --vllm-results-dir <dir> [--perf k=v] <the usual flags>` |
 | sendnn | `results --kind sendnn --sendnn-report report_sendnn.txt --triggered-at <ISO-8601> <the usual flags>` |
-| benchmarks | `results --benchmarks-dir <dir> --trigger-type perf\|quality --component <suite owner> <the usual flags>` |
-| bench | `results --bench-dir <dir> --trigger-type perf\|quality --channel-trust ci --workflow <series> <the usual flags>` ([bench bundles](docs/bench-bundles.md)) |
+| benchmarks | `results --benchmarks-dir <dir> --trigger-type <benchmark tier> --component <suite owner> <the usual flags>` |
+| bench | `results --bench-dir <dir> --trigger-type <benchmark tier> --channel-trust ci --workflow <series> <the usual flags>` ([bench bundles](docs/bench-bundles.md)) |
+
+A **benchmark tier** is `perf`, `quality`, `bench`, `bench-quality` or an `fvt*`/`svt*` stage whose
+leg measures rather than asserts; the verdict is `performance` at whichever one it names.
 
 vllm, sendnn and benchmarks are v2-only. A direct run writes the bundle `--offline` would, in a
 temporary folder, and records it as the relay does (`--strict` applies). So its rows match an
@@ -482,10 +545,13 @@ own: accuracy evals (lm-eval tasks, MTEB, RAG) and other harnesses. Each `result
   axis two runs of one benchmark compare across, unhashed.
 - `measurements` maps a metric to a number or a list of samples; `iterations` is the n behind a
   pre-averaged number (e.g. an eval's sample count).
-- `test_type` is `perf` or `quality` (accuracy, kept apart from perf gates) and `component` names
+- `test_type` is any benchmark tier — `perf`, `quality` (accuracy, kept apart from perf gates),
+  `bench`, `bench-quality`, or an `fvt*`/`svt*` stage whose leg measures — and `component` names
   the suite's owner. Rows carry `report_kind=benchmarks` and `source_file`, with a
-  `performance` verdict on the artifact. Per-sample outputs belong in `attachments/`: the sealed
-  bundle the verdict links (`bundle_url`) keeps them.
+  `performance` verdict on the artifact **at the tier the bundle names**, so an SVT leg reporting
+  TTFT and throughput reads as SVT performance instead of joining the generic `perf` class.
+  Per-sample outputs belong in `attachments/`: the sealed bundle the verdict links (`bundle_url`)
+  keeps them.
 - Accuracy metrics (`exact_match`, `acc_norm`, `ndcg_at_10`, `spearman`, `rouge*`, ...) are
   higher-is-better in `benchmark_metric_policy`, advisory.
 

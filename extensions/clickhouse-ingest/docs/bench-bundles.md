@@ -28,7 +28,8 @@ Result file. The sealer:
 - copies each Result into `results/`, dropping channel-owned keys the engine writes (`run.trust` and the other
   reserved keys below) and saying so on stderr;
 - takes the subject `artifact_id` from the Results (they must agree), `--trigger-type` as the tier (`perf` by
-  default, or `quality`) and `arch` from `--arch`;
+  default, or `quality`, `bench`, `bench-quality`, or an `fvt*`/`svt*` stage whose leg measures — the verdict
+  is `performance` at whichever one it names) and `arch` from `--arch`;
 - sets `run_key` to `manual:spyre-bench:<engine run id>` when every Result carries the same run id, so
   sealing the same run again, on another host or by another route, is the same run.
 

@@ -140,6 +140,11 @@ _SPYRE_METADATA_ATTRS = (
     # loop_tiling_lowering.lower_loop_tiling, read by finalize_layouts in
     # insert_restickify.py to promote accum_full to FixedTiledLayout when needed.
     "_tiled_reduction_accum_name",
+    # The coordinate-mask value track_padding_value chose for the op's inputs,
+    # read by SpyreKernel.load. Passes after it (insert_ea_shuffle,
+    # insert_restickify) redirect reads by rebuilding the op, which must keep
+    # the mask.
+    "input_mask_values",
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
