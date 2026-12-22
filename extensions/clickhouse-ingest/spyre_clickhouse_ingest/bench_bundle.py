@@ -345,7 +345,7 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
     state = "failed" if bad else "passed"
     if prior:  # the verdict over the whole run: a failure an earlier bundle recorded is not undone
         state, _ = ArtifactWriter.over_prior(
-            client, db, aid, rid, meta["test_type"], state, 0.0
+            client, db, aid, rid, meta["test_type"], state, 0.0, "performance"
         )
     if not (fresh or new_places or new_cases or new_envs) and prior:
         return {**report, "status": "duplicate"}

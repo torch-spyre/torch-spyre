@@ -86,7 +86,12 @@ DEFAULT_GROUPINGS = [
     {"name": "tier", "ordered": True, "cardinality": "one", "values": ["sanity", "core", "extended"]},
     {"name": "suite", "ordered": False, "cardinality": "many"},
 ]
-CATEGORY_OK = {"perf": {"performance", "efficiency", "diagnostic"}, "quality": {"quality", "diagnostic"}}
+_PERF_CATEGORIES = {"performance", "efficiency", "diagnostic"}
+# A type absent here accepts any category (the .get default below), so each
+# registered type needs an entry: a measuring suite stage is a perf tier.
+CATEGORY_OK = {"perf": _PERF_CATEGORIES, "quality": {"quality", "diagnostic"}} | {
+    stage: _PERF_CATEGORIES for stage in ("fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic")
+}
 PIN_LABEL = "env.label.cpu_pinning"  # derived from host.cpu_pinning; joins series keys and reuse
 # Fingerprint attributes hashed only from the given fingerprint_version on; older versions record but ignore them.
 FP_SINCE = {
@@ -3248,6 +3253,14 @@ def build_result(
             }
         )
     units = {m: cat.reg.metrics[m]["unit"] for r in reps for m in r["samples"] if m in cat.reg.metrics}
+    vblock = _validity_block(
+        cat,
+        validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
+        cat.policy_of(case),
+    )
+    # Merged, not appended: a Result with no validity policy carries no
+    # run_props of its own, and the subject's would be dropped with them.
+    sprops = subject_props(subject)
     return {
         "apiVersion": API,
         "kind": "Result",
@@ -3267,11 +3280,8 @@ def build_result(
             "repeats": reps,
             "aggregate": aggregate(reps, units, statistic, outliers),
             "reused_from": reused_from,
-            **_validity_block(
-                cat,
-                validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
-                cat.policy_of(case),
-            ),
+            **vblock,
+            **({"run_props": {**(vblock.get("run_props") or {}), **sprops}} if sprops else {}),
         },
     }
 
@@ -3331,6 +3341,19 @@ def throttle_requirement(policy, purpose):
     """The purpose's `requires.throttle`, or `any` when no policy judges it."""
     row = ((policy or {}).get("purposes") or {}).get(purpose) or {}
     return (row.get("requires") or {}).get("throttle", "any")
+
+
+def subject_props(subject):
+    """The subject's attrs as run props, passed through under their own keys.
+
+    A store reads the subject block for the artifact id and nothing else, so
+    attrs reach one only as props. They are written already rooted at
+    `subject.` (subject.id, subject.dep.<name>, subject.lineage), which is the
+    class's own root and the namespace the ingest keeps; anything outside it
+    would land in another class's and is dropped here.
+    """
+    root = ATTR_ROOTS["subject"]
+    return {k: dstr(v) for k, v in (subject.get("attrs") or {}).items() if v != "" and k.startswith(root)}
 
 
 def _validity_block(cat, validity, policy=None):
