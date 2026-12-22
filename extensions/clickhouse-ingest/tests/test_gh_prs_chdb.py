@@ -299,9 +299,9 @@ def test_a_persistently_failing_repo_does_not_creep_back_a_day_per_run(store):
 
 def test_a_renamed_repo_counts_each_pr_once_in_both_views(store):
     store.s.query(
-        "INSERT INTO gh_pull_requests (host, repo_id, repo, number, author_kind, state, base_ref, "
+        "INSERT INTO gh_pull_requests (host, repo_id, repo, number, author_kind, state, base_ref_kind, "
         "head_ref_kind, created_at, merged_at, closed_at, updated_at, fetched_at, rules_version) VALUES "
-        "('h1','R_org/old','org/old',1,'human','merged','main','feature','2026-02-02 00:00:00','2026-02-02 05:00:00',"
+        "('h1','R_org/old','org/old',1,'human','merged','other','feature','2026-02-02 00:00:00','2026-02-02 05:00:00',"
         "'2026-02-02 05:00:00','2026-02-10 00:00:00','2026-02-11 00:00:00','t1')"
     )
     node = _pr(1, "2026-02-12T00:00:00Z")
@@ -328,3 +328,98 @@ def test_a_renamed_repo_counts_each_pr_once_in_both_views(store):
         )[0]["props"]["stored_drift"]
         == "0"
     )
+
+
+def _starts_over_polls(store, fail_at, polls=8):
+    """Starts of each poll's first window; polls in `fail_at` get a count mismatch."""
+    prs = [_pr(1, "2026-02-20T00:00:00Z"), _pr(2, "2026-02-25T00:00:00Z")]
+    out = []
+    for i in range(polls):
+        fake = FakeGitHub({"org/a": prs}, lie=1 if i in fail_at else 0)
+        _run(store, fake, now=NOW + timedelta(hours=i), max_catchup_days=60)
+        out.append(fake.searches[0][1])
+    return out
+
+
+@pytest.mark.parametrize("fail_at", [{0}, {1}, {3}, {0, 1}, {2, 3, 5}, {0, 4}])
+def test_a_failed_window_is_re_read_once_then_never_again(store, fail_at):
+    starts = _starts_over_polls(store, fail_at)
+    normal = (
+        "2026-02-24T00:00:00Z"  # the newest stored updatedAt minus the one-day overlap
+    )
+    open_from = None
+    for i, start in enumerate(starts):
+        if i == 0:
+            open_from = start if i in fail_at else None
+            continue
+        if open_from:
+            assert start == open_from, (
+                i,
+                starts,
+            )  # keeps starting at the failed window
+            open_from = start if i in fail_at else None
+        else:
+            assert start == normal, (i, starts)
+            open_from = start if i in fail_at else None
+    states = [r["state"] for r in store.rows("SELECT state FROM gh_fetch_status")]
+    assert "error" in states and states.count("error") == len(fail_at)
+    assert not store.rows(
+        "SELECT 1 FROM gh_fetch_status WHERE error_class = 'catchup_capped'"
+    )
+
+
+def test_an_unread_gap_stays_flagged_until_a_run_covers_it(store):
+    _run(
+        store,
+        FakeGitHub({"org/a": [_pr(1, "2026-01-05T00:00:00Z")]}),
+        max_catchup_days=60,
+    )
+    later = NOW + timedelta(days=50)
+    prs = {"org/a": [_pr(1, "2026-01-05T00:00:00Z"), _pr(2, "2026-04-18T00:00:00Z")]}
+    _run(
+        store, FakeGitHub(prs, lie=1), now=later, max_catchup_days=10
+    )  # fails from the mark
+    for k in (1, 2):  # the gap is older than the cap: read from the cap, gap left open
+        fake = FakeGitHub(prs)
+        code = _run(store, fake, now=later + timedelta(hours=k), max_catchup_days=10)
+        assert code == 2
+        assert fake.searches[0][1] == f"2026-04-10T{12 + k}:00:00Z"
+    capped = store.rows(
+        "SELECT toString(window_from) AS w FROM gh_fetch_status WHERE error_class = 'catchup_capped'"
+    )
+    assert len(capped) == 2 and all(r["w"].startswith("2026-01-04") for r in capped)
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+    assert (
+        _run(
+            store,
+            FakeGitHub(prs),
+            mode="backfill",
+            now=later + timedelta(hours=3),
+            since=since,
+        )
+        == 0
+    )
+    fake = FakeGitHub(prs)
+    assert _run(store, fake, now=later + timedelta(hours=4), max_catchup_days=10) == 0
+    assert fake.searches[0][1] == "2026-04-17T00:00:00Z"  # normal again
+
+
+def test_a_second_over_the_cap_is_recorded_once_and_polls_move_on(store, monkeypatch):
+    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
+    prs = [_pr(n, "2026-02-20T10:00:00Z") for n in range(1, 5)]
+    prs.append(_pr(5, "2026-02-25T00:00:00Z"))
+    fake = FakeGitHub({"org/a": prs})
+    assert _run(store, fake, max_catchup_days=60) == 2
+    assert store.rows("SELECT number FROM gh_pull_requests") == [{"number": 5}]
+    (st,) = store.rows(
+        "SELECT state, needs_reconcile, issue_count, props FROM gh_fetch_status"
+    )
+    assert (st["state"], st["needs_reconcile"], st["issue_count"]) == (
+        "truncated",
+        1,
+        5,
+    )
+    assert st["props"]["truncated_seconds"] == "2026-02-20T10:00:00Z:4"
+    again = FakeGitHub({"org/a": prs})
+    assert _run(store, again, now=NOW + timedelta(days=3), max_catchup_days=60) == 0
+    assert again.searches[0][1] == "2026-02-24T00:00:00Z"

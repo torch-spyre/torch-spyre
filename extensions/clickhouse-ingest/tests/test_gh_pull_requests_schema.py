@@ -52,7 +52,7 @@ def _pr(number, hours, created="2026-01-10 00:00:00", repo="org/r1", host="h1", 
     merged = (start + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     row = {
         "host": host, "repo_id": f"id_{repo}", "repo": repo, "number": number, "author_kind": "human",
-        "state": "merged", "base_ref": "main", "head_ref_kind": "feature",
+        "state": "merged", "base_ref_kind": "other", "head_ref_kind": "feature",
         "created_at": created, "merged_at": merged, "closed_at": merged,
         "updated_at": merged, "fetched_at": "2026-02-01 00:00:00",
         "rules_version": "v1",
@@ -64,6 +64,7 @@ def _status(**over):
     row = {
         "host": "h1", "repo_id": "id_org/r1", "repo": "org/r1", "fetched_at": "2026-02-01 00:00:00",
         "state": "ok", "readable": 1, "issue_count": 3, "rows_written": 3,
+        "window_from": "2026-01-25 00:00:00", "window_to": "2026-02-01 00:00:00",
     }  # fmt: skip
     return {**row, **over}
 
@@ -109,6 +110,11 @@ def test_a_status_row_states_are_validated(s):
         {"state": "error", "error_class": "count_mismatch", "needs_reconcile": 0},
         {"state": "truncated", "error_class": ""},
         {"state": "skipped_rate_stop", "readable": 1, "issue_count": None, "rows_written": 0, "error_class": "rate_limit"},
+        {"state": "skipped_rate_stop", "readable": 0, "issue_count": None, "rows_written": 0,
+         "error_class": "rate_limit"},
+        {"state": "ok", "window_from": None},
+        {"state": "error", "error_class": "count_mismatch", "needs_reconcile": 1, "issue_count": None},
+        {"state": "truncated", "error_class": "truncated", "needs_reconcile": 1, "issue_count": None},
         {"state": "mystery"},
         {"error_class": "bogus"},
         {"mode": "weekly"},
@@ -120,8 +126,11 @@ def test_a_status_row_states_are_validated(s):
         partial,
         {"state": "error", "error_class": "count_mismatch", "needs_reconcile": 1},
         {"state": "truncated", "error_class": "truncated", "needs_reconcile": 1},
+        {"state": "partial", "readable": 1, "issue_count": None, "error_class": "write_failed",
+         "needs_reconcile": 1},
+        {"state": "ok", "rows_written": 0, "window_from": None},
         {"state": "skipped_rate_stop", "readable": 0, "issue_count": None, "rows_written": 0,
-         "error_class": "rate_limit"},
+         "error_class": "rate_limit", "window_from": None, "window_to": None},
         {},
     ]  # fmt: skip
     for i, row in enumerate(good):

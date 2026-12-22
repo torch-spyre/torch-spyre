@@ -32,8 +32,10 @@ reconcile  the last --days days re-read whole; every PR GitHub counts must be de
            is reported. A mismatch is a status row (state error) and exit 2.
 backfill   every PR updated since --from, in month windows.
 
-A window GitHub would truncate (search lists at most 1000) is split in halves until it fits; one
-second that still exceeds it is state truncated. Rows are keyed by (host, repo_id, number), repo_id
+A window GitHub would truncate (search lists at most 1000) is split in halves until it fits; a single
+second that still exceeds it cannot be listed: it is skipped, recorded in props.truncated_seconds, and the run
+ends state truncated (needs_reconcile=1, exit 2) but the watermark moves on, so no poll re-fails on it; the
+PRs of that second are lost to this collector and the status row is the record. Rows are keyed by (host, repo_id, number), repo_id
 being the repository's immutable node id, and read as the newest updatedAt per PR. The readability probe runs first, because GitHub search answers 0 for a repo the
 token cannot see: a failed probe is state unreadable, a failure after it is state partial (rate
 limit, 5xx, network), and neither writes a count. A repo renamed on the host (probe's nameWithOwner
@@ -42,9 +44,12 @@ differs from the config) is written under its current name and logged; its histo
 Authors: a PR with no author (deleted account) is `ghost`, never `human`. author_key is an
 HMAC-SHA256 keyed by the salt over host and login, so it is host-scoped (the same login on two hosts
 differs) and rotating the salt breaks author continuity. first_review_at is the earliest submitted
-APPROVED, CHANGES_REQUESTED or COMMENTED review by another, non-bot account among the first 20 (approximate:
-props.reviews_truncated=1 when there were more). human_review_count counts those same reviews; review_count is
-GitHub's total. closing_issue_refs holds the first 10 issues the PR closes (props.closing_refs_truncated=1 beyond).
+APPROVED, CHANGES_REQUESTED or COMMENTED review by another, non-bot, non-deleted account among the first 20
+(approximate: props.reviews_truncated=1 when there were more; DISMISSED and PENDING reviews are excluded and the
+oldest-first order of reviews(first: 20) is assumed). human_review_count counts those same reviews; review_count
+is GitHub's total. closing_issue_refs holds the first 10 issues the PR closes as '<repo node id>#<number>', never a
+repo name (props.closing_refs_truncated=1 beyond, closing_refs_unresolved=1 for a reference with no readable repo).
+The base branch is classified into base_ref_kind and not stored.
 
 Rate limits: HTTP 429, 403 with Retry-After or "rate limit" in the message, and a 200 with a
 RATE_LIMITED error are retried after the Retry-After or reset time; a wait longer than --max-wait
@@ -83,7 +88,22 @@ INSERT_ROWS = 500
 REVIEWS_FETCHED = 20
 CLOSING_FETCHED = 10
 REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
-RUN_STATES = "('ok', 'partial', 'error', 'truncated')"
+RUN_STATES = "('ok', 'partial', 'error')"
+ERROR_CLASSES = frozenset(
+    {
+        "",
+        "not_found",
+        "auth",
+        "rate_limit",
+        "server",
+        "network",
+        "client",
+        "count_mismatch",
+        "truncated",
+        "catchup_capped",
+        "write_failed",
+    }
+)
 DEFAULT_FEATURE_HEAD = (
     r"^(feat|feature|fix|chore|docs|refactor|test|ci|perf|build|style)[/-]"
 )
@@ -93,7 +113,7 @@ number title state isDraft baseRefName headRefName createdAt mergedAt closedAt u
 additions deletions isCrossRepository
 author {{ __typename login }}
 reviews(first: {REVIEWS_FETCHED}) {{ totalCount nodes {{ state submittedAt author {{ __typename login }} }} }}
-closingIssuesReferences(first: {CLOSING_FETCHED}) {{ totalCount nodes {{ number repository {{ nameWithOwner }} }} }}
+closingIssuesReferences(first: {CLOSING_FETCHED}) {{ totalCount nodes {{ number repository {{ id }} }} }}
 """
 SEARCH_QUERY = f"""
 query($q: String!, $after: String) {{
@@ -127,7 +147,7 @@ class GhPullRequests(Table):
         "author_key",
         "state",
         "is_draft",
-        "base_ref",
+        "base_ref_kind",
         "head_ref_kind",
         "created_at",
         "merged_at",
@@ -153,6 +173,7 @@ class GhPullRequests(Table):
             "head_ref_kind",
             frozenset({"promotion", "backport", "feature", "other"}),
         ),
+        ("base_ref_kind", frozenset({"promotion_base", "backport_base", "other"})),
     )
 
 
@@ -181,6 +202,7 @@ class GhFetchStatus(Table):
     required = ("host", "repo")
     enums = (
         ("entity", frozenset({"pr", "issue"})),
+        ("error_class", ERROR_CLASSES),
         ("mode", frozenset({"poll", "reconcile", "backfill"})),
         (
             "state",
@@ -297,6 +319,8 @@ class GraphQL:
                 else:
                     return self._data(body)
             if attempt == RETRIES - 1:
+                if kind == "rate_limit":
+                    raise RateStop("rate limited after every retry")
                 raise GraphQLError(kind, status)
             self._sleep(wait)
         raise GraphQLError("server")
@@ -446,6 +470,12 @@ class Rules:
             return "bot"
         return "human"
 
+    def base_ref_kind(self, base: str) -> str:
+        """The base branch is classified and never stored."""
+        if any(b.search(base or "") for b, _ in self.promotion):
+            return "promotion_base"
+        return "backport_base" if self._hit(self.backport_base, base) else "other"
+
     def head_ref_kind(self, base: str, head: str) -> str:
         if any(
             b.search(base or "") and h.search(head or "") for b, h in self.promotion
@@ -543,13 +573,16 @@ def first_review(node: dict[str, Any], rules: Rules) -> datetime | None:
     return min((t for t in human_reviews(node, rules) if t), default=None)
 
 
-def closing_refs(node: dict[str, Any]) -> list[str]:
-    refs = (node.get("closingIssuesReferences") or {}).get("nodes") or []
-    return sorted(
-        f"{(r.get('repository') or {}).get('nameWithOwner') or ''}#{r['number']}"
-        for r in refs
-        if r
-    )
+def closing_refs(node: dict[str, Any]) -> tuple[list[str], bool]:
+    """('<repo node id>#<number>' sorted by id then number, whether any reference had no readable repository)."""
+    refs = [
+        r for r in (node.get("closingIssuesReferences") or {}).get("nodes") or [] if r
+    ]
+    known = [r for r in refs if (r.get("repository") or {}).get("id")]
+    known.sort(key=lambda r: (r["repository"]["id"], int(r["number"])))
+    return [f"{r['repository']['id']}#{int(r['number'])}" for r in known], len(
+        known
+    ) < len(refs)
 
 
 def build_row(
@@ -568,7 +601,10 @@ def build_row(
     state = "merged" if merged else "open" if node["state"] == "OPEN" else "closed"
     reviews = node.get("reviews") or {}
     refs = node.get("closingIssuesReferences") or {}
+    closing, unresolved = closing_refs(node)
     props = {}
+    if unresolved:
+        props["closing_refs_unresolved"] = "1"
     if int(reviews.get("totalCount") or 0) > REVIEWS_FETCHED:
         props["reviews_truncated"] = "1"
     if int(refs.get("totalCount") or 0) > CLOSING_FETCHED:
@@ -582,7 +618,7 @@ def build_row(
         "author_key": author_key(salt, host, login),
         "state": state,
         "is_draft": int(bool(node.get("isDraft"))),
-        "base_ref": node.get("baseRefName") or "",
+        "base_ref_kind": rules.base_ref_kind(node.get("baseRefName") or ""),
         "head_ref_kind": rules.head_ref_kind(
             node.get("baseRefName") or "", node.get("headRefName") or ""
         ),
@@ -598,7 +634,7 @@ def build_row(
         "is_cross_repo": int(bool(node.get("isCrossRepository"))),
         "review_count": int(reviews.get("totalCount") or 0),
         "human_review_count": len(human_reviews(node, rules)),
-        "closing_issue_refs": closing_refs(node),
+        "closing_issue_refs": closing,
         "updated_at": _ts(node["updatedAt"]),
         "fetched_at": fetched,
         "rules_version": rules.version,
@@ -619,11 +655,16 @@ def probe(client: Client, repo: str) -> tuple[str, str]:
 
 
 def search(
-    client: Client, repo: str, lo: datetime, hi: datetime
+    client: Client,
+    repo: str,
+    lo: datetime,
+    hi: datetime,
+    capped: list | None = None,
 ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
     """(issueCount, PR nodes) of every PR updated in [lo, hi], splitting a window GitHub would cap.
 
-    Halves are disjoint ([lo, mid] and [mid + 1 s, hi]); one second still over the cap is Truncated.
+    Halves are disjoint ([lo, mid] and [mid + 1 s, hi]). One second still over the cap cannot be listed:
+    it is appended to `capped` as (second, count) and skipped, or raises Truncated when `capped` is None.
     """
     lo, hi = lo.replace(microsecond=0), hi.replace(microsecond=0)
     q = f"repo:{repo} is:pr updated:{_stamp(lo)}..{_stamp(hi)} sort:updated-asc"
@@ -632,10 +673,13 @@ def search(
     if count > SEARCH_CAP:
         span = int((hi - lo).total_seconds())
         if span < 1:
-            raise Truncated(count)
+            if capped is None:
+                raise Truncated(count)
+            capped.append((lo, count))
+            return
         mid = lo + timedelta(seconds=span // 2)
-        yield from search(client, repo, lo, mid)
-        yield from search(client, repo, mid + timedelta(seconds=1), hi)
+        yield from search(client, repo, lo, mid, capped)
+        yield from search(client, repo, mid + timedelta(seconds=1), hi, capped)
         return
     nodes, page = [], first
     while True:
@@ -668,6 +712,8 @@ class Outcome:
 
     def status_row(self, fetched: datetime) -> dict[str, Any]:
         readable = self.state not in ("unreadable", "skipped_rate_stop")
+        if readable and not self.repo_id:
+            raise ValueError(f"{self.host}/{self.repo}: a readable repo has a repo_id")
         counted = self.state in ("ok", "error", "truncated")
         return {
             "host": self.host,
@@ -695,11 +741,15 @@ def collect(
     host: str,
     configured: str,
     mode: str,
-    plan: Callable[[str], tuple[list, int | None, bool]],
+    plan: Callable[[str], tuple[list, int | None, datetime | None]],
     salt: str,
     fetched: datetime,
 ) -> Outcome:
-    """Probe, then read every window of one repo. plan(repo_id) -> (windows, stored count, capped)."""
+    """Probe, then read every window of one repo.
+
+    plan(repo_id) -> (windows, stored count, gap start): a gap start is where a catch-up older than the cap
+    began; the run reads from the cap and records the gap start as its window_from, so the gap stays open.
+    """
     out = Outcome(host, configured, mode)
     try:
         repo_id, current = probe(client, configured)
@@ -718,13 +768,14 @@ def collect(
         )
         return out
     out.repo, out.repo_id = current, repo_id
-    windows, stored, capped = plan(repo_id)
-    out.window_from, out.window_to = windows[0][0], windows[-1][1]
+    windows, stored, gap = plan(repo_id)
+    out.window_from, out.window_to = gap or windows[0][0], windows[-1][1]
     seen: dict[int, dict[str, Any]] = {}
     total = read = 0
+    skipped: list = []
     try:
         for lo, hi in windows:
-            for count, nodes in search(client, current, lo, hi):
+            for count, nodes in search(client, current, lo, hi, skipped):
                 total += count
                 read += len(nodes)
                 for node in nodes:
@@ -734,12 +785,6 @@ def collect(
                     prev = seen.get(row["number"])
                     if prev is None or row["updated_at"] >= prev["updated_at"]:
                         seen[row["number"]] = row
-    except Truncated as err:
-        out.state, out.error_class, out.issue_count = (
-            "truncated",
-            "truncated",
-            total + err.count,
-        )
     except RateStop:
         out.state, out.error_class, out.stopped = "partial", "rate_limit", True
     except GraphQLError as err:
@@ -748,7 +793,11 @@ def collect(
             err.error_class,
             err.status,
         )
-    out.rows = list(seen.values())
+    out.rows = sorted(seen.values(), key=lambda r: (r["updated_at"], r["number"]))
+    if skipped:
+        out.props["truncated_seconds"] = ",".join(
+            f"{_stamp(when)}:{n}" for when, n in skipped
+        )
     if out.state != "ok":
         return out
     out.issue_count = total
@@ -758,7 +807,10 @@ def collect(
         out.props["stored_drift"] = len(seen) - stored
     if read != total:
         out.state, out.error_class = "error", "count_mismatch"
-    elif capped:
+    elif skipped:
+        out.state, out.error_class = "truncated", "truncated"
+        out.issue_count = total + sum(n for _, n in skipped)
+    elif gap:
         out.state, out.error_class = "error", "catchup_capped"
     return out
 
@@ -782,8 +834,9 @@ def _aware(value) -> datetime | None:
 def watermark(client, db: str, host: str, repo_id: str) -> tuple[datetime | None, bool]:
     """(where the next poll starts, whether that is a failed window's own start).
 
-    The newest stored updatedAt, or the window start of a run that did not finish cleanly and has not
-    been covered since by a clean one."""
+    The newest stored updatedAt, or the window start of the latest run that did not finish cleanly (partial,
+    error) unless a clean run after it started at or before that window start. A truncated run is a closed
+    record (its seconds cannot be listed) and holds no window open."""
     where = "host = {h:String} AND repo_id = {r:String}"
     params = {"h": host, "r": repo_id}
     mark = _aware(
@@ -793,22 +846,26 @@ def watermark(client, db: str, host: str, repo_id: str) -> tuple[datetime | None
         ).result_rows[0][0]
     )
     bad = "needs_reconcile = 1 AND state IN " + RUN_STATES
-    bad_at, bad_from, ok_at, ok_from = client.query(
-        f"SELECT maxIf(fetched_at, {bad}), argMaxIf(window_from, fetched_at, {bad}), "
-        "maxIf(fetched_at, state = 'ok'), argMaxIf(window_from, fetched_at, state = 'ok') "
-        f"FROM {GhFetchStatus.qualified(db)} WHERE {where} AND entity = 'pr'",
+    bad_at, bad_from = client.query(
+        f"SELECT max(fetched_at), argMax(window_from, fetched_at) FROM {GhFetchStatus.qualified(db)} "
+        f"WHERE {where} AND entity = 'pr' AND {bad}",
         parameters=params,
     ).result_rows[0]
-    bad_at, bad_from, ok_at, ok_from = (
-        _aware(bad_at),
-        _aware(bad_from),
-        _aware(ok_at),
-        _aware(ok_from),
+    bad_at, bad_from = _aware(bad_at), _aware(bad_from)
+    if not (bad_at and bad_from):
+        return mark, False
+    covered = _aware(
+        client.query(
+            f"SELECT min(window_from) FROM {GhFetchStatus.qualified(db)} "
+            f"WHERE {where} AND entity = 'pr' AND state = 'ok' "
+            "AND fetched_at > fromUnixTimestamp64Milli({b:Int64}, 'UTC')",
+            parameters={**params, "b": int(bad_at.timestamp() * 1000)},
+        ).result_rows[0][0]
     )
-    if bad_at and bad_from:
-        unresolved = not ok_at or ok_at < bad_at or (ok_from and ok_from > bad_from)
-        if unresolved and (not mark or bad_from <= mark):
-            return bad_from, True
+    if covered and covered <= bad_from:
+        return mark, False
+    if not mark or bad_from <= mark:
+        return bad_from, True
     return mark, False
 
 
@@ -841,6 +898,8 @@ def run(
     out=sys.stdout,
 ) -> int:
     """Collect every configured repo; store is a ClickHouse client or None. Returns the exit status."""
+    if mode == "backfill" and (since is None or since >= now):
+        raise ConfigError("backfill: --from must be before now")
     todo = [
         (host, repo)
         for host, repo in cfg.repos
@@ -861,7 +920,7 @@ def run(
 
         def plan(repo_id: str, host=host):
             if mode == "backfill":
-                return month_windows(since, now), None, False
+                return month_windows(since, now), None, None
             if mode == "reconcile":
                 lo = now - timedelta(days=days)
                 stored = (
@@ -869,7 +928,7 @@ def run(
                     if store is not None
                     else None
                 )
-                return [(lo, now)], stored, False
+                return [(lo, now)], stored, None
             mark, failed = (
                 watermark(store, db, host, repo_id)
                 if store is not None
@@ -877,16 +936,18 @@ def run(
             )
             floor = now - timedelta(days=max_catchup_days)
             if not mark:
-                return [(floor, now)], None, False
-            if (
-                failed
-            ):  # re-read from the window's own start, never one more overlap back
-                capped = mark < floor - timedelta(days=overlap_days)
-                return [(floor if capped else mark, now)], None, capped
-            return [(mark - timedelta(days=overlap_days), now)], None, False
+                return [(floor, now)], None, None
+            if failed:  # from the failed window's own start, not one more overlap back
+                if mark < floor - timedelta(days=overlap_days):
+                    return [(floor, now)], None, mark
+                return [(mark, now)], None, None
+            return [(mark - timedelta(days=overlap_days), now)], None, None
 
         res = collect(clients[host], cfg, host, repo, mode, plan, salt, now)
-        write(store, db, res, now, dry_run, out)
+        if not write(store, db, res, now, dry_run, out):
+            status = EXIT_UNREADABLE
+            print(f"[error] {host}/{res.repo}: rows not written", file=sys.stderr)
+            continue
         label = f"{host}/{res.repo}"
         if res.repo.lower() != repo.lower():
             print(f"[rename] {host}/{repo} -> {res.repo}", file=sys.stderr)
@@ -906,8 +967,12 @@ def run(
     return EXIT_BUDGET if budget else status
 
 
-def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> None:
-    """Rows first, then the status row, so a status row never promises rows that did not land."""
+def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> bool:
+    """Rows oldest first, then the status row, so it never promises rows that did not land.
+
+    A failed insert (BatchParked included) is recorded as a partial status whose window is the run's own, so
+    the next poll re-reads it; returns False for that case.
+    """
     status = res.status_row(now)
     if dry_run or store is None:
         for row in res.rows:
@@ -917,10 +982,24 @@ def write(store, db, res: Outcome, now: datetime, dry_run: bool, out) -> None:
                 file=out,
             )
         print(json.dumps({"table": "gh_fetch_status", **status}, default=str), file=out)
-        return
-    for i in range(0, len(res.rows), INSERT_ROWS):
-        GhPullRequests.insert(store, res.rows[i : i + INSERT_ROWS], db=db)
+        return True
+    written = 0
+    try:
+        for i in range(0, len(res.rows), INSERT_ROWS):
+            GhPullRequests.insert(store, res.rows[i : i + INSERT_ROWS], db=db)
+            written = min(i + INSERT_ROWS, len(res.rows))
+    except Exception as err:  # noqa: BLE001 -- any write failure leaves the window open
+        res.rows, res.state, res.error_class = (
+            res.rows[:written],
+            "partial",
+            "write_failed",
+        )
+        res.issue_count, res.stopped = None, False
+        res.props["write_error"] = type(err).__name__
+        GhFetchStatus.insert(store, [res.status_row(now)], db=db)
+        return False
     GhFetchStatus.insert(store, [status], db=db)
+    return True
 
 
 def _month(value: str) -> datetime:
@@ -984,13 +1063,16 @@ def main(argv=None) -> int:
         from .gha_runs import connect
 
         store, db = connect(args.database)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    if args.cmd == "backfill" and args.since >= now:
+        sys.exit(f"[error] --from {args.since:%Y-%m-%d} is not before now")
     return run(
         cfg,
         clients,
         store,
         db,
         {"poll": "poll", "reconcile": "reconcile", "backfill": "backfill"}[args.cmd],
-        datetime.now(timezone.utc).replace(microsecond=0),
+        now,
         salt or "dry-run",
         days=getattr(args, "days", 35.0),
         since=getattr(args, "since", None),

@@ -24,6 +24,7 @@ import pytest
 import regex as re
 from gh_prs_fixture import FakeGitHub, _cfg, _node, _rules, _ts
 from spyre_clickhouse_ingest import gh_prs
+from spyre_clickhouse_ingest.batching import BatchParked
 from spyre_clickhouse_ingest.gh_prs import (
     Config,
     ConfigError,
@@ -58,8 +59,12 @@ class Store:
         r = R()
         if "max(updated_at)" in sql:
             r.result_rows = [(self.mark or EPOCH,)]
-        elif "maxIf" in sql:
-            r.result_rows = [self.status]
+        elif "argMax(window_from" in sql:
+            r.result_rows = [self.status[:2]]
+        elif "min(window_from)" in sql:
+            bad_at, _, ok_at, ok_from = self.status
+            after = ok_at > bad_at
+            r.result_rows = [(ok_from if after and ok_from else EPOCH,)]
         else:
             r.result_rows = [(self.stored,)]
         return r
@@ -854,9 +859,9 @@ def test_a_wait_over_the_cap_stops_the_run_and_an_endless_limit_is_an_error():
     with pytest.raises(RateStop):
         w.query("q", {})
     w = _Wire([_err(429)] * gh_prs.RETRIES, min_interval=0)
-    with pytest.raises(GraphQLError) as err:
+    with pytest.raises(RateStop):
         w.query("q", {})
-    assert err.value.error_class == "rate_limit" and w.calls == gh_prs.RETRIES
+    assert w.calls == gh_prs.RETRIES
 
 
 def test_a_403_that_is_not_a_rate_limit_is_auth():
@@ -1004,14 +1009,20 @@ def test_a_full_review_page_is_not_flagged_and_closing_refs_are_collected():
         closingIssuesReferences={
             "totalCount": 12,
             "nodes": [
-                {"number": 9, "repository": {"nameWithOwner": "org/b"}},
-                {"number": 3, "repository": {"nameWithOwner": "org/a"}},
+                {"number": 10, "repository": {"id": "R_b"}},
+                {"number": 9, "repository": {"id": "R_b"}},
+                {"number": 3, "repository": {"id": "R_a"}},
+                {"number": 4, "repository": None},
             ],
         },
     )
     row = gh_prs.build_row(node, "h1", "R1", "org/a", _rules(), "s", NOW)
-    assert row["closing_issue_refs"] == ["org/a#3", "org/b#9"]
-    assert row["props"] == {"closing_refs_truncated": "1"}
+    assert row["closing_issue_refs"] == ["R_a#3", "R_b#9", "R_b#10"]
+    assert row["props"] == {
+        "closing_refs_truncated": "1",
+        "closing_refs_unresolved": "1",
+    }
+    assert "org/" not in json.dumps(row["closing_issue_refs"])
     assert row["human_review_count"] == 0
     plain = gh_prs.build_row(_node(2, _ts(5)), "h1", "R1", "org/a", _rules(), "s", NOW)
     assert plain["closing_issue_refs"] == [] and plain["props"] == {}
@@ -1025,3 +1036,99 @@ def test_the_status_row_names_the_entity_and_repo_id(inserted):
     )
     (st,) = inserted["gh_fetch_status"]
     assert (st["entity"], st["repo_id"]) == ("pr", "R_org/a")
+
+
+def test_a_failed_insert_leaves_oldest_rows_and_a_partial_status(monkeypatch, inserted):
+    monkeypatch.setattr(gh_prs, "INSERT_ROWS", 2)
+    calls = []
+
+    def insert(cls, client, rows, db=None):
+        calls.append([r["number"] for r in rows])
+        if len(calls) == 2:
+            raise BatchParked("parked", 0, len(rows))
+        inserted["gh_pull_requests"].extend(rows)
+        return len(rows)
+
+    monkeypatch.setattr(gh_prs.GhPullRequests, "insert", classmethod(insert))
+    prs = [_node(n, _ts(28 - n)) for n in (1, 2, 3, 4, 5)]  # newest first by number
+    status = _run(
+        FakeGitHub({"org/a": prs}), Store(mark=datetime(2026, 2, 1, tzinfo=UTC))
+    )
+    assert status == gh_prs.EXIT_UNREADABLE
+    assert calls == [
+        [5, 4],
+        [3, 2],
+    ]  # oldest updatedAt first, so a gap never hides under the watermark
+    (st,) = inserted["gh_fetch_status"]
+    assert (st["state"], st["error_class"], st["needs_reconcile"], st["rows_written"]) == (
+        "partial", "write_failed", 1, 2,
+    )  # fmt: skip
+    assert st["issue_count"] is None and st["window_from"] is not None
+
+
+def test_a_backfill_from_after_now_is_an_error_not_an_index_error(inserted):
+    with pytest.raises(ConfigError, match="--from must be before now"):
+        _run(
+            FakeGitHub({"org/a": []}),
+            None,
+            mode="backfill",
+            since=NOW + timedelta(days=1),
+        )
+
+
+def test_main_rejects_a_backfill_start_in_the_future(monkeypatch, tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(EXAMPLE.read_text())
+    monkeypatch.setenv("GH_PRS_TOKEN_PUBLIC", "t")
+    monkeypatch.setenv("GH_PRS_TOKEN_GHE", "t")
+    with pytest.raises(SystemExit, match="not before now"):
+        gh_prs.main(
+            ["--config", str(cfg), "--dry-run", "backfill", "--from", "2999-01"]
+        )
+
+
+def test_the_base_branch_is_classified_and_never_stored():
+    rules = _rules()
+    assert rules.base_ref_kind("main") == "promotion_base"
+    assert rules.base_ref_kind("release-1") == "backport_base"
+    assert rules.base_ref_kind("topic") == "other"
+    row = gh_prs.build_row(
+        _node(1, _ts(5), baseRefName="release-secret"),
+        "h1",
+        "R1",
+        "org/a",
+        rules,
+        "s",
+        NOW,
+    )
+    assert row["base_ref_kind"] == "backport_base" and "base_ref" not in row
+
+
+def test_nothing_free_text_reaches_a_row_or_the_dry_run(inserted):
+    secret = {
+        "title": "Secret title",
+        "headRefName": "feat/secret-branch",
+        "baseRefName": "release-secret-base",
+        "labels": {"nodes": [{"name": "secret-label"}]},
+        "author": {"__typename": "User", "login": "secret-login"},
+        "closingIssuesReferences": {
+            "totalCount": 1,
+            "nodes": [
+                {
+                    "number": 7,
+                    "repository": {"id": "R_x", "nameWithOwner": "priv/secret-repo"},
+                }
+            ],
+        },
+    }
+    node = _node(1, _ts(25), **secret)
+    row = gh_prs.build_row(node, "h1", "R1", "org/a", _rules(), "s", NOW)
+    blob = json.dumps(row, default=str)
+    out = io.StringIO()
+    gh_prs.run(
+        _cfg(), {"h1": FakeGitHub({"org/a": [node]})}, None, None, "poll", NOW, "s",
+        dry_run=True, out=out,
+    )  # fmt: skip
+    for text in (blob, out.getvalue()):
+        for word in ("secret", "Secret"):
+            assert word not in text

@@ -60,12 +60,27 @@ Applying them in filename order works from an empty database.
   reconcile and tombstone handling (a deleted or transferred item must be detected and marked, not left as a
   live row). `gh_fetch_status.entity` ('pr' | 'issue') is there so a later issue collector shares the table.
 - Identity: `(host, repo_id, number)`, `repo_id` being the repository's immutable node id; the name is an
-  attribute and a rename needs no migration.
-- Classification (`author_kind`, `head_ref_kind`, `is_revert`) is stamped at ingest with `rules_version`; a rule
-  change re-derives by re-fetching. Titles and logins are read to classify and never stored; `author_key` is a
-  salted hash.
+  attribute and a rename needs no migration. There are no tombstones: a deleted or re-created repository has
+  a new `repo_id`, and the old repo_id's rows persist and keep counting in the monthly views.
+- Classification (`author_kind`, `head_ref_kind`, `base_ref_kind`, `is_revert`) is stamped at ingest with
+  `rules_version`; a rule change re-derives by re-fetching. Titles, logins, branch names, labels and the names
+  of other repositories are read or seen but never stored; `author_key` is a salted hash, so rotating the salt
+  breaks author continuity.
+- Caps: the first 20 reviews and the first 10 closing issue references of a PR are fetched. `review_count` is
+  GitHub's total; `human_review_count` and `first_review_at` cover only those first 20 reviews and exclude
+  DISMISSED and PENDING reviews, bots, the author and reviews whose author was deleted, so they are approximate
+  when `props['reviews_truncated'] = '1'`. The oldest-first order of `reviews(first: 20)` is assumed and
+  unverified (GitHub's documentation does not state it). `closing_issue_refs` holds `<repo node id>#<number>`;
+  `props['closing_refs_truncated']` and `props['closing_refs_unresolved']` flag a cut or an unreadable reference.
 - Readers take the newest version per PR with `argMax` over `(updated_at, fetched_at)` and a `GROUP BY`; none
   uses `FINAL`.
+- Status and recovery: a `partial` (failure after the probe, or `write_failed` insert) or `error` row with
+  `needs_reconcile = 1` keeps the poll window open at its `window_from` until a later `ok` run started at or
+  before it. `catchup_capped` means a gap older than the catch-up cap was left unread; its `window_from` is the
+  gap start, and only a reconcile or backfill reaching back that far closes it. `truncated` means a single second
+  held more PRs than search can list: that second is skipped and recorded in `props['truncated_seconds']`, the
+  PRs in it are not collected, and later polls move on (the row is the record; it re-appears only while the
+  second is inside the poll overlap).
 - No append-only event table (draft, ready, reopen transitions) is included: no metric in the views needs
   history, and timeline ingest would widen the GraphQL cost. Revisit when defects trends are scoped
   (a `gh_pr_events` table keyed the same way).

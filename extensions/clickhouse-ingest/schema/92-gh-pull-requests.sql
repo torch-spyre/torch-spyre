@@ -6,11 +6,14 @@
 -- or transfer changes only the `repo` attribute and never splits a repo's history.
 -- ReplacingMergeTree(updated_at) keeps merges cheap, but readers never rely on it: the views take the newest version
 -- per PR with argMax over (updated_at, fetched_at), so an older view of a PR never wins and, on a tie, the later fetch does.
--- Reviews: review_count is GitHub's total over all reviewers. human_review_count and first_review_at count only
--- reviews by another, non-bot account in APPROVED / CHANGES_REQUESTED / COMMENTED, among the first 20 reviews fetched;
--- both are lower bounds / approximate when props['reviews_truncated'] = '1'.
--- closing_issue_refs lists the first 10 issues the PR closes as 'owner/name#number'; props['closing_refs_truncated'] = '1'
--- when there were more.
+-- Reviews: review_count is GitHub's total over all reviewers and states. human_review_count and first_review_at cover only
+-- the first 20 reviews GitHub returns (oldest-first is assumed, not documented by GitHub) and count only reviews by
+-- another, non-bot account in APPROVED / CHANGES_REQUESTED / COMMENTED: DISMISSED and PENDING reviews and reviews with a
+-- deleted (null) author are excluded. Both are approximate (lower bound / maybe-not-earliest) when
+-- props['reviews_truncated'] = '1'.
+-- closing_issue_refs lists the first 10 issues the PR closes as '<repo node id>#<number>' (names of other repos, which
+-- may be private, are never stored); props['closing_refs_truncated'] = '1' when there were more and
+-- props['closing_refs_unresolved'] = '1' when a reference had no readable repository (it is left out).
 CREATE TABLE IF NOT EXISTS gh_pull_requests
 (
     host            LowCardinality(String),                  -- github.com | a GitHub Enterprise host
@@ -21,7 +24,7 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     author_key      String DEFAULT '',                       -- host-scoped HMAC of the login; '' for a ghost
     state           LowCardinality(String),                  -- open | closed | merged
     is_draft        UInt8 DEFAULT 0,
-    base_ref        String,
+    base_ref_kind   LowCardinality(String),                  -- promotion_base | backport_base | other; the branch name is not stored
     head_ref_kind   LowCardinality(String),                  -- promotion | backport | feature | other
     created_at      DateTime64(3, 'UTC'),
     merged_at       Nullable(DateTime64(3, 'UTC')),
@@ -44,6 +47,7 @@ CREATE TABLE IF NOT EXISTS gh_pull_requests
     CONSTRAINT chk_host          CHECK host != '' AND repo_id != '' AND repo != '' AND number != 0,
     CONSTRAINT chk_author_kind   CHECK author_kind IN ('human', 'bot', 'agent', 'ghost'),
     CONSTRAINT chk_state         CHECK state IN ('open', 'closed', 'merged'),
+    CONSTRAINT chk_base_ref_kind CHECK base_ref_kind IN ('promotion_base', 'backport_base', 'other'),
     CONSTRAINT chk_head_ref_kind CHECK head_ref_kind IN ('promotion', 'backport', 'feature', 'other'),
     CONSTRAINT chk_merged        CHECK (state = 'merged') = (merged_at IS NOT NULL),
     CONSTRAINT chk_open          CHECK state != 'open' OR closed_at IS NULL,
@@ -53,12 +57,15 @@ ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (host, repo_id, number);
 
 
--- One row per repo, entity (pr | issue) and collector run. state: ok | unreadable (the readability probe failed) | partial (a failure
--- after the probe: the rows written are real, the window is not complete) | error (count_mismatch) | truncated (a
--- window GitHub caps) | skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there
--- means "not confirmed this run"). issue_count is GitHub's own count and is NULL when none was obtained: an
--- unreadable or failed repo is a missing figure, never a zero (GitHub search answers 0 for a repo the token cannot
--- see). needs_reconcile=1 keeps the poll watermark at window_from, so the next poll re-covers the window.
+-- One row per repo, entity (pr | issue) and collector run. state: ok | unreadable (the readability probe failed) |
+-- partial (a failure after the probe, or a failed insert (error_class write_failed): the rows written are real, the
+-- window is not complete) | error (count_mismatch, or catchup_capped: an older gap was left unread) | truncated (one
+-- second GitHub search cannot list; skipped, listed in props.truncated_seconds, and not re-attempted by later polls) |
+-- skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there means "not confirmed this
+-- run"). issue_count is GitHub's own count and is NULL when none was obtained: an unreadable or failed repo is a
+-- missing figure, never a zero (GitHub search answers 0 for a repo the token cannot see). For partial and error,
+-- needs_reconcile=1 keeps the poll watermark at window_from until a later ok run starts at or before it; for
+-- catchup_capped window_from is the start of the unread gap, though the run read from the cap.
 CREATE TABLE IF NOT EXISTS gh_fetch_status
 (
     host            LowCardinality(String),
@@ -76,7 +83,7 @@ CREATE TABLE IF NOT EXISTS gh_fetch_status
     window_to       Nullable(DateTime64(3, 'UTC')),
     error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated | catchup_capped
     needs_reconcile UInt8 DEFAULT 0,
-    props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift
+    props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift, truncated_seconds, write_error
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
@@ -86,12 +93,15 @@ CREATE TABLE IF NOT EXISTS gh_fetch_status
     CONSTRAINT chk_mode      CHECK mode IN ('poll', 'reconcile', 'backfill'),
     CONSTRAINT chk_state     CHECK state IN ('ok', 'unreadable', 'partial', 'error', 'truncated', 'skipped_rate_stop'),
     CONSTRAINT chk_readable  CHECK readable IN (0, 1) AND needs_reconcile IN (0, 1),
-    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'client', 'count_mismatch', 'truncated', 'catchup_capped'),
+    CONSTRAINT chk_error     CHECK error_class IN ('', 'not_found', 'auth', 'rate_limit', 'server', 'network', 'client', 'count_mismatch', 'truncated', 'catchup_capped', 'write_failed'),
     CONSTRAINT chk_ok        CHECK state != 'ok' OR (readable = 1 AND error_class = '' AND issue_count IS NOT NULL AND needs_reconcile = 0),
     CONSTRAINT chk_unreadable CHECK state NOT IN ('unreadable', 'skipped_rate_stop')
                                   OR (readable = 0 AND issue_count IS NULL AND rows_written = 0 AND error_class != ''),
     CONSTRAINT chk_partial   CHECK state != 'partial' OR (readable = 1 AND issue_count IS NULL AND error_class != '' AND needs_reconcile = 1),
-    CONSTRAINT chk_failed    CHECK state NOT IN ('error', 'truncated') OR (readable = 1 AND error_class != '' AND needs_reconcile = 1)
+    CONSTRAINT chk_failed    CHECK state NOT IN ('error', 'truncated')
+                                  OR (readable = 1 AND error_class != '' AND needs_reconcile = 1 AND issue_count IS NOT NULL),
+    CONSTRAINT chk_skipped   CHECK state != 'skipped_rate_stop' OR (window_from IS NULL AND window_to IS NULL),
+    CONSTRAINT chk_ok_window CHECK state != 'ok' OR rows_written = 0 OR window_from IS NOT NULL
 )
 ENGINE = MergeTree()
 ORDER BY (host, repo_id, entity, fetched_at);
@@ -137,7 +147,7 @@ GROUP BY host, repo_id, month;
 -- Merged PRs and hours from creation to merge per host and month. A per-host median cannot be built from per-repo
 -- medians, so both come from the rows. Median: quantileExactInclusive, the mean of the two middle values on an even
 -- count (statistics.median). p90: the lower-rank value at index int(0.9 * (n - 1)) of the sorted hours, no
--- interpolation (the convention of the hand-run snapshots this replaces). A cut with no rows reads nan. Each
+-- interpolation. A cut with no rows reads nan. Each
 -- median/p90 pair is one named cut: the cuts a reader may want cannot be derived from each other.
 CREATE VIEW IF NOT EXISTS v_gh_pr_velocity_monthly AS
 SELECT
