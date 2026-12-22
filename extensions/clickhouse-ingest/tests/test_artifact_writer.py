@@ -191,6 +191,23 @@ def test_the_verdict_row_is_valid_against_the_ddl_check_sets():
     assert row["run_id"] == RUN
 
 
+def test_a_prior_round_is_read_under_the_kind_the_caller_wrote():
+    # A benchmark kind records 'performance' at every tier, so deriving the kind from the tier
+    # here read a 'functional' key that holds no row -- the earlier round's failed state and
+    # duration were then silently dropped from the run's verdict (quality and svt both).
+    c = FakeClient()
+    assert (
+        ArtifactWriter.latest_result(c, "db", BASE, RUN, "svt", "performance") is None
+    )
+    _, params = c.queries[0]
+    assert params["result_kind"] == "performance"
+    assert params["test_type"] == "svt"
+    # Without the override the tier still decides, which is what a junit round wants.
+    c = FakeClient()
+    ArtifactWriter.latest_result(c, "db", BASE, RUN, "svt")
+    assert c.queries[0][1]["result_kind"] == "functional"
+
+
 def test_installed_digest_is_order_independent_and_empty_for_nothing():
     # Order-sensitive would mint a fresh identity per re-run; '' is the base image.
     assert installed_digest("b a") == installed_digest("a,b") != ""
