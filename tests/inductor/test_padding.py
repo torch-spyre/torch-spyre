@@ -158,7 +158,7 @@ class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
             patch.object(
                 module,
                 "_create_restickify_node",
-                side_effect=[(None, copy_in), (None, MagicMock(spec=ComputedBuffer))],
+                side_effect=[copy_in, MagicMock(spec=ComputedBuffer)],
             ),
             patch.object(module, "flat_view"),
             patch.object(module, "move_before"),
