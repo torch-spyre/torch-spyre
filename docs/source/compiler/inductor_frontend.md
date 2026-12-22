@@ -123,9 +123,10 @@ out as a tile scan is left for the upstream default path.
 | 26 | `dedup_and_promote_constants` | [dedup_constants.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/dedup_constants.py) | Deduplicates identical constants and promotes shared ones. |
 | 27 | `optimize` | [optimizer/optimizer.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/optimizer/optimizer.py) | The optimizer: span-overflow tiling, the shard plan, work division and LX planning, in one pass that takes the IR and leaves the IR. Its steps are below. |
 
-The pass list is the same for every configuration. `optimize` builds the
-optimization graph (`SpyreOptimizationGraph`), plans on it and writes the plan
-back. One function, `optimize_for`, calls its steps in order; see
+The pass list is the same for every configuration. `optimize` plans on the
+optimization graph (`SpyreOptimizationGraph`) of the run, which the layout
+passes before it pinned their decisions on, and writes the plan back. One
+function, `optimize_for`, calls its steps in order; see
 [Scratchpad Planning](scratchpad_planning.md#entry-point). What depends on the
 configuration is the solver type (`configured_solver`): it decides which
 decisions `generate`, the first step, pins on the graph, and which it leaves to

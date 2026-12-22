@@ -14,9 +14,14 @@
 
 """The optimizer as one pre-scheduling pass: IR in, IR out.
 
-:func:`optimize_for` calls the steps in order: generate the optimization graph,
-build what the solver decides over, decide, and apply the plan to the lowering.
-Each step is a function, called and timed by :func:`timed_block`.
+:func:`optimize_for` calls the steps in order: pin on the optimization graph
+what the solve does not decide, build what the solver decides over, decide, and
+apply the plan to the lowering. Each step is a function, called and timed by
+:func:`timed_block`.
+
+The graph is the one the layout passes before this pass pinned on: the pass
+runner makes one for each run of the pipeline, and hands it to them and to
+:func:`optimize`.
 
 The pass list (``passes.CustomPreSchedulingPasses``) is the same for every
 configuration. What depends on it is the solver type
@@ -42,7 +47,6 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.cost_record import dump_solve
-from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import Hardware, target_hardware
 from torch_spyre._inductor.optimizer.pins import divide_later
 from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan, SolveError
@@ -69,6 +73,8 @@ from torch_spyre._inductor.wsr.coarse_tile_span_overflow import span_overflow_gr
 
 if TYPE_CHECKING:
     from torch._inductor.graph import GraphLowering
+
+    from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 
 # The allocator's: the logs keep the name they are filtered by.
 logger = get_inductor_logger("scratchpad.allocator")
@@ -112,14 +118,18 @@ def timed_block(
     check_loops(block.lowering, where=f"optimize:{name}")
 
 
-def optimize(lowering: GraphLowering) -> None:
-    """Pre-scheduling pass: tile, divide and place ``lowering``'s ops, for the
-    target card and with the solver config asks for."""
-    optimize_for(lowering, target_hardware(), configured_solver())
+def optimize(lowering: GraphLowering, graph: SpyreOptimizationGraph) -> None:
+    """Pre-scheduling pass: tile, divide and place ``lowering``'s ops on
+    ``graph``, its optimization graph, for the target card and with the solver
+    config asks for."""
+    optimize_for(lowering, graph, target_hardware(), configured_solver())
 
 
 def optimize_for(
-    lowering: GraphLowering, hardware: Hardware, solver: SolverType | None
+    lowering: GraphLowering,
+    graph: SpyreOptimizationGraph,
+    hardware: Hardware,
+    solver: SolverType | None,
 ) -> None:
     """Tile, divide and place ``lowering``'s ops for ``hardware``, with
     ``solver`` (None: LX planning is off, so every decision is pinned and
@@ -127,11 +137,11 @@ def optimize_for(
 
     Every buffer must have its final device layout (``FixedTiledLayout``), and
     the ops must be in topological order, as GraphLowering guarantees.
-    :func:`generate` makes the optimization graph of ``lowering``, and every
-    later step takes it as an argument: nothing outside this call holds it.
+    ``graph`` is the optimization graph of ``lowering``, the one the layout
+    passes pinned on. Every step takes it as an argument.
     """
     with timed_block(generate) as block:
-        graph = block.run(lowering, solver)
+        block.run(lowering, graph, solver)
 
     if solver is None:
         # There is no plan to apply, and so no apply_plan to remove the read
@@ -180,16 +190,14 @@ def _plan(
 
 
 def generate(
-    lowering: GraphLowering, solver: SolverType | None
-) -> SpyreOptimizationGraph:
-    """Make the optimization graph, and pin on it every decision the solve
-    does not take itself. Return it.
+    lowering: GraphLowering, graph: SpyreOptimizationGraph, solver: SolverType | None
+) -> None:
+    """Pin on ``graph`` every decision the solve does not take itself.
 
     Under CP-SAT the solve takes both the span-overflow tilings and the work
     divisions, the annealer the work divisions, and the greedy placement (or no
     LX planning) neither. The shard plan is pinned for all of them.
     """
-    graph = SpyreOptimizationGraph(lowering)
     if solver is None or not solver.plans_span_overflow:
         with timed_block(tile_span_overflow) as block:
             block.run(lowering, graph)
@@ -206,7 +214,6 @@ def generate(
     # them to its parent before the solve (``parallel_precompile``).
     with timed_block(report_output_layouts) as block:
         block.run(lowering)
-    return graph
 
 
 def tile_span_overflow(lowering: GraphLowering, graph: SpyreOptimizationGraph) -> None:

@@ -1469,7 +1469,7 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ignore_work_division_hints=False,
                 _cpsat_warn_on_cost_expr=False,
             ),
-            patch.object(optimizer_module, "generate", autospec=True, return_value=sog),
+            patch.object(optimizer_module, "generate", autospec=True),
             patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
             patch.object(optimizer_module, "build_options", build_options),
             patch.object(OrToolsFamily, "__init__", return_value=None),
@@ -1489,7 +1489,7 @@ class TestSolveErrorFallback(unittest.TestCase):
             # assertLogs needs one record; the fallback's warning is it, and
             # an InfeasiblePlan raises before logging anything else.
             optimizer_module.logger.info("planning")
-            optimizer_module.optimize_for(graph, SPYRE_V1, failing)
+            optimizer_module.optimize_for(graph, sog, SPYRE_V1, failing)
         failed.assert_called_once()
         self.assertIsInstance(failed.call_args.args[0], OrToolsFamily)
         first, (planned, replanned, _) = built

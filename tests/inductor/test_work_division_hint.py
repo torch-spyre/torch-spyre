@@ -869,12 +869,13 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
     """With LX planning off there is no plan to apply, and so no ``apply_plan`` to
     remove the proven read copies; the optimizer does it itself."""
     graph = SimpleNamespace()
+    sog = SimpleNamespace()
     with (
         # The annealer needs neither ortools nor the span-overflow planner.
         config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
         mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(optimizer_module, "Builder") as builder,
-        mock_patch.object(optimizer_module, "generate", autospec=True) as generate,
+        mock_patch.object(optimizer_module, "generate", autospec=True),
         mock_patch.object(optimizer_module, "decide", autospec=True) as decide,
         mock_patch.object(optimizer_module, "apply_plan", autospec=True) as apply_plan,
         mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
@@ -885,16 +886,16 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
         mock_patch.object(optimizer_module, "check_loops"),
     ):
         solver = configured_solver()
-        optimizer_module.optimize_for(graph, target_hardware(), solver)
+        optimizer_module.optimize_for(graph, sog, target_hardware(), solver)
     if enabled:
         elide.assert_not_called()
         anchor.assert_called_once_with(graph)
         builder.assert_called_once_with(target_hardware(), solver)
         build = builder.return_value.build
         build.assert_called_once()
-        assert build.call_args.args == (generate.return_value, graph)
+        assert build.call_args.args == (sog, graph)
         decide.assert_called_once()
-        apply_plan.assert_called_once_with(graph, generate.return_value)
+        apply_plan.assert_called_once_with(graph, sog)
     else:
         elide.assert_called_once_with(graph)
         anchor.assert_not_called()

@@ -425,15 +425,16 @@ class CustomPreSchedulingPasses:
 
     ``self.passes`` is the single ordered pipeline, the same for every
     configuration: every entry is a ``Callable[[GraphLowering], None]`` that
-    reads its own config, except the layout passes (``self.layout_passes``),
-    which also take the optimization graph they share their pins on.
+    reads its own config, except the entries of ``self.graph_passes``, which
+    also take the run's optimization graph: the layout passes pin their
+    decisions on it, and ``optimize`` plans on the same graph.
     :meth:`__call__` just runs them in order, and the inherited :meth:`uuid` keys
     the cache on their sources.
     """
 
-    #: The entries of ``passes`` called with the run's layout graph too. Empty on
-    #: an instance built without ``__init__`` that sets its own ``passes``.
-    layout_passes: frozenset[Callable] = frozenset()
+    #: The entries of ``passes`` called with the run's optimization graph too.
+    #: Empty on an instance built without ``__init__`` that sets its own ``passes``.
+    graph_passes: frozenset[Callable] = frozenset()
 
     @property
     def last_cost_report(self) -> CostReport | None:
@@ -554,15 +555,16 @@ class CustomPreSchedulingPasses:
             #
             # The optimizer: span-overflow tiling, work division and LX
             # planning, in one pass that is the same for every configuration.
-            # What the configured solve does not decide is pinned when the
-            # optimizer generates its graph (optimizer.optimizer.generate). It
-            # needs every buffer's FixedTiledLayout.device_layout (device_size,
-            # stride_map, elems_per_stick) for physical span arithmetic, so it
-            # runs after all the layout passes.
+            # What the configured solve does not decide is pinned on the graph
+            # first (optimizer.optimizer.generate). It needs every buffer's
+            # FixedTiledLayout.device_layout (device_size, stride_map,
+            # elems_per_stick) for physical span arithmetic, so it runs after
+            # all the layout passes.
             optimize,
         ]
-        # These pin layouts for each other, on one graph of their own.
-        self.layout_passes = frozenset(
+        # These share the run's one optimization graph: the layout passes pin
+        # their decisions on it, and the optimizer plans on what they left.
+        self.graph_passes = frozenset(
             {
                 propagate_spyre_tensor_layouts,
                 optimize_restickify_locations,
@@ -573,6 +575,9 @@ class CustomPreSchedulingPasses:
                 enforce_indirect_access_layout,
                 reorder_nonstick_dims_mutation,
                 insert_post_mutation_restickify,
+                insert_restickify_padding,
+                insert_staggered_ea_padding,
+                optimize,
             }
         )
 
@@ -685,12 +690,13 @@ class CustomPreSchedulingPasses:
         # The container __call__ installed: each pass must leave it in place.
         # (It stays alive in __call__, so its id cannot be reused.)
         installed = id(graph.operations)
-        # The layout passes' graph lives for this run only: this instance is
-        # reused across compiles, so it is not kept on self.
-        layout_graph = SpyreOptimizationGraph(graph)
+        # The optimization graph of this run, which the layout passes and the
+        # optimizer share. It lives for the run only: this instance is reused
+        # across compiles, so it is not kept on self.
+        sog = SpyreOptimizationGraph(graph)
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
-            self._run_one_pass(graph, layout_graph, pipeline, pass_fn, pass_name)
+            self._run_one_pass(graph, sog, pipeline, pass_fn, pass_name)
             # A pass that rebinds graph.operations to a new list would drop the
             # guard (and, on a graph with loops, the nodes), so that raises.
             if id(graph.operations) != installed:
@@ -711,19 +717,19 @@ class CustomPreSchedulingPasses:
     def run_pass(
         self,
         graph: GraphLowering,
-        layout_graph: SpyreOptimizationGraph,
+        sog: SpyreOptimizationGraph,
         pass_fn: Callable,
     ) -> None:
-        """Call ``pass_fn``, with the layout passes' graph if it is one of them."""
-        if pass_fn in self.layout_passes:
-            pass_fn(graph, layout_graph)
+        """Call ``pass_fn``, with the run's optimization graph if it takes it."""
+        if pass_fn in self.graph_passes:
+            pass_fn(graph, sog)
         else:
             pass_fn(graph)
 
     def _run_one_pass(
         self,
         graph: GraphLowering,
-        layout_graph: SpyreOptimizationGraph,
+        sog: SpyreOptimizationGraph,
         pipeline: str,
         pass_fn: Callable,
         pass_name: str,
@@ -738,7 +744,7 @@ class CustomPreSchedulingPasses:
                 input_operations=len(graph.operations),
             ) as event:
                 t0 = time.perf_counter()
-                self.run_pass(graph, layout_graph, pass_fn)
+                self.run_pass(graph, sog, pass_fn)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.

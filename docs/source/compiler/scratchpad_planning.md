@@ -191,21 +191,20 @@ edges between the nodes are made when a solve's boxes are built
 
 Decisions are recorded on the graph as pins (`Pins`, `optimizer/graph.py`; the
 helpers are in `optimizer/pins.py`), layout decisions and restickify steps
-tagged with the pass that decided them (`PinSource`). The optimizer makes its
-own graph (`generate`), and each later step takes it as an argument. The layout
-passes before it share an earlier graph for their own pins:
-`CustomPreSchedulingPasses` (`passes.py`) makes it for each run and hands it to
-each of them (`layout_passes`) after the lowering. Neither graph is kept on the
+tagged with the pass that decided them (`PinSource`). A run of the pipeline has
+one graph: `CustomPreSchedulingPasses` (`passes.py`) makes it and hands it,
+after the lowering, to each layout pass and to `optimize` (`graph_passes`).
+Each step of the optimizer takes it as an argument. It is not kept on the
 `GraphLowering`.
 
-On that earlier graph, layout propagation pins a slice write it moves onto its
-target's alternate layout, the restickify beam search and
+On that graph, before the optimizer runs, layout propagation pins a slice write
+it moves onto its target's alternate layout, the restickify beam search and
 `reorder_nonstick_dims` pin each op's device layout, `insert_restickify` and
 `enforce_indirect_access_layout` pin a `Restickify` step for each read that
-needs one, on the node of the op that reads. On the optimizer's, the
-span-overflow planner pins tilings, `plan_sharded_hbm` pins the shard plan's
-splits and work division pins core divisions (`pin_division`), and LX planning
-reads them. A node keeps its pins as long as its op is in the program.
+needs one, on the node of the op that reads. In the optimizer, the span-overflow
+planner pins tilings, `plan_sharded_hbm` pins the shard plan's splits and work
+division pins core divisions (`pin_division`), and LX planning reads them. A
+node keeps its pins as long as its op is in the program.
 
 Every candidate split the planner considers must keep each op's per-core
 span under 256 MB. Those minimum splits, the
@@ -479,8 +478,8 @@ What the steps edit the lowering with lives in
 ### Entry point
 
 ```python
-def optimize(lowering):
-    optimize_for(lowering, target_hardware(), configured_solver())
+def optimize(lowering, graph):
+    optimize_for(lowering, graph, target_hardware(), configured_solver())
 ```
 
 `configured_solver()` returns the solver type the config asks for, or `None` when
@@ -500,17 +499,16 @@ def optimize(lowering):
   it is off for `SAFamily` with `co_optimizing_lx_planning`.
 
 `optimize_for` calls the steps below in order. Each step is a function that takes
-the lowering first. `generate` returns the optimization graph, and each later
-step takes it as its next argument. `timed_block(step)` times the call as
+the lowering first and the optimization graph, the one the layout passes pinned
+on, as its next argument. `timed_block(step)` times the call as
 `stage:optimize:<step>`, where `<step>` is the name of the function (see
 [Environment variables](../user_guide/profiling/environment_variables.md)), then
 builds the loop nodes the step asked for and checks the loop tree.
 
 `generate`
-: Builds the optimization graph, pins on it every decision the solve does not
-  take, and returns it. The pinned decisions are the span-overflow planner's
-  tilings, unless the solve picks them (`plans_span_overflow`), the shard plan,
-  and each op's division, unless the solve chooses the divisions
+: Pins on the graph every decision the solve does not take: the span-overflow
+  planner's tilings, unless the solve picks them (`plans_span_overflow`), the
+  shard plan, and each op's division, unless the solve chooses the divisions
   (`divides_work`).
 
 `tiling_menus`

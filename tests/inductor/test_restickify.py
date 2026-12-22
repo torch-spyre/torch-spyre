@@ -4437,20 +4437,21 @@ def test_add_of_a_slice_of_the_first_plane_and_the_transpose_of_another(
     )
 
 
-def test_layout_passes_share_a_graph_that_is_not_kept_on_the_lowering():
-    """The pipeline hands every layout pass the same optimization graph, so a pin
-    one makes is there for the next, and leaves no graph on the lowering."""
+def test_layout_passes_and_the_optimizer_share_one_graph_not_kept_on_the_lowering():
+    """The pipeline hands every layout pass and the optimizer the same
+    optimization graph, so a pin one makes is there for the next and for the
+    solve, and leaves no graph on the lowering."""
     from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
     from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 
     run_pass = CustomPreSchedulingPasses.run_pass
     ran, graphs, kept = set(), [], []
 
-    def recording_run_pass(self, graph, layout_graph, pass_fn):
-        run_pass(self, graph, layout_graph, pass_fn)
-        if pass_fn in self.layout_passes:
+    def recording_run_pass(self, graph, sog, pass_fn):
+        run_pass(self, graph, sog, pass_fn)
+        if pass_fn in self.graph_passes:
             ran.add(pass_fn.__name__)
-            graphs.append(layout_graph)
+            graphs.append(sog)
         kept.extend(
             (pass_fn.__name__, name)
             for name, value in vars(graph).items()
@@ -4461,6 +4462,11 @@ def test_layout_passes_share_a_graph_that_is_not_kept_on_the_lowering():
     with patch.object(CustomPreSchedulingPasses, "run_pass", recording_run_pass):
         _compile_and_run(lambda a, b: a + b.t(), (x, x), DEVICE)
 
-    assert {"finalize_layouts", "insert_restickify"} <= ran
+    assert {
+        "finalize_layouts",
+        "insert_restickify",
+        "insert_restickify_padding",
+        "optimize",
+    } <= ran
     assert all(graph is graphs[0] for graph in graphs)
     assert kept == []

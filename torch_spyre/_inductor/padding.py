@@ -1935,7 +1935,9 @@ def _pad_restickify_input(
     )
 
 
-def insert_restickify_padding(graph: GraphLowering) -> None:
+def insert_restickify_padding(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Pad a restickify's buffers so both are stick-aligned.
 
     A restickify re-tiles a tensor so a different host dim lands within the
@@ -1969,7 +1971,6 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     is first split into a restickify into a fresh buffer, padded here, and a
     plain copy into the slice (``_split_sliced_restickify``).
     """
-    sog = SpyreOptimizationGraph(graph)
     for node in sog.nodes:
         _split_sliced_restickify(sog, node, graph)
         if is_restickify_op(node.op, graph):
@@ -2227,7 +2228,9 @@ def _pad_single_stick_shuffle_input(
     _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
 
 
-def insert_staggered_ea_padding(graph: GraphLowering) -> None:
+def insert_staggered_ea_padding(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
     A typecast maps one stick of the dtype with more elements per stick onto
@@ -2255,7 +2258,6 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    sog = SpyreOptimizationGraph(graph)
     for node in sog.nodes:
         op = node.op
         if not isinstance(op, ComputedBuffer):

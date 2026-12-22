@@ -1864,6 +1864,7 @@ class TestSpyreTensorLayout(TestCase):
         """
         from torch_spyre._C import ElementArrangement
         from torch_spyre._inductor.ir import FixedTiledLayout
+        from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.padding import insert_staggered_ea_padding
 
         op, in_buf, graph = self._conversion_op(
@@ -1885,7 +1886,7 @@ class TestSpyreTensorLayout(TestCase):
             ),
             [2, 96],
         )
-        insert_staggered_ea_padding(graph)
+        insert_staggered_ea_padding(graph, SpyreOptimizationGraph(graph))
 
         # After padding, input device_size[0] must be 4 (= 2*64/32).
         padded_layout = in_buf.layout
@@ -1902,6 +1903,7 @@ class TestSpyreTensorLayout(TestCase):
         the QFP8CH arrangement on the output.
         """
         from torch_spyre._C import ElementArrangement
+        from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.padding import insert_staggered_ea_padding
 
         op, in_buf, graph = self._conversion_op(
@@ -1923,7 +1925,7 @@ class TestSpyreTensorLayout(TestCase):
             ),
             [4, 192],
         )
-        insert_staggered_ea_padding(graph)
+        insert_staggered_ea_padding(graph, SpyreOptimizationGraph(graph))
 
         self.assertEqual(list(in_buf.layout.device_layout.device_size), [4, 4, 64])
         self.assertEqual(list(in_buf.layout.device_layout.stride_map), [64, 192, 1])
@@ -1939,6 +1941,7 @@ class TestSpyreTensorLayout(TestCase):
         either side rather than by an arrangement.
         """
         from torch_spyre._C import ElementArrangement
+        from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.padding import insert_staggered_ea_padding
 
         def padded_sticks(num_fp8_sticks, num_fp16_sticks, extent):
@@ -1961,7 +1964,7 @@ class TestSpyreTensorLayout(TestCase):
                 ),
                 [4, extent],
             )
-            insert_staggered_ea_padding(graph)
+            insert_staggered_ea_padding(graph, SpyreOptimizationGraph(graph))
             # The input is left alone.
             self.assertEqual(in_buf.layout.device_layout.device_size[0], num_fp8_sticks)
             self.assertEqual(list(op.layout.device_layout.stride_map), [64, extent, 1])

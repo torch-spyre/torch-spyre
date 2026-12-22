@@ -96,7 +96,6 @@ _WORK = (
     "Builder",
     "LoopProgram",
     "LxContextSwitchingPass",
-    "SpyreOptimizationGraph",
     "anchor_lx_relayout_ownership",
     "apply_pinned_tilings",
     "apply_plan",
@@ -134,7 +133,7 @@ class TestStepRegions(TestCase):
         # Some are steps, and a step is timed under its name.
         work = {name: mock.MagicMock(__name__=name) for name in _WORK}
         # The graph leaves something for a family to solve.
-        work["SpyreOptimizationGraph"].return_value.under_constrained = True
+        graph = mock.MagicMock(under_constrained=True)
         tilings = SpanOverflowTilings(
             {"buf0": (), "buf1": ()}, left=[["buf0", "buf1"]], kept=[["buf2"]]
         )
@@ -154,7 +153,7 @@ class TestStepRegions(TestCase):
             ),
         ):
             lowering = SimpleNamespace(operations=[])
-            optimizer_module.optimize_for(lowering, SPYRE_V1, solver)
+            optimizer_module.optimize_for(lowering, graph, SPYRE_V1, solver)
         return work
 
     def test_a_solve_that_picks_the_tilings(self):

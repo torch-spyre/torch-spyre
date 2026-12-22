@@ -6102,8 +6102,8 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
         optimize_for = optimizer_module.optimize_for
         planned = []
 
-        def optimize_and_record(lowering, hardware, solver):
-            optimize_for(lowering, hardware, solver)
+        def optimize_and_record(lowering, graph, hardware, solver):
+            optimize_for(lowering, graph, hardware, solver)
             seeds = divisions_module._fp8_matmul_consumer_seeds(lowering)
             planned.extend(
                 "lx" in mm.get_layout().allocation for (mm,) in seeds.values()

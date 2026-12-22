@@ -546,7 +546,7 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
             ),
             pytest.raises(RuntimeError, match="asked for menus"),
         ):
-            optimizer_module.optimize_for(sharded, SPYRE_V1, solver)
+            optimizer_module.optimize_for(sharded, SimpleNamespace(), SPYRE_V1, solver)
 
 
 def _stand_in(name):
@@ -965,7 +965,8 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
         ),
         pytest.raises(RuntimeError, match=str(stop)),
     ):
-        optimizer_module.optimize(SimpleNamespace(operations=[]))
+        lowering = SimpleNamespace(operations=[])
+        optimizer_module.optimize(lowering, SpyreOptimizationGraph(lowering))
     assert [call[0] for call in calls.mock_calls] == [
         *generated,
         "report_output_layouts",
@@ -973,10 +974,11 @@ def test_the_optimizer_pins_what_the_solve_does_not_decide(
     ]
 
 
-def test_every_step_plans_on_the_graph_generate_returns():
-    """``generate`` returns the graph and ``optimize`` hands it to each step. It
-    is not kept on the lowering."""
+def test_every_step_plans_on_the_graph_optimize_is_given():
+    """``optimize`` hands the graph it is given to each step, and does not keep
+    it on the lowering."""
     lowering = SimpleNamespace(operations=[_stand_in("buf0")])
+    graph = SpyreOptimizationGraph(lowering)
     handed = []
 
     def step(name):
@@ -1005,9 +1007,7 @@ def test_every_step_plans_on_the_graph_generate_returns():
             **{name: step(name) for name in steps},
         ),
     ):
-        optimizer_module.optimize(lowering)
-    graph = handed[0]
-    assert isinstance(graph, SpyreOptimizationGraph)
+        optimizer_module.optimize(lowering, graph)
     assert [node.name for node in graph.nodes] == ["buf0"]
     assert len(handed) == len(steps) and all(each is graph for each in handed)
     assert not any(
@@ -1092,13 +1092,11 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 anchor_lx_relayout_ownership=mock.DEFAULT,
                 build_options=build_options,
             ),
-            mock.patch.object(
-                optimizer_module, "generate", autospec=True, return_value=sog
-            ),
+            mock.patch.object(optimizer_module, "generate", autospec=True),
             mock.patch.object(optimizer_module, "apply_plan", autospec=True),
             mock.patch.object(SolverType, "plans_span_overflow", not planner_in_pass),
         ):
-            optimizer_module.optimize_for(graph, SPYRE_V1, solver)
+            optimizer_module.optimize_for(graph, sog, SPYRE_V1, solver)
         return calls.mock_calls
 
     def solve(menus):
