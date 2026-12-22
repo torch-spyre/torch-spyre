@@ -2,58 +2,85 @@
   "benchmarks": [
     {
       "backend": "",
-      "iterations": 200,
+      "iterations": 500,
       "measurements": {
-        "count": [
-          200
+        "br.mean_inter_token_latency_s_per_token": [
+          0.0368578234128654
         ],
-        "mean_itl_ms": [
-          118.4
+        "br.mean_time_per_output_token_s_per_token": [
+          0.0368578234128654
+        ],
+        "input_throughput": [
+          2262.448
+        ],
+        "max_ttft_ms": [
+          57.4655020609498
+        ],
+        "mean_e2el_ms": [
+          36.8578234128654
+        ],
+        "mean_input_length": [
+          2262.448
+        ],
+        "mean_output_length": [
+          2262.448
         ],
         "mean_ttft_ms": [
-          402.1
+          36.8578234128654
         ],
         "output_throughput": [
-          87.9
+          2262.448
+        ],
+        "p50_ttft_ms": [
+          36.22930939309299
+        ],
+        "p90_ttft_ms": [
+          42.62634576298297
         ],
         "p99_ttft_ms": [
-          1207.7
+          50.294897216372185
         ],
         "request_throughput": [
-          1.204
+          2262.448
+        ],
+        "total_token_throughput": [
+          2262.448
         ]
       },
-      "name": "serve_llama-3.1-8b-instruct_ds-sharegpt_tp2_c8_n200_len8192_seqs16_in512_out128",
+      "name": "serve_qwen3-0.6b_ds-sampled_tp8_r10_n500_in2148",
       "props": {
-        "accelerator": "spyre",
-        "accelerator_count": 2,
-        "concurrency": 8,
-        "dataset": "sharegpt",
-        "engine": "vllm",
-        "input_len": 512,
-        "kv_cache_dtype": "fp8",
-        "max_model_len": 8192,
-        "max_num_seqs": 16,
-        "model": "meta-llama/Llama-3.1-8B-Instruct",
-        "model_revision": "0e9e39f",
-        "num_prompts": 200,
-        "output_len": 128,
-        "role": "aggregate",
+        "accelerator": "NVIDIA-H100-80GB-HBM3",
+        "accelerator_count": 8,
+        "dataset": "sampled",
+        "engine": "llm-d",
+        "input_len": 2148,
+        "load_model_type": "open_loop",
+        "model": "Qwen/Qwen3-0.6B",
+        "num_prompts": 500,
+        "output_len_distribution": "gaussian",
+        "replicas": 2,
+        "request_rate": 10,
+        "role": "decode",
         "run_mode": "serve",
-        "tensor_parallel": 2
+        "tensor_parallel": 8
       },
       "run_props": {
-        "br_run_eid": "exp-7f3a21",
-        "br_run_uid": "01JF8Z3K9Q7R2M4N6P8S0T2V4W",
-        "br_stage": "steady-state",
-        "br_version": "0.2",
-        "native.guidellm.--max-seconds": "600",
-        "native.guidellm.--rate-type": "concurrent",
-        "native.vllm.--kv-cache-dtype": "fp8",
-        "native.vllm.--max-model-len": "8192",
-        "native.vllm.--max-num-seqs": "16",
-        "producer.tool": "guidellm",
-        "producer.tool_version": "0.3.1",
+        "br_load_tool": "inference-perf",
+        "br_load_tool_version": "0.3.0",
+        "br_run_eid": "d9c5a5ddce6c2f885a9f8e6a6a6db0fb",
+        "br_run_uid": "38b1f169ca178b756f7483523b17de61",
+        "br_stage": 3,
+        "br_version": "0.2.1",
+        "failed_requests": 0,
+        "native.inference-perf.config.load.num_workers": 112,
+        "native.inference-perf.config.load.type": "constant",
+        "native.inference-perf.config.server.type": "vllm",
+        "native.llm-d.--max-model-len": 1024,
+        "native.llm-d.--tensor-parallel-size": 8,
+        "native.llm-d.VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+        "native.llm-d.VLLM_LOGGING_LEVEL": "DEBUG",
+        "producer.tool": "llm-d-benchmark",
+        "producer.tool_version": "1.0.0",
         "registry_version": "2026.12",
         "run.purpose": "upload",
         "run.validity": "external"

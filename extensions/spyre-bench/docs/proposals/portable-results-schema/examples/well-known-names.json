@@ -426,6 +426,42 @@
       "name_order": 90
     },
     {
+      "name": "input_len_distribution",
+      "type": "string",
+      "role": "identity",
+      "stability": "development",
+      "enum": [
+        "fixed",
+        "gaussian",
+        "sampled",
+        "uniform"
+      ],
+      "aliases": [
+        "load.input_len_distribution"
+      ],
+      "description": "How input lengths are drawn. Identity, and the reason `input_len` alone is not enough: llm-d BR states the length as a SequenceLength object ({distribution, value, std_dev}), so a gaussian draw around 2148 and a fixed 2148 are different workloads that would otherwise share a benchmark. Omitted when the draw is `fixed`, which is what every length-as-a-scalar producer means.",
+      "default": "fixed",
+      "omit_if_default": true
+    },
+    {
+      "name": "output_len_distribution",
+      "type": "string",
+      "role": "identity",
+      "stability": "development",
+      "enum": [
+        "fixed",
+        "gaussian",
+        "sampled",
+        "uniform"
+      ],
+      "aliases": [
+        "load.output_len_distribution"
+      ],
+      "description": "The same for output lengths. A gaussian output length changes how much decode work each request does, so it is not comparable with a fixed one.",
+      "default": "fixed",
+      "omit_if_default": true
+    },
+    {
       "name": "dataset",
       "type": "string",
       "role": "identity",

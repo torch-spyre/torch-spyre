@@ -18,6 +18,9 @@
       "machine_config": "spyre-4card",
       "kv_cache_dtype": "fp8",
       "quantization": "w8a8",
+      "load_model_type": "closed_loop",
+      "token_count_source": "server",
+      "warmup_included": 0,
       "x-aiops.trace_window": "2026-11-peak"
     },
     "run_props": {

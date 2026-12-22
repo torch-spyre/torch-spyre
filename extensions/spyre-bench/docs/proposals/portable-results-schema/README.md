@@ -18,7 +18,7 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | **Inputs and reference data** | |
 | `examples/llm-d-br-input.json` | an llm-d Benchmark Report v0.2 artifact — the *input* to the adapter, not an output of this proposal |
 | `examples/llm-d-br-adapter.json` | the `ResultsAdapter` that imports it, carrying the identity mapping BR does not define |
-| `examples/sglang-adapter.json` | the same for raw `sglang.bench_serving` output |
+| `examples/sglang-adapter.json` | the same for raw `sglang.benchmark.server_traffic` output |
 | `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names, aliases, identity-or-context, stability, name tokens |
 | `examples/metric-registry.json` | seed `MetricRegistry` — canonical metric names with unit, direction, aliases and a written definition |
 | **Emitted by spyre-bench** | |
@@ -61,6 +61,21 @@ two registries are sketched here and get their own schemas if the shapes are agr
 
 ## Checking it
 
+Everything below is checked on every run of
+[`tests/test_docs_proposal_results.py`](../../../tests/test_docs_proposal_results.py), which the
+`bench-conformance` workflow runs: the schema is valid, all 7 envelopes validate, the mutations this
+folder claims are refused really are, the schema's enums equal the `DimensionRegistry`'s and
+`core/metric-context.yaml`'s, and **every prop count and every `benchmark_id` quoted here is derived
+from the `resolved/` file it describes rather than typed**. Counts and ids in this folder went stale
+between review rounds; now they cannot.
+
+```bash
+cd extensions/spyre-bench
+uv run --with pytest --with jsonschema python -m pytest -q tests/test_docs_proposal_results.py
+```
+
+To check the schema by hand, from this directory:
+
 ```bash
 pip install jsonschema
 python - <<'EOF'
@@ -81,8 +96,10 @@ EOF
 ## What was verified before review
 
 The schema is valid Draft 2020-12 and **all 7** `BenchmarkResults` examples validate against it.
-Every one of them was resolved through the **real** `offline.benchmark_entries` and
-`bundle.generic_entries`, and the `benchmark_id`s below are the derived values, not illustrations.
+Every `resolved/` file is accepted by the **real** `offline.benchmark_entries` and keyed through the
+**real** `bundle.generic_entries`, and the `benchmark_id`s below are the values those functions
+derive, not illustrations. The test re-derives them on every run, so none of this is a claim you
+have to take on trust.
 
 It rejects what the proposal says it rejects: boolean props and measurements, `null` values, `run.*`
 producer keys, `run.trust`, empty `measurements`, an empty `cases` list, unknown top-level keys, and
@@ -90,9 +107,9 @@ a wrong `apiVersion`.
 
 ### Grouped authoring does not re-key generic-path rows
 
-The point that matters most for adoption. `vllm-serve-single.json` and
-`vllm-serve-repeats-existing.json` are authored in the grouped form (`system` / `load`) and still
-resolve onto the row already in the store:
+The point that matters most for adoption. `vllm-serve-single.json`,
+`vllm-serve-repeats-existing.json` and `vllm-serve-legacy-run-mode.json` are authored in the grouped
+form (`system` / `load`) and still resolve onto the row already in the store:
 
 | Check | Result |
 |---|---|
@@ -101,14 +118,15 @@ resolve onto the row already in the store:
 | `iterations` 200 for the single run, 600 for the three repeats | yes |
 | `run.repeat_count` absent on the single run, `"3"` on the folded one | yes |
 | props resolve to the **flat** canonical names, not dotted paths | yes — `model`, `tensor_parallel`, `concurrency`, … |
-| **both resolve to `a8cd9900-4e75-53a7-8efa-9a928f43b46f`**, the id already in the store | yes |
+| **all three resolve to `a8cd9900-4e75-53a7-8efa-9a928f43b46f`**, the id already in the store | yes |
 
 The last row is the adoption argument, **but only for rows written through the generic path**
 (`convert-vllm` output). Native `kind: vllm` bundle rows are keyed positionally over
-`SWEEP_ID_KEYS`, which gives a different id for the same run
-(`1f0dae3b-…` native versus `3bdf4202-…` generic), so a team migrating off the native bundle
-restarts every series. The proposal states that cost and the three ways to handle it; it is the
-migration's real price, not a footnote.
+`SWEEP_ID_KEYS`, which gives a different id for the same run — take this row's props, add the
+`record_type: model` the native path also keys, and the two routes give `19c92f74-…` (native,
+`SWEEP_ID_KEYS`) against `1ec6fff3-…` (generic, sorted props). So a team migrating off the native
+bundle restarts every series. The proposal states that cost and the three ways to handle it; it is
+the migration's real price, not a footnote.
 
 **Storing the dotted path instead would break this.** Keying on
 `system.parallelism.tensor` rather than `tensor_parallel` gives
@@ -130,23 +148,48 @@ Dimensions equal to a registry default (`load_model_type`, `token_count_source`,
 the pipeline/expert/data parallelism) are stated in the file and **omitted from props**, which is
 what lets a newly-required dimension be added without re-keying.
 
-Note what the new dimensions cost: 26 keys against the 10 of `vllm-serve-single.json`, so this is a
+Note what the new dimensions cost: 20 keys against the 10 of `vllm-serve-single.json`, so this is a
 **different benchmark** from the minimal one. That is correct — it records strictly more about what
 was measured — but it is the re-keying consequence in action, and the reason to state a benchmark's
 full dimension set from its first upload.
 
 ### The llm-d BR round trip
 
-`llm-d-br-input.json` is an illustrative BR v0.2 artifact (field spellings per the review's summary
-of the BR README, **not** checked against the live schema). `llm-d-br-adapter.json` maps it, and
-`llm-d-br-imported.json` is the envelope that comes out: 1 case, resolving to one row with
-16 identity keys, carrying `br_version`, `br_run_uid`, `br_run_eid` and `br_stage` as context.
-BR's `run.eid` groups the **stages** of one run rather than its repeats, so the adapter does not fold
-on it; repeats arrive as separate reports and are folded by matching identity.
+`llm-d-br-input.json` is a trimmed but **verbatim** subset of the live BR example
+(`br_v0_2_example.yaml`, `version: 0.2.1`), with every spelling checked against the live
+`br_v0_2_json_schema.json` — which is how the earlier draft's invented `load_type`, `num_requests`,
+`input_tokens`, `output_tokens`, `dataset.name` and `model.revision` were found: BR v0.2 has none of
+them. `llm-d-br-adapter.json` maps it, and `llm-d-br-imported.json` is the envelope that comes out:
+**1 case** with 14 measurements, resolving to one row with **14 identity keys**, 19 run props and
+`iterations` 500. `br_version`, `br_run_uid`, `br_run_eid`, `br_stage`, the two `br_load_tool*` keys
+and `failed_requests` ride along as context; BR's `native.args` and `native.envars` flatten to
+`native.llm-d.*` and `native.inference-perf.*` run props, so nothing is promoted to a key just to
+survive. BR's `run.eid` groups the **stages** of one run rather than its repeats, so the adapter does
+not fold on it; repeats arrive as separate reports and are folded by matching identity.
 
-It also exercises the reason units belong in a registry: BR reports `time_to_first_token` in
-**seconds**, which the metric registry converts to the canonical `mean_ttft_ms`. Trusting the name
-alone would have been off by 1000×.
+Five dimensions the file states are **omitted from props** as registry defaults
+(`token_count_source`, `warmup_included`, the pipeline/expert/data parallelism), and three more are
+absent for reasons only the live schema shows: `concurrency` is the bare token `Infinity`, so it is
+dropped rather than stored as a huge number; `model_revision` has no BR field at all
+(`InferenceEngineModel` declares only `name`); and `output_len` is withheld because
+`output_seq_len.distribution` is `gaussian` — only a `fixed` distribution has a single identity
+value, so the row carries `output_len_distribution` instead — a dimension the registry gained for
+exactly this case, because a gaussian draw around a length and a fixed one are different workloads
+that would otherwise share a benchmark. A finite `rate_qps` makes the run `open_loop`, which is
+**not** the registry default, so `load_model_type` and `request_rate` are both written and the
+derived name gains an `r10` token: `serve_qwen3-0.6b_ds-sampled_tp8_r10_n500_in2148`.
+
+BR's request count maps to `num_prompts`, not to the registry's `num_requests`, which is reserved
+for an offline throughput run's own count field. That is the whole interop argument in one key: a BR
+import and an identical `vllm bench serve` run have to land on **one** series, and keying the same
+count under two names would silently give them two.
+
+It also exercises the reason units belong in a registry. BR reports `time_to_first_token` in
+**seconds**, which the registry converts to the canonical `mean_ttft_ms` — trusting the name alone
+would have been off by 1000×. Three of its latency metrics are in `s/token`, for which the registry
+has no conversion, so they are **not** aliased onto a per-request millisecond metric: the adapter
+carries `inter_token_latency` and `time_per_output_token` under BR names with the unit in the name,
+and `normalized_time_per_output_token` has no mapping at all and is dropped with a warning.
 
 ### Other checks
 

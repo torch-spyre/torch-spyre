@@ -1,106 +1,185 @@
 {
-  "_review_note": "ILLUSTRATIVE INPUT, not an output of this proposal. Corrected per review: kind is `benchmark-report`, producer carries name/version, run.uid is required, and v0.2 results live under results.request_performance. run.eid groups the STAGES of one run, not repeats -- so repeats are separate reports and an importer must not treat one eid as a repeat set. Spellings follow the BR README as reported in review and are still not checked against the live schema.",
+  "_review_note": "ILLUSTRATIVE INPUT, not an output of this proposal. Every key and value below is a verbatim subset of the LIVE llm-d Benchmark Report example (br_v0_2_example.yaml, `version: 0.2.1`), and every spelling IS now checked against the live JSON schema (br_v0_2_json_schema.json, title 'Benchmark Report v0.2.x') rather than against the BR README: `kind`/`version`/`run`/`producer`/`scenario`/`results` at the top level, `producer: {name, version}`, aggregates under results.request_performance.aggregate.{requests,throughput,latency}, `kind` inside `standardized` (NOT metadata), `envars` (not `env`) in a component's native block, and `stage` under scenario.load.standardized. The earlier draft of this file invented `load_type`, `num_requests`, `input_tokens`, `output_tokens`, `dataset.name` and `model.revision`, none of which exists in BR v0.2. Two trims, so the file stays reviewable: the second stack component and the native blocks keep only a few of their keys, and each Statistics object keeps `units` and `mean` except time_to_first_token, which keeps the five statistics the adapter's `take` list reads. INFINITY: the live artifact writes an unset concurrency as YAML `.inf`, which a JSON dump of the same report emits as the bare token `Infinity` -- not legal JSON. This vendored copy quotes it as \"Infinity\"; a reader must accept the bare token too (see the adapter's `lenient_json`) and treat either spelling as 'no concurrency set', never as a very large concurrency. run.eid groups the STAGES of one run, not its repeats, so an importer must not treat one eid as a repeat set.",
   "kind": "benchmark-report",
-  "version": "0.2",
+  "version": "0.2.1",
   "run": {
-    "uid": "01JF8Z3K9Q7R2M4N6P8S0T2V4W",
-    "eid": "exp-7f3a21",
-    "stage": "steady-state",
-    "started_at": "2026-12-18T09:14:02Z"
+    "uid": "38b1f169ca178b756f7483523b17de61",
+    "eid": "d9c5a5ddce6c2f885a9f8e6a6a6db0fb",
+    "cid": "09825952f60004aa59bb5b2a2eefa6d1",
+    "pid": "052d5f654ea08edf5caa2c0293fa7fb3",
+    "time": {
+      "start": "2025-11-05T18:00:42Z",
+      "end": "2025-11-05T18:17:03Z"
+    },
+    "user": "namasluk",
+    "description": "Baseline latency test for Qwen3-0.6B on inference-scheduling stack",
+    "keywords": [
+      "baseline",
+      "latency"
+    ]
   },
   "producer": {
-    "name": "guidellm",
-    "version": "0.3.1"
+    "name": "llm-d-benchmark",
+    "version": "1.0.0"
   },
-  "derived_from": [],
   "scenario": {
     "stack": [
       {
         "metadata": {
-          "component": "engine-0",
-          "kind": "inference_engine"
+          "schema_version": "0.0.1",
+          "label": "vllm-svc-0",
+          "cfg_id": "cc73fc6b51a1d3b8128f312d70476d7c"
         },
         "standardized": {
-          "tool": "vllm",
-          "tool_version": "0.11.0",
-          "role": "aggregate",
-          "replicas": 1,
+          "kind": "inference_engine",
+          "tool": "llm-d",
+          "tool_version": "ghcr.io/llm-d/llm-d-cuda:0.3.1",
+          "role": "decode",
+          "replicas": 2,
           "model": {
-            "name": "meta-llama/Llama-3.1-8B-Instruct",
-            "revision": "0e9e39f"
+            "name": "Qwen/Qwen3-0.6B"
           },
           "accelerator": {
-            "model": "spyre",
-            "count": 2,
+            "model": "NVIDIA-H100-80GB-HBM3",
+            "count": 8,
             "parallelism": {
-              "tp": 2,
-              "pp": 1
+              "dp": 1,
+              "dp_local": 1,
+              "workers": 1,
+              "ep": 1,
+              "pp": 1,
+              "tp": 8
             }
           }
         },
         "native": {
           "args": {
-            "--max-model-len": "8192",
-            "--max-num-seqs": "16",
-            "--kv-cache-dtype": "fp8"
+            "--max-model-len": 1024,
+            "--tensor-parallel-size": 8
           },
-          "env": {
-            "VLLM_ATTENTION_BACKEND": "FLASH"
+          "envars": {
+            "VLLM_LOGGING_LEVEL": "DEBUG",
+            "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
           }
+        }
+      },
+      {
+        "metadata": {
+          "schema_version": "0.0.1",
+          "label": "epp-0",
+          "cfg_id": "47000e70c655e88198e0dc4e57d41d5f"
+        },
+        "standardized": {
+          "kind": "generic",
+          "tool": "llm-d-inference-scheduler",
+          "tool_version": "ghcr.io/llm-d/llm-d-inference-scheduler:0.3.2"
         }
       }
     ],
     "load": {
       "metadata": {
-        "generator": "guidellm"
+        "schema_version": "0.0.1",
+        "cfg_id": "a4e18f265cc33786a42b8a3f7ac2edcb",
+        "treatment": "weka_mixed",
+        "treatment_group": "mixed"
       },
       "standardized": {
-        "load_type": "closed_loop",
-        "concurrency": 8,
-        "num_requests": 200,
-        "input_tokens": 512,
-        "output_tokens": 128,
-        "dataset": {
-          "name": "sharegpt"
-        }
+        "tool": "inference-perf",
+        "tool_version": "0.3.0",
+        "stage": 3,
+        "input_seq_len": {
+          "distribution": "fixed",
+          "value": 2148
+        },
+        "output_seq_len": {
+          "distribution": "gaussian",
+          "value": 1000,
+          "std_dev": 100
+        },
+        "rate_qps": 10,
+        "concurrency": "Infinity",
+        "source": "sampled"
       },
       "native": {
-        "--rate-type": "concurrent",
-        "--max-seconds": "600"
+        "config": {
+          "load": {
+            "type": "constant",
+            "num_workers": 112
+          },
+          "server": {
+            "type": "vllm"
+          }
+        }
       }
     }
   },
   "results": {
     "request_performance": {
-      "request_throughput": {
-        "units": "req/s",
-        "mean": 1.204,
-        "p50": 1.21,
-        "p99": 1.26,
-        "count": 200,
-        "sum": 240.8
-      },
-      "output_throughput": {
-        "units": "tok/s",
-        "mean": 87.9,
-        "p50": 88.1,
-        "p99": 92.4,
-        "count": 200
-      },
-      "time_to_first_token": {
-        "units": "s",
-        "mean": 0.4021,
-        "p50": 0.3804,
-        "p90": 0.5512,
-        "p99": 1.2077,
-        "count": 200
-      },
-      "inter_token_latency": {
-        "units": "ms",
-        "mean": 118.4,
-        "p50": 117.2,
-        "p99": 142.8,
-        "count": 200
+      "aggregate": {
+        "requests": {
+          "total": 500,
+          "failures": 0,
+          "input_length": {
+            "units": "count",
+            "mean": 2262.448
+          },
+          "output_length": {
+            "units": "count",
+            "mean": 2262.448
+          },
+          "request_size": {
+            "units": "bytes",
+            "mean": 51234.0
+          }
+        },
+        "throughput": {
+          "input_token_rate": {
+            "units": "tokens/s",
+            "mean": 2262.448
+          },
+          "output_token_rate": {
+            "units": "tokens/s",
+            "mean": 2262.448
+          },
+          "total_token_rate": {
+            "units": "tokens/s",
+            "mean": 2262.448
+          },
+          "request_rate": {
+            "units": "queries/s",
+            "mean": 2262.448
+          },
+          "image_rate": {
+            "units": "images/s",
+            "mean": 24.0
+          }
+        },
+        "latency": {
+          "time_to_first_token": {
+            "units": "s",
+            "mean": 0.0368578234128654,
+            "p50": 0.03622930939309299,
+            "p90": 0.04262634576298297,
+            "p99": 0.05029489721637218,
+            "max": 0.0574655020609498
+          },
+          "inter_token_latency": {
+            "units": "s/token",
+            "mean": 0.0368578234128654
+          },
+          "time_per_output_token": {
+            "units": "s/token",
+            "mean": 0.0368578234128654
+          },
+          "normalized_time_per_output_token": {
+            "units": "s/token",
+            "mean": 0.0368578234128654
+          },
+          "request_latency": {
+            "units": "s",
+            "mean": 0.0368578234128654
+          }
+        }
       }
     }
   }
