@@ -14,16 +14,18 @@
 
 """The portable-results-schema review package: schema, examples and the prose describing them.
 
-A doc lint, not an implementation of the proposal. There is no resolver yet, so this reads the
-proposal's own files and checks they agree with each other and with the shipped vocabulary:
+A doc lint over the review package: it checks the prose against the files, and nothing else:
 
   * every `BenchmarkResults` example validates, and the mutations the README claims are refused are
   * the schema's enums are the DimensionRegistry's, and `run_mode` is core/metric-context.yaml's
-  * every prop count and every `benchmark_id` quoted in the md or the README reproduces from the
-    `resolved/` file it describes
+  * every prop count, run-prop count and `benchmark_id` quoted in the md or the README reproduces
+    from the example it describes
 
-The counts and ids are the part that rotted between review rounds (torch-spyre#7434), so they are
-derived here rather than read.
+The counts and ids are the part that rotted between review rounds (torch-spyre#7434), so nothing
+here reads a number out of a `resolved/` file: every row is resolved from its envelope by
+`resolve_results`, the way a reader reproducing a quoted figure would. That the resolver's output
+still equals the checked-in `resolved/` files is `tests/test_resolve_results.py`'s job, not this
+file's -- here they are two separate claims on purpose, so a regression says which one moved.
 
     python -m pytest -q -p no:cacheprovider tests/test_docs_proposal_results.py
 """
@@ -237,7 +239,16 @@ def _prose():
 
 
 def _resolved_rows():
-    return {path.name: _load(path)["benchmarks"] for path in sorted(RESOLVED.glob("*.json"))}
+    """Every example resolved from its envelope, keyed by file name -- derived, never read.
+
+    A number the prose quotes is only worth checking against the resolver that produces it; reading
+    it back out of the `resolved/` file beside the envelope would let the two rot together.
+    """
+    from spyre_bench import resolve_results
+
+    return {
+        p.name: resolve_results.resolve([p]) for p in sorted(EXAMPLES.glob("*.json")) if (RESOLVED / p.name).is_file()
+    }
 
 
 # Each claim the prose makes about a resolved file's size, checked against the file.
@@ -252,11 +263,53 @@ PROP_COUNTS = {
 }
 
 
+# The same for run props, which the prose enumerates and counts and nothing checked (#7434). They
+# are not hashed, so a wrong figure here misleads a reader rather than re-keying anything -- which is
+# exactly why it went unnoticed through three review rounds.
+RUN_PROP_COUNTS = {
+    "vllm-serve-single.json": 28,
+    "vllm-serve-repeats-existing.json": 29,
+    "vllm-serve-legacy-run-mode.json": 28,
+    "vllm-serve-sweep.json": 16,
+    "vllm-serve-full.json": 21,
+    "sglang-serve-repeats.json": 13,
+    "llm-d-br-imported.json": 28,
+}
+
+
 @pytest.mark.parametrize("name", sorted(PROP_COUNTS))
 def test_resolved_prop_counts(name):
     rows = _resolved_rows()[name]
     counts = {len(row["props"]) for row in rows}
     assert counts == {PROP_COUNTS[name]}, f"{name} rows carry {sorted(counts)} props"
+
+
+@pytest.mark.parametrize("name", sorted(RUN_PROP_COUNTS))
+def test_resolved_run_prop_counts(name):
+    rows = _resolved_rows()[name]
+    counts = {len(row["run_props"]) for row in rows}
+    assert counts == {RUN_PROP_COUNTS[name]}, f"{name} rows carry {sorted(counts)} run props"
+
+
+def test_a_metric_is_labelled_with_its_unit_or_not_at_all():
+    """`unit.<metric>` is precondition 5, and the reason every run-prop count above moved.
+
+    Labelled only where a unit is actually known: the metric registry first, then the suffix rules
+    of `spyre_clickhouse_ingest.vllm.metric_unit`, so the generic route labels what the native route
+    labels. A metric neither source can name -- `mean_input_length`, BR's `*_s_per_token` -- is left
+    unlabelled rather than guessed at, because a wrong unit on a chart is worse than no unit.
+    """
+    from spyre_bench import resolve_results
+
+    metrics = resolve_results.registries()[1]
+    for name, rows in _resolved_rows().items():
+        for row in rows:
+            for metric in row["measurements"]:
+                want, got = metrics.unit(metric), row["run_props"].get(f"unit.{metric}")
+                assert got == (want or None), f"{name}: unit.{metric} is {got!r}, the registries say {want!r}"
+            assert metrics.by_name.keys() & row["measurements"].keys() <= {
+                k[len("unit.") :] for k in row["run_props"] if k.startswith("unit.")
+            }, f"{name}: a registered metric resolved without its unit"
 
 
 def test_the_prose_quotes_the_prop_counts_it_can_count():
@@ -338,7 +391,7 @@ DOTTED = {
 
 
 def _base_row():
-    row = _load(RESOLVED / "vllm-serve-single.json")["benchmarks"][0]
+    (row,) = _resolved_rows()["vllm-serve-single.json"]
     assert row["name"] == BASE_NAME, "the example the quoted ids are derived from was renamed"
     return row
 
@@ -428,6 +481,13 @@ STALE = {
     "nine existing fields": "convert-vllm passes 15 value flags plus --repeats",
     "nine dashboard fields": "convert-vllm passes 15 value flags plus --repeats",
     "26 keys": "the full example resolves to 20 props",
+    # The proposal described its own absence of an implementation for three review rounds. The
+    # resolver, the packaged registries and the regenerated examples all exist now, so each of these
+    # reads as a statement about the current tree and is simply false.
+    "does not exist": "the resolver is spyre_bench/resolve_results.py",
+    "None of this is implemented": "the resolver, the registries and the run-mode flip all landed",
+    "hand-written illustration": "the resolved/ files are resolver output now",
+    "19 run props": "recount it: the unit.* props and registry_version moved every figure",
 }
 
 
