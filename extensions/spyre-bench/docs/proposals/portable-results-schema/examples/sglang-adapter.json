@@ -1,0 +1,125 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "ResultsAdapter",
+  "metadata": {
+    "name": "sglang-server-traffic",
+    "description": "Imports SGLang's server-traffic benchmark output. The tool is `sglang.benchmark.server_traffic`; `python/sglang/bench_serving.py` was removed on 2026-11-03 and `sglang.benchmark.serving` remains only as a deprecated shim. The result dict is APPENDED to a JSONL file, so one file holds many runs, one object per line -- not a single JSON object.",
+    "verified_against": "sgl-project/sglang @ main, sglang.benchmark.server_traffic"
+  },
+  "_comment_format": "JSON Lines: each line is one run, so a sweep arrives as one file whose lines become cases.",
+  "format": "jsonl",
+  "_comment_infinity": "The default `request_rate=inf` is written as the bare token `Infinity`, which is NOT valid JSON: a strict parser rejects the line outright. A reader must accept it (Python's json does by default; most others do not) and treat it as 'no rate set', which is the closed-loop case below.",
+  "lenient_json": [
+    "Infinity",
+    "-Infinity",
+    "NaN"
+  ],
+  "records": "$[*]",
+  "_comment_detect": "SGLang and vLLM share backend/request_throughput/max_concurrency, so those cannot discriminate. total_output_tokens_retokenized and input_throughput are SGLang-only; model_id and endpoint_type are vLLM-only.",
+  "detect": {
+    "all_of": [
+      "total_output_tokens_retokenized",
+      "input_throughput",
+      "request_throughput"
+    ],
+    "none_of": [
+      "model_id",
+      "endpoint_type"
+    ]
+  },
+  "run_mode": "serve",
+  "_comment_model": "server_traffic does not write the model into its result dict -- it is only the --model argument. So the model cannot be extracted and must be supplied, the same gap vLLM's own output has.",
+  "system": [
+    {
+      "key": "model.name",
+      "required_from_flag": true
+    },
+    {
+      "key": "prefill_chunk_size",
+      "from": "$.chunked_prefill_size",
+      "optional": true
+    }
+  ],
+  "load": [
+    {
+      "key": "model_type",
+      "value": "open_loop",
+      "when": {
+        "$.request_rate": {
+          "finite": true
+        }
+      }
+    },
+    {
+      "key": "model_type",
+      "value": "closed_loop",
+      "otherwise": true
+    },
+    {
+      "_comment": "The SETTING, from the run arguments. `$.concurrency` in the output is a MEASURED AVERAGE of in-flight requests and must never be read as identity: it varies run to run, so it would give every repeat its own benchmark.",
+      "key": "concurrency",
+      "from": "$.args.max_concurrency",
+      "fallback_from": "$.max_concurrency",
+      "never_from": "$.concurrency"
+    },
+    {
+      "_comment": "Absent or `Infinity` means no rate was set, which is the closed_loop case above.",
+      "key": "request_rate",
+      "from": "$.request_rate",
+      "optional": true,
+      "drop_when_not_finite": true
+    },
+    {
+      "_comment": "The REQUESTED count, from the run arguments. `$.completed` counts only requests that succeeded, so a single failure would re-key the benchmark.",
+      "key": "num_prompts",
+      "from": "$.args.num_prompts",
+      "fallback_from": "$.num_prompts",
+      "never_from": "$.completed"
+    },
+    {
+      "key": "dataset",
+      "from": "$.dataset_name"
+    },
+    {
+      "key": "input_len",
+      "from": "$.random_input_len",
+      "optional": true
+    },
+    {
+      "key": "output_len",
+      "from": "$.random_output_len",
+      "optional": true
+    },
+    {
+      "key": "token_count_source",
+      "value": "server"
+    }
+  ],
+  "_comment_metrics": "The percentile set varies by release (p90/p95/p99 all appear), so percentiles match by shape. SGLang names end-to-end latency mean_e2e_latency_ms, which the MetricRegistry aliases onto the canonical mean_e2el_ms.",
+  "measurements": {
+    "include": [
+      "request_throughput",
+      "input_throughput",
+      "output_throughput",
+      "total_input_tokens",
+      "total_output_tokens",
+      "duration",
+      "completed"
+    ],
+    "include_pattern": "^(?:mean|median|std|p\\d+)_(?:ttft|tpot|itl|e2e_latency)_ms$",
+    "exclude": [
+      "generated_texts",
+      "errors"
+    ]
+  },
+  "run_props": [
+    {
+      "key": "sglang.total_output_tokens_retokenized",
+      "from": "$.total_output_tokens_retokenized"
+    }
+  ],
+  "_comment_iterations": "`completed` is right HERE and wrong for num_prompts above: iterations is the n behind the aggregates, which really is the number of requests that finished, and it is not identity.",
+  "iterations": {
+    "from": "$.completed"
+  }
+}

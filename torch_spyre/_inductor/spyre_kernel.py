@@ -117,7 +117,7 @@ from .pass_utils import (
 from .views import (
     align_tensors,
     stick_dims_from_size,
-    tile_step_device_dim,
+    tile_advance_refusal,
     tiling_expr_to_device_expr,
 )
 from .logging_utils import get_inductor_logger
@@ -161,6 +161,7 @@ class TensorAccess(RValue):
     name: str
     index: sympy.Expr
     layout: FixedTiledLayout
+    mask_value: float | None
 
 
 @dataclass
@@ -771,48 +772,15 @@ def _check_tile_advance_is_expressible(
     names an advance whose trips would otherwise read the wrong elements. A
     refusal is logged at debug level and counted as
     ``pass_counters.TILE_ADVANCE_REFUSALS``, so that a model that starts failing
-    here can be traced to this check.
-
-    ``tiling_expr_to_device_expr`` puts a level's whole per-trip step on one device
-    dim (``tile_step_device_dim``), as one coefficient per level. Two cases cannot
-    be expressed that way, and the trips would read the wrong elements:
-
-    - the step lands on the stick, the last device dim: a later trip would start
-      inside a stick, which is not addressable (a tile of the stick dim smaller
-      than a stick);
-    - ``step * trips`` exceeds the dim's extent: a later trip would have to carry
-      into an outer device dim, as for a dim that a reshape merged from several
-      dims whose blocks the device lays out apart (the batch of
-      ``x.reshape(-1, K)`` for a ``[N, H, W, K]`` ``x``).
+    here can be traced to this check. What is refused is
+    :func:`views.tile_advance_refusal`, which read-copy elision also asks before
+    it lets a consumer read a graph input directly.
     """
-    if not (isinstance(trips, int) and trips > 1 and step.is_Integer and step > 0):
-        return
-    device_size, stride_map = layout.device_size, layout.stride_map
-    dim = tile_step_device_dim(device_size, stride_map, step)
-    if dim < 0 or not (
-        sympy.sympify(stride_map[dim]).is_Integer
-        and sympy.sympify(device_size[dim]).is_Integer
-    ):
-        return
-    extent = f"device dim {dim} ({int(device_size[dim])} x {int(stride_map[dim])})"
-    if dim == len(device_size) - 1:
-        # TODO(#7275): lay the tiled dim out of the stick, or tile whole sticks.
-        _refuse_tile_advance(
-            f"tile loop over {name}: a step of {int(step)} elements lands inside "
-            f"the stick, {extent}; a tile of the stick dim needs whole sticks",
-            layout,
-            op_name,
-        )
-    if int(step) * trips > int(stride_map[dim]) * int(device_size[dim]):
-        # TODO(#7275): carry the advance into the outer device dim with a second
-        # loop level (an outer level over the block, an inner one over its tiles).
-        _refuse_tile_advance(
-            f"tile loop over {name}: {trips} trips of {int(step)} elements overrun "
-            f"{extent}; a tiled dim merged from several device dims needs a tile "
-            "that covers whole blocks of its outer dim",
-            layout,
-            op_name,
-        )
+    message = tile_advance_refusal(
+        layout.device_size, layout.stride_map, step, trips, name
+    )
+    if message is not None:
+        _refuse_tile_advance(message, layout, op_name)
 
 
 def _refuse_tile_advance(message: str, layout: Any, op_name: str) -> NoReturn:
@@ -1671,6 +1639,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 name, tensor.layout, tensor.index
             ),
             stride_map=list(stl.stride_map),
+            mask_value=tensor.mask_value,
         )
         if is_partial_lx_read:
             if self.local_read_contract_factory is None:
@@ -2082,13 +2051,27 @@ class SpyreKernel(Kernel[CSEVariable]):
         if "lx" not in layout.allocation and "hbm_pool" not in layout.allocation:
             _ = self.args.input(name)
 
+        # For now assume that the mask value will be the same for all
+        # arguments of an op. This works around two issues:
+        # - mapping the buffer names to argument positions (it's not 1 to 1, ex: x * x)
+        # - inputs that have been renamed
+        mask_value = None
+        ir_node = self.current_node.node
+        if input_pad_values := getattr(ir_node, "input_mask_values", None):
+            mask_values = set(input_pad_values.values())
+            # In SDCS the mask is applied to a dimension name, which
+            # is shared between operands, so all arguments must have
+            # the same mask value.
+            assert len(mask_values) <= 1
+            mask_value = next(iter(mask_values), None)
+
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 f"kernel_load: {name}, shape={[concretize_expr(s) for s in layout.size]}, "
                 f"device_size={list(layout.device_layout.device_size)}"
             )
 
-        return TensorAccess(name, index, layout)
+        return TensorAccess(name, index, layout, mask_value)
 
     def store(
         self,
@@ -2125,7 +2108,7 @@ class SpyreKernel(Kernel[CSEVariable]):
             # name to args.input, which does not resolve.)
             _ = self.args.output(name)
         index = sympy_subs(index, V.graph.sizevars.precomputed_replacements)
-        dst = TensorAccess(name, index, layout)
+        dst = TensorAccess(name, index, layout, None)
         if real_dst_name != name:
             # Skip allocating an output buffer; this name is an alias to another buffer
             V.graph.removed_buffers.add(name)
@@ -2258,7 +2241,7 @@ class SpyreKernel(Kernel[CSEVariable]):
         if "hbm_pool" not in layout.allocation:
             _ = self.args.output(name)
         index = sympy_subs(index, V.graph.sizevars.precomputed_replacements)
-        dst = TensorAccess(name, index, layout)
+        dst = TensorAccess(name, index, layout, None)
         real_dst_name = V.graph.scheduler.mutation_real_name.get(name, name)
         if real_dst_name != name:
             # Skip allocating an output buffer; this name is an alias to another buffer
@@ -2854,6 +2837,10 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
+                                )
+                            if arg.mask_value is not None:
+                                buf.writeline(
+                                    f"mask_value=float({str(arg.mask_value)!r}),"
                                 )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(

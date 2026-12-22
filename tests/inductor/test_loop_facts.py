@@ -31,10 +31,12 @@ from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
     enclosing_loops,
     loop_depth,
+    loop_variables,
     repeating_levels,
     shared_loop_depth,
 )
 from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.propagate_hints import DimHint
 
 
 def _info(gid, counts, tiled=None, tiled_red=None):
@@ -117,6 +119,25 @@ def test_shared_loop_depth_of_a_graph_input_is_zero():
     """A source with no ``loop_member`` (a graph input) shares no loop."""
     assert shared_loop_depth(_op(), _op(_info((0,), [4]))) == 0
     assert shared_loop_depth(_op(_info((0,), [4])), _op()) == 0
+
+
+def test_loop_variables_are_the_hints_with_a_range_outermost_first():
+    """An ordinary iteration-symbol hint (no ``loop_var_range``) is not a loop
+    variable; the loop variables keep their order."""
+    u0, u1, d0 = sympy.symbols("u0 u1 d0", integer=True)
+
+    def hint(var, trips):
+        return DimHint(
+            dim_names=[],
+            split_count=1,
+            loop_var=var,
+            is_reduction=False,
+            loop_var_range=trips,
+        )
+
+    op = SimpleNamespace(dim_hints=[hint(u0, 4), hint(d0, None), hint(u1, 8)])
+    assert loop_variables(op) == [u0, u1]
+    assert loop_variables(SimpleNamespace()) == []
 
 
 def test_default_tiled_reduction_dims_is_still_a_loop():

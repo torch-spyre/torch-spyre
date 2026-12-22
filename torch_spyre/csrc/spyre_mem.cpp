@@ -2654,9 +2654,10 @@ bool d2h_stages_whole_allocation(const at::Tensor& self,
 // single-chunk view of its own chunk. Whole-tensor copies use the fast path
 // below (H2D enqueues every DMA before one synchronize; D2H double-buffers
 // two shard-sized staging tensors so the write-back of shard i-1 overlaps
-// shard i's DMA); box views copy one shard at a time with a per-shard
-// synchronize. Either way the copy is blocking: the destination is valid
-// only after every shard copy has completed.
+// shard i's DMA); box views to the CPU enqueue the shards' parts with up to
+// two shards' worth of staging in flight (see the box loop below). Either way
+// the copy is blocking: the destination is valid only after every shard copy
+// has completed.
 //
 // A box view of a sharded tensor (see sharded_box) is copied to the CPU
 // from the shards it overlaps, and of each only the part inside the box,
@@ -2763,8 +2764,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // The shard views must outlive the DMAs: flex's RuntimeOperation keeps
     // the raw CompositeAddress pointer, which lives in the view's
     // ShardViewCtx and is freed when the view tensor is destroyed. Hold
-    // them until after the synchronize (the per-shard synchronize in the
-    // box path below provides the same guarantee one shard at a time).
+    // them until after the synchronize.
     // A host source whose layout the DCI cannot describe — an expanded
     // (stride-0) source drops the expanded dim (#6543 case 1) — is
     // materialized once up front; the narrow below then runs on the dense
@@ -2835,18 +2835,66 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     }
     return;
   }
-  for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
-    // The rows of shard i (along the shard dimension) inside the box.
-    const int64_t lo = std::max(box_lo, i * extent);
-    const int64_t hi = std::min(box_hi, (i + 1) * extent);
-    at::Tensor shard = spyre_shard_view(sharded, i);
-    at::Tensor host_slice = host_box.narrow(dim, lo - box_lo, hi - lo);
-    if (host2device) {
-      at::Tensor staging = host_slice.contiguous();
-      stream.copyAsync(staging, shard);
-      // staging must outlive the DMA; synchronize per shard.
-      stream.synchronize();
-    } else {
+  // D2H of a box: enqueue the shards' parts, synchronize, then write the parts
+  // into the host tensor, so the shards' DMAs overlap instead of each waiting
+  // for the previous one. A part's staging tensor must outlive its DMA, and the
+  // part is written into the host tensor only after a synchronize, so each
+  // in-flight part is held in `pending` until a synchronize retires it. What is
+  // in flight is bounded by two shards' worth (the fast path's bound) twice
+  // over: the host staging tensors below, and the device bytes the DMAs move (a
+  // narrowed part's DMA lands them in a flex-owned host buffer before
+  // converting them into its staging tensor). Before a part that would exceed
+  // either bound is enqueued, everything pending is synchronized and written
+  // back. A box whose parts add up to at most two shards on both sides (a
+  // column or a row a few sticks wide, one position's logits) therefore goes
+  // out before one synchronize, a larger box in windows of about two shards; a
+  // part staged as its whole shard takes half of each.
+  struct PendingPart {
+    at::Tensor src;         // the DMA source: the shard view, or the part
+    at::Tensor staging;     // the DMA destination
+    at::Tensor from;        // the part in staging (or staging itself)
+    at::Tensor host_slice;  // where the part goes on the host
+  };
+  std::vector<PendingPart> pending;
+  // One entry per shard the box overlaps, reserved so a push_back never
+  // reallocates (and cannot throw) while DMAs are in flight.
+  pending.reserve(static_cast<size_t>(
+      std::max<int64_t>(0, (box_hi - 1) / extent - box_lo / extent + 1)));
+  const int64_t host_elem_bytes = static_cast<int64_t>(host.element_size());
+  const int64_t shard_device_bytes =
+      static_cast<int64_t>(info.shard_device_bytes);
+  std::vector<int64_t> shard_shape = info.global_shape;
+  shard_shape[dim] = extent;
+  const int64_t host_budget =
+      2 * c10::multiply_integers(shard_shape) * host_elem_bytes;
+  const int64_t device_budget = 2 * shard_device_bytes;
+  int64_t host_in_flight = 0;
+  int64_t device_in_flight = 0;
+  const auto retire_pending = [&] {
+    stream.synchronize();
+    for (PendingPart& p : pending) p.host_slice.copy_(p.from);
+    pending.clear();
+    host_in_flight = 0;
+    device_in_flight = 0;
+  };
+  // If an enqueue throws, earlier parts are still in flight and reference
+  // the tensors in `pending`; synchronize before unwinding destroys them
+  // (see the fast path above). A throwing synchronize must not mask the
+  // original exception.
+  try {
+    for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
+      // The rows of shard i (along the shard dimension) inside the box.
+      const int64_t lo = std::max(box_lo, i * extent);
+      const int64_t hi = std::min(box_hi, (i + 1) * extent);
+      at::Tensor shard = spyre_shard_view(sharded, i);
+      at::Tensor host_slice = host_box.narrow(dim, lo - box_lo, hi - lo);
+      if (host2device) {
+        at::Tensor staging = host_slice.contiguous();
+        stream.copyAsync(staging, shard);
+        // staging must outlive the DMA; synchronize per shard.
+        stream.synchronize();
+        continue;
+      }
       // Copy only shard i's part of the box (issue #6890): a view of the
       // shard with the part's start, in shard-local elements, and sizes. A
       // direct copy of that view narrows the DMA to the sticks the part
@@ -2863,29 +2911,69 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
         const int64_t start = d == dim ? lo - i * extent : box->start[d];
         part_offset += start * shard.stride(d);
       }
-      if (d2h_stages_whole_allocation(
-              part_sizes, shard.strides(), part_offset,
-              *spyre_impl_or_reject(shard, "a copy", kCopyAdvice))) {
+      const SpyreTensorImpl& shard_impl =
+          *spyre_impl_or_reject(shard, "a copy", kCopyAdvice);
+      const bool stage_whole = d2h_stages_whole_allocation(
+          part_sizes, shard.strides(), part_offset, shard_impl);
+      int64_t host_bytes = shard.numel() * host_elem_bytes;
+      int64_t device_bytes = shard_device_bytes;
+      if (!stage_whole) {
+        host_bytes = c10::multiply_integers(part_sizes) * host_elem_bytes;
+        // The device bytes of the sticks the part touches, which is what its
+        // narrowed DMA moves (flex compacts the strided selection within the
+        // range narrowD2HRange bounds; test_box_view_of_sharded_copies_only_
+        // its_part pins the bytes). A shard view has the default layout
+        // (spyre_shard_view), whose sticks run along the last dimension.
+        const int64_t eps = shard_impl.spyre_layout.elems_per_stick();
+        const int64_t last = rank - 1;
+        const int64_t start_last =
+            last == dim ? lo - i * extent : box->start[last];
+        const int64_t part_sticks =
+            c10::multiply_integers(part_sizes.begin(), part_sizes.end() - 1) *
+            ((start_last % eps + part_sizes[last] + eps - 1) / eps);
+        const int64_t shard_sticks =
+            c10::multiply_integers(shard_shape.begin(), shard_shape.end() - 1) *
+            ((shard_shape[last] + eps - 1) / eps);
+        const int64_t stick_bytes = (shard_device_bytes + shard_sticks - 1) /
+                                    std::max<int64_t>(shard_sticks, 1);
+        device_bytes = std::min(shard_device_bytes, part_sticks * stick_bytes);
+      }
+      if (!pending.empty() &&
+          (host_in_flight + host_bytes > host_budget ||
+           device_in_flight + device_bytes > device_budget)) {
+        retire_pending();
+      }
+      host_in_flight += host_bytes;
+      device_in_flight += device_bytes;
+      // Each part is in `pending` before its DMA is enqueued, so an
+      // exception at any point leaves every in-flight DMA's tensors held.
+      if (stage_whole) {
         at::Tensor staging = at::empty(shard.sizes(), host.options());
-        stream.copyAsync(shard, staging);
-        // staging must outlive the DMA; synchronize per shard.
-        stream.synchronize();
-        at::Tensor whole = staging.narrow(dim, lo - i * extent, hi - lo);
+        at::Tensor from = staging.narrow(dim, lo - i * extent, hi - lo);
         for (int64_t d = 0; d < rank; ++d) {
-          if (d != dim) whole = whole.narrow(d, box->start[d], box->sizes[d]);
+          if (d != dim) from = from.narrow(d, box->start[d], box->sizes[d]);
         }
-        host_slice.copy_(whole);
+        pending.push_back({shard, staging, from, host_slice});
+        stream.copyAsync(shard, staging);
       } else {
         const at::Tensor part =
             shard.as_strided(part_sizes, shard.strides(), part_offset);
         at::Tensor staging = at::empty(part_sizes, host.options());
+        pending.push_back({part, staging, staging, host_slice});
         stream.copyAsync(part, staging);
-        // staging and the shard view must outlive the DMA; synchronize per
-        // shard.
-        stream.synchronize();
-        host_slice.copy_(staging);
       }
     }
+    // The copy is blocking by contract: return only after every part has
+    // landed.
+    retire_pending();
+  }
+  catch (...) {
+    try {
+      stream.synchronize();
+    }
+    catch (...) {
+    }
+    throw;
   }
 }
 

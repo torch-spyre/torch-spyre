@@ -195,6 +195,45 @@ class Schemas(unittest.TestCase):
         self.assertNotIn("env.placement_id", reg.fingerprint_keys())
 
 
+class SuiteTiers(unittest.TestCase):
+    """A measuring SVT/FVT suite: the tier validates and travels to the ingest (#7437)."""
+
+    def test_the_core_pack_registers_the_suite_stages(self):
+        reg = engine.Registry()
+        reg.load(PKG / "core")
+        reg.finish()
+        self.assertEqual(reg.errors, [])
+        self.assertEqual(
+            reg.vocab["test_types"],
+            {"perf", "quality", "fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic"},
+        )
+        # Absent from CATEGORY_OK a type accepts any metric category, so each needs an entry.
+        self.assertEqual(reg.vocab["test_types"] - set(engine.CATEGORY_OK), set())
+
+    def test_an_svt_suite_validates_and_its_cases_carry_the_tier(self):
+        from spyre_bench import plan as plan_mod
+
+        d = copy_catalog("llm-demo", "svt-suite")
+        edit(d / "project.yaml", "{name: startup, owner: example-team}\nspec: {type: perf}",
+             "{name: startup, owner: example-team}\nspec: {type: svt}")  # fmt: skip
+        edit(d / "startup" / "startup-decoder.yaml", "  type: perf\n", "  type: svt\n")
+        c = cat(d)
+        self.assertEqual(c.errors, [])
+        startup = [x for x in c.cases if x["benchmark"] == "startup-decoder"]
+        self.assertTrue(startup)
+        self.assertEqual({x["type"] for x in startup}, {"svt"})
+        # decorate() is what puts the tier on the record run.py renders into --trigger-type.
+        rec = plan_mod.decorate(c, {"name": startup[0]["name"], "action": "run", "reason": "",
+                                    "environment": None}, [])  # fmt: skip
+        self.assertEqual(rec["test_type"], "svt")
+
+    def test_a_perf_suite_still_states_no_tier(self):
+        """perf is the ingest's default, so a perf case carries no test_type: the records of
+        every existing catalog must not change shape."""
+        c = cat("llm-demo")
+        self.assertTrue(all(x["type"] == "perf" for x in c.cases if x["benchmark"] == "startup-decoder"))
+
+
 class Examples(unittest.TestCase):
     def test_every_catalog_validates(self):
         for name in CATALOGS:
@@ -956,6 +995,51 @@ class UnhashedFieldsAndClean(unittest.TestCase):
         self.assertEqual(engine.shape_schema("result").errors(r), [])
         self.assertEqual(engine.recompute(r), [])
 
+    def _with_subject(self, subject, **kw):
+        c = cat("llm-demo")
+        case = next(x for x in c.cases if x["name"] == self.NAME)
+        return engine.build_result(
+            c,
+            case,
+            "r",
+            subject,
+            {"env.fp.kernel": "6.8"},
+            {},
+            {},
+            [{"run.repeat": 1, "placement": {"nodes": ["n"]}, "samples": {"llm.ttft.p99": [1.0]}}],
+            **kw,
+        )
+
+    def test_subject_attrs_are_carried_as_run_props(self):
+        """A store reads the subject block for the artifact id alone, so what the subject WAS reaches
+        one only as run props; the ingest keeps the subject. namespace, so the keys pass through."""
+        r = self._with_subject(
+            {"artifact_id": "a", "attrs": {"subject.dep.torch-spyre": "main@b92d15f", "subject.lineage": "main"}}
+        )
+        props = r["status"]["run_props"]
+        self.assertEqual(props["subject.dep.torch-spyre"], "main@b92d15f")
+        self.assertEqual(props["subject.lineage"], "main")
+        self.assertEqual(engine.shape_schema("result").errors(r), [])
+        self.assertEqual(engine.recompute(r), [])
+
+    def test_subject_props_keep_their_own_root_and_drop_foreign_keys(self):
+        """`subject.` is the class's root (ATTR_ROOTS). A key outside it belongs to another class, and
+        an empty value is not a value."""
+        got = engine.subject_props(
+            {"attrs": {"subject.dep.a": "1", "run.purpose": "nightly", "env.node": "n", "subject.lineage": ""}}
+        )
+        self.assertEqual(got, {"subject.dep.a": "1"})
+        self.assertEqual(engine.subject_props({"artifact_id": "a"}), {})
+
+    def test_a_result_with_no_validity_carries_the_subject_anyway(self):
+        """The subject props are merged into the validity block's rather than appended to it: a Result
+        with no validity has no run_props of its own, and theirs would go with it."""
+        r = self._with_subject({"artifact_id": "a", "attrs": {"subject.lineage": "main"}}, validity=None)
+        self.assertEqual(r["status"]["run_props"], {"subject.lineage": "main"})
+
+    def test_a_subject_with_no_attrs_adds_no_run_props(self):
+        self.assertNotIn("subject.", json.dumps(self._with_subject({"artifact_id": "a"})["status"]))
+
     def test_unregistered_unhashed_field_is_rejected(self):
         d = copy_catalog("llm-demo", "ext-unreg")
         edit(d / SI_DEC, "mode: a", "mode: a, tag: a=1")
@@ -1367,8 +1451,9 @@ class ValidityAndVerdicts(unittest.TestCase):
         pg = cat("postgres-demo")
         self.assertEqual(r["validity"]["state"], "valid")
         self.assertEqual(r["validity"]["policy_digest"], pg.digest("ValidityPolicy", "pg-default"))
+        # A subset, not the whole map: the subject's own attrs share it (subject_props).
         self.assertEqual(
-            r["run_props"],
+            {k: v for k, v in r["run_props"].items() if k.startswith("run.")},
             {
                 "run.validity": "valid",
                 "run.validity_policy": r["validity"]["policy_digest"],
@@ -1376,6 +1461,7 @@ class ValidityAndVerdicts(unittest.TestCase):
                 "run.trust": "internal",
             },
         )
+        self.assertEqual(r["run_props"]["subject.dep.postgres"], "16.6")
         for k in ("run.validity", "run.validity_policy", "run.trust"):
             self.assertIsNotNone(pg.reg.lookup(k), k)
         self.assertEqual(
