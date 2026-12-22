@@ -181,6 +181,8 @@ def test_a_relayout_of_a_reserved_input_is_refused_at_compile(shape, alias):
     assert str(get_spyre_tensor_layout(x_in)) == layout
     assert get_reserved_dims(x) == {0: spec}
     torch.testing.assert_close(x.cpu(), before, rtol=0, atol=0)
+
+
 @expects_raise
 def test_an_fp32_matmul_over_the_declared_dim_is_refused():
     # TODO: an fp32 matmul over a declared M should become a for_each_tile loop
