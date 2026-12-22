@@ -256,6 +256,9 @@ def _computed_buffer(shape, name="buf0", reduction_type=None, reduction_ranges=(
     else:
         data = MagicMock(spec=Pointwise)
     data.ranges = list(shape)
+    # ComputedBuffer.is_no_op() asks data.is_zero_elements(); a bare MagicMock
+    # answer is truthy and would make every fake op a zero-element no-op (#4929).
+    data.is_zero_elements.return_value = False
     layout = _fixed_tiled_layout(shape)
     op = ComputedBuffer(name=name, layout=layout, data=data)
     op.operation_name = name

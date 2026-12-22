@@ -2007,6 +2007,11 @@ def insert_restickify_padding(
     plain copy into the slice (``_split_sliced_restickify``).
     """
     for node in sog.nodes:
+        # A zero-element op is scheduled as a NopKernelSchedulerNode and emits
+        # no kernel, so there is no restickify to pad (#4929).
+        if node.op.is_no_op():
+            continue
+
         _split_sliced_restickify(sog, node, graph)
         if is_restickify_op(node.op, graph):
             _pad_restickify_output(sog, node)

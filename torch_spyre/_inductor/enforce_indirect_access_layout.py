@@ -521,6 +521,10 @@ def enforce_indirect_access_layout(
     for original_op in list(all_ops(graph.operations)):
         if not isinstance(original_op, ComputedBuffer):
             continue
+        # A zero-element scatter is scheduled as a NopKernelSchedulerNode and
+        # emits no kernel, so there is no source to align (#4929).
+        if original_op.is_no_op():
+            continue
         is_scatter = isinstance(original_op.data, Scatter)
 
         requirement = _get_indirect_access_dim_order_requirements(original_op)

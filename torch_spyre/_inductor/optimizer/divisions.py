@@ -723,6 +723,10 @@ class DivisionCandidates:
                 divs = legal_fixed_division(
                     op, [_upstream_core_division(graph, op)], reason
                 )
+            elif isinstance(op, ComputedBuffer) and op.is_no_op():
+                # A zero-element op emits no kernel, so it has no work to divide
+                # and its empty layout has no stick dims to enumerate (#4929).
+                divs = [fixed_core_division(op)]
             else:
                 divs, is_enumeration = self._enumerate_core_divisions(
                     op, max_cores, graph, menu
