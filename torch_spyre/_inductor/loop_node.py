@@ -1101,7 +1101,9 @@ def _write_dep_names(op: ir.Operation, rw: Any) -> OrderedSet[str]:
     return writes
 
 
-def _iter_loop_nodes(operations: Iterable[ir.Operation]) -> Iterator[LoopNode]:
+def _iter_loop_nodes(
+    operations: "list[ir.Operation] | OpsView",
+) -> Iterator[LoopNode]:
     """Every :class:`LoopNode` reachable from ``operations``, depth first."""
     for entry in top_level(operations):
         if isinstance(entry, LoopNode):
