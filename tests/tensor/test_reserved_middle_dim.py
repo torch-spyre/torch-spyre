@@ -156,6 +156,35 @@ class TestHostCopies(TestCase):
         x, y = declared(128)
         self.assertEqual(y.detach().cpu(), x, rtol=0, atol=0)
 
+    def test_copies_of_a_view_to_the_host(self):
+        """Staged through the whole tensor, then viewed on the host."""
+        x, y = declared(128)
+        views = {
+            "one batch": lambda t: t[1],
+            "some rows": lambda t: t[:, 64:],
+            "some batches": lambda t: t[:2],
+            "transposed": lambda t: t.transpose(0, 1),
+            "one element": lambda t: t[1, 5, 7],
+        }
+        for name, view in views.items():
+            with self.subTest(name):
+                self.assertEqual(view(y).cpu(), view(x), rtol=0, atol=0)
+        self.assertEqual(y[1, 5, 7].item(), x[1, 5, 7].item())
+
+    def test_resize_keeps_rows_in_place(self):
+        """A row keeps its (b, l) position across resize_, unlike flat order.
+
+        The device address of a row does not depend on L, so a grow keeps the
+        rows below the old size, as a KV cache needs.
+        """
+        x, y = declared(128)
+        y.resize_((B, 192, H))
+        self.assertEqual(y.cpu()[:, :128], x, rtol=0, atol=0)
+        y.resize_((B, 64, H))
+        self.assertEqual(y.cpu(), x[:, :64], rtol=0, atol=0)
+        y.resize_((B, 128, H))
+        self.assertEqual(y.cpu(), x, rtol=0, atol=0)
+
 
 class TestLayoutInCurrentStrides(TestCase):
     def test_only_the_outer_stride_changes(self):
@@ -240,7 +269,7 @@ class TestEagerOps(TestCase):
 class TestRefusals(TestCase):
     """Each is refused with a message, not run with wrong values.
 
-    TODO(#2434): the view copies and the explicit layout become positive tests
+    TODO(#2434): copies into a view and the explicit layout become positive tests
     when they are supported.
     """
 
@@ -257,7 +286,7 @@ class TestRefusals(TestCase):
         with self.assertRaisesRegex(RuntimeError, "with an explicit layout only dim 0"):
             host(B, 128, H).to(DEVICE, dynamic={1: SPEC}, device_layout=layout)
 
-    def test_copies_of_a_view(self):
+    def test_copies_into_a_view(self):
         x, y = declared(128)
         views = {
             "one batch": lambda t: t[1],
@@ -266,10 +295,7 @@ class TestRefusals(TestCase):
             "transposed": lambda t: t.transpose(0, 1),
         }
         for name, view in views.items():
-            with self.subTest(name, direction="to the host"):
-                with self.assertRaisesRegex(RuntimeError, "copying from a view"):
-                    view(y).cpu()
-            with self.subTest(name, direction="to the device"):
+            with self.subTest(name):
                 with self.assertRaisesRegex(RuntimeError, "copying into a view"):
                     view(y).copy_(view(x).contiguous())
         # Nothing was written, and the tensor is still usable.

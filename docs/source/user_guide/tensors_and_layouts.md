@@ -613,8 +613,9 @@ about 15 ms with the derived layout.
   `y.stride(0)` is `L * H`.
   `torch_spyre._C.get_layout_in_current_strides(y)` returns the layout in the
   tensor's current strides. Two things are refused for such a tensor: an
-  explicit `device_layout=`, and a copy of a view of it between host and device
-  (copy the whole tensor instead).
+  explicit `device_layout=`, and a copy from the host into a view of it (copy
+  the whole tensor instead). A copy out of a view goes through the whole tensor.
+  `resize_` keeps each row at its `(b, l)` position, not in flat order.
 - The declaration must be valid: `min`, `max` and `granularity` are positive
   integers, `min <= max`, and `max` is a multiple of `granularity`.
 - `min` must be at least `min_reserved_dim_size` (default 8), and

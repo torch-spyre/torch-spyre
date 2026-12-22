@@ -211,16 +211,17 @@ class TestReservationBoundaries(TestCase):
 
     def test_non_leading_dim_stays_in_place(self) -> None:
         # Reserving a middle dim: the layout has the strides at the max (dim 0:
-        # 630*1024), the tensor its real ones (560*1024). Neither the buffer nor
-        # the layout moves on resize_.
+        # DIM_MAX*1024), the tensor its real ones (560*1024). Neither the buffer
+        # nor the layout moves on resize_.
         # tests/tensor/test_reserved_middle_dim.py checks the data.
         x = torch.rand(4, 560, 1024, dtype=torch.float16)
-        x_dev = x.to(DEVICE, dynamic={1: {"min": 70, "max": 630, "granularity": 70}})
+        spec = {"min": DIM_MIN, "max": DIM_MAX, "granularity": GRANULARITY}
+        x_dev = x.to(DEVICE, dynamic={1: spec})
         ptr = x_dev.untyped_storage().data_ptr()
         layout = str(get_spyre_tensor_layout(x_dev))
         self.assertEqual(x_dev.stride(), (560 * 1024, 1024, 1))
 
-        for rows in (140, DIM_MAX):
+        for rows in (2 * GRANULARITY, DIM_MAX):
             x_dev.resize_((4, rows, 1024))
             self.assertEqual(x_dev.stride(), (rows * 1024, 1024, 1))
             self.assertEqual(x_dev.untyped_storage().data_ptr(), ptr)

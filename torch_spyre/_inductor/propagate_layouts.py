@@ -4210,7 +4210,8 @@ def propagate_spyre_tensor_layouts(
                         raise Unsupported(
                             f"graph input {name} does not have a FixedLayout"
                         )
-                    if name in reserved_inputs:
+                    if name in reserved_inputs and placement is None:
+                        # A sharded input keeps the global layout set above.
                         stl = _graph_input_stl(real_input, ptl)
                     new_layout = _eager_view_input_layout(real_input, ptl, name)
                     if new_layout is not None:

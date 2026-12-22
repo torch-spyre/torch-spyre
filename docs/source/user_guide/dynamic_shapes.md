@@ -162,7 +162,7 @@ def sum_of_tiles(x):                    # x: [B, L, H], L declared
 y = host.to("spyre", dynamic={1: SPEC})
 ```
 
-Two rules are particular to it:
+Three rules are particular to it:
 
 - **The declared `min` has to be at least two tiles**, and the function has to be
   called with at least two. With one tile PyTorch puts a guard on the size that
@@ -170,10 +170,16 @@ Two rules are particular to it:
   compile, with an error that names the smallest one that works. If one batch
   (`B == 1`) is all there is, or the declared dimension is the first one, one
   tile is fine.
-- **Copies of a view between host and device are refused**, such as `y[1].cpu()`
-  or `y[:, :64].copy_(x)`. Copy the whole tensor and take the view on the host,
-  or update the whole tensor on the host and copy it back. Eager ops on a view,
-  such as `y[1] + 1`, work.
+- **Copies into a view from the host are refused**, such as `y[:, :64].copy_(x)`.
+  Update the whole tensor on the host and copy it back. Copies out of a view,
+  such as `y[1].cpu()` or `y[0, 0, 0].item()`, work: the whole tensor is copied
+  and the view is taken on the host. Eager ops on a view, such as `y[1] + 1`, also
+  work.
+- **`resize_` keeps each row in place.** A row's device address does not depend
+  on the declared size, so after `y.resize_` the row at `(b, l)` holds what it
+  held before, for every `l` below both the old and the new size. This differs
+  from PyTorch's `resize_`, which keeps elements in flat order. Growing a KV cache
+  therefore keeps the rows already written.
 
 The loop's output still has the declared axis first (`out_dim=0`), see below.
 
@@ -330,7 +336,7 @@ tile of 256.
 - More than one declared dimension per tensor, or a declared innermost (stick)
   dimension, which includes the only dimension of a 1-D tensor.
 - For a declared dimension other than 0: an explicit `device_layout=`, and
-  copies of a view between host and device
+  copies from the host into a view
   ([#2434](https://github.com/torch-spyre/torch-spyre/issues/2434)).
 - The declared size used as a value: in arithmetic, or as a start offset.
 - An op over the declared size outside a loop, such as `torch.cat`.

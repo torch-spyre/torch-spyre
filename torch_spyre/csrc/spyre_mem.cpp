@@ -997,28 +997,26 @@ SpyreTensorLayout layout_in_current_strides(const SpyreTensorImpl& impl) {
   return stl;
 }
 
-// Refuses a host copy into or out of a view of a tensor whose reserved dim has
-// dims outside it. The whole tensor is allowed.
-// TODO(#2434): support views. With the converted stride_map, the slice path of
-// generate_dci should work as it does for dim 0, but it has not been tested on
-// a device.
+// Refuses a host copy into a view of a tensor whose reserved dim has dims
+// outside it. The whole tensor is allowed. A copy out of such a view is staged
+// through the whole tensor instead (d2h_stages_whole_allocation).
+// TODO(#2434): support copies into a view. With the converted stride_map, the
+// slice path of generate_dci should work as it does for dim 0, but it has not
+// been tested on a device.
 void check_not_view_of_reserved_middle_dim(const at::Tensor& tensor,
-                                           const SpyreTensorImpl& impl,
-                                           bool host2device) {
+                                           const SpyreTensorImpl& impl) {
   if (!reservation_has_outer_dims(impl) || impl.has_intact_reservation()) {
     return;
   }
   TORCH_CHECK(
-      false, "copying ", host2device ? "into" : "from",
-      " a view of a Spyre tensor declared with to(\"spyre\", dynamic=...) on a "
-      "dimension other than the outermost one is not supported yet: the view "
-      "has shape ",
+      false,
+      "copying into a view of a Spyre tensor declared with to(\"spyre\", "
+      "dynamic=...) on a dimension other than the outermost one is not "
+      "supported yet: the view has shape ",
       tensor.sizes(), ", strides ", tensor.strides(), " and storage offset ",
       tensor.storage_offset(), ", the declared tensor has shape ",
-      c10::IntArrayRef(impl.dma_sizes), ". ",
-      host2device
-          ? "Update the whole tensor on the CPU and copy it back instead."
-          : "Copy the whole tensor, and take the view on the CPU instead.");
+      c10::IntArrayRef(impl.dma_sizes),
+      ". Update the whole tensor on the CPU and copy it back instead.");
 }
 
 }  // namespace
@@ -2657,12 +2655,20 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 //   (c) the tensor is sliced along a dimension not in the stride_map.
 //   (d) the tensor is a slice of a tensor with an element-arrangement
 //       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
+//   (e) the tensor is a view of a tensor reserved on a dim with dims outside
+//       it. The layout is converted to current strides for the whole tensor
+//       only (see layout_in_current_strides).
 //
 // Takes the view's geometry, so a caller can ask before building the view.
 bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
                                  c10::IntArrayRef strides,
                                  int64_t storage_offset,
                                  const SpyreTensorImpl& impl) {
+  if (reservation_has_outer_dims(impl) &&
+      (storage_offset != 0 || sizes != c10::IntArrayRef(impl.dma_sizes) ||
+       strides != c10::IntArrayRef(impl.dma_strides))) {
+    return true;
+  }
   const bool expanded = std::ranges::any_of(
       strides, [](const int64_t& stride) { return stride < 1; });
   const int64_t numel = c10::multiply_integers(sizes);
@@ -3023,14 +3029,10 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       self.is_privateuseone()
           ? spyre_impl_or_reject(self, "a copy", kCopyAdvice)
           : nullptr;
+  // A copy out of such a view is staged whole (d2h_stages_whole_allocation).
   if (dst.is_privateuseone()) {
     check_not_view_of_reserved_middle_dim(
-        dst, *spyre_impl_or_reject(dst, "a copy", kCopyAdvice),
-        /*host2device=*/true);
-  }
-  if (self_impl != nullptr) {
-    check_not_view_of_reserved_middle_dim(self, *self_impl,
-                                          /*host2device=*/false);
+        dst, *spyre_impl_or_reject(dst, "a copy", kCopyAdvice));
   }
   SpyreStream stream;
   at::Tensor alloc_view;
