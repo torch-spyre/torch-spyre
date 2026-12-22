@@ -16,10 +16,13 @@
 
 import json
 import uuid
+from pathlib import Path
 
 import pytest
+import yaml
 from spyre_clickhouse_ingest import benchmark_id_for, vllm
 
+VOCAB = Path(__file__).parents[2] / "spyre-bench/spyre_bench/core/metric-context.yaml"
 TEST = "serve_granite33-8b_tp4_cics"
 RUN = str(uuid.uuid5(uuid.NAMESPACE_URL, "serve-shape-test"))
 SHAPE = {
@@ -28,7 +31,7 @@ SHAPE = {
     "max_model_len": 8192,
     "dtype": "bf16",
     "kv_cache_dtype": "auto",
-    "prefix_caching": True,
+    "prefix_caching_enabled": True,
     "speculative_decoding": "none",
 }
 
@@ -67,9 +70,9 @@ def test_serve_record_yields_the_observed_and_configured_shape(tmp_path):
     assert props["concurrency"] == "4"
     assert props["actual_input_len"] == "250.0"
     assert props["actual_output_len"] == "128.0"
-    assert props["prefix_caching"] == "true"
+    assert props["prefix_caching_enabled"] == "true"
     for key, value in SHAPE.items():
-        if key != "prefix_caching":
+        if key != "prefix_caching_enabled":
             assert props[key] == str(value)
 
 
@@ -111,14 +114,14 @@ def test_only_valid_short_scalars_survive_through_the_bundle_path(tmp_path):
         "max_model_len": {"a": 1},
         "dtype": "float16",
         "kv_cache_dtype": ["auto"],
-        "prefix_caching": True,
+        "prefix_caching_enabled": True,
         "spyre_devices": "0,1; rm -rf",
     }
     (results / f"{TEST}.json").write_text(json.dumps(_record(serve_shape=shape)))
     rows = bundle.vllm_rows(tmp_path, {"arch": "x86_64"})
     props = _run_props(vllm.bench_entries(rows))
     assert props["speculative_decoding"] == "x" * vllm.SHAPE_VALUE_MAX
-    assert props["prefix_caching"] == "true" and props["tensor_parallel"] == "4"
+    assert props["prefix_caching_enabled"] == "true" and props["tensor_parallel"] == "4"
     # nested values, enum misses (float16 is spelled fp16) and a malformed device list are dropped
     assert not {"max_model_len", "dtype", "kv_cache_dtype", "spyre_devices"} & set(
         props
@@ -126,10 +129,16 @@ def test_only_valid_short_scalars_survive_through_the_bundle_path(tmp_path):
     assert all(len(v) <= vllm.SHAPE_VALUE_MAX for v in props.values())
 
 
-@pytest.mark.parametrize(
-    "devices",
-    ["0,1,2,3", ",".join(str(n) for n in range(40))[:100].rstrip(",")],
-)
+AT_CAP = ",".join(["10"] * 43)
+OVER_CAP = ",".join(["10"] * 42 + ["100"])
+
+
+def test_the_cap_fixtures_sit_on_either_side_of_it():
+    assert len(AT_CAP) == vllm.SPYRE_DEVICES_MAX
+    assert len(OVER_CAP) == vllm.SPYRE_DEVICES_MAX + 1
+
+
+@pytest.mark.parametrize("devices", ["0,1,2,3", AT_CAP])
 def test_a_valid_device_list_is_kept_whole(tmp_path, devices):
     props = _run_props(
         _entries(tmp_path, _record(serve_shape={"spyre_devices": devices}))
@@ -137,9 +146,7 @@ def test_a_valid_device_list_is_kept_whole(tmp_path, devices):
     assert props["spyre_devices"] == devices
 
 
-@pytest.mark.parametrize(
-    "devices", ["0,1,", ",0", "0,,1", "a,b", "0;1", ",".join(str(n) for n in range(60))]
-)
+@pytest.mark.parametrize("devices", ["0,1,", ",0", "0,,1", "a,b", "0;1", OVER_CAP])
 def test_a_malformed_or_overlong_device_list_is_dropped_not_truncated(
     tmp_path, devices, caplog
 ):
@@ -159,6 +166,52 @@ def test_a_dropped_key_is_logged_once_per_ingest(tmp_path, caplog):
     )
     vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
     assert caplog.text.count("serve_shape key 'dtype' dropped") == 1
+
+
+def test_each_drop_reason_of_one_key_is_logged(tmp_path, caplog):
+    (tmp_path / f"{TEST}.json").write_text(
+        json.dumps(_record(serve_shape={"dtype": "float16"}))
+    )
+    (tmp_path / "serve_other_tp1.json").write_text(
+        json.dumps(_record(serve_shape={"dtype": ["bf16"]}))
+    )
+    vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
+    assert caplog.text.count("serve_shape key 'dtype' dropped") == 2
+
+
+@pytest.mark.parametrize(
+    "key, given, kept",
+    [
+        ("dtype", "BF16", "bf16"),
+        ("kv_cache_dtype", "FP8_E4M3", "fp8_e4m3"),
+        ("prefix_caching_enabled", "True", "true"),
+        ("prefix_caching_enabled", False, "false"),
+    ],
+)
+def test_enum_values_are_matched_case_insensitively(tmp_path, key, given, kept):
+    props = _run_props(_entries(tmp_path, _record(serve_shape={key: given})))
+    assert props[key] == kept
+
+
+def test_a_name_that_disagrees_with_the_run_is_logged_once_and_the_run_value_kept(
+    tmp_path, caplog
+):
+    props = _run_props(_entries(tmp_path, _record(serve_shape={"tensor_parallel": 8})))
+    assert props["tensor_parallel"] == "8"
+    warned = [r for r in caplog.messages if "the name says" in r]
+    assert len(warned) == 1 and "tensor_parallel=4" in warned[0]
+
+
+def test_a_name_that_agrees_with_the_run_is_not_logged(tmp_path, caplog):
+    _entries(tmp_path, _record(serve_shape={"tensor_parallel": 4}))
+    assert "the name says" not in caplog.text
+
+
+def test_the_enums_match_the_metric_context_vocabulary():
+    facets = {f["id"]: f for f in yaml.safe_load(VOCAB.read_text())["facets"]}
+    for key, values in vllm._SHAPE_ENUMS.items():
+        assert values == {str(v).lower() for v in facets[key]["values"]}, key
+    assert set(vllm.SHAPE_CONFIG_KEYS) - {"tensor_parallel"} <= set(facets)
 
 
 def test_the_specific_fp8_kv_cache_dtypes_are_kept(tmp_path):
@@ -199,13 +252,6 @@ def test_run_values_are_never_identity_even_when_they_differ_from_the_name(tmp_p
     )
 
 
-def test_a_valid_device_list_is_kept(tmp_path):
-    props = _run_props(
-        _entries(tmp_path, _record(serve_shape={"spyre_devices": "0,1,2,3"}))
-    )
-    assert props["spyre_devices"] == "0,1,2,3"
-
-
 def test_measured_means_never_alias_into_identity(tmp_path):
     entries = _entries(tmp_path, _record(serve_shape=SHAPE))
     keys = set(vllm.SWEEP_ID_KEYS)
@@ -223,6 +269,18 @@ def test_latency_record_carries_no_shape(tmp_path):
         json.dumps({"avg_latency": 1.0, "num_prompts": 5, "serve_shape": SHAPE})
     )
     rows = vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
+    assert not set(_run_props(vllm.bench_entries(rows))) & {
+        "num_prompts",
+        "tensor_parallel",
+    }
+
+
+def test_a_throughput_record_carries_no_shape(tmp_path):
+    (tmp_path / "throughput_m_tp1_in8_out8.json").write_text(
+        json.dumps({"requests_per_second": 2.0, "num_prompts": 5, "serve_shape": SHAPE})
+    )
+    rows = vllm.extract_rows(str(tmp_path), "main", "abc1234", "", "0", "wf", 0)
+    assert rows
     assert not set(_run_props(vllm.bench_entries(rows))) & {
         "num_prompts",
         "tensor_parallel",

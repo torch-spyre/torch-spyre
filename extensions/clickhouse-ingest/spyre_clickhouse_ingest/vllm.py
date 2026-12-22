@@ -82,7 +82,7 @@ SHAPE_CONFIG_KEYS = (
     "max_model_len",
     "dtype",
     "kv_cache_dtype",
-    "prefix_caching",
+    "prefix_caching_enabled",
     "speculative_decoding",
 )
 SHAPE_VALUE_MAX = 64
@@ -90,15 +90,15 @@ SPYRE_DEVICES_MAX = 128
 _SHAPE_ENUMS = {
     "dtype": {"fp32", "bf16", "fp16", "fp8", "fp4", "int8", "int4"},
     "kv_cache_dtype": {"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2"},
-    "prefix_caching": {"true", "false"},
+    "prefix_caching_enabled": {"true", "false"},
 }
 _DEVICE_LIST = re.compile(r"[0-9]+(,[0-9]+)*")
-_DROPPED: set[str] = set()
+_DROPPED: set[tuple[str, str]] = set()
 
 
 def _drop(key: str, why: str) -> None:
-    if key not in _DROPPED:
-        _DROPPED.add(key)
+    if (key, why) not in _DROPPED:
+        _DROPPED.add((key, why))
         log.warning("serve_shape key %r dropped: %s", key, why)
 
 
@@ -118,6 +118,8 @@ def _scalar(key: str, value: Any) -> str | None:
             return None
         return text
     text = text[:SHAPE_VALUE_MAX]
+    if key in _SHAPE_ENUMS:
+        text = text.lower()
     if not text:
         _drop(key, "empty")
     elif key in _SHAPE_ENUMS and text not in _SHAPE_ENUMS[key]:
@@ -131,11 +133,15 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _is_serve(record: dict[str, Any]) -> bool:
+    return "request_throughput" in record or "output_throughput" in record
+
+
 def shape_props(record: dict[str, Any]) -> dict[str, str]:
     """The serving shape of one native serve record, {} for any other record: the runner's
     `serve_shape` block plus num_prompts, concurrency (the client cap, absent when unbounded) and
     the mean input/output tokens per completed request."""
-    if "request_throughput" not in record and "output_throughput" not in record:
+    if not _is_serve(record):
         return {}
     given = record.get("serve_shape")
     shape = {
@@ -247,7 +253,7 @@ def extract_vllm_metrics(record: dict[str, Any]) -> list[tuple[str, float]]:
         for key in _THROUGHPUT_METRICS:
             if key in record:
                 _add(key, record[key])
-    elif "request_throughput" in record or "output_throughput" in record:
+    elif _is_serve(record):
         for key in _SERVE_METRICS:
             if key in record:
                 _add(key, record[key])
@@ -262,7 +268,7 @@ def sample_count(record: dict[str, Any]) -> int:
         return len(latencies) if isinstance(latencies, list) else 0
     if "requests_per_second" in record or "tokens_per_second" in record:
         return 1
-    if "request_throughput" in record or "output_throughput" in record:
+    if _is_serve(record):
         completed = record.get("completed")
         return (
             completed
@@ -536,15 +542,10 @@ def extract_rows(
         key = (extra.get("test_name"), extra.get("repeat", ""))
         if key in samples_by_test and key not in counted:
             extra["iterations"] = samples_by_test[key]
-            r["extra"] = json.dumps(extra)
             counted.add(key)
-
-    for r in rows:
-        extra = json.loads(r["extra"])
-        shape = shape_by_test.get((extra.get("test_name"), extra.get("repeat", "")))
-        if shape:
+        if shape := shape_by_test.get(key):
             extra["shape"] = shape
-            r["extra"] = json.dumps(extra)
+        r["extra"] = json.dumps(extra)
 
     log.info("Total rows extracted: %d", len(rows))
     return rows
@@ -581,6 +582,7 @@ def bench_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     entries = []
     counted: set[tuple[str, str]] = set()
+    mismatched: set[tuple[str, str]] = set()
     for r in rows:
         extra = json.loads(r["extra"])
         name = extra.get("test_name") or ""
@@ -595,7 +597,18 @@ def bench_entries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             props["model"] = model
         run_props = {k: str(r.get(k, "")) for k in _RUN_PROP_COLUMNS}
         run_props.update({k: str(extra.get(k, "")) for k in _RUN_PROP_EXTRA_KEYS})
-        run_props.update(extra.get("shape") or {})
+        shape = extra.get("shape") or {}
+        run_props.update(shape)
+        for k in props.keys() & shape.keys():
+            if props[k] != shape[k] and (name, k) not in mismatched:
+                mismatched.add((name, k))
+                log.warning(
+                    "%s: the name says %s=%s, the run reports %s; the benchmark keeps the name's",
+                    name,
+                    k,
+                    props[k],
+                    shape[k],
+                )
         # One key per metric: the writer merges run_props by update.
         unit = metric_unit(r["metric"])
         if unit:
