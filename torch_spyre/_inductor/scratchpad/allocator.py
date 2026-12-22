@@ -4288,7 +4288,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.of(
             splits=buffer.sym_core_divs,
             reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
         )
@@ -5894,7 +5894,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     read_syms = read_dep.index.free_symbols
                     k = len(clone_divs)
                     clone_divs.append(
-                        CoreDivisionAndTiling(
+                        CoreDivisionAndTiling.of(
                             splits={
                                 sym: split
                                 for sym, split in per_sym.items()

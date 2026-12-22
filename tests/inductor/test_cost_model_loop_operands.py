@@ -358,7 +358,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         ELEMS,
         [0, 1],
         core_divisions=[
-            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+            CoreDivisionAndTiling.of(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
     model = cp_model.CpModel()
@@ -762,7 +762,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
             f"reader{i}",
             ELEMS,
             [0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={d0: n}) for n in (8, 16)],
+            core_divisions=[CoreDivisionAndTiling.of(splits={d0: n}) for n in (8, 16)],
         )
         wrapper = _CoreDivisionBufferWithCpVars(
             buffer=buffer, model=model, capacity_units=ELEMS
@@ -857,7 +857,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         ELEMS,
         [0, 1],
         core_divisions=[
-            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+            CoreDivisionAndTiling.of(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
     model = cp_model.CpModel()
