@@ -198,7 +198,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     work_division_from_view,
 )
 from torch_spyre._inductor.cost_model import CostParams
-from torch_spyre._inductor.op_spec import CoreDivision
+from torch_spyre._inductor.op_spec import CoreAssignment
 from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
 from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
 from torch_spyre._inductor.wsr.tile_prediction import predict_frame
@@ -6265,9 +6265,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # several candidates often induce the same view. The projected
             # division is kept (not just a bool) because the transition gate
             # below compares source and destination divisions for equality.
-            projected: dict[tuple, Optional[CoreDivision]] = {}
+            projected: dict[tuple, Optional[CoreAssignment]] = {}
 
-            def _projected(view, coords, space, frame) -> Optional[CoreDivision]:
+            def _projected(view, coords, space, frame) -> Optional[CoreAssignment]:
                 key = (view, frame)
                 if key not in projected:
                     try:

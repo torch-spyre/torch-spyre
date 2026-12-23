@@ -42,7 +42,11 @@ from torch_spyre._inductor.core_mapping import (
     core_mappings_equal,
     derive_core_mapping,
 )
-from torch_spyre._inductor.optimizer.work_division import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import (
+    ExplicitAssignment,
+    PartitionAssignment,
+    RadixAssignment,
+)
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     LoopSpec,
@@ -84,7 +88,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "name": "str | None",
     "device_tile_advance_expr": "Expr | None",
     "element_arrangement": "ElementArrangement",
-    "work_division": "CoreDivision | None",
+    "work_division": "CoreAssignment | None",
     "kernel_local": "bool",
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
@@ -93,11 +97,24 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "stride_map": "list[int] | None",
     "mask_value": "float | None",
 }
-# A tensor's work division. Its canonical form is the ``work_slices``,
-# ``core_id_to_work_slice`` and ``num_cores`` it reads from these two fields.
-_EXPECTED_CORE_DIVISION_SCHEMA = {
-    "factors": "tuple[tuple[Axis, int], ...]",
-    "assignment": "CoreAssignment | None",
+# A tensor's work division is one of the concrete core assignments. Its
+# canonical form is the ``work_slices``, ``core_id_to_work_slice`` and
+# ``num_cores`` it reads from these fields.
+_EXPECTED_RADIX_ASSIGNMENT_SCHEMA = {
+    "division": "CoreDivision",
+    "order": "tuple[Symbol, ...]",
+    "contiguous": "Symbol | None",
+    "num_cores": "int | None",
+}
+_EXPECTED_PARTITION_ASSIGNMENT_SCHEMA = {
+    "division": "CoreDivision",
+    "order": "tuple[Symbol, ...]",
+    "num_cores": "int | None",
+}
+_EXPECTED_EXPLICIT_ASSIGNMENT_SCHEMA = {
+    "division": "CoreDivision",
+    "slots": "tuple[tuple[Symbol, Expr], ...]",
+    "num_cores": "int | None",
 }
 _EXPECTED_LOOP_SPEC_SCHEMA = {
     "count": "Expr",
@@ -231,7 +248,9 @@ def _validate_finalized_schema() -> None:
     schemas = (
         (OpSpec, _EXPECTED_OP_SPEC_SCHEMA),
         (TensorArg, _EXPECTED_TENSOR_ARG_SCHEMA),
-        (CoreDivision, _EXPECTED_CORE_DIVISION_SCHEMA),
+        (RadixAssignment, _EXPECTED_RADIX_ASSIGNMENT_SCHEMA),
+        (PartitionAssignment, _EXPECTED_PARTITION_ASSIGNMENT_SCHEMA),
+        (ExplicitAssignment, _EXPECTED_EXPLICIT_ASSIGNMENT_SCHEMA),
         (LoopSpec, _EXPECTED_LOOP_SPEC_SCHEMA),
     )
     for schema, expected_schema in schemas:

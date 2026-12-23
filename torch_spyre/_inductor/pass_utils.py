@@ -102,7 +102,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .optimizer.work_division import CoreDivision, RadixAssignment
+from .optimizer.work_division import CoreAssignment, CoreDivision, RadixAssignment
 from .loop_facts import (
     access_advance,
     enclosing_loops,
@@ -3070,7 +3070,7 @@ def splits_by_index_coeff(
 
 def make_iteration_space_ownership(
     op: Operation, division: CoreDivision
-) -> CoreDivision:
+) -> CoreAssignment:
     """Return ownership of all iteration axes, including reduction axes.
 
     Keep the physical core count explicit: an output view may omit an axis
@@ -3082,13 +3082,11 @@ def make_iteration_space_ownership(
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
-    return CoreDivision.assigned(
-        work_slices,
-        RadixAssignment(
-            tuple(iter_space),
-            contiguous=_k_fast_dim(op, work_slices),
-            num_cores=math.prod(work_slices.values()),
-        ),
+    return RadixAssignment(
+        CoreDivision.create(work_slices),
+        tuple(iter_space),
+        contiguous=_k_fast_dim(op, work_slices),
+        num_cores=math.prod(work_slices.values()),
     )
 
 
@@ -3098,7 +3096,7 @@ def commit_iteration_space_ownership(op: Operation, division: CoreDivision) -> N
     op.iteration_space_ownership = make_iteration_space_ownership(op, division)
 
 
-def commit_tensor_work_division(op: Operation, ownership: CoreDivision) -> None:
+def commit_tensor_work_division(op: Operation, ownership: CoreAssignment) -> None:
     """Commit physical owners, completing omitted unsplit operation loops."""
 
     symbols = tuple(iteration_space_from_op(op))
@@ -3115,7 +3113,7 @@ def commit_tensor_work_division(op: Operation, ownership: CoreDivision) -> None:
 
     # A physical view records only dimensions that divide the tensor. Missing
     # operation loops are therefore unambiguously local: one slice, slot zero.
-    committed = CoreDivision.create(
+    committed = CoreAssignment.create(
         {symbol: int(ownership.work_slices.get(symbol, 1)) for symbol in symbols},
         {
             symbol: ownership.core_id_to_work_slice.get(symbol, sympy.S.Zero)
@@ -5545,7 +5543,7 @@ def _per_core_view_from_prep(
     splits: dict[sympy.Symbol, int],
     reduction_splits: Optional[dict[sympy.Symbol, int]] = None,
     *,
-    ownership: CoreDivision | None = None,
+    ownership: CoreAssignment | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """Evaluate a view from complete symbol-keyed ownership or candidate splits.
 
@@ -5596,7 +5594,7 @@ def _per_core_view_from_prep_uncached(
     splits: dict[sympy.Symbol, int],
     has_partial_reduction: bool,
     *,
-    ownership: CoreDivision | None = None,
+    ownership: CoreAssignment | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """``_per_core_view_from_prep`` without the cache."""
     num_cores = (
@@ -5873,7 +5871,7 @@ def _per_core_view_from_prep_uncached(
                     tensor_owned_dimensions = tuple(
                         dim for dim in iter_space if dim in tensor_owned_split_symbols
                     )
-                    tensor_ownership = CoreDivision.create(
+                    tensor_ownership = CoreAssignment.create(
                         {dim: int(per_sym[dim]) for dim in tensor_owned_dimensions},
                         {dim: mapping[dim] for dim in tensor_owned_dimensions},
                         num_cores=num_cores,
@@ -5982,9 +5980,7 @@ def tile_ownership_view(
     view, _partial, representable = _per_core_view_from_prep(
         prep,
         splits,
-        ownership=CoreDivision.assigned(
-            splits, RadixAssignment(order, num_cores=tiles)
-        ),
+        ownership=RadixAssignment(CoreDivision.create(splits), order, num_cores=tiles),
     )
     if not representable:
         return None
@@ -6191,7 +6187,7 @@ def _per_core_view_on_buf(
     buf_name: str,
     cache: Optional[dict] = None,
     *,
-    ownership_override: CoreDivision | None = None,
+    ownership_override: CoreAssignment | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """Build a PerCoreView describing how `op` slices `buf_name` via `dep`.
 

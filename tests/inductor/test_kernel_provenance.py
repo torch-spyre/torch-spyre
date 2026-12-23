@@ -33,7 +33,10 @@ from torch_spyre._C import (
     SymbolicArgKind,
 )
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
-from torch_spyre._inductor.optimizer.work_division import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import (
+    CoreAssignment,
+    ExplicitAssignment,
+)
 from torch_spyre._inductor.op_spec import (
     CountSource,
     DebugHandle,
@@ -308,7 +311,7 @@ class TestKernelProvenanceDescriptor:
         )
         owned_arg = dataclasses.replace(
             arg,
-            work_division=CoreDivision.create({c0: 2}, {c0: Symbol("core_id")}),
+            work_division=CoreAssignment.create({c0: 2}, {c0: Symbol("core_id")}),
         )
         changed_owner = dataclasses.replace(first, args=[owned_arg])
         changed_owner_cores = dataclasses.replace(
@@ -316,7 +319,7 @@ class TestKernelProvenanceDescriptor:
             args=[
                 dataclasses.replace(
                     arg,
-                    work_division=CoreDivision.create(
+                    work_division=CoreAssignment.create(
                         {c0: 2}, {c0: Symbol("core_id")}, num_cores=4
                     ),
                 )
@@ -442,7 +445,7 @@ class TestKernelProvenanceDescriptor:
         assert reconstructed == original
 
     @pytest.mark.parametrize(
-        "changed_schema", [OpSpec, TensorArg, CoreDivision, LoopSpec]
+        "changed_schema", [OpSpec, TensorArg, ExplicitAssignment, LoopSpec]
     )
     def test_rejects_finalized_schema_drift(self, changed_schema):
         real_fields = dataclasses.fields
@@ -473,7 +476,7 @@ class TestKernelProvenanceDescriptor:
         [
             (OpSpec, "iteration_space"),
             (TensorArg, "device_coordinates"),
-            (CoreDivision, "factors"),
+            (ExplicitAssignment, "slots"),
             (LoopSpec, "body"),
         ],
     )

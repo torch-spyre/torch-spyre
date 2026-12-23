@@ -533,7 +533,7 @@ def emit_script(
 from sympy import sympify
 
 from torch_spyre._C import ElementArrangement
-from torch_spyre._inductor.optimizer.work_division import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreAssignment
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     IndirectAccess,

@@ -436,7 +436,7 @@ until the planner can prove a safe bound for every runtime size.
 :::{admonition} What gets written to `iteration_space_ownership`
 :class: note
 
-The pre-scheduler carrier is a `CoreDivision`: `work_slices` maps
+The pre-scheduler carrier is a `CoreAssignment`: `work_slices` maps
 operation iteration symbols to slice counts, and `core_id_to_work_slice`
 records the selected symbol-keyed core assignment. LX planning consumes this
 ownership directly. Cost-model reporting also reads this ownership before the

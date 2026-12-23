@@ -64,7 +64,7 @@ from ..ir import FixedTiledLayout, SpyreConstantFallback
 from ..loop_facts import counted_loop_path, is_looped
 from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
-from ..op_spec import CoreDivision
+from ..op_spec import CoreAssignment
 from ..padding import is_restickify_op
 from ..pass_utils import (
     PerCoreView,
@@ -362,7 +362,7 @@ def work_division_from_view(
     device_size: Sequence[int],
     device_coordinates: Sequence[sympy.Expr],
     iteration_space: Mapping[sympy.Symbol, sympy.Expr],
-) -> CoreDivision | None:
+) -> CoreAssignment | None:
     """Keep the planner's explicit rollout policy outside physical geometry."""
     return physical_work_division_from_view(
         view,
@@ -757,8 +757,8 @@ def _is_activation_source(
 
 
 def _unsupported_relayout_transition_reason(
-    source_work_division: CoreDivision,
-    destination_work_division: CoreDivision,
+    source_work_division: CoreAssignment,
+    destination_work_division: CoreAssignment,
 ) -> str | None:
     """Reject ownership changes that the identity-copy emitter cannot represent.
 
@@ -1774,7 +1774,7 @@ def collect_lx_relayout_plans(
     graph: GraphLowering,
     *,
     source_names: set[str] | None = None,
-    ownership_overrides: Mapping[str, CoreDivision] | None = None,
+    ownership_overrides: Mapping[str, CoreAssignment] | None = None,
     unprojectable_sources: list[str] | None = None,
 ) -> list[LXRelayoutPlan]:
     if not config.lx_planner_relayout or config.ktir_emitter:
@@ -2165,7 +2165,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
     def direct_consumers_match(
         source_name: str,
         producer: ComputedBuffer,
-        candidate: CoreDivision,
+        candidate: CoreAssignment,
     ) -> bool:
         """Whether every reader already agrees with ``candidate`` without movement.
 
@@ -2224,7 +2224,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
             )
             continue
 
-        def accepted_by_consumers(candidate: CoreDivision) -> bool:
+        def accepted_by_consumers(candidate: CoreAssignment) -> bool:
             if direct_consumers_match(source_name, producer, candidate):
                 return True
             # The planner is the one legality authority.  Re-run it for this
