@@ -68,11 +68,11 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     RelayoutCandidate,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     relayout_copy_name,
 )
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from test_sa_cooptimizer import _live_state  # noqa: E402
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective

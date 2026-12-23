@@ -1076,13 +1076,7 @@ def test_non_contiguous_cache_layout(mode):
     )
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "eager",
-        _compile_xfail(InductorError, "cycle detected in memory planning graph, #6762"),
-    ],
-)
+@pytest.mark.parametrize("mode", MODES)
 @expects_raise
 def test_empty_batch_scatter_is_noop(mode):
     """Performs no writes when input contains zero tokens, leaving KV cache unchanged."""

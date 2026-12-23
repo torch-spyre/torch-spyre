@@ -24,7 +24,7 @@ run on the device and compare against CPU.
 import dataclasses
 import math
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
 
 import sympy
@@ -36,6 +36,7 @@ from torch._inductor.exc import InductorError
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
+    FlexibleLayout,
     InputBuffer,
     InputsKernel,
     MutationLayoutSHOULDREMOVE,
@@ -53,7 +54,7 @@ from torch.testing._internal.common_utils import (
 
 from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
-from torch_spyre._inductor import passes
+from torch_spyre._inductor import nonstick_dim_order, padding, passes
 from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
@@ -64,7 +65,10 @@ from torch_spyre._inductor.ir import (
     SpyreEmptyFallback,
 )
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
-from torch_spyre._inductor import padding
+from torch_spyre._inductor.pass_utils import (
+    input_layout_for_operation,
+    is_mutation_relayout_copy,
+)
 from torch_spyre._inductor.padding import (
     ArgNameToIndexTracer,
     DomainRangeSolver,
@@ -89,6 +93,100 @@ from utils_inductor import (
 )
 
 Ts = TypeVarTuple("Ts")
+
+
+def _tiled(size: list[int]) -> FixedTiledLayout:
+    """A contiguous fp16 FixedTiledLayout of ``size``, stick on the last dim."""
+    stride = [int(s) for s in FlexibleLayout.contiguous_strides(size)]
+    return FixedTiledLayout(
+        torch.device("spyre:0"),
+        torch.float16,
+        size,
+        stride,
+        SpyreTensorLayout(size, torch.float16),
+    )
+
+
+class _FakeMutationLayout(MutationLayoutSHOULDREMOVE):
+    """A mutation layout that only records its target.
+
+    Skips Inductor's layout setup, which needs a real IR node for the target.
+    """
+
+    def __init__(self, target) -> None:
+        self.target = target
+
+
+class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
+    """A scatter's copy-in reads its target with the target's current layout.
+
+    ``_insert_mutation_relayout_copy`` (nonstick_dim_order) re-tiles an internal
+    scatter destination through a copy-in. It used to record the target's layout
+    in the copy-in's ``_input_layout_overrides``. That record named the layout the
+    target already had, and went stale once restickify padding gave the target a
+    size-64 gap dim: work division and codegen read the record and missed the gap
+    (#4404). The copy-in now records no override and is marked instead.
+
+    The end-to-end repro stops at #6730 before codegen, so this runs the relayout
+    with its graph edits stubbed and pads the target with the padding pass's own
+    helper.
+    """
+
+    def _relayout(self):
+        layout = _tiled([4, 64])
+        target = MagicMock(spec=ComputedBuffer)
+        target.layout = layout
+        target.get_layout.side_effect = lambda: target.layout
+        copy_in = MagicMock(spec=ComputedBuffer)
+        copy_in.get_name.return_value = "buf_tmp"
+        copy_in.get_layout.return_value = layout
+        written_view = MagicMock()
+        written_view.get_layout.return_value = layout
+        mutation = MagicMock(spec=ComputedBuffer)
+        mutation.get_name.return_value = "buf_scatter"
+        mutation.layout = _FakeMutationLayout(written_view)
+        # GraphLowering sets ``operations`` in __init__, so the spec lacks it.
+        graph = MagicMock(spec=GraphLowering)
+        graph.operations = []
+        module = nonstick_dim_order
+        with (
+            patch.object(module, "MutationLayoutSHOULDREMOVE", _FakeMutationLayout),
+            patch.object(
+                module, "_resolve_mutation_target", return_value=("buf0", target)
+            ),
+            patch.object(
+                module,
+                "_create_restickify_node",
+                side_effect=[(None, copy_in), (None, MagicMock(spec=ComputedBuffer))],
+            ),
+            patch.object(module, "flat_view"),
+            patch.object(module, "move_before"),
+            patch.object(module, "move_after"),
+            patch.object(module, "join_consumer_loops"),
+        ):
+            module._insert_mutation_relayout_copy(graph, mutation, layout.device_layout)
+        return target, copy_in
+
+    def test_copy_in_is_marked_and_records_no_override(self):
+        _, copy_in = self._relayout()
+
+        self.assertTrue(is_mutation_relayout_copy(copy_in))
+        self.assertFalse(hasattr(copy_in, "_input_layout_overrides"))
+
+    def test_copy_in_reads_the_padded_target(self):
+        target, copy_in = self._relayout()
+        unpadded = target.layout
+        padding._pad_elided_dim(target)
+
+        self.assertEqual(
+            len(target.layout.device_layout.device_size),
+            len(unpadded.device_layout.device_size) + 1,
+        )
+        # Work division and codegen both read a copy-in's input through this.
+        self.assertIs(
+            input_layout_for_operation(copy_in, "buf0", target.get_layout()),
+            target.layout,
+        )
 
 
 class TestRestickifyInputLoop(unittest.TestCase):
@@ -149,6 +247,33 @@ class TestRestickifyInputLoop(unittest.TestCase):
                         .expand(batch, 32)
                     )
                     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
+
+
+class TestRestickifyInputCatOutput(unittest.TestCase):
+    """A restickify reading a ``cat`` output pads that output in place.
+
+    The rows stacked by the ``cat`` fill part of a stick, so the restickify of
+    the stacked buffer reads a whole-stick window past its last row.
+    """
+
+    def test_cat_of_column_chunks_stacked_as_rows(self) -> None:
+        # (input shape, chunks): 8 and 16 stacked rows fill part of a float32
+        # stick; 32 fill it whole, which needs no padding.
+        for shape, chunks in (((4, 8192), 2), ((1, 65536), 16), ((8, 16384), 4)):
+            with self.subTest(shape=shape, chunks=chunks):
+                width = shape[1] // chunks
+
+                def fn(x):
+                    stacked = torch.cat(
+                        [x[:, i * width : (i + 1) * width] for i in range(chunks)], 0
+                    )
+                    return torch.topk(stacked, 64, dim=1).values
+
+                torch.compiler.reset()
+                # Distinct integers below 2**24 are exact in float32.
+                x = torch.randperm(math.prod(shape)).float().reshape(shape)
+                out = torch.compile(fn, dynamic=False)(x.to("spyre")).cpu()
+                torch.testing.assert_close(out, fn(x), atol=0.0, rtol=0.0)
 
 
 class TestRestickifyInputCoordinate(unittest.TestCase):
