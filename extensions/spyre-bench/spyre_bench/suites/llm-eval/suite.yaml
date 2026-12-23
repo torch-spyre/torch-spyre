@@ -1,30 +1,24 @@
 # yaml-language-server: $schema=../../core/schemas/resources.schema.json
-# Quality: a vendored question set scored through whatever serves the model, recorded as a score.
-# Greedy decoding, so no seed enters identity. Judges nothing and gates nothing.
+# Each case evaluates one checkpoint on one task. The adopter supplies the command,
+# a System per model, and the protocol settings for each task. For example:
 #
-# One Benchmark per task, with the model left as a slot. The question sets and their digests travel
-# with the engine (`spyre-bench catalogs --path llm`), so two products scoring GSM8K score the same
-# fifty questions. An adopting Project supplies the model rows and how to run one:
+#   adopts:
+#     - bundle: llm-eval
+#       defaults:
+#         model-correctness:
+#           run: {command: [score, '{case.flags.eval_model}', '{case.eval.task}']}
+#       slots:
+#         eval_models:
+#           - {name: qwen, system: my-qwen, model: Qwen/Qwen3-8B, revision: <weights-sha>}
+#         eval_tasks:
+#           - {name: gsm8k, task: gsm8k, limit: 50, num_fewshot: 0, settings_sha256: <digest>, timeout: 125m}
 #
-#   spec:
-#     adopts:
-#       - bundle: llm-eval
-#         defaults:
-#           model-correctness:
-#             run: {command: [make, bench-eval-case, ...]}
-#             identity: {mode: ingest, profile: generic, discriminators: [...]}
-#         slots:
-#           eval_models:
-#             - {name: qwen3-0.6b, model: "Qwen/Qwen3-0.6B", tier: extended, est_hours: 0.5}
-#
-# and declares a System named `lm-eval-target` saying what serves the model. One System serves every
-# row; a deployment scoring several models on different engines wants one Benchmark per engine, or a
-# System whose model comes from the row -- neither is expressible yet, and neither is needed today.
+# The System's Model must point to the same checkpoint that the command loads.
 apiVersion: bench/v1alpha1
 kind: Suite
 metadata:
   name: model-correctness
-  description: Question samples scored through the adapter under test.
+  description: Language model evaluation over a configurable model and task matrix.
 spec:
   type: quality
   pr_selectable: true

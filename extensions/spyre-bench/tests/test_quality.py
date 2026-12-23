@@ -40,6 +40,49 @@ def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
+def test_eval_matrix_pairs_each_system_with_each_task(tmp_path):
+    (tmp_path / "project.yaml").write_text("""\
+apiVersion: bench/v1alpha1
+kind: Project
+metadata: {name: eval-demo}
+spec:
+  packs: [{name: llm-serving, version: '0.2'}, {name: spyre, version: '0.2'}]
+  default_suites: [model-correctness]
+  default_environment: spyre-1card
+  adopts:
+    - bundle: llm-eval
+      defaults:
+        model-correctness:
+          run: {command: [score, '{case.flags.eval_model}', '{case.eval.task}']}
+      slots:
+        eval_models:
+          - {name: qwen, system: qwen, model: Qwen/Qwen3-8B, revision: rev-a}
+          - {name: phi, system: phi, model: microsoft/phi-4, revision: rev-b}
+        eval_tasks:
+          - {name: math, task: gsm8k, limit: 50, num_fewshot: 2, settings_sha256: a, timeout: 5m}
+          - {name: follow, task: ifeval, limit: 32, num_fewshot: 0, settings_sha256: b, timeout: 8m}
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata: {name: qwen}
+spec: {type: llm/engine, engine: hf-transformers, backend: spyre, model: qwen3-8b, precision: bf16}
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata: {name: phi}
+spec: {type: llm/engine, engine: hf-transformers, backend: spyre, model: phi-4, precision: fp16}
+""")
+    catalog = engine.Catalog([tmp_path], central=[EXT / "spyre_bench/catalogs/llm"])
+    assert not catalog.errors, catalog.errors
+    cases = {case["name"]: case for case in catalog.cases}
+    assert set(cases) == {f"lm-eval-{model}-{task}" for model in ("qwen", "phi") for task in ("math", "follow")}
+    case = cases["lm-eval-phi-follow"]
+    assert case["sys"]["model"] == "phi-4"
+    assert case["workload"]["eval"] == {"task": "ifeval", "limit": 32, "num_fewshot": 0}
+    assert case["workload"]["flags"]["revision"] == "rev-b"
+    assert case["run"]["timeout"] == "8m"
+
+
 def good(**kw):
     return {
         "expect_records": 8,
