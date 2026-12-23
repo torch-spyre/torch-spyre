@@ -86,6 +86,7 @@ Applying them in filename order works from an empty database.
   meaning no backfill (or reconcile that actually read it) covering the second has since finished `ok` (one that meets the second again
   records it again; one that cut it out, `props['cut_seconds']`, does not count). A PR missed because it was updated while its window was being paged is read by the next poll.
   The collector's login needs SELECT on `v_gh_pr_open_truncations` for reconcile. An older copy of the view already applied on dev or a sandbox keeps the old coverage rule (`CREATE VIEW IF NOT EXISTS` is a no-op): drop and recreate it there.
+- Rate limits: a GitHub Enterprise Server GraphQL endpoint may return `rateLimit: null`. The remaining budget is then unknown, so `--reserve` pacing never engages and protection is reactive only (HTTP 429, 403, or a 200 `RATE_LIMITED`, which stops the host's run with exit 4).
 - Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
   duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
 - Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
