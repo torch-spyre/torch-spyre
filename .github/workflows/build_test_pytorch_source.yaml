@@ -152,11 +152,15 @@ jobs:
           fi
 
 
+      # The report steps below tolerate ClickHouse outages; a missing library must still fail.
+      - name: Check ingest library resolves
+        run: uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest python -c "import spyre_clickhouse_ingest.client"
+
       - name: 'Report stage: torch_build'
         continue-on-error: true
         run: |
           echo "T_TORCH_BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
-          uv run --with clickhouse-connect --with regex \
+          uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest \
             torch-spyre/.github/scripts/ingest_pytorch_dispatch.py \
             --payload-file payload.json \
             --event-type "${{ github.event.action }}" \
@@ -190,7 +194,7 @@ jobs:
         continue-on-error: true
         run: |
           echo "T_TORCH_SPYRE_BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
-          uv run --with clickhouse-connect --with regex \
+          uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest \
             torch-spyre/.github/scripts/ingest_pytorch_dispatch.py \
             --payload-file payload.json \
             --event-type "${{ github.event.action }}" \
@@ -243,7 +247,7 @@ jobs:
       - name: 'Report stage: running_tests'
         continue-on-error: true
         run: |
-          uv run --with clickhouse-connect --with regex \
+          uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest \
             torch-spyre/.github/scripts/ingest_pytorch_dispatch.py \
             --payload-file payload.json \
             --event-type "${{ github.event.action }}" \
@@ -572,6 +576,10 @@ jobs:
             echo "conclusion=failure" >> "$GITHUB_OUTPUT"
           fi
 
+      # The report steps below tolerate ClickHouse outages; a missing library must still fail.
+      - name: Check ingest library resolves
+        run: uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest python -c "import spyre_clickhouse_ingest.client"
+
       - name: 'Report stage: completed'
         continue-on-error: true
         env:
@@ -595,7 +603,7 @@ jobs:
             --conclusion "${CONCLUSION}" \
             "${args[@]}" \
             --output-file result_payload.json
-          uv run --with clickhouse-connect --with regex \
+          uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest \
             torch-spyre/.github/scripts/ingest_pytorch_dispatch.py \
             --payload-file payload.json \
             --event-type "${{ github.event.action }}" \
