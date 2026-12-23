@@ -28,13 +28,13 @@ from sympy import Integer, Symbol
 
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config
+from torch_spyre._inductor.optimizer.tiling import CoreDivision
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
     IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
-    TensorWorkDivision,
     UnimplementedOp,
 )
 from torch_spyre._inductor.op_spec_validation import (
@@ -61,10 +61,10 @@ def _mark_as_lx_relayout(op: OpSpec) -> None:
     source, destination = op.args
     source.allocation = {"lx": 0}
     destination.allocation = {"lx": 128}
-    source.work_division = TensorWorkDivision.create(
+    source.work_division = CoreDivision.create(
         {_C_ROW: 2}, {_C_ROW: sympy.floor(_CORE_ID / 2)}, num_cores=4
     )
-    destination.work_division = TensorWorkDivision.create(
+    destination.work_division = CoreDivision.create(
         {_C_ROW: 4}, {_C_ROW: _CORE_ID}, num_cores=4
     )
     op.op_info[LX_RELAYOUT_INFO_KEY] = "broadcast"

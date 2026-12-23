@@ -33,7 +33,7 @@ from torch_spyre._inductor.sharded_hbm import (
     verify_mixed_args,
     verify_non_unified_split,
 )
-from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.op_spec import CoreDivision
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 
 
@@ -779,7 +779,7 @@ def generate_sdsc(
         }
         for c in range(sdsc_spec.num_cores)
     }
-    operation_work_division = TensorWorkDivision.create(
+    operation_work_division = CoreDivision.create(
         {dim: int(split) for dim, split in sdsc_spec.work_slices.items()},
         {dim: sdsc_spec.core_id_to_work_slice[dim] for dim in sdsc_spec.work_slices},
         num_cores=sdsc_spec.num_cores,

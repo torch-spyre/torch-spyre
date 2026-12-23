@@ -715,7 +715,7 @@ def coarse_tile_local_dim_split_domains(
     a dim's extent), not the extent itself -- ``multi_dim_iteration_space_split``
     (work_division.py) initializes every dim's split to 1 by default, meaning
     "one partition covers the dim's full extent, walked serially inside the
-    op's own loop" (see ``TensorWorkDivision.work_slices``'s docstring in
+    op's own loop" (see ``CoreDivision.work_slices``'s docstring in
     ``op_spec.py``). A coarse-tile-local dim's extent is already the correct
     per-tile size decided by coarse_tile.py's own loop nest; work_division
     must never fragment it further across cores, or two ops in the same
@@ -832,7 +832,7 @@ def coarse_tile_local_dim_split_domains(
         # dim's extent), not the extent itself -- work_division.py's
         # splits[var] defaults to 1 for every dim, meaning "one partition
         # covers the dim's full extent, walked serially inside the op's own
-        # loop" (see TensorWorkDivision.work_slices' docstring). Pinning to
+        # loop" (see CoreDivision.work_slices' docstring). Pinning to
         # {1} is what forces work_division to leave this coarse-tile-local
         # dim whole rather than fragmenting it across cores -- every sibling
         # constraint in this file (qfp8wt_split_domains,

@@ -75,7 +75,7 @@ from torch_spyre._C import (
     get_elem_in_stick,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.op_spec import IndirectAccess, TensorWorkDivision
+from torch_spyre._inductor.op_spec import IndirectAccess
 
 from . import config
 from .core_mapping import (
@@ -102,7 +102,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .optimizer.tiling import CoreDivision
+from .optimizer.tiling import CoreDivision, RadixAssignment
 from .loop_facts import (
     access_advance,
     enclosing_loops,
@@ -3070,7 +3070,7 @@ def splits_by_index_coeff(
 
 def make_iteration_space_ownership(
     op: Operation, division: CoreDivision
-) -> TensorWorkDivision:
+) -> CoreDivision:
     """Return ownership of all iteration axes, including reduction axes.
 
     Keep the physical core count explicit: an output view may omit an axis
@@ -3079,21 +3079,16 @@ def make_iteration_space_ownership(
     splits = division.by_symbol()
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
-    dim_splits = tuple(work_slices.values())
-    reduced = _k_fast_dim(op, work_slices)
-    contiguous_dim = None if reduced is None else tuple(iter_space).index(reduced)
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
-    return TensorWorkDivision.create(
+    return CoreDivision.assigned(
         work_slices,
-        core_to_slice_mapping(
+        RadixAssignment(
             tuple(iter_space),
-            dim_splits,
-            math.prod(dim_splits),
-            contiguous_dim=contiguous_dim,
+            contiguous=_k_fast_dim(op, work_slices),
+            num_cores=math.prod(work_slices.values()),
         ),
-        num_cores=math.prod(dim_splits),
     )
 
 
@@ -3103,7 +3098,7 @@ def commit_iteration_space_ownership(op: Operation, division: CoreDivision) -> N
     op.iteration_space_ownership = make_iteration_space_ownership(op, division)
 
 
-def commit_tensor_work_division(op: Operation, ownership: TensorWorkDivision) -> None:
+def commit_tensor_work_division(op: Operation, ownership: CoreDivision) -> None:
     """Commit physical owners, completing omitted unsplit operation loops."""
 
     symbols = tuple(iteration_space_from_op(op))
@@ -3120,7 +3115,7 @@ def commit_tensor_work_division(op: Operation, ownership: TensorWorkDivision) ->
 
     # A physical view records only dimensions that divide the tensor. Missing
     # operation loops are therefore unambiguously local: one slice, slot zero.
-    committed = TensorWorkDivision.create(
+    committed = CoreDivision.create(
         {symbol: int(ownership.work_slices.get(symbol, 1)) for symbol in symbols},
         {
             symbol: ownership.core_id_to_work_slice.get(symbol, sympy.S.Zero)
@@ -5550,7 +5545,7 @@ def _per_core_view_from_prep(
     splits: dict[sympy.Symbol, int],
     reduction_splits: Optional[dict[sympy.Symbol, int]] = None,
     *,
-    ownership: TensorWorkDivision | None = None,
+    ownership: CoreDivision | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """Evaluate a view from complete symbol-keyed ownership or candidate splits.
 
@@ -5601,7 +5596,7 @@ def _per_core_view_from_prep_uncached(
     splits: dict[sympy.Symbol, int],
     has_partial_reduction: bool,
     *,
-    ownership: TensorWorkDivision | None = None,
+    ownership: CoreDivision | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """``_per_core_view_from_prep`` without the cache."""
     num_cores = (
@@ -5878,7 +5873,7 @@ def _per_core_view_from_prep_uncached(
                     tensor_owned_dimensions = tuple(
                         dim for dim in iter_space if dim in tensor_owned_split_symbols
                     )
-                    tensor_ownership = TensorWorkDivision.create(
+                    tensor_ownership = CoreDivision.create(
                         {dim: int(per_sym[dim]) for dim in tensor_owned_dimensions},
                         {dim: mapping[dim] for dim in tensor_owned_dimensions},
                         num_cores=num_cores,
@@ -5983,14 +5978,13 @@ def tile_ownership_view(
     order = tuple(reversed(tile_syms)) + tuple(
         sym for sym in iter_symbols if sym not in counts
     )
-    slots = core_to_slice_mapping(
-        order, tuple(counts.get(sym, 1) for sym in order), tiles
-    )
     splits = {sym: counts.get(sym, 1) for sym in iter_symbols}
     view, _partial, representable = _per_core_view_from_prep(
         prep,
         splits,
-        ownership=TensorWorkDivision.create(splits, slots, num_cores=tiles),
+        ownership=CoreDivision.assigned(
+            splits, RadixAssignment(order, num_cores=tiles)
+        ),
     )
     if not representable:
         return None
@@ -6197,7 +6191,7 @@ def _per_core_view_on_buf(
     buf_name: str,
     cache: Optional[dict] = None,
     *,
-    ownership_override: TensorWorkDivision | None = None,
+    ownership_override: CoreDivision | None = None,
 ) -> tuple[PerCoreView, bool, bool]:
     """Build a PerCoreView describing how `op` slices `buf_name` via `dep`.
 

@@ -18,18 +18,17 @@ from __future__ import annotations
 from collections import OrderedDict
 import dataclasses
 import functools
-import math
 import threading
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal, Sequence
 
-from sympy import Symbol, Expr, Function, Integer, sympify
+from sympy import Symbol, Expr, Function, sympify
 from sympy.core.parameters import global_parameters
 from torch_spyre._C import DataFormats, ElementArrangement
 import torch
 from torch_spyre import _C
 
 from .constants import IDENTITY_OP
-from .optimizer.tiling import Axis, CoreDivision
+from .optimizer.tiling import CoreDivision
 
 
 LX_RELAYOUT_INFO_KEY = "lx_relayout_certified"
@@ -176,129 +175,6 @@ class DebugHandle:
         }
 
 
-@dataclasses.dataclass(frozen=True)
-class TensorWorkDivision:
-    """Tensor ownership expressed in operation-loop symbols.
-
-    ``core_division`` gives each loop's split count; ``work_slices`` reads it
-    by loop symbol. ``core_id_to_work_slice`` has the same symbol keys and maps
-    the free symbol ``core_id`` to that loop's owned slice. ``num_cores`` is the
-    physical domain of that mapping; it can exceed the logical slice count for
-    replicated ownership.
-    """
-
-    core_division: CoreDivision
-    core_id_to_work_slice: dict[Symbol, Expr]
-    num_cores: int | None = None
-
-    @classmethod
-    def create(
-        cls,
-        work_slices: Mapping[Symbol, int],
-        core_id_to_work_slice: dict[Symbol, Expr],
-        num_cores: int | None = None,
-    ) -> TensorWorkDivision:
-        """The ownership that symbol-keyed ``work_slices`` describe.
-
-        Every entry of ``work_slices`` becomes a factor of the core division, as
-        given and in its order, a split of 1 included, because
-        ``core_id_to_work_slice`` has an owner for each of them. The axes carry
-        no extent and no role."""
-        return cls(
-            CoreDivision(
-                tuple(
-                    (Axis(symbol, None), split) for symbol, split in work_slices.items()
-                )
-            ),
-            core_id_to_work_slice,
-            num_cores,
-        )
-
-    @functools.cached_property
-    def work_slices(self) -> dict[Symbol, int]:
-        """Each loop's split count, keyed by its symbol. Every read returns the
-        same dict, so it must not be changed."""
-        return self.core_division.by_symbol()
-
-    @property
-    def physical_core_count(self) -> int:
-        """Physical core domain over which the owner expressions are defined."""
-
-        return (
-            self.num_cores
-            if self.num_cores is not None
-            else math.prod(int(split) for split in self.work_slices.values())
-        )
-
-    def same_ownership(self, other: object) -> bool:
-        """Whether both values assign every physical core the same slice.
-
-        Structural equality remains the dataclass value-syntax comparison.
-        Ownership decisions use this evaluated comparison instead, so equivalent
-        SymPy spellings compare equal. Unsplit dimensions do not describe
-        ownership and are ignored.
-        """
-
-        if not isinstance(other, TensorWorkDivision):
-            return False
-        key = self.ownership_key
-        return key is not None and key == other.ownership_key
-
-    @functools.cached_property
-    def ownership_key(self) -> "tuple | None":
-        """This division's :func:`~.core_mapping.ownership_key`, computed once.
-
-        Cached on the instance, so ``core_id_to_work_slice`` must not be changed
-        after the first ownership comparison.
-        """
-        # core_mapping imports this module's TensorWorkDivision.
-        from .core_mapping import ownership_key
-
-        return ownership_key(
-            self.work_slices, self.core_id_to_work_slice, self.physical_core_count
-        )
-
-    def remap_symbols(self, symbol_mapping: dict[Symbol, Symbol]) -> TensorWorkDivision:
-        """Return this ownership expressed in remapped loop symbols."""
-
-        return TensorWorkDivision.create(
-            {
-                symbol_mapping.get(dim, dim): split
-                for dim, split in self.work_slices.items()
-            },
-            {
-                symbol_mapping.get(dim, dim): sympify(slot).xreplace(symbol_mapping)
-                for dim, slot in self.core_id_to_work_slice.items()
-            },
-            num_cores=self.num_cores,
-        )
-
-    def to_core_slices(self, num_cores: int) -> dict[str, dict[str, int]]:
-        """Expand symbolic ownership into DeepTools' per-core slice map."""
-
-        if num_cores <= 0:
-            raise ValueError(f"physical core count must be positive, got {num_cores}")
-        core_id = Symbol("core_id")
-        result = {}
-        for core in range(num_cores):
-            slots = {}
-            for dim, expression in self.core_id_to_work_slice.items():
-                value = sympify(expression).xreplace({core_id: Integer(core)})
-                if value.free_symbols or value.is_integer is not True:
-                    raise ValueError(
-                        f"core {core} owns non-integral {dim} slot {value}"
-                    )
-                slot = int(value)
-                split = self.work_slices[dim]
-                if not 0 <= slot < split:
-                    raise ValueError(
-                        f"core {core} owns invalid {dim} slot {slot} for split {split}"
-                    )
-                slots[str(dim)] = slot
-            result[str(core)] = slots
-        return result
-
-
 @dataclasses.dataclass
 class TensorArg:
     """
@@ -384,7 +260,7 @@ class TensorArg:
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
-    work_division: TensorWorkDivision | None = None
+    work_division: CoreDivision | None = None
     kernel_local: bool = False
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0

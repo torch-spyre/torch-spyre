@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import math
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 
 import sympy
+from sympy import Expr, Integer, Symbol, sympify
 
 
 @dataclass(frozen=True)
@@ -132,15 +135,130 @@ class Axis:
     reduction: bool = False
 
 
+class CoreAssignment:
+    """Which slice of a :class:`CoreDivision` each physical core takes.
+
+    A division says how many slices each axis has. Its assignment says which
+    core owns which slice: an owner expression per axis, in the free symbol
+    ``core_id``. :meth:`owners` gives those expressions for a division's split
+    counts. ``num_cores`` is the physical domain the expressions are defined
+    over; ``None`` means the product of the split counts, and it can exceed
+    that product when several cores own the same slice."""
+
+    num_cores: int | None
+
+    def owners(self, splits: Mapping[Symbol, int]) -> dict[Symbol, Expr]:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class RadixAssignment(CoreAssignment):
+    """Cores count through the slices of ``order``, its first axis fastest
+    (``core_mapping.core_to_slice_mapping``). ``contiguous`` names one axis of
+    ``order`` to count first instead, so that its slices land on adjacent
+    cores."""
+
+    order: tuple[Symbol, ...]
+    contiguous: Symbol | None = None
+    num_cores: int | None = None
+
+    def owners(self, splits: Mapping[Symbol, int]) -> dict[Symbol, Expr]:
+        # core_mapping imports op_spec, which imports this module.
+        from ..core_mapping import core_to_slice_mapping
+
+        counts = tuple(int(splits.get(symbol, 1)) for symbol in self.order)
+        return core_to_slice_mapping(
+            self.order,
+            counts,
+            math.prod(counts) if self.num_cores is None else self.num_cores,
+            contiguous_dim=(
+                None if self.contiguous is None else self.order.index(self.contiguous)
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PartitionAssignment(CoreAssignment):
+    """Each slice of the axes in ``order`` is owned by one contiguous group of
+    ``num_cores // slices`` cores, the first axis of ``order`` varying fastest
+    (``core_mapping.derive_partition_mapping``). An axis of the division that
+    is not in ``order`` has one slice, which every core owns."""
+
+    order: tuple[Symbol, ...]
+    num_cores: int | None = None
+
+    def owners(self, splits: Mapping[Symbol, int]) -> dict[Symbol, Expr]:
+        # core_mapping imports op_spec, which imports this module.
+        from ..core_mapping import derive_partition_mapping
+
+        counts = tuple(int(splits[symbol]) for symbol in self.order)
+        mapping = derive_partition_mapping(
+            self.order,
+            counts,
+            math.prod(counts) if self.num_cores is None else self.num_cores,
+        )
+        return {symbol: mapping.get(symbol, Integer(0)) for symbol in splits}
+
+
+@dataclass(frozen=True)
+class ExplicitAssignment(CoreAssignment):
+    """The owner expression of each axis, as given. For an ownership that no
+    other assignment derives: one read back from a physical view, composed with
+    another (a fused or realigned loop), or restricted to some of its axes."""
+
+    slots: tuple[tuple[Symbol, Expr], ...]
+    num_cores: int | None = None
+
+    def owners(self, splits: Mapping[Symbol, int]) -> dict[Symbol, Expr]:
+        return dict(self.slots)
+
+
 @dataclass(frozen=True)
 class CoreDivision:
     """How an op's work divides across cores (parallelism only): a factor per
-    split axis. :meth:`over` builds one from an op's axes
-    (``work_division.op_axes``), in their order and with only the factors above 1.
-    Tiling is a separate choice; :class:`CoreDivisionAndTiling` pairs the two as
-    the solver's candidate."""
+    split axis, and the assignment of cores to the slices those factors make.
+
+    :meth:`over` builds one from an op's axes (``work_division.op_axes``), in
+    their order and with only the factors above 1; it has no assignment yet.
+    :meth:`create` builds one from symbol-keyed split counts and owner
+    expressions. Tiling is a separate choice; :class:`CoreDivisionAndTiling`
+    pairs the two as the solver's candidate.
+
+    With an assignment this is also a tensor's ownership, expressed in
+    operation-loop symbols: ``work_slices`` and ``core_id_to_work_slice`` have
+    the same symbol keys, and the second maps the free symbol ``core_id`` to
+    the slice of that loop the core owns."""
 
     factors: tuple[tuple[Axis, int], ...] = ()
+    assignment: CoreAssignment | None = None
+
+    @classmethod
+    def create(
+        cls,
+        work_slices: Mapping[Symbol, int],
+        core_id_to_work_slice: Mapping[Symbol, Expr],
+        num_cores: int | None = None,
+    ) -> CoreDivision:
+        """The ownership that symbol-keyed ``work_slices`` and owner expressions
+        describe. See :meth:`assigned`."""
+        return cls.assigned(
+            work_slices,
+            ExplicitAssignment(tuple(core_id_to_work_slice.items()), num_cores),
+        )
+
+    @classmethod
+    def assigned(
+        cls, work_slices: Mapping[Symbol, int], assignment: CoreAssignment
+    ) -> CoreDivision:
+        """The ownership that ``assignment`` makes of symbol-keyed ``work_slices``.
+
+        Every entry of ``work_slices`` becomes a factor, as given and in its
+        order, a split of 1 included, because the assignment has an owner for
+        each of them. The axes carry no extent and no role."""
+        return cls(
+            tuple((Axis(symbol, None), split) for symbol, split in work_slices.items()),
+            assignment,
+        )
 
     @classmethod
     def over(
@@ -169,6 +287,99 @@ class CoreDivision:
         """The factor of each split axis, keyed by its iteration symbol: the form
         the work-division transport and the ownership commit read."""
         return {axis.symbol: factor for axis, factor in self.factors}
+
+    @cached_property
+    def work_slices(self) -> dict[Symbol, int]:
+        """:meth:`by_symbol`, built once. Every read returns the same dict, so it
+        must not be changed."""
+        return self.by_symbol()
+
+    @cached_property
+    def core_id_to_work_slice(self) -> dict[Symbol, Expr]:
+        """The slice of each loop that core ``core_id`` owns, as the assignment
+        gives it. Every read returns the same dict, so it must not be changed."""
+        if self.assignment is None:
+            raise ValueError("this core division has no core assignment")
+        return self.assignment.owners(self.work_slices)
+
+    @property
+    def num_cores(self) -> int | None:
+        """The assignment's physical core count, ``None`` when it is implicit."""
+        return None if self.assignment is None else self.assignment.num_cores
+
+    @property
+    def physical_core_count(self) -> int:
+        """Physical core domain over which the owner expressions are defined."""
+
+        return (
+            self.num_cores
+            if self.num_cores is not None
+            else math.prod(int(split) for split in self.work_slices.values())
+        )
+
+    def same_ownership(self, other: object) -> bool:
+        """Whether both values assign every physical core the same slice.
+
+        Structural equality remains the dataclass value-syntax comparison.
+        Ownership decisions use this evaluated comparison instead, so equivalent
+        SymPy spellings compare equal. Unsplit dimensions do not describe
+        ownership and are ignored.
+        """
+
+        if not isinstance(other, CoreDivision):
+            return False
+        key = self.ownership_key
+        return key is not None and key == other.ownership_key
+
+    @cached_property
+    def ownership_key(self) -> tuple | None:
+        """This division's :func:`~.core_mapping.ownership_key`, computed once."""
+        # core_mapping imports op_spec, which imports this module.
+        from ..core_mapping import ownership_key
+
+        return ownership_key(
+            self.work_slices, self.core_id_to_work_slice, self.physical_core_count
+        )
+
+    def remap_symbols(self, symbol_mapping: dict[Symbol, Symbol]) -> CoreDivision:
+        """Return this ownership expressed in remapped loop symbols."""
+
+        return CoreDivision.create(
+            {
+                symbol_mapping.get(dim, dim): split
+                for dim, split in self.work_slices.items()
+            },
+            {
+                symbol_mapping.get(dim, dim): sympify(slot).xreplace(symbol_mapping)
+                for dim, slot in self.core_id_to_work_slice.items()
+            },
+            num_cores=self.num_cores,
+        )
+
+    def to_core_slices(self, num_cores: int) -> dict[str, dict[str, int]]:
+        """Expand symbolic ownership into DeepTools' per-core slice map."""
+
+        if num_cores <= 0:
+            raise ValueError(f"physical core count must be positive, got {num_cores}")
+        core_id = Symbol("core_id")
+        result = {}
+        for core in range(num_cores):
+            slots = {}
+            for dim, expression in self.core_id_to_work_slice.items():
+                value = sympify(expression).xreplace({core_id: Integer(core)})
+                if value.free_symbols or value.is_integer is not True:
+                    raise ValueError(
+                        f"core {core} owns non-integral {dim} slot {value}"
+                    )
+                slot = int(value)
+                split = self.work_slices[dim]
+                if not 0 <= slot < split:
+                    raise ValueError(
+                        f"core {core} owns invalid {dim} slot {slot} for split {split}"
+                    )
+                slots[str(dim)] = slot
+            result[str(core)] = slots
+        return result
 
 
 @dataclass(frozen=True)

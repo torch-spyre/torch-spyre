@@ -28,11 +28,12 @@ from sympy import Expr, Integer, Mod, Symbol, floor, sympify
 from sympy.utilities.misc import as_int
 
 from torch_spyre._C import DataFormats, get_device_size_in_bytes
-from .op_spec import TensorArg, TensorWorkDivision
+from torch_spyre._inductor.optimizer.tiling import CoreDivision, PartitionAssignment
+from .op_spec import TensorArg
 from .slice_ownership import factor_slice_axis, project_slice_axis
 
 
-# TensorWorkDivision imports the comparator only when its method is called.
+# CoreDivision imports the comparator only when its method is called.
 _MAX_OWNER_PERMUTATION_DIMS = 5
 
 
@@ -353,7 +354,7 @@ def decompose_fused_split_view(
     fused_symbol: Symbol,
     fused_split: int,
     fused_slot_expr: Expr,
-    tensor_ownership: TensorWorkDivision,
+    tensor_ownership: CoreDivision,
     loop_extents: Mapping[Symbol, int],
     device_size: Sequence[int],
     device_coordinates: Sequence[Expr],
@@ -540,10 +541,10 @@ def select_unique_partition_division(
     dimensions: Sequence[Symbol],
     work_slices: Mapping[Symbol, int],
     num_cores: int,
-    matches: Callable[[TensorWorkDivision], bool],
+    matches: Callable[[CoreDivision], bool],
     *,
     rejection_reasons: list[str] | None = None,
-) -> TensorWorkDivision | None:
+) -> CoreDivision | None:
     """Return the sole standard dimension order accepted by ``matches``.
 
     This bounded search only tries mappings produced by the existing canonical
@@ -580,19 +581,15 @@ def select_unique_partition_division(
     # Mapping order and field order are separate. Keep the caller's field order
     # stable while trying the bounded set of canonical owner formulas.
     candidate_splits = {dim: int(split) for dim, split in work_slices.items()}
-    accepted: list[TensorWorkDivision] = []
+    accepted: list[CoreDivision] = []
     for order in permutations(split_dims):
         try:
-            mapping = derive_partition_mapping(
-                order,
-                tuple(split_by_dim[dim] for dim in order),
-                num_cores,
+            candidate = CoreDivision.assigned(
+                candidate_splits, PartitionAssignment(order, num_cores)
             )
-            candidate = TensorWorkDivision.create(
-                candidate_splits,
-                {dim: mapping.get(dim, Integer(0)) for dim in candidate_splits},
-                num_cores=num_cores,
-            )
+            # Derive the owners here, so that an order with no mapping is
+            # rejected below and not at the first read.
+            candidate.core_id_to_work_slice
         except ValueError as exc:
             reject(f"unsupported ownership candidate: {exc}")
             continue
@@ -868,9 +865,9 @@ def aligned_split_segment_count(split: int, bases: Sequence[int]) -> int:
 
 
 def remap_work_division(
-    division: TensorWorkDivision,
+    division: CoreDivision,
     dimension_remap: Mapping[Symbol, Sequence[tuple[Symbol, int]]],
-) -> TensorWorkDivision:
+) -> CoreDivision:
     """Express tensor ownership in an aligned iteration space.
 
     ``align_tensors`` may split one loop dimension into several dimensions. The
@@ -922,7 +919,7 @@ def remap_work_division(
             new_splits[new_dim] = factor
             new_core_map[new_dim] = new_slot
             slot_stride *= factor
-    return TensorWorkDivision.create(
+    return CoreDivision.create(
         new_splits,
         new_core_map,
         num_cores=num_cores,
@@ -931,11 +928,11 @@ def remap_work_division(
 
 def finalize_tensor_work_divisions(
     iteration_space: Mapping[Symbol, tuple[Expr, int]],
-    divisions: Sequence[TensorWorkDivision | None],
-) -> tuple[TensorWorkDivision | None, ...]:
+    divisions: Sequence[CoreDivision | None],
+) -> tuple[CoreDivision | None, ...]:
     """Verify committed tensor owners in the final aligned iteration space."""
 
-    result: list[TensorWorkDivision | None] = []
+    result: list[CoreDivision | None] = []
     for division in divisions:
         if division is None:
             result.append(None)
@@ -958,7 +955,7 @@ def finalize_tensor_work_divisions(
             raise ValueError(
                 f"tensor ownership has no owner for {exc.args[0]}"
             ) from exc
-        verified = TensorWorkDivision.create(
+        verified = CoreDivision.create(
             work_slices,
             core_map,
             num_cores=division.physical_core_count,
@@ -970,7 +967,7 @@ def finalize_tensor_work_divisions(
 
 def derive_operation_mapping(
     iteration_space: Mapping[Symbol, tuple[Expr, int]],
-    tensor_divisions: Sequence[TensorWorkDivision | None] = (),
+    tensor_divisions: Sequence[CoreDivision | None] = (),
     *,
     contiguous_dim: Symbol | None = None,
 ) -> dict[Symbol, Expr]:
@@ -1238,7 +1235,7 @@ def work_division_from_view(
     iteration_space: Mapping[sympy.Symbol, sympy.Expr],
     *,
     allow_extended: bool,
-) -> TensorWorkDivision | None:
+) -> CoreDivision | None:
     """Interpret physical slices through an access, without choosing new owners."""
     if view is None:
         return None
@@ -1413,7 +1410,7 @@ def work_division_from_view(
         owners[loop] = slots[first]
 
     if not any_fused:
-        return TensorWorkDivision.create(splits, owners, num_cores=n)
+        return CoreDivision.create(splits, owners, num_cores=n)
     # The physical slices already determine every loop owner. Search only for
     # the existing supported spelling, never re-prove the access per candidate.
     expected_rows = tuple(
