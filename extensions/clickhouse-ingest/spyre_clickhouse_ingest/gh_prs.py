@@ -63,8 +63,9 @@ stops the run (exit 4), as does reaching --reserve without --wait-for-reset. The
 are written as a partial status, and each repo of the same host not yet run gets a skipped_rate_stop status row.
 
 Exit status: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
-rate limit, 3 ClickHouse unreachable, 64 a usage or config error (bad flags, config or config file, an unset
-token or salt variable, no database, a --repo that matches nothing, a collector clock off the server's).
+rate limit, 3 ClickHouse unreachable at start (connect or clock query; a failure mid-run is 2), 64 a usage
+or config error (bad flags, config or config file, an unset token or salt variable, no database, a --repo
+that matches nothing, a collector clock off the server's; this writes no status row).
 """
 
 import argparse
@@ -72,6 +73,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import sys
 import time
@@ -816,6 +818,7 @@ def collect(
                     row = build_row(
                         node, host, repo_id, current, cfg.rules, salt, fetched
                     )
+                    number = None
                     prev = seen.get(row["number"])
                     if prev is None or row["updated_at"] >= prev["updated_at"]:
                         seen[row["number"]] = row
@@ -1118,7 +1121,7 @@ def _common(parser, top: bool) -> None:
     )
     parser.add_argument(
         "--clock-tolerance",
-        type=float,
+        type=_tolerance,
         default=d(CLOCK_TOLERANCE),
         help="refuse to run when this host's clock is off ClickHouse's by more than this many seconds",
     )
@@ -1140,6 +1143,13 @@ def _common(parser, top: bool) -> None:
 
 def _wall() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _tolerance(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be a finite number of seconds >= 0")
+    return value
 
 
 def clock_skew(store) -> float:

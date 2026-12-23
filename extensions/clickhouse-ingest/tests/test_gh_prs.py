@@ -1342,3 +1342,60 @@ def test_later_flags_win_and_every_shared_flag_works_after_the_command(
     monkeypatch.setattr(gha, "connect", connect)
     gh_prs.main(["--config", str(cfg), "poll", "--database", "somedb"])
     assert got["db"] == "somedb"
+
+
+def _clock_cli(monkeypatch, tmp_path, server):
+    import spyre_clickhouse_ingest.gha_runs as gha
+
+    cfg = _cli(monkeypatch, tmp_path)
+    wall = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    monkeypatch.setattr(gh_prs, "_wall", lambda: wall)
+    monkeypatch.setattr(gha, "connect", lambda database="": (server(wall), "db"))
+    monkeypatch.setattr(gh_prs, "run", lambda *a, **k: 0)
+    return ["--config", str(cfg), "poll", "--clock-tolerance", "60"]
+
+
+def test_a_failing_clock_query_exits_3(monkeypatch, tmp_path):
+    class Broken:
+        def __init__(self, wall):
+            pass
+
+        def query(self, sql, parameters=None):
+            raise ConnectionError("down")
+
+    argv = _clock_cli(monkeypatch, tmp_path, Broken)
+    assert gh_prs.main(argv) == gh_prs.EXIT_STORE
+
+
+@pytest.mark.parametrize("skew, code", [(60, 0), (-60, 0), (61, 64), (-61, 64)])
+def test_the_clock_tolerance_boundary_is_inclusive(monkeypatch, tmp_path, skew, code):
+    argv = _clock_cli(
+        monkeypatch, tmp_path, lambda wall: _ServerClock(wall - timedelta(seconds=skew))
+    )
+    assert gh_prs.main(argv) == code
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-1", "x"])
+def test_a_bad_clock_tolerance_is_a_usage_error(monkeypatch, tmp_path, bad):
+    cfg = _cli(monkeypatch, tmp_path)
+    argv = ["--config", str(cfg), "--dry-run", "poll", "--clock-tolerance", bad]
+    with pytest.raises(SystemExit) as stop:
+        gh_prs.main(argv)
+    assert stop.value.code == gh_prs.EXIT_USAGE
+
+
+def test_a_failure_on_a_later_page_does_not_blame_the_last_pr(inserted):
+    class Page2(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.SEARCH_QUERY and variables.get("after"):
+                raise KeyError("data")
+            return super().query(text, variables)
+
+    prs = [_node(n, _ts(20 + n)) for n in (1, 2, 3)]
+    fake = Page2({"org/a": prs})
+    fake.page = 2
+    status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)))
+    (st,) = inserted["gh_fetch_status"]
+    assert status == gh_prs.EXIT_UNREADABLE and st["state"] == "partial"
+    assert st["props"]["internal_error"] == "KeyError"
+    assert "internal_error_pr" not in st["props"]
