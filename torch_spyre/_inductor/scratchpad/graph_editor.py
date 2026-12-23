@@ -20,6 +20,7 @@ from torch.fx.graph import Graph
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ops_handler import WrapperHandler
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     commit_iteration_space_ownership,
@@ -379,7 +380,7 @@ class GraphEditor:
         else:
             from torch_spyre._inductor.work_division import (
                 committed_core_division,
-                op_core_division,
+                op_axes,
             )
 
             source_division = committed_core_division(metadata_source)
@@ -393,7 +394,7 @@ class GraphEditor:
             # unallocated_copy preserves device layout and index coefficients,
             # so the producer's accepted splits stay representable on this clone.
             commit_iteration_space_ownership(
-                new_com_buf, op_core_division(new_com_buf, clone_splits)
+                new_com_buf, CoreDivision.over(op_axes(new_com_buf), clone_splits)
             )
 
         if input:

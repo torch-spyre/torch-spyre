@@ -20,7 +20,7 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
@@ -1011,17 +1011,12 @@ def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     )
 
 
-def op_core_division(op: ComputedBuffer, splits: Mapping[Symbol, int]) -> CoreDivision:
-    """The :class:`CoreDivision` that symbol-keyed ``splits`` makes of ``op``."""
-    return CoreDivision.over(op_axes(op), splits)
-
-
 def committed_core_division(op: Operation) -> CoreDivision | None:
     """The core division committed on ``op``, or ``None`` before one is."""
     ownership = getattr(op, "iteration_space_ownership", None)
     if ownership is None:
         return None
-    return op_core_division(op, ownership.work_slices)
+    return CoreDivision.over(op_axes(op), ownership.work_slices)
 
 
 def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
@@ -1302,7 +1297,7 @@ def enumerate_work_division_candidates(
     max_cores: int,
     tiling: "TileSpec | None" = None,
 ) -> list[dict[Symbol, int]]:
-    """Every split (``dict[Symbol, int]``, as :func:`op_core_division` takes) that
+    """Every split (``dict[Symbol, int]``, as :meth:`CoreDivision.over` takes) that
     :meth:`WorkDivisionContext.is_legal` admits under ``max_cores``, drawn from
     each axis's :meth:`~WorkDivisionContext.factor_domain`. A factor of ``1``
     leaves its dim unsplit. Both halves are the context's, leaving only
@@ -2233,7 +2228,7 @@ def _apply_user_hint(
 
 
 def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, CoreDivision.over(op_axes(op), splits))
 
 
 def _compute_span_floors(
@@ -2515,7 +2510,7 @@ def work_distribution_pass(
         allowed_splits,
     )
 
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, CoreDivision.over(op_axes(op), splits))
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -3367,7 +3362,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if splits == default_splits:
         return False
 
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, CoreDivision.over(op_axes(op), splits))
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):

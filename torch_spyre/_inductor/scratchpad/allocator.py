@@ -70,7 +70,7 @@ from torch_spyre._inductor.work_division import (
     divide_deferred_ops,
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
-    op_core_division,
+    op_axes,
     span_floors,
     work_division_context_for_op,
     work_division_splits_are_legal,
@@ -97,6 +97,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.work_division import (
+    CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -3555,7 +3556,7 @@ def commit_divisions(
             )
         commits.append((op, op_splits))
     for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_core_division(op, op_splits))
+        commit_iteration_space_ownership(op, CoreDivision.over(op_axes(op), op_splits))
         deferred.discard(op.name)
 
 

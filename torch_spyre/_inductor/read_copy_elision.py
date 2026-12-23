@@ -46,6 +46,7 @@ from .loop_facts import (
     read_advance,
     strict_loop_vars,
 )
+from .optimizer.work_division import CoreDivision
 from .pass_utils import copy_op_metadata
 from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
 from .views import tile_advance_refusal
@@ -556,7 +557,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    from .work_division import op_core_division
+    from .work_division import op_axes
 
     operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
@@ -594,7 +595,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
             # WorkDivisionContext.is_legal including transport representability.
             candidate = copy.copy(consumer)
             commit_iteration_space_ownership(
-                candidate, op_core_division(candidate, splits)
+                candidate, CoreDivision.over(op_axes(candidate), splits)
             )
             direct_op, _ = _prove_matmul_direct_read(candidate, copy_op, record)
             if direct_op is None:

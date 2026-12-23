@@ -66,6 +66,7 @@ from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
 from ..op_spec import CoreAssignment
 from ..padding import is_restickify_op
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from ..pass_utils import (
     PerCoreView,
     _is_matmul_op,
@@ -1602,12 +1603,13 @@ def _local_lx_emission_view(op, dep, name):
         transported = iteration_space_with_splits(
             op, op_read_writes(op), iteration_space_from_op(op)
         )
-        from torch_spyre._inductor.work_division import op_core_division
+        from torch_spyre._inductor.work_division import op_axes
 
         ownership = make_iteration_space_ownership(
             op,
-            op_core_division(
-                op, {symbol: split for symbol, (_, split) in transported.items()}
+            CoreDivision.over(
+                op_axes(op),
+                {symbol: split for symbol, (_, split) in transported.items()},
             ),
         )
     return _per_core_view_on_buf(op, dep, name, ownership_override=ownership)
