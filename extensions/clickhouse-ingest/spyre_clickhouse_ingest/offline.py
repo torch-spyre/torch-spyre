@@ -392,6 +392,14 @@ def _repeat_prefix(path: Path) -> str:
     return parent if parent.startswith(REPEAT_DIR_PREFIX) and stem.isdigit() else ""
 
 
+def _results_path_ok(path: str) -> bool:
+    """`results/x.json`, or one repeat level as the staging keeps it: `results/repeat-003/x.json`."""
+    rest = path.removeprefix("results/")
+    return "/" not in rest or (
+        bool(_repeat_prefix(Path(path))) and rest.count("/") == 1
+    )
+
+
 def bundle_files(root: Path) -> list:
     """Every file under `root` but bundle.json and macOS tar litter, as relative posix paths."""
     return sorted(
@@ -1027,10 +1035,11 @@ def check(root: Path) -> dict:
     present = bundle_files(root)
     stray = [p for p in present if not p.startswith(("results/", "attachments/"))]
     if stray or any(
-        "/" in p.removeprefix("results/") for p in present if p.startswith("results/")
+        not _results_path_ok(p) for p in present if p.startswith("results/")
     ):
         errors.append(
-            f"files belong in results/ (flat) or attachments/: {stray or present}"
+            "files belong in results/ (flat, or one repeat-NNN level) or "
+            f"attachments/: {stray or present}"
         )
     if "files" in meta:
         listed = [f["path"] for f in meta["files"]]
