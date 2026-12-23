@@ -467,10 +467,8 @@ def _prove_matmul_direct_read(
         source_dep.var_names,
         source_dep.size,
     )
-    from .work_division import committed_core_division
-
-    committed = committed_core_division(consumer)
-    splits = committed.by_symbol() if committed is not None else {}
+    ownership = getattr(consumer, "iteration_space_ownership", None)
+    splits = dict(getattr(ownership, "work_slices", None) or {})
     try:
         span = _direct_read_span(trip0_dep, source_layout, splits, direct_op)
     except Exception as exc:
@@ -557,8 +555,6 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    from .work_division import op_axes
-
     operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
         return operations
@@ -594,9 +590,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
             # `candidates` comes from the solver menu, filtered by
             # WorkDivisionContext.is_legal including transport representability.
             candidate = copy.copy(consumer)
-            commit_iteration_space_ownership(
-                candidate, CoreDivision.over(op_axes(candidate), splits)
-            )
+            commit_iteration_space_ownership(candidate, CoreDivision.create(splits))
             direct_op, _ = _prove_matmul_direct_read(candidate, copy_op, record)
             if direct_op is None:
                 break

@@ -59,7 +59,6 @@ from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
 )
 from torch_spyre._inductor.optimizer.work_division import (
-    Axis,
     AssignedCoreDivision,
     CoreDivision,
 )
@@ -141,13 +140,6 @@ _view_prep = partial(
     num_stick_stride=0,
     k_fast_indexed=None,
 )
-
-
-def _division(splits):
-    """``splits`` as a :class:`CoreDivision` over stand-in axes."""
-    return CoreDivision.over(
-        (Axis(symbol, sympy.Integer(splits[symbol])) for symbol in splits), splits
-    )
 
 
 def _coordinates(splits, num_cores, **kwargs):
@@ -899,7 +891,7 @@ def test_planner_and_sdsc_use_the_same_mapping(monkeypatch, op, dim_splits):
     writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
     monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
     ownership = pass_utils_module.make_iteration_space_ownership(
-        FakeComputedBuffer(op), _division(splits)
+        FakeComputedBuffer(op), CoreDivision.create(splits)
     )
     assert ownership.num_cores == math.prod(dim_splits)
     assert dataclasses.replace(
@@ -1015,7 +1007,7 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
         monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
         splits = {batch: 2, stick: 2, reduction: 8}
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), _division(splits)
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
         planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, 32)
         assert planned == codegen
@@ -1075,7 +1067,7 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     with pass_utils_module.config.patch(k_fast_plain_reductions=True):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), _division(splits)
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     dims = tuple(sizes)
     num_cores = math.prod(splits.values())
@@ -1126,7 +1118,7 @@ def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
     with pass_utils_module.config.patch(k_fast_conv2d=k_fast):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), _division(splits)
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (i, channel), 8)
     planned = _mapping_coordinates(ownership.core_id_to_work_slice, (i, channel), 8)
@@ -1189,7 +1181,7 @@ def test_split_k_gets_one_core_order_in_planner_and_codegen(monkeypatch, op, k_f
     with pass_utils_module.config.patch(k_fast_topk=k_fast):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), _division(splits)
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     rows, ks = splits[row], splits[k]
     codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (row, k), rows * ks)

@@ -372,29 +372,21 @@ class GraphEditor:
         # Clone loops mirror their source/consumer symbols before Scheduler.
         # Input ownership therefore comes directly from the accepted physical
         # view; never rebuild its core order from index coefficients.
+        metadata_owner = getattr(metadata_source, "iteration_space_ownership", None)
         if input:
             assert lx_view is not None
             commit_tensor_work_division(
                 new_com_buf, input_clone_ownership(new_com_buf, lx_view)
             )
         else:
-            from torch_spyre._inductor.work_division import (
-                committed_core_division,
-                op_axes,
-            )
-
-            source_division = committed_core_division(metadata_source)
-            source_splits = (
-                source_division.by_symbol() if source_division is not None else {}
-            )
             clone_splits = {
-                sym: source_splits.get(sym, 1)
+                sym: metadata_owner.work_slices.get(sym, 1) if metadata_owner else 1
                 for sym in iteration_space_from_op(new_com_buf)
             }
             # unallocated_copy preserves device layout and index coefficients,
             # so the producer's accepted splits stay representable on this clone.
             commit_iteration_space_ownership(
-                new_com_buf, CoreDivision.over(op_axes(new_com_buf), clone_splits)
+                new_com_buf, CoreDivision.create(clone_splits)
             )
 
         if input:

@@ -96,7 +96,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
 # A tensor's work division. Its canonical form is the ``work_slices``,
 # ``core_id_to_work_slice`` and ``num_cores`` it reads from these fields.
 _EXPECTED_ASSIGNED_CORE_DIVISION_SCHEMA = {
-    "counts": "tuple[tuple[Symbol, int], ...]",
+    "division": "CoreDivision",
     "assignment": "CoreAssignment",
     "num_cores": "int | None",
 }

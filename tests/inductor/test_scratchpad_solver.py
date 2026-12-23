@@ -54,9 +54,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.work_division import (
     Axis,
-    CandidateCoreDivision,
     CoreDivision,
     CoreDivisionAndTiling,
+    OpCoreDivision,
     TileAxis,
     TileSpec,
 )
@@ -133,7 +133,7 @@ class TestCoreDivisionAndTiling(TestCase):
 
         self.assertEqual(
             division.core_division,
-            CandidateCoreDivision(((k, 2), (y, 1), (x, 4)), reductions=(k,)),
+            CoreDivision(((k, 2), (y, 1), (x, 4))),
         )
         self.assertEqual(list(division.splits.items()), [(k, 2), (y, 1), (x, 4)])
         self.assertEqual(division.reduction_syms, frozenset({k}))
@@ -153,14 +153,9 @@ class TestCoreDivisionAndTiling(TestCase):
         )
 
         self.assertEqual(
-            CoreDivision.over((rows, cols, depth), candidate.splits),
-            CoreDivision(((rows, 4), (depth, 2))),
+            OpCoreDivision.over((rows, cols, depth), candidate.splits),
+            OpCoreDivision(((rows, 4), (depth, 2))),
         )
-
-    def test_create_rejects_a_reduction_axis_with_no_split(self):
-        x, k = sympy.symbols("x k")
-        with self.assertRaisesRegex(ValueError, "reduction axes with no split"):
-            CoreDivisionAndTiling.create(splits={x: 4}, reduction_syms=frozenset({k}))
 
 
 class TestAllocatorSpillReasons(TestCase):

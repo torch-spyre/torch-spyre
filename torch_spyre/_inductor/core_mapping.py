@@ -30,6 +30,7 @@ from sympy.utilities.misc import as_int
 from torch_spyre._C import DataFormats, get_device_size_in_bytes
 from torch_spyre._inductor.optimizer.work_division import (
     AssignedCoreDivision,
+    CoreDivision,
     PartitionAssignment,
 )
 from .op_spec import TensorArg
@@ -587,8 +588,10 @@ def select_unique_partition_division(
     accepted: list[AssignedCoreDivision] = []
     for order in permutations(split_dims):
         try:
-            candidate = AssignedCoreDivision.assign(
-                candidate_splits, PartitionAssignment(order), num_cores
+            candidate = AssignedCoreDivision(
+                CoreDivision.create(candidate_splits),
+                PartitionAssignment(order),
+                num_cores,
             )
             # Derive the owners here, so that an order with no mapping is
             # rejected below and not at the first read.

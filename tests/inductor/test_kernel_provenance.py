@@ -475,7 +475,7 @@ class TestKernelProvenanceDescriptor:
         [
             (OpSpec, "iteration_space"),
             (TensorArg, "device_coordinates"),
-            (AssignedCoreDivision, "counts"),
+            (AssignedCoreDivision, "division"),
             (LoopSpec, "body"),
         ],
     )

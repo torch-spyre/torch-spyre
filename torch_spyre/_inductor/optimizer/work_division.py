@@ -124,23 +124,19 @@ class TileSpec:
         )
 
 
-# A core division has three forms, each its own type, because each is known
-# at a different point and holds different invariants:
+# A core division has two forms, each its own type, because they hold
+# different invariants:
 #
-# * :class:`CoreDivision`: the division of one op, over that op's axes. Only
+# * :class:`CoreDivision`: split factors keyed by iteration symbol, as given.
+#   The solver's candidate (:class:`CoreDivisionAndTiling`) and the ownership
+#   committed to the IR and to codegen (:class:`AssignedCoreDivision`) both
+#   hold one.
+# * :class:`OpCoreDivision`: the division of one op over that op's axes. Only
 #   the split axes, in the op's axis order, each with its extent and role.
-# * :class:`CandidateCoreDivision`: one division on a solver's menu. Its
-#   entries are keyed by symbol alone, kept as given and in the order given,
-#   because the solvers key their variables by them.
-# * :class:`AssignedCoreDivision`: a division committed to cores. A split
-#   count for every loop, 1 included, and the :class:`CoreAssignment` that
-#   says which core takes which slice.
 #
-# The conversions are explicit. ``CoreDivision.over(axes, splits)`` reads the
-# other two by symbol (``CandidateCoreDivision.by_symbol``,
-# ``AssignedCoreDivision.work_slices``), and ``AssignedCoreDivision.assign``
-# takes the split count of every loop, which the commit builds from a
-# ``CoreDivision`` and the op's loops.
+# ``OpCoreDivision.over(axes, splits)`` builds the second from symbol-keyed
+# splits, and ``CoreDivision.create(op_division.by_symbol())`` the first from
+# the second.
 
 
 @dataclass(frozen=True)
@@ -154,18 +150,17 @@ class Axis:
 
 
 @dataclass(frozen=True)
-class CoreDivision:
-    """How one op's work divides across cores (parallelism only): a factor per
-    split axis of the op. :meth:`over` builds one from the op's axes
-    (``work_division.op_axes``), in their order and with only the factors
-    above 1."""
+class OpCoreDivision:
+    """How an op's work divides across cores (parallelism only): a factor above 1
+    per split axis, in the op's axis order (``work_division.op_axes``).
+    :class:`CoreDivision` is the same division keyed by symbol alone."""
 
     factors: tuple[tuple[Axis, int], ...] = ()
 
     @classmethod
     def over(
         cls, axes: Iterable[Axis], factors: Mapping[sympy.Symbol, int]
-    ) -> "CoreDivision":
+    ) -> "OpCoreDivision":
         """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
         A symbol with no factor, or a factor of 1, stays whole. Raises
         ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
@@ -192,37 +187,22 @@ class CoreDivision:
 
 
 @dataclass(frozen=True)
-class CandidateCoreDivision:
-    """One core division on a solver's menu, keyed by iteration symbol alone.
+class CoreDivision:
+    """How work divides across cores (parallelism only), keyed by iteration
+    symbol: one factor per entry.
 
-    ``factors`` has every entry the candidate was built from, as given and in
-    the order given, a factor of 1 included: the solvers key their variables
-    by these entries in this order. ``reductions`` names, in the same order,
-    the entries that split a reduction axis rather than an output axis. No
-    extent is known here; a candidate is built where there may be no op, as for
-    a relayout copy."""
+    The entries are kept as given and in the order given, a factor of 1
+    included; a symbol with no entry is not split. The solver's candidate
+    (:class:`CoreDivisionAndTiling`) and a committed ownership
+    (:class:`AssignedCoreDivision`) both hold one. Two divisions are equal when
+    their entries are equal, in order."""
 
     factors: tuple[tuple[sympy.Symbol, int], ...] = ()
-    reductions: tuple[sympy.Symbol, ...] = ()
 
     @classmethod
-    def create(
-        cls,
-        splits: Mapping[sympy.Symbol, int],
-        reduction_syms: Collection[sympy.Symbol] = frozenset(),
-    ) -> CandidateCoreDivision:
-        """The candidate division that symbol-keyed ``splits`` describe. Raises
-        ``ValueError`` if a symbol of ``reduction_syms`` has no entry in
-        ``splits``, since that role would otherwise be lost."""
-        unsplit = [s for s in reduction_syms if s not in splits]
-        if unsplit:
-            raise ValueError(
-                f"reduction axes with no split: {sorted(map(str, unsplit))}"
-            )
-        return cls(
-            tuple(splits.items()),
-            tuple(symbol for symbol in splits if symbol in reduction_syms),
-        )
+    def create(cls, splits: Mapping[sympy.Symbol, int]) -> CoreDivision:
+        """The division that symbol-keyed ``splits`` describe."""
+        return cls(tuple(splits.items()))
 
     def by_symbol(self) -> dict[sympy.Symbol, int]:
         """The factor of each entry, keyed by its iteration symbol."""
@@ -230,14 +210,13 @@ class CandidateCoreDivision:
 
 
 class CoreAssignment(ABC):
-    """How physical cores take the slices of a core division: the strategy an
-    :class:`AssignedCoreDivision` derives its owner expressions with."""
+    """How physical cores take the slices of a :class:`CoreDivision`: the
+    strategy an :class:`AssignedCoreDivision` derives its owner expressions
+    with."""
 
     @abstractmethod
-    def owners(
-        self, work_slices: Mapping[Symbol, int], num_cores: int
-    ) -> dict[Symbol, Expr]:
-        """The slice of each loop of ``work_slices`` that core ``core_id`` owns,
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
+        """The slice of each entry of ``division`` that core ``core_id`` owns,
         over ``num_cores`` physical cores."""
 
 
@@ -251,15 +230,14 @@ class RadixAssignment(CoreAssignment):
     order: tuple[Symbol, ...]
     contiguous: Symbol | None = None
 
-    def owners(
-        self, work_slices: Mapping[Symbol, int], num_cores: int
-    ) -> dict[Symbol, Expr]:
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
         # core_mapping imports op_spec, which imports this module.
         from ..core_mapping import core_to_slice_mapping
 
+        splits = division.by_symbol()
         return core_to_slice_mapping(
             self.order,
-            tuple(int(work_slices.get(symbol, 1)) for symbol in self.order),
+            tuple(int(splits.get(symbol, 1)) for symbol in self.order),
             num_cores,
             contiguous_dim=(
                 None if self.contiguous is None else self.order.index(self.contiguous)
@@ -276,18 +254,17 @@ class PartitionAssignment(CoreAssignment):
 
     order: tuple[Symbol, ...]
 
-    def owners(
-        self, work_slices: Mapping[Symbol, int], num_cores: int
-    ) -> dict[Symbol, Expr]:
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
         # core_mapping imports op_spec, which imports this module.
         from ..core_mapping import derive_partition_mapping
 
+        splits = division.by_symbol()
         mapping = derive_partition_mapping(
             self.order,
-            tuple(int(work_slices[symbol]) for symbol in self.order),
+            tuple(int(splits[symbol]) for symbol in self.order),
             num_cores,
         )
-        return {symbol: mapping.get(symbol, Integer(0)) for symbol in work_slices}
+        return {symbol: mapping.get(symbol, Integer(0)) for symbol in splits}
 
 
 @dataclass(frozen=True)
@@ -298,9 +275,7 @@ class ExplicitAssignment(CoreAssignment):
 
     slots: tuple[tuple[Symbol, Expr], ...]
 
-    def owners(
-        self, work_slices: Mapping[Symbol, int], num_cores: int
-    ) -> dict[Symbol, Expr]:
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
         return dict(self.slots)
 
 
@@ -309,15 +284,17 @@ class AssignedCoreDivision:
     """A core division committed to cores: a tensor's ownership, expressed in
     operation-loop symbols.
 
-    ``counts`` gives every loop its split count, 1 included; ``work_slices``
-    reads it by loop symbol. ``assignment`` is how the cores take those slices,
-    and ``core_id_to_work_slice`` is what it derives: for each loop, the slice
-    that core ``core_id`` owns. Both mappings have the same symbol keys.
+    ``division`` gives each loop its split count; ``work_slices`` reads it by
+    loop symbol. An ownership committed on an op has a count for every loop of
+    the op, 1 included. One read from a physical view has only the loops that
+    divide the tensor. ``assignment`` is how the cores take those slices, and
+    ``core_id_to_work_slice`` is what it derives: for each loop, the slice that
+    core ``core_id`` owns. Both mappings have the same symbol keys.
     ``num_cores`` is the physical domain of that mapping; ``None`` means the
     product of the split counts, and it can exceed that product when several
     cores own the same slice."""
 
-    counts: tuple[tuple[Symbol, int], ...]
+    division: CoreDivision
     assignment: CoreAssignment
     num_cores: int | None = None
 
@@ -329,37 +306,25 @@ class AssignedCoreDivision:
         num_cores: int | None = None,
     ) -> AssignedCoreDivision:
         """The ownership that symbol-keyed split counts and owner expressions
-        describe: :meth:`assign` with an :class:`ExplicitAssignment`."""
-        return cls.assign(
-            work_slices,
+        describe, with an :class:`ExplicitAssignment`."""
+        return cls(
+            CoreDivision.create(work_slices),
             ExplicitAssignment(tuple(core_id_to_work_slice.items())),
             num_cores,
         )
-
-    @classmethod
-    def assign(
-        cls,
-        work_slices: Mapping[Symbol, int],
-        assignment: CoreAssignment,
-        num_cores: int | None = None,
-    ) -> AssignedCoreDivision:
-        """The ownership that ``assignment`` makes of symbol-keyed ``work_slices``.
-        Every entry is kept as given and in its order, a split of 1 included,
-        because the assignment has an owner for each of them."""
-        return cls(tuple(work_slices.items()), assignment, num_cores)
 
     @cached_property
     def work_slices(self) -> dict[Symbol, int]:
         """Each loop's split count, keyed by its symbol. Every read returns the
         same dict, so it must not be changed."""
-        return dict(self.counts)
+        return self.division.by_symbol()
 
     @cached_property
     def core_id_to_work_slice(self) -> dict[Symbol, Expr]:
         """The slice of each loop that core ``core_id`` owns, as the assignment
         derives it, once. Every read returns the same dict, so it must not be
         changed."""
-        return self.assignment.owners(self.work_slices, self.physical_core_count)
+        return self.assignment.owners(self.division, self.physical_core_count)
 
     @property
     def physical_core_count(self) -> int:
@@ -442,10 +407,11 @@ class AssignedCoreDivision:
 class CoreDivisionAndTiling:
     """One permissible core division of a buffer's producing op, with a tiling.
 
-    ``core_division`` is the split across cores. ``splits`` and
-    ``reduction_syms`` read it by the producer's iteration symbols: ``splits``
-    has one entry per split axis, and ``reduction_syms`` names the subset of
-    those keys that split a reduction axis rather than an output axis.
+    ``core_division`` is the split across cores, keyed by the producer's
+    iteration symbols; ``splits`` reads it as a dict, one entry per axis with a
+    split factor.
+    ``reduction_syms`` names the subset of those keys that split a reduction
+    axis rather than an output axis.
     ``tiling`` pairs a coarse tiling onto this division as one candidate. The
     empty :class:`TileSpec` is untiled and inert.
     ``tile_splits`` is that tiling in the keys ``splits`` uses: one
@@ -454,7 +420,8 @@ class CoreDivisionAndTiling:
     carry both and be matched the same way. Empty when untiled.
     """
 
-    core_division: CandidateCoreDivision = field(default_factory=CandidateCoreDivision)
+    core_division: CoreDivision = field(default_factory=CoreDivision)
+    reduction_syms: frozenset[sympy.Symbol] = field(default_factory=frozenset)
     tiling: TileSpec = field(default_factory=TileSpec)
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
 
@@ -466,14 +433,12 @@ class CoreDivisionAndTiling:
         tiling: TileSpec | None = None,
         tile_splits: tuple[tuple[sympy.Symbol, int], ...] = (),
     ) -> "CoreDivisionAndTiling":
-        """The candidate that symbol-keyed ``splits`` describe.
-
-        Every entry of ``splits`` becomes a factor of the core division, as given
-        and in its order (:meth:`CandidateCoreDivision.create`)."""
+        """The candidate that symbol-keyed ``splits`` describe. Every entry of
+        ``splits`` becomes a factor of the core division, as given and in its
+        order."""
         return cls(
-            core_division=CandidateCoreDivision.create(
-                {} if splits is None else splits, reduction_syms
-            ),
+            core_division=CoreDivision.create({} if splits is None else splits),
+            reduction_syms=frozenset(reduction_syms),
             tiling=TileSpec() if tiling is None else tiling,
             tile_splits=tile_splits,
         )
@@ -483,11 +448,6 @@ class CoreDivisionAndTiling:
         """The factor of each split axis, keyed by its iteration symbol. Every
         read returns the same dict, so it must not be changed."""
         return self.core_division.by_symbol()
-
-    @cached_property
-    def reduction_syms(self) -> frozenset[sympy.Symbol]:
-        """The symbols of ``splits`` that split a reduction axis."""
-        return frozenset(self.core_division.reductions)
 
     @property
     def cores_used(self) -> int:

@@ -3082,8 +3082,8 @@ def make_iteration_space_ownership(
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
-    return AssignedCoreDivision.assign(
-        work_slices,
+    return AssignedCoreDivision(
+        CoreDivision.create(work_slices),
         RadixAssignment(tuple(iter_space), contiguous=_k_fast_dim(op, work_slices)),
         num_cores=math.prod(work_slices.values()),
     )
@@ -3091,7 +3091,7 @@ def make_iteration_space_ownership(
 
 def commit_iteration_space_ownership(op: Operation, division: CoreDivision) -> None:
     """Commit ``op``'s core division: its split and core ownership before the
-    scheduler. ``work_division.committed_core_division`` reads it back."""
+    scheduler."""
     op.iteration_space_ownership = make_iteration_space_ownership(op, division)
 
 
@@ -5979,8 +5979,8 @@ def tile_ownership_view(
     view, _partial, representable = _per_core_view_from_prep(
         prep,
         splits,
-        ownership=AssignedCoreDivision.assign(
-            splits, RadixAssignment(order), num_cores=tiles
+        ownership=AssignedCoreDivision(
+            CoreDivision.create(splits), RadixAssignment(order), num_cores=tiles
         ),
     )
     if not representable:

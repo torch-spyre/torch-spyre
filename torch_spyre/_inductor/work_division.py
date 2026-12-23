@@ -97,6 +97,7 @@ from .optimizer.work_division import (
     Axis,
     CoreDivision,
     CoreDivisionAndTiling,
+    OpCoreDivision,
     TileAxis,
     TileSpec,
 )
@@ -1011,15 +1012,7 @@ def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     )
 
 
-def committed_core_division(op: Operation) -> CoreDivision | None:
-    """The core division committed on ``op``, or ``None`` before one is."""
-    ownership = getattr(op, "iteration_space_ownership", None)
-    if ownership is None:
-        return None
-    return CoreDivision.over(op_axes(op), ownership.work_slices)
-
-
-def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
+def apply_splits(op: ComputedBuffer, split: OpCoreDivision) -> None:
     """Commit ``op``'s work division; scheduler transport is finalized later.
 
     The gate the default greedy distributor, the cost-model matmul
@@ -1037,10 +1030,11 @@ def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
     ``WorkDivisionContext.is_legal`` -- the same representability check --
     before the solver ever sees them.
     """
+    splits = split.by_symbol()
     work_division_transport_indexes(
-        op, op_read_writes(op), iteration_space_from_op(op), split.by_symbol()
+        op, op_read_writes(op), iteration_space_from_op(op), splits
     )
-    commit_iteration_space_ownership(op, split)
+    commit_iteration_space_ownership(op, CoreDivision.create(splits))
 
 
 @dataclasses.dataclass
@@ -1297,7 +1291,7 @@ def enumerate_work_division_candidates(
     max_cores: int,
     tiling: "TileSpec | None" = None,
 ) -> list[dict[Symbol, int]]:
-    """Every split (``dict[Symbol, int]``, as :meth:`CoreDivision.over` takes) that
+    """Every split (``dict[Symbol, int]``, as :meth:`OpCoreDivision.over` takes) that
     :meth:`WorkDivisionContext.is_legal` admits under ``max_cores``, drawn from
     each axis's :meth:`~WorkDivisionContext.factor_domain`. A factor of ``1``
     leaves its dim unsplit. Both halves are the context's, leaving only
@@ -2228,7 +2222,7 @@ def _apply_user_hint(
 
 
 def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, CoreDivision.over(op_axes(op), splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
 
 
 def _compute_span_floors(
@@ -2510,7 +2504,7 @@ def work_distribution_pass(
         allowed_splits,
     )
 
-    apply_splits(op, CoreDivision.over(op_axes(op), splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -3362,7 +3356,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if splits == default_splits:
         return False
 
-    apply_splits(op, CoreDivision.over(op_axes(op), splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):

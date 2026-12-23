@@ -103,8 +103,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.work_division import (
     Axis,
-    CoreDivision,
     CoreDivisionAndTiling,
+    OpCoreDivision,
     TileAxis,
     TileSpec,
 )
@@ -3539,7 +3539,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, CoreDivision.over(op_axes(op), {i0: 2, i1: 4}))
+            apply_splits(op, OpCoreDivision.over(op_axes(op), {i0: 2, i1: 4}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_axis_colliding_with_an_unsplit_axis_is_rejected(self):
@@ -3553,7 +3553,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, CoreDivision.over(op_axes(op), {i0: 4, i1: 1, i2: 1}))
+            apply_splits(op, OpCoreDivision.over(op_axes(op), {i0: 4, i1: 1, i2: 1}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_colliding_only_with_a_size1_axis_still_commits(self):
@@ -3562,7 +3562,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
         coefficient is not a real hazard and this split must still commit."""
         i0, i1, i2 = _isym("i0"), _isym("i1"), _isym("i2")
         op = self._Op(8 * i0 + 8 * i1 + i2, (i0, i1, i2), (8, 1, 64))
-        apply_splits(op, CoreDivision.over(op_axes(op), {i0: 4, i1: 1, i2: 1}))
+        apply_splits(op, OpCoreDivision.over(op_axes(op), {i0: 4, i1: 1, i2: 1}))
         self.assertEqual(
             op.iteration_space_ownership.work_slices, {i0: 4, i1: 1, i2: 1}
         )
@@ -3570,12 +3570,12 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
     def test_representable_split_still_commits(self):
         i0, i1 = _isym("i0"), _isym("i1")
         op = self._Op(64 * i0 + i1, (i0, i1), (8, 64))
-        apply_splits(op, CoreDivision.over(op_axes(op), {i0: 4, i1: 1}))
+        apply_splits(op, OpCoreDivision.over(op_axes(op), {i0: 4, i1: 1}))
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 4, i1: 1})
 
 
 class TestOpCoreDivision(unittest.TestCase):
-    """The split the work-division pass commits is a CoreDivision over the op's axes."""
+    """The split the work-division pass commits is an OpCoreDivision over the op's axes."""
 
     def test_a_split_over_axes_keeps_the_factors_above_one_in_axis_order(self):
         rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
@@ -3587,15 +3587,15 @@ class TestOpCoreDivision(unittest.TestCase):
             rows.symbol: 4,
             sympy.Symbol("x"): 1,
         }
-        split = CoreDivision.over((rows, cols, depth), factors)
-        self.assertEqual(split, CoreDivision(((rows, 4), (depth, 2))))
+        split = OpCoreDivision.over((rows, cols, depth), factors)
+        self.assertEqual(split, OpCoreDivision(((rows, 4), (depth, 2))))
         self.assertEqual(split.by_symbol(), {rows.symbol: 4, depth.symbol: 2})
-        self.assertEqual(CoreDivision.over((rows,), {}), CoreDivision())
+        self.assertEqual(OpCoreDivision.over((rows,), {}), OpCoreDivision())
 
     def test_a_factor_on_a_symbol_that_is_not_an_axis_is_rejected(self):
         rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
         with self.assertRaisesRegex(ValueError, r"unknown axes: \['x'\]"):
-            CoreDivision.over((rows,), {sympy.Symbol("x"): 8})
+            OpCoreDivision.over((rows,), {sympy.Symbol("x"): 8})
 
     class _Reduction:
         """A reduction stand-in: the write ranges over i0, the read over i0 and r0."""
@@ -3623,7 +3623,7 @@ class TestOpCoreDivision(unittest.TestCase):
     def test_the_committed_ownership_reads_the_split(self):
         i0, r0 = _isym("i0"), _isym("r0")
         op = self._Reduction()
-        apply_splits(op, CoreDivision.over(op_axes(op), {i0: 2, r0: 4}))
+        apply_splits(op, OpCoreDivision.over(op_axes(op), {i0: 2, r0: 4}))
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 2, r0: 4})
 
 
