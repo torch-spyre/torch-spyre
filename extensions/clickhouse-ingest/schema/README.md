@@ -52,6 +52,7 @@ Applying them in filename order works from an empty database.
 | `89-bench-invalidation-preview.sql` | `v_bench_repeat_scope`, `v_bench_invalidation_impact`, `v_bench_invalidation_summary`, `v_bench_scope_hits` (parameterized) | 60, 82, 83 |
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
 | `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
+| `93-gh-pr-views.sql` | `v_gh_pr_created_monthly`, `v_gh_pr_first_review_monthly` (PRs by creation month; hours from creation to first review, human cut and all) | 92 |
 
 ### GitHub pull requests (92)
 
