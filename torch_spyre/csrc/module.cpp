@@ -197,6 +197,14 @@ uint32_t encodeConstant(float torch_const, deeptools::DataFormats df) {
   return sen_const;
 }
 
+// The value encodeConstant(value, df) encodes, read back from its bits.
+float decodeConstant(uint32_t bits, deeptools::DataFormats df) {
+  if (df == deeptools::DataFormats::IEEE_FP32) {
+    return deeptools::BinaryConvert<float>(bits);
+  }
+  return deeptools::Fp16BinToFloat(static_cast<uint16_t>(bits));
+}
+
 int64_t get_elem_in_stick(c10::ScalarType torch_dtype) {
   auto str_type = torchScalarToString[torch_dtype];
   const auto [sen_dtype_cpu, sen_dtype_dev] =
@@ -312,6 +320,7 @@ PYBIND11_MODULE(_C, m) {
   m.def("free_runtime", &spyre::freeRuntime);
   m.def("device_count", &spyre::getVisibleDeviceCount);
   m.def("encode_constant", &spyre::encodeConstant);
+  m.def("decode_constant", &spyre::decodeConstant);
   m.def(
       "_correction_upload_stats",
       []() {
