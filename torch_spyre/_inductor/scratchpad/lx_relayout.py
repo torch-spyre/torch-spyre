@@ -1602,8 +1602,13 @@ def _local_lx_emission_view(op, dep, name):
         transported = iteration_space_with_splits(
             op, op_read_writes(op), iteration_space_from_op(op)
         )
+        from torch_spyre._inductor.work_division import op_core_division
+
         ownership = make_iteration_space_ownership(
-            op, {symbol: split for symbol, (_, split) in transported.items()}
+            op,
+            op_core_division(
+                op, {symbol: split for symbol, (_, split) in transported.items()}
+            ),
         )
     return _per_core_view_on_buf(op, dep, name, ownership_override=ownership)
 

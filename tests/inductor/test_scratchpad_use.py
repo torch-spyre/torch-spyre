@@ -158,6 +158,7 @@ def test_output_clone_precedes_consumers_in_lowered_order():
         patch.object(ge, "copy_op_metadata"),
         patch.object(ge, "iteration_space_from_op", return_value={}),
         patch.object(ge, "commit_iteration_space_ownership"),
+        patch("torch_spyre._inductor.work_division.op_core_division"),
     ):
         drain = editor.push_allocation_with_clone(
             source, [late, early], input=False, private=True

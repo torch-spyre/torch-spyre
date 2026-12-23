@@ -64,11 +64,13 @@ from torch_spyre._inductor.work_division import (
     ResidencyEdge,
     build_op_split_space,
     build_residency_edge,
+    committed_core_division,
     deferred_work_division,
     divide_deferred_op,
     divide_deferred_ops,
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
+    op_core_division,
     span_floors,
     work_division_context_for_op,
     work_division_splits_are_legal,
@@ -2931,8 +2933,8 @@ class _DivisionPins:
 
 def _fixed_core_division(op: Operation) -> CoreDivisionAndTiling:
     """The op's committed symbol-keyed division, or a one-core division."""
-    ownership = getattr(op, "iteration_space_ownership", None)
-    return _core_division(op, ownership.work_slices if ownership is not None else {})
+    committed = committed_core_division(op)
+    return _core_division(op, committed.by_symbol() if committed is not None else {})
 
 
 def _upstream_core_division(
@@ -3017,8 +3019,8 @@ _FACTORED_B_FACTORS: tuple[int, ...] = (8, 4, 2)
 
 
 def _seed_splits(op: Operation) -> dict[sympy.Symbol, int]:
-    ownership = getattr(op, "iteration_space_ownership", None)
-    seed = ownership.work_slices if ownership is not None else span_floors(op)
+    committed = committed_core_division(op)
+    seed = committed.by_symbol() if committed is not None else span_floors(op)
     return {sym: int(seed.get(sym, 1)) for sym in iteration_space_from_op(op)}
 
 
@@ -3553,7 +3555,7 @@ def commit_divisions(
             )
         commits.append((op, op_splits))
     for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_splits)
+        commit_iteration_space_ownership(op, op_core_division(op, op_splits))
         deferred.discard(op.name)
 
 

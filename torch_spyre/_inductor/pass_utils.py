@@ -102,6 +102,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
+from .optimizer.tiling import CoreDivision
 from .loop_facts import (
     access_advance,
     enclosing_loops,
@@ -3068,13 +3069,14 @@ def splits_by_index_coeff(
 
 
 def make_iteration_space_ownership(
-    op: Operation, splits: dict[sympy.Symbol, int]
+    op: Operation, division: CoreDivision
 ) -> TensorWorkDivision:
     """Return ownership of all iteration axes, including reduction axes.
 
     Keep the physical core count explicit: an output view may omit an axis
     being summed without reducing the number of participating cores.
     """
+    splits = division.by_symbol()
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
     dim_splits = tuple(work_slices.values())
@@ -3095,11 +3097,10 @@ def make_iteration_space_ownership(
     )
 
 
-def commit_iteration_space_ownership(
-    op: Operation, splits: dict[sympy.Symbol, int]
-) -> None:
-    """Commit pre-scheduler symbol-keyed split and core ownership."""
-    op.iteration_space_ownership = make_iteration_space_ownership(op, splits)
+def commit_iteration_space_ownership(op: Operation, division: CoreDivision) -> None:
+    """Commit ``op``'s core division: its split and core ownership before the
+    scheduler. ``work_division.committed_core_division`` reads it back."""
+    op.iteration_space_ownership = make_iteration_space_ownership(op, division)
 
 
 def commit_tensor_work_division(op: Operation, ownership: TensorWorkDivision) -> None:

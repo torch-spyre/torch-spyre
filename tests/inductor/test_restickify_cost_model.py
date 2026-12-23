@@ -510,6 +510,7 @@ def staged_transport_graph():
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.loop_node import LoopMember
     from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
+    from torch_spyre._inductor.optimizer.tiling import CoreDivision
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
     from torch_spyre._inductor.propagate_hints import DimHint
 
@@ -585,7 +586,7 @@ def staged_transport_graph():
         graph.operations = [stage, consumer]
         for op in (stage, consumer):
             op.operation_name = op.get_name()
-            commit_iteration_space_ownership(op, {})
+            commit_iteration_space_ownership(op, CoreDivision())
         # The loop walks the source 1024 rows (1048576 elements) per trip; the
         # staged copy carries the term in its read of the input, the consumer
         # reads the copy at a fixed address.
@@ -718,13 +719,14 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
+    from torch_spyre._inductor.work_division import op_core_division
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
     committed = {b: 8, x: 2, n: 1}
-    commit_iteration_space_ownership(consumer, committed)
+    commit_iteration_space_ownership(consumer, op_core_division(consumer, committed))
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
     allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
@@ -765,12 +767,15 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
+    from torch_spyre._inductor.work_division import op_core_division
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
-    commit_iteration_space_ownership(consumer, {b: 8, x: 2, n: 1})
+    commit_iteration_space_ownership(
+        consumer, op_core_division(consumer, {b: 8, x: 2, n: 1})
+    )
     program = LoopProgram(graph.operations, input_names=())
     assert program.executions_estimate(consumer) == 32
     priced = []
@@ -821,12 +826,15 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
+    from torch_spyre._inductor.work_division import op_core_division
     from torch_spyre._inductor.scratchpad import allocator as am
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
-    commit_iteration_space_ownership(consumer, {b: 8, x: 2, n: 1})
+    commit_iteration_space_ownership(
+        consumer, op_core_division(consumer, {b: 8, x: 2, n: 1})
+    )
     overrides = {
         "core_budget": {"sencores": 8},
         "disabled_elision": {"read_copy_elision": False},
@@ -868,7 +876,9 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             )
             other.operation_name = "other"
             other.loop_member = consumer.loop_member
-            commit_iteration_space_ownership(other, {b: 8, x: 2, n: 1})
+            commit_iteration_space_ownership(
+                other, op_core_division(other, {b: 8, x: 2, n: 1})
+            )
             graph.operations.append(other)
             graph.name_to_buffer[other.name] = other
         elif failure == "disabled_elision":

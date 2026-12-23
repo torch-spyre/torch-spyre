@@ -5700,7 +5700,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
     def _committed(self, applied):
         allocator_module.commit_divisions(applied.graph, applied.allocation)
         return {
-            c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
+            c.args[0].get_name(): self._by_extent(c.args[0], c.args[1].by_symbol())
             for c in applied.commit.call_args_list
         }
 

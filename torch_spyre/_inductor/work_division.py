@@ -20,7 +20,7 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
@@ -1011,9 +1011,17 @@ def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     )
 
 
-def op_core_division(op: ComputedBuffer, splits: dict[Symbol, int]) -> CoreDivision:
+def op_core_division(op: ComputedBuffer, splits: Mapping[Symbol, int]) -> CoreDivision:
     """The :class:`CoreDivision` that symbol-keyed ``splits`` makes of ``op``."""
     return CoreDivision.over(op_axes(op), splits)
+
+
+def committed_core_division(op: Operation) -> CoreDivision | None:
+    """The core division committed on ``op``, or ``None`` before one is."""
+    ownership = getattr(op, "iteration_space_ownership", None)
+    if ownership is None:
+        return None
+    return op_core_division(op, ownership.work_slices)
 
 
 def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
@@ -1034,11 +1042,10 @@ def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
     ``WorkDivisionContext.is_legal`` -- the same representability check --
     before the solver ever sees them.
     """
-    splits = split.by_symbol()
     work_division_transport_indexes(
-        op, op_read_writes(op), iteration_space_from_op(op), splits
+        op, op_read_writes(op), iteration_space_from_op(op), split.by_symbol()
     )
-    commit_iteration_space_ownership(op, splits)
+    commit_iteration_space_ownership(op, split)
 
 
 @dataclasses.dataclass
