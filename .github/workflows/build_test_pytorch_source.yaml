@@ -386,6 +386,10 @@ jobs:
             printf '%s' "$PAYLOAD_JSON" > payload.json
           fi
 
+      # The report steps below tolerate ClickHouse outages; a missing library must still fail.
+      - name: Check ingest library resolves
+        run: uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest python -c "import spyre_clickhouse_ingest.client"
+
       - name: Report CI started to pytorch/pytorch
         uses: ./.github/actions/report-ci-started
         with:
@@ -575,10 +579,6 @@ jobs:
           else
             echo "conclusion=failure" >> "$GITHUB_OUTPUT"
           fi
-
-      # The report steps below tolerate ClickHouse outages; a missing library must still fail.
-      - name: Check ingest library resolves
-        run: uv run --with clickhouse-connect --with regex --with ./torch-spyre/extensions/clickhouse-ingest python -c "import spyre_clickhouse_ingest.client"
 
       - name: 'Report stage: completed'
         continue-on-error: true

@@ -29,3 +29,18 @@ def test_uv_run_of_ingest_script_installs_the_library():
     assert runs, "no uv run of ingest_pytorch_dispatch.py found"
     for cmd in runs:
         assert "extensions/clickhouse-ingest" in cmd, cmd
+
+
+def test_each_job_checks_the_library_before_its_first_report_step():
+    text = WORKFLOW.read_text()
+    jobs = re.split(r"\n  (?=[a-z_-]+:\n    name:)", text)
+    checked = [j for j in jobs if "ingest_pytorch_dispatch.py" in j]
+    assert len(checked) == 2
+    for job in checked:
+        check = job.index("Check ingest library resolves")
+        assert (
+            "--with ./torch-spyre/extensions/clickhouse-ingest"
+            in job[check : check + 400]
+        )
+        first_report = re.search(r"- name: ['\"]?Report", job).start()
+        assert check < first_report
