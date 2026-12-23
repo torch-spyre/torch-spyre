@@ -227,17 +227,7 @@ test_suite_config:
             - TestCommon::test_compare_cpu
           mode: xfail  # xfail: NotImplementedError, torch._inductor.exc.InductorError
         - names:
-              - TestCommon::test_python_ref_executor
-          mode: xfail
-          edits:
-            ops:
-              exclude:
-                - name: _refs_view_as_complex_executor_aten # skip: float16 SIGABRT issue (#7141)
-        # These tests exercise a wide range of operations and dtypes, including complex and half-precision tensors.
-        # They are classified as xfail due to unknown issues with the Spyre backend, likely related to unsupported or partially supported operations and dtypes.
-        # Relevant Spyre limitations include incomplete support for complex dtypes, half-precision operations, and certain tensor behaviors.
-        - names:
-          - TestCommon::test_python_ref_executor
+            - TestCommon::test_python_ref_executor
           mode: xfail
           edits:
             ops:
