@@ -3429,7 +3429,7 @@ class TestGenerateSdscTiledSymbols(unittest.TestCase):
             execution_unit="sfp",
             data_format=_FP16,
             num_inputs=1,
-            iteration_space={s: 32},
+            iteration_space={s: 128},
             num_cores=2,
             work_slices={s: 2},
             core_id_to_work_slice={s: core_id},
@@ -6425,7 +6425,7 @@ class TestSymbolKind(unittest.TestCase):
             execution_unit="sfp",
             data_format=_FP16,
             num_inputs=1,
-            iteration_space={s: 32},
+            iteration_space={s: 128},
             num_cores=2,
             work_slices={s: 2},
             core_id_to_work_slice={s: Mod(core_id, 2)},
@@ -6456,7 +6456,7 @@ class TestSymbolKind(unittest.TestCase):
 
     def test_generate_sdsc_derived_symbols_not_shared_across_tensors(self):
         """Two kernel tensors whose arg_index differs by one core's byte offset
-        (64) give the same bare-int c>0 address (0 + 128 == 64 + 64); their c>0
+        (128) give the same bare-int c>0 address (0 + 256 == 128 + 128); their c>0
         startAddressCoreCorelet_ entries must still get different symbol ids."""
         s = Symbol("s")
         core_id = Symbol("core_id")
@@ -6467,7 +6467,7 @@ class TestSymbolKind(unittest.TestCase):
                 dim_order=[s],
                 data_format=_FP16,
                 scales={s: 1},
-                strides={s: 128},
+                strides={s: 256},
                 offsets={s: 0},
                 max_dim_sizes={s: -1},
                 allocation={"hbm": arg_index},
@@ -6481,7 +6481,7 @@ class TestSymbolKind(unittest.TestCase):
             execution_unit="sfp",
             data_format=_FP16,
             num_inputs=1,
-            iteration_space={s: 64},
+            iteration_space={s: 256},
             num_cores=4,
             work_slices={s: 4},
             core_id_to_work_slice={s: Mod(core_id, 4)},
@@ -6489,7 +6489,7 @@ class TestSymbolKind(unittest.TestCase):
             layouts={
                 "A": {"dim_order": [s], "stick_dim_order": [s], "stick_size": [64]}
             },
-            args=[tensor(0), tensor(64)],
+            args=[tensor(0), tensor(128)],
             constants={},
             conv_params={},
             coordinate_masking={},
