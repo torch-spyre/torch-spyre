@@ -167,10 +167,6 @@ _YOLO_SPPF_FAIL = (
     "RuntimeError Cannot resolve target for 'index_expr' in split_multi_ops, #4502",
     InductorError,
 )
-_YOLO_C3K_FAIL = (
-    "AssertionError assert len(syms) == 1 in _pad_restickify_input for transpose fused into matmul, #4671",
-    InductorError,
-)
 
 
 @pytest.fixture(autouse=True)
@@ -2199,7 +2195,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_C3K_FAIL,
     ),
     Case(
         "yolo26_Sequential",

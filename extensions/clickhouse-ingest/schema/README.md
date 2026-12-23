@@ -65,8 +65,8 @@ exclusion (edits to 50/52/55/60/62/70 plus migrations 025 and 029), verdict view
 | `89` | invalidation preview |
 | `90` | optional span-values table and its materialized view (the trace views' speed path) |
 
-Migration numbers: `025` is the reader exclusion; `028` (`ci_requests` accepts the `comment` channel) and `029`
-(the HUD projection skips bench rows) are rerunnable. `026` (the `reference` and `bench` upload formats) belongs
+Migration numbers: `025` is the reader exclusion; `028` (`ci_requests` accepts the `comment` channel), `029`
+(the HUD projection skips bench rows) and `031` (the HUD projection prefers run props for `dtype` and `tensor_parallel_size`) are rerunnable. `026` (the `reference` and `bench` upload formats) belongs
 to the bundle kinds and `027` is not used. The ledger is per file, so a gap in the numbers is harmless.
 
 Behaviour notes for consumers of the stack:
@@ -241,7 +241,7 @@ EXISTS` and `ADD ... IF NOT EXISTS`/`DROP ... IF EXISTS` are idempotent; an `INS
 If a migration still fails part-way (a sync times out, a replica goes down), the DDL it started may
 keep running on the other replicas, and its ledger row is not written. Migrations marked
 `-- RERUNNABLE` (`grep -l RERUNNABLE schema/migrations/*.sql`: today `007`, `009`, `010`, `012`, `023`,
-`025`, `028` and `029`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
+`025`, `028`, `029` and `031`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
 tables it inserts into are Replicated. Any other migration must not be rerun, in particular the
 unmarked ones that insert rows (`002`, `003`, `006`, `013`, `019`): look at what ran
 (`system.query_log`), run its remaining statements by hand on the connected replica, and record it.

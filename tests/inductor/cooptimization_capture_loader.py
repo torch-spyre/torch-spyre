@@ -45,9 +45,9 @@ from pathlib import Path
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
 )
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
