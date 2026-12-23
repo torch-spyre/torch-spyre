@@ -54,6 +54,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.work_division import (
     Axis,
+    CandidateCoreDivision,
     CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
@@ -132,13 +133,7 @@ class TestCoreDivisionAndTiling(TestCase):
 
         self.assertEqual(
             division.core_division,
-            CoreDivision(
-                (
-                    (Axis(k, None, reduction=True), 2),
-                    (Axis(y, None), 1),
-                    (Axis(x, None), 4),
-                )
-            ),
+            CandidateCoreDivision(((k, 2), (y, 1), (x, 4)), reductions=(k,)),
         )
         self.assertEqual(list(division.splits.items()), [(k, 2), (y, 1), (x, 4)])
         self.assertEqual(division.reduction_syms, frozenset({k}))
@@ -146,15 +141,21 @@ class TestCoreDivisionAndTiling(TestCase):
         self.assertEqual(division.reduction_splits, {k: 2})
         self.assertEqual(division.cores_used, 8)
 
-    def test_holds_the_core_division_of_an_ops_axes(self):
-        x, k = sympy.symbols("x k")
+    def test_its_splits_make_the_core_division_of_an_ops_axes(self):
+        """A candidate is keyed by symbol alone. Read over an op's axes, in any
+        order and with a factor of 1, it is that op's core division."""
+        x, y, k = sympy.symbols("x y k")
         rows = Axis(x, sympy.Integer(64))
+        cols = Axis(y, sympy.Integer(128))
         depth = Axis(k, sympy.Integer(32), reduction=True)
-        division = CoreDivisionAndTiling(CoreDivision.over((rows, depth), {x: 4, k: 2}))
+        candidate = CoreDivisionAndTiling.create(
+            splits={k: 2, y: 1, x: 4}, reduction_syms=frozenset({k})
+        )
 
-        self.assertEqual(division.splits, {x: 4, k: 2})
-        self.assertEqual(division.reduction_syms, frozenset({k}))
-        self.assertEqual(division.label, "sx/4 ~sk/2")
+        self.assertEqual(
+            CoreDivision.over((rows, cols, depth), candidate.splits),
+            CoreDivision(((rows, 4), (depth, 2))),
+        )
 
     def test_create_rejects_a_reduction_axis_with_no_split(self):
         x, k = sympy.symbols("x k")

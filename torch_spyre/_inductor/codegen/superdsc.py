@@ -67,7 +67,7 @@ from torch_spyre._inductor.indirect_access import (
     is_indirect_value_tensor,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.work_division import CoreAssignment
+from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     IndirectAccess,
@@ -94,7 +94,7 @@ class SDSCArgs:
     allocation: dict[str, Any]
     start_address: int | Symbol
     backGap: dict[Symbol, int]
-    work_division: CoreAssignment | None = None
+    work_division: AssignedCoreDivision | None = None
     arg_index: int = -1
     is_index_tensor: bool = False
     related_value_tensor_idx: int = -1
@@ -2512,7 +2512,7 @@ def _finalize_tensor_work_divisions(
 ) -> None:
     """Give every tensor one effective ownership after SDSC normalization."""
 
-    operation_work_division = CoreAssignment.create(
+    operation_work_division = AssignedCoreDivision.create(
         {dim: work_slices[dim] for dim in mapping_dims},
         {dim: core_map[dim] for dim in mapping_dims},
         num_cores=num_cores,
@@ -2527,7 +2527,7 @@ def _finalize_tensor_work_divisions(
         effective = (
             operation_work_division
             if override is None
-            else CoreAssignment.create(
+            else AssignedCoreDivision.create(
                 {dim: int(override.work_slices.get(dim, 1)) for dim in mapping_dims},
                 {
                     dim: override.core_id_to_work_slice.get(dim, Integer(0))

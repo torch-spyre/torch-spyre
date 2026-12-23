@@ -28,7 +28,7 @@ import torch
 from torch_spyre import _C
 
 from .constants import IDENTITY_OP
-from .optimizer.work_division import CoreAssignment
+from .optimizer.work_division import AssignedCoreDivision
 
 
 LX_RELAYOUT_INFO_KEY = "lx_relayout_certified"
@@ -260,7 +260,7 @@ class TensorArg:
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
-    work_division: CoreAssignment | None = None
+    work_division: AssignedCoreDivision | None = None
     kernel_local: bool = False
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0

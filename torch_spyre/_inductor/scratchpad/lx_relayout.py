@@ -64,7 +64,7 @@ from ..ir import FixedTiledLayout, SpyreConstantFallback
 from ..loop_facts import counted_loop_path, is_looped
 from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
-from ..op_spec import CoreAssignment
+from ..op_spec import AssignedCoreDivision
 from ..padding import is_restickify_op
 from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from ..pass_utils import (
@@ -363,7 +363,7 @@ def work_division_from_view(
     device_size: Sequence[int],
     device_coordinates: Sequence[sympy.Expr],
     iteration_space: Mapping[sympy.Symbol, sympy.Expr],
-) -> CoreAssignment | None:
+) -> AssignedCoreDivision | None:
     """Keep the planner's explicit rollout policy outside physical geometry."""
     return physical_work_division_from_view(
         view,
@@ -758,8 +758,8 @@ def _is_activation_source(
 
 
 def _unsupported_relayout_transition_reason(
-    source_work_division: CoreAssignment,
-    destination_work_division: CoreAssignment,
+    source_work_division: AssignedCoreDivision,
+    destination_work_division: AssignedCoreDivision,
 ) -> str | None:
     """Reject ownership changes that the identity-copy emitter cannot represent.
 
@@ -1776,7 +1776,7 @@ def collect_lx_relayout_plans(
     graph: GraphLowering,
     *,
     source_names: set[str] | None = None,
-    ownership_overrides: Mapping[str, CoreAssignment] | None = None,
+    ownership_overrides: Mapping[str, AssignedCoreDivision] | None = None,
     unprojectable_sources: list[str] | None = None,
 ) -> list[LXRelayoutPlan]:
     if not config.lx_planner_relayout or config.ktir_emitter:
@@ -2167,7 +2167,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
     def direct_consumers_match(
         source_name: str,
         producer: ComputedBuffer,
-        candidate: CoreAssignment,
+        candidate: AssignedCoreDivision,
     ) -> bool:
         """Whether every reader already agrees with ``candidate`` without movement.
 
@@ -2226,7 +2226,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
             )
             continue
 
-        def accepted_by_consumers(candidate: CoreAssignment) -> bool:
+        def accepted_by_consumers(candidate: AssignedCoreDivision) -> bool:
             if direct_consumers_match(source_name, producer, candidate):
                 return True
             # The planner is the one legality authority.  Re-run it for this

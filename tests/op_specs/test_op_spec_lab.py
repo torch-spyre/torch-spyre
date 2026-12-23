@@ -38,7 +38,7 @@ from torch._inductor.codecache import CodeCacheFuture
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
-from torch_spyre._inductor.optimizer.work_division import CoreAssignment
+from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     LoopSpec,
@@ -361,15 +361,15 @@ def test_emitted_script_executes_its_definitions():
 
 
 def test_emitted_script_round_trips_a_work_division():
-    """The operands of an LX relayout spec carry a CoreAssignment, which the
+    """The operands of an LX relayout spec carry a AssignedCoreDivision, which the
     spec printer writes as a constructor call. Both printer branches: with and
     without ``num_cores``."""
     c0 = sympify("c0")
     divisions = [
-        CoreAssignment.create(
+        AssignedCoreDivision.create(
             {c0: 2}, {c0: sympify("floor(core_id/16)")}, num_cores=32
         ),
-        CoreAssignment.create({c0: 32}, {c0: sympify("core_id")}),
+        AssignedCoreDivision.create({c0: 32}, {c0: sympify("core_id")}),
     ]
     op = _add_op()
     op.args[0].work_division, op.args[2].work_division = divisions

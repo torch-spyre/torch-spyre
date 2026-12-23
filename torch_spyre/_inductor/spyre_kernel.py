@@ -128,7 +128,7 @@ from .loop_facts import (
     is_looped,
     strict_loop_vars,
 )
-from torch_spyre._inductor.optimizer.work_division import CoreAssignment
+from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from .op_spec import (
     IndirectAccess,
     LX_RELAYOUT_INFO_KEY,
@@ -2870,7 +2870,7 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     for dim, slot in arg.work_division.core_id_to_work_slice.items()
                                 )
                                 buf.writeline(
-                                    "work_division=CoreAssignment.create("
+                                    "work_division=AssignedCoreDivision.create("
                                     f"work_slices={{{splits}}}, "
                                     f"core_id_to_work_slice={{{core_map}}}"
                                     + (
@@ -2987,7 +2987,9 @@ def _restickify_restore_elided_dim(op_spec) -> None:
 
 
 def _check_relayout_boundary(
-    iteration_space: dict, source: CoreAssignment, destination: CoreAssignment
+    iteration_space: dict,
+    source: AssignedCoreDivision,
+    destination: AssignedCoreDivision,
 ) -> None:
     """Domain divisibility and extent limits stay at the preparation boundary."""
     logical_cores = math.prod(int(split) for _, split in iteration_space.values())

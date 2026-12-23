@@ -57,7 +57,7 @@ from torch_spyre._inductor.loop_node import (
     move_before,
     top_level_entry,
 )
-from torch_spyre._inductor.op_spec import CoreAssignment
+from torch_spyre._inductor.op_spec import AssignedCoreDivision
 from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
 
 # Stands in for the name an LX input clone gets when it is registered, so that
@@ -92,7 +92,7 @@ def _unregistered_clone(
 
 def input_clone_ownership(
     clone: ComputedBuffer, lx_view: PerCoreView
-) -> CoreAssignment:
+) -> AssignedCoreDivision:
     """The work division under which ``clone`` writes its LX copy as ``lx_view``.
 
     ``lx_view`` is accepted from the input's readers, each through its own loop.
