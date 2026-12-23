@@ -28,13 +28,13 @@ from sympy import Integer, Symbol
 
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
     IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
+    AssignedCoreDivision,
     UnimplementedOp,
 )
 from torch_spyre._inductor.op_spec_validation import (

@@ -38,13 +38,13 @@ from torch._inductor.codecache import CodeCacheFuture
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     LoopSpec,
     OpSpec,
     SourceLoc,
     TensorArg,
+    AssignedCoreDivision,
     UnimplementedOp,
 )
 from torch_spyre.execution.async_compile import SpyreAsyncCompile

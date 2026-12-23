@@ -33,9 +33,6 @@ from torch_spyre._C import (
     SymbolicArgKind,
 )
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
-from torch_spyre._inductor.optimizer.work_division import (
-    AssignedCoreDivision,
-)
 from torch_spyre._inductor.op_spec import (
     CountSource,
     DebugHandle,
@@ -44,6 +41,7 @@ from torch_spyre._inductor.op_spec import (
     OpSpec,
     SourceLoc,
     TensorArg,
+    AssignedCoreDivision,
 )
 from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,

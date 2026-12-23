@@ -56,12 +56,10 @@ from torch_spyre._inductor.core_mapping import (
 from torch_spyre._inductor.op_spec import (
     OpSpec,
     TensorArg,
+    AssignedCoreDivision,
     LX_RELAYOUT_INFO_KEY,
 )
-from torch_spyre._inductor.optimizer.work_division import (
-    AssignedCoreDivision,
-    CoreDivision,
-)
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.pass_utils import PerCoreView, per_core_views_equal
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 from torch_spyre._inductor.views import (

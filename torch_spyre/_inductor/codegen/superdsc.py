@@ -67,12 +67,12 @@ from torch_spyre._inductor.indirect_access import (
     is_indirect_value_tensor,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     IndirectAccess,
     OpSpec,
     TensorArg,
+    AssignedCoreDivision,
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import coeff_through_floor

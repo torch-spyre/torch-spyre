@@ -29,8 +29,7 @@ from torch_spyre._inductor.lx_read_contracts import (
     local_read_certificate,
     normalize_local_read,
 )
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
-from torch_spyre._inductor.op_spec import TensorArg
+from torch_spyre._inductor.op_spec import AssignedCoreDivision, TensorArg
 
 
 def _local_read():

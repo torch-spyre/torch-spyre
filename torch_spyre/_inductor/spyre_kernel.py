@@ -128,13 +128,13 @@ from .loop_facts import (
     is_looped,
     strict_loop_vars,
 )
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from .op_spec import (
     IndirectAccess,
     LX_RELAYOUT_INFO_KEY,
     LoopSpec,
     OpSpec,
     TensorArg,
+    AssignedCoreDivision,
     UnimplementedOp as OpSpecUnimplementedOp,
     format_op_spec_list,
     is_lx_relayout_identity,

@@ -42,12 +42,12 @@ from torch_spyre._inductor.core_mapping import (
     core_mappings_equal,
     derive_core_mapping,
 )
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     LoopSpec,
     OpSpec,
     TensorArg,
+    AssignedCoreDivision,
 )
 
 

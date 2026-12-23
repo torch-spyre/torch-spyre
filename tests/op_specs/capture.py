@@ -533,7 +533,6 @@ def emit_script(
 from sympy import sympify
 
 from torch_spyre._C import ElementArrangement
-from torch_spyre._inductor.optimizer.work_division import AssignedCoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     IndirectAccess,
@@ -542,6 +541,7 @@ from torch_spyre._inductor.op_spec import (
     ProvenanceTransform,
     SourceLoc,
     TensorArg,
+    AssignedCoreDivision,
     UnimplementedOp,
     spyre_constant_tensor,
 )

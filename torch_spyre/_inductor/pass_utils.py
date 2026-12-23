@@ -75,7 +75,11 @@ from torch_spyre._C import (
     get_elem_in_stick,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.op_spec import IndirectAccess
+from torch_spyre._inductor.op_spec import (
+    AssignedCoreDivision,
+    IndirectAccess,
+    RadixAssignment,
+)
 
 from . import config
 from .core_mapping import (
@@ -102,7 +106,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .optimizer.work_division import AssignedCoreDivision, CoreDivision, RadixAssignment
+from .optimizer.work_division import CoreDivision
 from .loop_facts import (
     access_advance,
     enclosing_loops,
