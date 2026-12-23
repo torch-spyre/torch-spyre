@@ -1305,7 +1305,7 @@ explicitly (`metadata.disagreements_with_metric_context`) rather than silently d
 
 | Dimension | `metric-context.yaml` | Here | Resolution |
 |---|---|---|---|
-| tensor parallel | `tp`, key `system.tp` | `tensor_parallel` | one spelling, chosen in that file |
+| tensor parallel | facet `tp`, key `system.tp` | prop `tensor_parallel` | resolved: separate namespaces; the facet `tp` maps to the stored prop `tensor_parallel`, neither renamed |
 | `request_rate` | `ident: prop` (not hashed) | identity | an open-loop rate changes the workload, so identity — needs changing there |
 | `accelerator_count` | label | identity | a 4-card and an 8-card number are not one series |
 | `kv_cache_dtype` | present | identity | confirm its class there before relying on this entry |

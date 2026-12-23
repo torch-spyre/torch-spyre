@@ -20,7 +20,7 @@ on:
         required: false
         type: string
         default: ops-core
-      # The six below complete the contract the Jenkins orchestrator dispatches with (the bench cell's
+      # The seven below complete the contract the Jenkins orchestrator dispatches with (the bench cell's
       # config.gha.inputs in spyre-frameworks); GitHub 422s the whole dispatch on one this file omits.
       repository:
         description: Repository the ref belongs to (owner/name); empty = this one
@@ -52,6 +52,14 @@ on:
         required: false
         type: string
         default: perf
+      subject_attrs:
+        description: >-
+          The commit every component of the run was pinned at, as subject.dep.<component>=<sha>
+          pairs in one comma-separated string. Only the orchestrator knows the others, so a leg
+          dispatched without this records its own commit alone.
+        required: false
+        type: string
+        default: ''
       clickhouse_env:
         description: >-
           Which ClickHouse instance receives the rows: "dev" (default) or "prod". Prod only when
@@ -251,12 +259,18 @@ jobs:
           set -euo pipefail
           [[ "${PINNED_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full commit sha for a pull request run"; exit 1; }
           printf '%s' "${REQUEST_JSON}" | jq -e 'type == "object"' > /dev/null
-          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN'
+          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN BENCH_TYPE'
           echo "BENCH_SELECTION=" >> "$GITHUB_ENV"
           for key in ${allowed}; do
             value=$(printf '%s' "${REQUEST_JSON}" | jq -r --arg k "${key}" 'if has($k) then .[$k] else empty end | select(type == "string" and test("\\A[A-Za-z0-9._,=#@+-]{0,300}\\z"))')
             [ -z "${value}" ] || echo "${key}=${value}" >> "$GITHUB_ENV"
           done
+          # BENCH_CLEAN, and the BENCH_MAX_WAIT that only ever comes with it, are deliberately not in
+          # `allowed`: an exclusive-node run needs the lease the Jenkins bench leg claims, and a shared
+          # GHA runner has none. Say so rather than drop the request without a word.
+          if [ "$(printf '%s' "${REQUEST_JSON}" | jq -r '.BENCH_CLEAN // ""')" = 1 ]; then
+            echo "::notice::clean was asked for but this leg runs on a shared GHA runner, which holds no exclusive-node lease: the cases still run, and their cleanliness is recorded as \`exclusive: none\`. Dispatch the Jenkins bench leg for a clean run."
+          fi
 
       - name: Set up Python (hosted runner)
         if: ${{ inputs.smoke }}
@@ -297,10 +311,43 @@ jobs:
         env:
           ARTIFACT_RECORD: ${{ needs.artifact_identity.outputs.record }}
           PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
         run: |
+          # No space or quote: the pairs are split on ',' and '=', and the engine drops a value holding either.
+          [[ "${ATTRS_IN}" =~ ^[A-Za-z0-9._=,/-]*$ ]] || { echo "::error::subject_attrs is KEY=VALUE pairs, comma separated."; exit 1; }
           # The derived id when the identity job produced one, else the image the caller named.
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "${BENCH_SUBJECT_ID}" ] || export BENCH_SUBJECT_ID="${PREBAKED_IMAGE}"
+          # The commit actually checked out, so a branch ref still records a sha.
+          TARGET_SHA="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD 2>/dev/null || true)"
+          export TARGET_SHA
+          # That id names the IMAGE; the attrs name the commit every component of the run was pinned at.
+          # Through a file, not a $(...): a heredoc inside a command substitution is misparsed by bash 3.2.
+          attrs_file="$(mktemp)"
+          python3 - <<'PY' > "${attrs_file}"
+          import os, re
+
+          # Spelled as the orchestrator spells them (spyre-frameworks bench_nightly.py).
+          ref = os.environ.get("REF_IN", "")
+          lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
+          attrs = {"subject.dep.torch-spyre": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # The dispatched pins win: only the orchestrator knows the other components, and its torch-spyre pin IS this checkout.
+          for pair in os.environ.get("ATTRS_IN", "").split(","):
+              key, sep, value = pair.partition("=")
+              if sep and key.strip().startswith("subject."):
+                  attrs[key.strip()] = value.strip()
+          # A value holding a comma, an equals sign or a space reads back as a different attribute, so drop it.
+          attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}
+          print(",".join(f"{k}={v}" for k, v in attrs.items()))
+          PY
+          BENCH_SUBJECT_ATTRS="$(cat "${attrs_file}")"
+          rm -f "${attrs_file}"
+          # Exported as well as recorded: the engine reads it from the environment at plan time.
+          export BENCH_SUBJECT_ATTRS
+          echo "BENCH_SUBJECT_ATTRS=${BENCH_SUBJECT_ATTRS}" >> "$GITHUB_ENV"
+          echo "subject=${BENCH_SUBJECT_ID:-(none)}; attrs=${BENCH_SUBJECT_ATTRS:-(none)}"
           # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
           # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
           make bench-plan BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \

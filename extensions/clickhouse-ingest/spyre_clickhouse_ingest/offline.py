@@ -134,6 +134,9 @@ SHAPE_PREFIXES = (
 )  # fmt: skip
 # The host resource sampler's file: records of {test_name, metric, value[, model]}.
 HOST_RESOURCES_SUFFIX = ".host_resources.json"
+# The serve runner's per-start timings, written beside the result. The result carries
+# server_startup_sec itself, so this companion holds no metric and the live path skips it.
+STARTUP_SUFFIX = "_startup.json"
 # A record carrying any of these is a vLLM bench result (native) or vLLM's pytorch format.
 VLLM_SIGNATURES = (
     "avg_latency", "requests_per_second", "tokens_per_second", "request_throughput",
@@ -392,6 +395,14 @@ def _repeat_prefix(path: Path) -> str:
     return parent if parent.startswith(REPEAT_DIR_PREFIX) and stem.isdigit() else ""
 
 
+def _results_path_ok(path: str) -> bool:
+    """`results/x.json`, or one repeat level as the staging keeps it: `results/repeat-003/x.json`."""
+    rest = path.removeprefix("results/")
+    return "/" not in rest or (
+        bool(_repeat_prefix(Path(path))) and rest.count("/") == 1
+    )
+
+
 def bundle_files(root: Path) -> list:
     """Every file under `root` but bundle.json and macOS tar litter, as relative posix paths."""
     return sorted(
@@ -472,6 +483,8 @@ def check_vllm(root: Path, meta: dict, results: list) -> None:
         )
         if name.split("_")[0] not in RUN_MODES:
             raise BundleError(f"{p}: the name must start with one of {RUN_MODES}_")
+        if Path(p).name.endswith(STARTUP_SUFFIX):
+            continue
         records = [r for r in read_records(root / p) if isinstance(r, dict)]
         if host:
             # The host resource sampler's records: {test_name, metric, value[, model]}.
@@ -1027,10 +1040,11 @@ def check(root: Path) -> dict:
     present = bundle_files(root)
     stray = [p for p in present if not p.startswith(("results/", "attachments/"))]
     if stray or any(
-        "/" in p.removeprefix("results/") for p in present if p.startswith("results/")
+        not _results_path_ok(p) for p in present if p.startswith("results/")
     ):
         errors.append(
-            f"files belong in results/ (flat) or attachments/: {stray or present}"
+            "files belong in results/ (flat, or one repeat-NNN level) or "
+            f"attachments/: {stray or present}"
         )
     if "files" in meta:
         listed = [f["path"] for f in meta["files"]]

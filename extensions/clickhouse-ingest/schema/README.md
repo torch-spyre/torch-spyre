@@ -51,6 +51,54 @@ Applying them in filename order works from an empty database.
 | `88-bench-anchored-verdicts.sql` | `v_benchmark_series_runs`, `v_benchmark_anchor`, `v_benchmark_anchored_verdicts` (a fixed accepted baseline per series beside the rolling verdict; changes no existing view) | 20, 30, 49, 50, 60, 62, 83, 85, 86 |
 | `89-bench-invalidation-preview.sql` | `v_bench_repeat_scope`, `v_bench_invalidation_impact`, `v_bench_invalidation_summary`, `v_bench_scope_hits` (parameterized) | 60, 82, 83 |
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
+| `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
+
+### GitHub pull requests (92)
+
+- Scope: pull requests only, and only the latest state of each (no history; a PR's earlier versions are
+  superseded by the newest `updated_at`). Issues are not collected; they would need the same collector,
+  reconcile and tombstone handling (a deleted or transferred item must be detected and marked, not left as a
+  live row). `gh_fetch_status.entity` ('pr' | 'issue') is there so a later issue collector shares the table.
+- Identity: `(host, repo_id, number)`, `repo_id` being the repository's immutable node id; the name is an
+  attribute and a rename needs no migration. There are no tombstones: a deleted or re-created repository has
+  a new `repo_id`, and the old repo_id's rows persist and keep counting in the monthly views.
+- Classification (`author_kind`, `head_ref_kind`, `base_ref_kind`, `is_revert`) is stamped at ingest with
+  `rules_version`; a rule change re-derives by re-fetching. Titles, logins, branch names, labels and the names
+  of other repositories are read or seen but never stored; `author_key` is a salted hash, so rotating the salt
+  breaks author continuity.
+- Caps: the first 20 reviews and the first 10 closing issue references of a PR are fetched. `review_count` is
+  GitHub's total; `human_review_count` and `first_review_at` cover only those first 20 reviews and exclude
+  DISMISSED and PENDING reviews, bots, the author and reviews whose author was deleted, so they are approximate
+  when `props['reviews_truncated'] = '1'`. The oldest-first order of `reviews(first: 20)` is assumed and
+  unverified (GitHub's documentation does not state it). `closing_issue_refs` holds `<repo node id>#<number>`;
+  `props['closing_refs_truncated']` and `props['closing_refs_unresolved']` flag a cut or an unreadable reference.
+- Readers take the newest version per PR with `argMax` over `(updated_at, fetched_at)` and a `GROUP BY`; none
+  uses `FINAL`.
+- Status and recovery: the next poll starts at the newest `window_to` of an earlier poll that ended `ok` or
+  `truncated`, minus the overlap. `partial`, `error`, `unreadable` and skipped rows, and every reconcile or
+  backfill row, never move it, so whatever a failed run missed is read again however many fail in a row. The
+  `--max-catchup-days` cap applies only to the first run on an empty table. The status rows are ordered by their
+  own `window_to`, not by `fetched_at`, so a clock step or two runs in one second cannot hide a clean run.
+- Truncated seconds: a single second holding more PRs than search can list is skipped and recorded in
+  `props['truncated_seconds']`; the run ends `truncated` (exit 2) once, the watermark moves past it, and later
+  polls cut the remembered second out of their windows, and a reconcile cuts the still-open seconds the same way: it ends `ok` with those seconds unread (`props['cut_seconds']`), so only a backfill covering a second closes it, and `stored_drift` leaves the cut seconds out. Those PRs are not collected.
+  `needs_reconcile = 1` is a property of that one row; `v_gh_pr_open_truncations` lists the seconds still open,
+  meaning no backfill (or reconcile that actually read it) covering the second has since finished `ok` (one that meets the second again
+  records it again; one that cut it out, `props['cut_seconds']`, does not count). A PR missed because it was updated while its window was being paged is read by the next poll.
+  The collector's login needs SELECT on `v_gh_pr_open_truncations` for reconcile. An older copy of the view already applied on dev or a sandbox keeps the old coverage rule (`CREATE VIEW IF NOT EXISTS` is a no-op): drop and recreate it there.
+- Rate limits: a GitHub Enterprise Server GraphQL endpoint may return `rateLimit: null`. The remaining budget is then unknown, so `--reserve` pacing never engages and protection is reactive only (HTTP 429, 403, or a 200 `RATE_LIMITED`, which stops the host's run with exit 4).
+- Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
+  duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
+- Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
+  rate limit, 3 ClickHouse unreachable at start (a failure mid-run is 2 with partial rows), 64 a usage or config error (bad flags, bad or unreadable config, an unset
+  token or salt variable, no database, a `--repo` value that matches no configured repo, a collector clock more
+  than `--clock-tolerance` seconds (default 300) from the ClickHouse server's). A clock refusal (64) writes no status row, so alert on exit 64 or
+  on staleness.
+- A repo that is `partial` on every run with `error_class='client'` has a poison record: the stderr traceback and
+  `props.internal_error_message` / `props.internal_error_pr` (PR number, no PR text) name it.
+- No append-only event table (draft, ready, reopen transitions) is included: no metric in the views needs
+  history, and timeline ingest would widen the GraphQL cost. Revisit when defects trends are scoped
+  (a `gh_pr_events` table keyed the same way).
 
 ### Benchmark schema stack (81-90)
 

@@ -807,6 +807,14 @@ def ingest_commands(outcomes, recs, ctx):
             for key in ("dataset", "machine_config"):
                 if vals[key]:
                     argv += ["--bundle-prop", f"{key}={vals[key]}"]
+        # Which commit each component was at. The engine records this itself only on a `bench`
+        # bundle, built from the Results; a measurement ingest (perf XML, or a vLLM/benchmarks
+        # bundle) has no Result, so without this its rows name the artifact and nothing that rode
+        # on it. The ingest routes the flag to run props or bundle props by input kind.
+        if not custom:
+            for key, value in sorted((ctx.get("subject_attrs") or {}).items()):
+                if value:
+                    argv += ["--subject-attr", f"{key}={value}"]
         entry = seen.setdefault(
             tuple(argv), {"cases": [], "default": not custom, "threads": custom or profile in THREADS_RUN_ID}
         )
