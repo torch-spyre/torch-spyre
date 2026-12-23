@@ -193,7 +193,10 @@ def test_a_future_dated_run_cannot_push_the_watermark_into_the_future(store):
         max_catchup_days=2000,
     )
     mark = gh_prs.watermark(store, None, "h1", "R_org/a")
-    assert mark <= datetime.now(UTC) + timedelta(minutes=1)
+    (server,) = store.rows("SELECT max(audit_timestamp) AS t FROM gh_fetch_status")
+    inserted = datetime.fromisoformat(str(server["t"]).replace("Z", "+00:00"))
+    inserted = inserted if inserted.tzinfo else inserted.replace(tzinfo=UTC)
+    assert mark <= inserted + timedelta(seconds=1)
 
 
 def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):

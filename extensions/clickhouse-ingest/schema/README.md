@@ -88,7 +88,11 @@ Applying them in filename order works from an empty database.
 - Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
   duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
 - Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
-  rate limit, 64 a usage or config error (bad flags, bad config, a `--repo` that matches nothing).
+  rate limit, 3 ClickHouse unreachable, 64 a usage or config error (bad flags, bad or unreadable config, an unset
+  token or salt variable, no database, a `--repo` value that matches no configured repo, a collector clock more
+  than `--clock-tolerance` seconds (default 300) from the ClickHouse server's).
+- A repo that is `partial` on every run with `error_class='client'` has a poison record: the stderr traceback and
+  `props.internal_error_message` / `props.internal_error_pr` (PR number, no PR text) name it.
 - No append-only event table (draft, ready, reopen transitions) is included: no metric in the views needs
   history, and timeline ingest would widen the GraphQL cost. Revisit when defects trends are scoped
   (a `gh_pr_events` table keyed the same way).

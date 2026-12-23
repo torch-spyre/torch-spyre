@@ -460,9 +460,8 @@ def test_main_names_a_missing_token_variable_and_never_prints_a_token(
     cfg.write_text(EXAMPLE.read_text())
     for name in ("GH_PRS_TOKEN_PUBLIC", "GH_PRS_TOKEN_GHE", "GH_PRS_AUTHOR_SALT"):
         monkeypatch.delenv(name, raising=False)
-    with pytest.raises(SystemExit) as stop:
-        gh_prs.main(["--config", str(cfg), "--dry-run", "poll"])
-    assert "GH_PRS_TOKEN" in str(stop.value)
+    assert gh_prs.main(["--config", str(cfg), "--dry-run", "poll"]) == gh_prs.EXIT_USAGE
+    assert "GH_PRS_TOKEN" in capsys.readouterr().err
     monkeypatch.setenv("GH_PRS_TOKEN_PUBLIC", "SENTINEL-TOKEN")
     monkeypatch.setenv("GH_PRS_TOKEN_GHE", "SENTINEL-TOKEN")
     seen = {}
@@ -1076,23 +1075,65 @@ def test_a_repo_filter_that_matches_nothing_is_a_usage_error(inserted, capsys):
 
 
 @pytest.mark.parametrize(
-    "boom", [KeyError("x"), http.client.BadStatusLine("x"), ssl.SSLError("tls")]
+    "where, boom, state",
+    [
+        ("search", KeyError("x"), "partial"),
+        ("search", http.client.BadStatusLine("x"), "partial"),
+        ("search", ssl.SSLError("tls"), "partial"),
+        ("probe", KeyError("x"), "unreadable"),
+        ("probe", http.client.BadStatusLine("x"), "unreadable"),
+    ],
 )
 def test_an_unexpected_exception_is_one_repos_status_row_not_the_end_of_the_run(
-    inserted, boom
+    inserted, where, boom, state, capsys
 ):
     class Boom(FakeGitHub):
         def query(self, text, variables):
-            if text == gh_prs.SEARCH_QUERY and "repo:org/a " in variables["q"]:
+            probe = text == gh_prs.PROBE_QUERY and variables["name"] == "a"
+            find = text == gh_prs.SEARCH_QUERY and "repo:org/a " in variables["q"]
+            if (where == "probe" and probe) or (where == "search" and find):
                 raise boom
             return super().query(text, variables)
 
     cfg = _cfg([("h1", "org/a"), ("h1", "org/b")])
     fake = Boom({r: [_node(1, _ts(25))] for r in ("org/a", "org/b")})
     status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
-    states = {s["repo"]: s["state"] for s in inserted["gh_fetch_status"]}
+    states = {s["repo"]: s for s in inserted["gh_fetch_status"]}
     assert status == gh_prs.EXIT_UNREADABLE
-    assert states["org/a"] in ("partial", "unreadable") and states["org/b"] == "ok"
+    a = states["org/a"]
+    assert (a["state"], a["error_class"]) == (state, "client")
+    assert a["props"]["internal_error"] == type(boom).__name__
+    assert states["org/b"]["state"] == "ok"
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_a_poison_pr_is_named_in_the_status_row_and_the_log(inserted, capsys):
+    bad = _node(7, _ts(25))
+    del bad["createdAt"]
+    prs = [_node(1, _ts(24)), bad]
+    status = _run(
+        FakeGitHub({"org/a": prs}), Store(mark=datetime(2026, 2, 1, tzinfo=UTC))
+    )
+    (st,) = inserted["gh_fetch_status"]
+    assert status == gh_prs.EXIT_UNREADABLE and st["state"] == "partial"
+    assert st["props"]["internal_error_pr"] == "7"
+    assert "createdAt" in st["props"]["internal_error_message"]
+    assert "PR #7" in capsys.readouterr().err
+    assert [r["number"] for r in inserted["gh_pull_requests"]] == [1]
+
+
+def test_a_failure_after_the_search_loop_is_a_partial_status(inserted, monkeypatch):
+    def late(*_):
+        raise RuntimeError("late")
+
+    monkeypatch.setattr(gh_prs, "_stamp", late)
+    prs = [_node(1, "2026-02-20T10:00:00Z")]
+    monkeypatch.setattr(
+        gh_prs, "SEARCH_CAP", 0
+    )  # every window is over the cap: skipped, then recorded
+    _run(FakeGitHub({"org/a": prs}), Store(mark=datetime(2026, 2, 1, tzinfo=UTC)))
+    (st,) = inserted["gh_fetch_status"]
+    assert st["state"] == "partial" and st["props"]["internal_error"] == "RuntimeError"
 
 
 def test_a_failing_watermark_query_is_a_partial_status_not_a_crash(inserted):
@@ -1153,3 +1194,151 @@ def test_nothing_free_text_reaches_a_row_or_the_dry_run(inserted):
     for text in (blob, out.getvalue()):
         for word in ("secret", "Secret"):
             assert word not in text
+
+
+def _cli(monkeypatch, tmp_path, token="t", salt="s"):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(EXAMPLE.read_text())
+    for name, val in (
+        ("GH_PRS_TOKEN_PUBLIC", token),
+        ("GH_PRS_TOKEN_GHE", token),
+        ("GH_PRS_AUTHOR_SALT", salt),
+    ):
+        if val is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, val)
+    return cfg
+
+
+def test_an_unset_token_or_salt_is_a_usage_error_not_exit_1(
+    monkeypatch, tmp_path, capsys
+):
+    cfg = _cli(monkeypatch, tmp_path, token=None)
+    assert gh_prs.main(["--config", str(cfg), "poll"]) == gh_prs.EXIT_USAGE
+    cfg = _cli(monkeypatch, tmp_path, salt=None)
+    assert gh_prs.main(["--config", str(cfg), "poll"]) == gh_prs.EXIT_USAGE
+    assert "salt" in capsys.readouterr().err
+
+
+def test_a_missing_or_unparsable_config_is_a_usage_error(tmp_path):
+    assert (
+        gh_prs.main(["--config", str(tmp_path / "nope.yaml"), "poll"])
+        == gh_prs.EXIT_USAGE
+    )
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("hosts: [unclosed\n")
+    assert gh_prs.main(["--config", str(bad), "poll"]) == gh_prs.EXIT_USAGE
+
+
+def test_clickhouse_failures_have_their_own_codes(monkeypatch, tmp_path):
+    import spyre_clickhouse_ingest.gha_runs as gha
+
+    cfg = _cli(monkeypatch, tmp_path)
+    argv = ["--config", str(cfg), "poll"]
+
+    def no_db(database=""):
+        raise SystemExit("no database")
+
+    def down(database=""):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(gha, "connect", no_db)
+    assert gh_prs.main(argv) == gh_prs.EXIT_USAGE
+    monkeypatch.setattr(gha, "connect", down)
+    assert gh_prs.main(argv) == gh_prs.EXIT_STORE
+    codes = {
+        gh_prs.EXIT_STORE,
+        gh_prs.EXIT_USAGE,
+        gh_prs.EXIT_UNREADABLE,
+        gh_prs.EXIT_BUDGET,
+    }
+    assert len(codes) == 4
+
+
+class _ServerClock:
+    def __init__(self, at):
+        self.at = at
+
+    def query(self, sql, parameters=None):
+        class R:
+            result_rows = [(int(self.at.timestamp() * 1000),)]
+
+        return R()
+
+
+@pytest.mark.parametrize("skew_days, args, code", [
+    (0, [], None),
+    (3, ["--max-catchup-days", "1"], 64),  # smaller than the skew: still refused
+    (3, ["--clock-tolerance", str(4 * 86400)], None),
+    (-2, [], 64),
+])  # fmt: skip
+def test_a_collector_clock_off_the_server_is_refused(
+    monkeypatch, tmp_path, skew_days, args, code
+):
+    import spyre_clickhouse_ingest.gha_runs as gha
+
+    cfg = _cli(monkeypatch, tmp_path)
+    wall = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    monkeypatch.setattr(gh_prs, "_wall", lambda: wall)
+    server = _ServerClock(wall - timedelta(days=skew_days))
+    monkeypatch.setattr(gha, "connect", lambda database="": (server, "db"))
+    seen = []
+    monkeypatch.setattr(gh_prs, "run", lambda *a, **k: seen.append(a[5]) or 0)
+    rc = gh_prs.main(["--config", str(cfg), "poll", *args])
+    assert rc == (code or 0) and bool(seen) == (code is None)
+    if seen:
+        assert seen[0] == wall  # the window ends at the collector's own start time
+
+
+def test_repo_values_accumulate_across_positions_and_every_one_must_match(
+    inserted, monkeypatch, tmp_path
+):
+    cfg = _cli(monkeypatch, tmp_path)
+    seen = {}
+    monkeypatch.setattr(gh_prs, "run", lambda *a, **k: seen.update(k) or 0)
+    base = ["--config", str(cfg), "--dry-run"]
+    gh_prs.main(
+        [*base, "--repo", "example-org/alpha", "poll", "--repo", "example-org/beta"]
+    )
+    assert seen["only"] == {"example-org/alpha", "example-org/beta"}
+    monkeypatch.undo()
+    cfg2 = _cfg([("h1", "org/a"), ("h1", "org/b")])
+    status = _run(
+        FakeGitHub({"org/a": [], "org/b": []}),
+        Store(),
+        cfg=cfg2,
+        only={"org/a", "org/typo"},
+    )
+    assert status == gh_prs.EXIT_USAGE and inserted["gh_fetch_status"] == []
+
+
+def test_later_flags_win_and_every_shared_flag_works_after_the_command(
+    monkeypatch, tmp_path
+):
+    import spyre_clickhouse_ingest.gha_runs as gha
+
+    cfg = _cli(monkeypatch, tmp_path)
+    seen = []
+
+    class Spy:
+        def __init__(self, url, token, min_interval, reserve, wait_for_reset, max_wait):
+            seen.append((min_interval, reserve, wait_for_reset, max_wait))
+
+    monkeypatch.setattr(gh_prs, "GraphQL", Spy)
+    monkeypatch.setattr(gh_prs, "run", lambda *a, **k: 0)
+    other = tmp_path / "other.yaml"
+    other.write_text("not: [valid")
+    argv = ["--config", str(other), "--dry-run", "poll", "--config", str(cfg),
+            "--min-interval", "0.5", "--reserve", "7", "--wait-for-reset", "--max-wait", "9"]  # fmt: skip
+    assert gh_prs.main(argv) == 0
+    assert seen[0] == (0.5, 7, True, 9.0)
+    got = {}
+
+    def connect(database=""):
+        got["db"] = database
+        return _ServerClock(gh_prs._wall()), database
+
+    monkeypatch.setattr(gha, "connect", connect)
+    gh_prs.main(["--config", str(cfg), "poll", "--database", "somedb"])
+    assert got["db"] == "somedb"

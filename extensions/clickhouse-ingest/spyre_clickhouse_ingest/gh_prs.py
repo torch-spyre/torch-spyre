@@ -63,7 +63,8 @@ stops the run (exit 4), as does reaching --reserve without --wait-for-reset. The
 are written as a partial status, and each repo of the same host not yet run gets a skipped_rate_stop status row.
 
 Exit status: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
-rate limit, 64 a usage or config error (bad flags or config, a --repo that matches nothing).
+rate limit, 3 ClickHouse unreachable, 64 a usage or config error (bad flags, config or config file, an unset
+token or salt variable, no database, a --repo that matches nothing, a collector clock off the server's).
 """
 
 import argparse
@@ -87,7 +88,9 @@ from .schema import Table
 
 EXIT_UNREADABLE = 2
 EXIT_BUDGET = 4
+EXIT_STORE = 3
 EXIT_USAGE = 64
+CLOCK_TOLERANCE = 300.0
 SEARCH_CAP = 1000
 PAGE = 100
 WINDOW_RETRIES = 3
@@ -788,15 +791,13 @@ def collect(
         )
         return out
     except Exception as err:  # noqa: BLE001 -- one repo's surprise must not end the run
-        out.state, out.error_class = "unreadable", "client"
-        out.props["internal_error"] = type(err).__name__
+        _internal(out, err, "unreadable")
         return out
     out.repo, out.repo_id = current, repo_id
     try:
         pl = plan(repo_id)
     except Exception as err:  # noqa: BLE001 -- e.g. the watermark query failed
-        out.state, out.error_class = "partial", "client"
-        out.props["internal_error"] = type(err).__name__
+        _internal(out, err, "partial")
         return out
     out.window_from, out.window_to = pl.span
     if pl.skipped:
@@ -804,18 +805,21 @@ def collect(
     seen: dict[int, dict[str, Any]] = {}
     total = read = 0
     skipped: list = []
+    number = None
     try:
         for lo, hi in pl.windows:
             for count, nodes in search(client, current, lo, hi, skipped):
                 total += count
                 read += len(nodes)
                 for node in nodes:
+                    number = node.get("number")
                     row = build_row(
                         node, host, repo_id, current, cfg.rules, salt, fetched
                     )
                     prev = seen.get(row["number"])
                     if prev is None or row["updated_at"] >= prev["updated_at"]:
                         seen[row["number"]] = row
+        number = None
     except RateStop:
         out.state, out.error_class, out.stopped = "partial", "rate_limit", True
     except GraphQLError as err:
@@ -825,8 +829,7 @@ def collect(
             err.status,
         )
     except Exception as err:  # noqa: BLE001 -- keep what was read, flag the window
-        out.state, out.error_class = "partial", "client"
-        out.props["internal_error"] = type(err).__name__
+        _internal(out, err, "partial", number)
     out.rows = sorted(seen.values(), key=lambda r: (r["updated_at"], r["number"]))
     if skipped:
         out.props["truncated_seconds"] = ",".join(
@@ -834,17 +837,41 @@ def collect(
         )
     if out.state != "ok":
         return out
-    out.issue_count = total
-    if read > len(seen):
-        out.props["dup_prs"] = read - len(seen)
-    if pl.stored is not None:
-        out.props["stored_drift"] = len(seen) - pl.stored
-    if read != total:
-        out.state, out.error_class = "error", "count_mismatch"
-    elif skipped:
-        out.state, out.error_class = "truncated", "truncated"
-        out.issue_count = total + sum(n for _, n in skipped)
+    try:
+        out.issue_count = total
+        if read > len(seen):
+            out.props["dup_prs"] = read - len(seen)
+        if pl.stored is not None:
+            out.props["stored_drift"] = len(seen) - pl.stored
+        if read != total:
+            out.state, out.error_class = "error", "count_mismatch"
+        elif skipped:
+            out.state, out.error_class = "truncated", "truncated"
+            out.issue_count = total + sum(n for _, n in skipped)
+    except Exception as err:  # noqa: BLE001 -- the window is read but not accounted for
+        out.issue_count = None
+        _internal(out, err, "partial")
     return out
+
+
+def _internal(out: "Outcome", err: Exception, state: str, number=None) -> None:
+    """Record an unexpected exception: repr and traceback to stderr, a short note in the status row.
+
+    The same record failing every run keeps the poll window open at it; the note names the exception and
+    the PR number when known, never any PR text beyond the exception's own first 200 characters."""
+    import traceback
+
+    out.state, out.error_class = state, "client"
+    out.props["internal_error"] = type(err).__name__
+    out.props["internal_error_message"] = str(err)[:200]
+    if number is not None:
+        out.props["internal_error_pr"] = number
+    print(
+        f"[error] {out.host}/{out.repo}: {err!r}"
+        + (f" (PR #{number})" if number is not None else ""),
+        file=sys.stderr,
+    )
+    traceback.print_exception(err, file=sys.stderr)
 
 
 def month_windows(start: datetime, end: datetime) -> list:
@@ -953,10 +980,12 @@ def run(
         for host, repo in cfg.repos
         if not only or f"{host}/{repo}" in only or repo in only
     ]
-    if only and not todo:
+    unmatched = sorted(
+        o for o in (only or ()) if not any(o in (f"{h}/{r}", r) for h, r in cfg.repos)
+    )
+    if unmatched:
         print(
-            f"[error] --repo matches no configured repo: {sorted(only)}",
-            file=sys.stderr,
+            f"[error] --repo matches no configured repo: {unmatched}", file=sys.stderr
         )
         return EXIT_USAGE
     status, budget, stopped = 0, False, set()
@@ -1076,15 +1105,22 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _common(parser, top: bool) -> None:
-    """Flags shared by every command, accepted before or after it (the later spelling wins)."""
+    """Flags shared by every command, accepted before or after it (the later spelling wins; --repo accumulates)."""
     d = (lambda v: v) if top else (lambda v: argparse.SUPPRESS)
     parser.add_argument("--config", default=d(None))
     parser.add_argument("--database", default=d(""), help="default: $CLICKHOUSE_DB_V2")
     parser.add_argument(
         "--repo",
         action="append",
+        dest="repo" if top else "repo_after",
         default=d(None),
-        help="host/owner/name or owner/name; repeatable",
+        help="host/owner/name or owner/name; repeatable, before and after the command",
+    )
+    parser.add_argument(
+        "--clock-tolerance",
+        type=float,
+        default=d(CLOCK_TOLERANCE),
+        help="refuse to run when this host's clock is off ClickHouse's by more than this many seconds",
     )
     parser.add_argument("--dry-run", action="store_true", default=d(False))
     parser.add_argument(
@@ -1100,6 +1136,16 @@ def _common(parser, top: bool) -> None:
         default=d(900.0),
         help="stop (exit 4) rather than wait longer than this many seconds for a rate limit",
     )
+
+
+def _wall() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def clock_skew(store) -> float:
+    """Seconds this host's clock is ahead of the ClickHouse server's."""
+    server_ms = store.query("SELECT toUnixTimestamp64Milli(now64(3))").result_rows[0][0]
+    return _wall().timestamp() - int(server_ms) / 1000.0
 
 
 def main(argv=None) -> int:
@@ -1124,15 +1170,19 @@ def main(argv=None) -> int:
 
     try:
         cfg = Config.load(args.config)
-    except ConfigError as err:
-        print(f"[error] {err}", file=sys.stderr)
+    except Exception as err:  # noqa: BLE001 -- a missing, unparsable or invalid config file
+        print(f"[error] config {args.config}: {err}", file=sys.stderr)
         return EXIT_USAGE
     clients: dict[str, Client] = {}
-    for name in {h for h, _ in cfg.repos}:
+    for name in sorted({h for h, _ in cfg.repos}):
         host = cfg.hosts[name]
         token = os.environ.get(host.token_env, "").strip()
         if not token:
-            sys.exit(f"[error] ${host.token_env} is unset (token for {name})")
+            print(
+                f"[error] ${host.token_env} is unset (token for {name})",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
         clients[name] = GraphQL(
             host.api,
             token,
@@ -1143,13 +1193,36 @@ def main(argv=None) -> int:
         )
     salt = os.environ.get(cfg.salt_env, "") if cfg.salt_env else ""
     if not salt and not args.dry_run:
-        sys.exit(f"[error] author salt ${cfg.salt_env or 'author_salt_env'} is unset")
+        print(
+            f"[error] author salt ${cfg.salt_env or 'author_salt_env'} is unset",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     store, db = (None, None)
     if not args.dry_run:
         from .gha_runs import connect
 
-        store, db = connect(args.database)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+        try:
+            store, db = connect(args.database)
+        except SystemExit as stop:  # no database named
+            print(stop.code, file=sys.stderr)
+            return EXIT_USAGE
+        except Exception as err:  # noqa: BLE001 -- ClickHouse is down or refuses us
+            print(f"[error] ClickHouse: {err!r}", file=sys.stderr)
+            return EXIT_STORE
+        try:
+            skew = clock_skew(store)
+        except Exception as err:  # noqa: BLE001
+            print(f"[error] ClickHouse clock: {err!r}", file=sys.stderr)
+            return EXIT_STORE
+        if abs(skew) > args.clock_tolerance:
+            print(
+                f"[error] this host's clock is {skew:+.0f}s from ClickHouse's "
+                f"(tolerance {args.clock_tolerance:.0f}s); fix the clock or pass --clock-tolerance",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+    now = _wall().replace(microsecond=0)
     if args.cmd == "backfill" and args.since >= now:
         print(
             f"[error] --from {args.since:%Y-%m-%d} is not before now", file=sys.stderr
@@ -1167,7 +1240,7 @@ def main(argv=None) -> int:
         since=getattr(args, "since", None),
         overlap_days=getattr(args, "overlap_days", 1.0),
         max_catchup_days=getattr(args, "max_catchup_days", 35.0),
-        only=set(args.repo or ()),
+        only=set(args.repo or ()) | set(getattr(args, "repo_after", None) or ()),
         dry_run=args.dry_run,
     )
 
