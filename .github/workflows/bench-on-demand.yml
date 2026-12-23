@@ -251,12 +251,18 @@ jobs:
           set -euo pipefail
           [[ "${PINNED_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full commit sha for a pull request run"; exit 1; }
           printf '%s' "${REQUEST_JSON}" | jq -e 'type == "object"' > /dev/null
-          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN'
+          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN BENCH_TYPE'
           echo "BENCH_SELECTION=" >> "$GITHUB_ENV"
           for key in ${allowed}; do
             value=$(printf '%s' "${REQUEST_JSON}" | jq -r --arg k "${key}" 'if has($k) then .[$k] else empty end | select(type == "string" and test("\\A[A-Za-z0-9._,=#@+-]{0,300}\\z"))')
             [ -z "${value}" ] || echo "${key}=${value}" >> "$GITHUB_ENV"
           done
+          # BENCH_CLEAN, and the BENCH_MAX_WAIT that only ever comes with it, are deliberately not in
+          # `allowed`: an exclusive-node run needs the lease the Jenkins bench leg claims, and a shared
+          # GHA runner has none. Say so rather than drop the request without a word.
+          if [ "$(printf '%s' "${REQUEST_JSON}" | jq -r '.BENCH_CLEAN // ""')" = 1 ]; then
+            echo "::notice::clean was asked for but this leg runs on a shared GHA runner, which holds no exclusive-node lease: the cases still run, and their cleanliness is recorded as \`exclusive: none\`. Dispatch the Jenkins bench leg for a clean run."
+          fi
 
       - name: Set up Python (hosted runner)
         if: ${{ inputs.smoke }}
