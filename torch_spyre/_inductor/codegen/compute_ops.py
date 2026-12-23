@@ -190,12 +190,63 @@ def core_idx_to_slice_offset(
     arg,
     wk_slice: dict,
     work_slices: dict,
+    iteration_space: dict | None = None,
+    layouts: dict | None = None,
 ) -> int:
+    """Device element offset of a core's first element of ``arg``.
+
+    A split dim contributes ``slice * span // slices``, its device span divided
+    evenly, which is the slice's start while every core owns whole sticks. A
+    stick dim that a core owns less than one stick of (an indirect index split
+    by entries) is addressed from its first entry instead; see
+    ``_sub_stick_slice_start``.
+    """
     offset = sum(arg.offsets.values())
     for dim, stride in arg.strides.items():
         if str(dim) in wk_slice and arg.scales[dim] > 0:
-            offset += wk_slice[str(dim)] * stride // work_slices[dim]
+            start = _sub_stick_slice_start(
+                arg,
+                dim,
+                stride,
+                wk_slice[str(dim)],
+                work_slices[dim],
+                iteration_space,
+                layouts,
+            )
+            if start is None:
+                start = wk_slice[str(dim)] * stride // work_slices[dim]
+            offset += start
     return offset
+
+
+def _sub_stick_slice_start(
+    arg, dim, span, slice_idx, num_slices, iteration_space, layouts
+) -> int | None:
+    """Start of a slice of a stick dim split below one stick, or None.
+
+    The dim's entries sit in ``ceil(size / stick)`` sticks, ``span // n_sticks``
+    elements apart (other dims, such as an index's heads, interleave between
+    them), and the last stick may be partial. Entry ``e`` is at
+    ``(e // stick) * stick_pitch + e % stick``.
+    """
+    if iteration_space is None or layouts is None or dim not in iteration_space:
+        return None
+    layout = layouts.get(arg.layout)
+    if layout is None or list(layout["stick_dim_order"]) != [dim]:
+        return None
+    (stick,) = layout["stick_size"]
+    size = int(iteration_space[dim])
+    per_core = size // num_slices
+    if per_core % stick == 0:
+        return None
+    n_sticks = -(-size // stick)
+    if span % n_sticks:
+        # TODO: address a sub-stick split whose sticks are not evenly spaced.
+        raise NotImplementedError(
+            f"sub-stick split of dim {dim}: span {span} over {n_sticks} sticks"
+        )
+    entry = slice_idx * per_core
+    return (entry // stick) * (span // n_sticks) + entry % stick
 
 
 def num_bytes(df: DataFormats) -> int:
@@ -957,7 +1008,11 @@ def generate_sdsc(
         core0_addr = (
             tensor.start_address
             + core_idx_to_slice_offset(
-                tensor, core_id_to_wk_slice["0"], sdsc_spec.work_slices
+                tensor,
+                core_id_to_wk_slice["0"],
+                sdsc_spec.work_slices,
+                sdsc_spec.iteration_space,
+                sdsc_spec.layouts,
             )
             * nb
         )
@@ -1038,7 +1093,11 @@ def generate_sdsc(
                 addr = (
                     tensor.start_address
                     + core_idx_to_slice_offset(
-                        tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
+                        tensor,
+                        core_id_to_wk_slice[str(c)],
+                        sdsc_spec.work_slices,
+                        sdsc_spec.iteration_space,
+                        sdsc_spec.layouts,
                     )
                     * nb
                 )
@@ -1070,7 +1129,11 @@ def generate_sdsc(
                 addr = (
                     tensor.start_address
                     + core_idx_to_slice_offset(
-                        tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
+                        tensor,
+                        core_id_to_wk_slice[str(c)],
+                        sdsc_spec.work_slices,
+                        sdsc_spec.iteration_space,
+                        sdsc_spec.layouts,
                     )
                     * nb
                 )
@@ -1127,7 +1190,11 @@ def generate_sdsc(
             core0_addr_lookup = (
                 tensor.start_address
                 + core_idx_to_slice_offset(
-                    tensor, core_id_to_wk_slice["0"], sdsc_spec.work_slices
+                    tensor,
+                    core_id_to_wk_slice["0"],
+                    sdsc_spec.work_slices,
+                    sdsc_spec.iteration_space,
+                    sdsc_spec.layouts,
                 )
                 * nb
             )
@@ -1136,7 +1203,11 @@ def generate_sdsc(
             addr = (
                 tensor.start_address
                 + core_idx_to_slice_offset(
-                    tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
+                    tensor,
+                    core_id_to_wk_slice[str(c)],
+                    sdsc_spec.work_slices,
+                    sdsc_spec.iteration_space,
+                    sdsc_spec.layouts,
                 )
                 * nb
             )
