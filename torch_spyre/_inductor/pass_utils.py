@@ -3085,7 +3085,7 @@ def make_iteration_space_ownership(
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
-    return TensorWorkDivision(
+    return TensorWorkDivision.create(
         work_slices,
         core_to_slice_mapping(
             tuple(iter_space),
@@ -3120,7 +3120,7 @@ def commit_tensor_work_division(op: Operation, ownership: TensorWorkDivision) ->
 
     # A physical view records only dimensions that divide the tensor. Missing
     # operation loops are therefore unambiguously local: one slice, slot zero.
-    committed = TensorWorkDivision(
+    committed = TensorWorkDivision.create(
         {symbol: int(ownership.work_slices.get(symbol, 1)) for symbol in symbols},
         {
             symbol: ownership.core_id_to_work_slice.get(symbol, sympy.S.Zero)
@@ -5878,7 +5878,7 @@ def _per_core_view_from_prep_uncached(
                     tensor_owned_dimensions = tuple(
                         dim for dim in iter_space if dim in tensor_owned_split_symbols
                     )
-                    tensor_ownership = TensorWorkDivision(
+                    tensor_ownership = TensorWorkDivision.create(
                         {dim: int(per_sym[dim]) for dim in tensor_owned_dimensions},
                         {dim: mapping[dim] for dim in tensor_owned_dimensions},
                         num_cores=num_cores,
@@ -5988,7 +5988,9 @@ def tile_ownership_view(
     )
     splits = {sym: counts.get(sym, 1) for sym in iter_symbols}
     view, _partial, representable = _per_core_view_from_prep(
-        prep, splits, ownership=TensorWorkDivision(splits, slots, num_cores=tiles)
+        prep,
+        splits,
+        ownership=TensorWorkDivision.create(splits, slots, num_cores=tiles),
     )
     if not representable:
         return None

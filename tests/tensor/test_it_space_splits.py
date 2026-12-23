@@ -274,7 +274,7 @@ class TestItSpaceSplits(TestCase):
                 self.read_writes = type(
                     "ReadWrites", (), {"writes": [write], "reads": []}
                 )()
-                self.iteration_space_ownership = TensorWorkDivision(
+                self.iteration_space_ownership = TensorWorkDivision.create(
                     {i0: 2, i1: 4}, {i0: sympy.Integer(0), i1: sympy.Integer(0)}
                 )
 
@@ -311,7 +311,7 @@ class TestItSpaceSplits(TestCase):
                 self.read_writes = type(
                     "ReadWrites", (), {"writes": [write], "reads": []}
                 )()
-                self.iteration_space_ownership = TensorWorkDivision(
+                self.iteration_space_ownership = TensorWorkDivision.create(
                     {i0: 2, i1: 4}, {i0: sympy.Integer(0), i1: sympy.Integer(0)}
                 )
 

@@ -2512,7 +2512,7 @@ def _finalize_tensor_work_divisions(
 ) -> None:
     """Give every tensor one effective ownership after SDSC normalization."""
 
-    operation_work_division = TensorWorkDivision(
+    operation_work_division = TensorWorkDivision.create(
         {dim: work_slices[dim] for dim in mapping_dims},
         {dim: core_map[dim] for dim in mapping_dims},
         num_cores=num_cores,
@@ -2527,7 +2527,7 @@ def _finalize_tensor_work_divisions(
         effective = (
             operation_work_division
             if override is None
-            else TensorWorkDivision(
+            else TensorWorkDivision.create(
                 {dim: int(override.work_slices.get(dim, 1)) for dim in mapping_dims},
                 {
                     dim: override.core_id_to_work_slice.get(dim, Integer(0))

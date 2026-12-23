@@ -94,7 +94,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "mask_value": "float | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
-    "work_slices": "dict[Symbol, int]",
+    "core_division": "CoreDivision",
     "core_id_to_work_slice": "dict[Symbol, Expr]",
     "num_cores": "int | None",
 }

@@ -132,7 +132,7 @@ def test_stale_or_unsafe_final_facts_are_rejected(case):
         message = "overlaps its live parent"
     elif case == "owners":
         row = next(iter(argument.work_division.work_slices))
-        changed = TensorWorkDivision(
+        changed = TensorWorkDivision.create(
             {row: 32}, {row: 31 - sympy.Symbol("core_id")}, num_cores=32
         )
         argument = replace(argument, work_division=changed)

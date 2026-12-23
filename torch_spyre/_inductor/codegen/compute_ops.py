@@ -779,7 +779,7 @@ def generate_sdsc(
         }
         for c in range(sdsc_spec.num_cores)
     }
-    operation_work_division = TensorWorkDivision(
+    operation_work_division = TensorWorkDivision.create(
         {dim: int(split) for dim, split in sdsc_spec.work_slices.items()},
         {dim: sdsc_spec.core_id_to_work_slice[dim] for dim in sdsc_spec.work_slices},
         num_cores=sdsc_spec.num_cores,

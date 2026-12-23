@@ -502,11 +502,11 @@ def test_unsupported_relayout_transition_reason_is_named_directly():
     from torch_spyre._inductor.op_spec import TensorWorkDivision
 
     x = Symbol("x")
-    same = TensorWorkDivision({x: 4}, {x: Mod(_CORE_ID, 4)}, num_cores=4)
-    same_again = TensorWorkDivision(
+    same = TensorWorkDivision.create({x: 4}, {x: Mod(_CORE_ID, 4)}, num_cores=4)
+    same_again = TensorWorkDivision.create(
         {x: 4}, {x: Mod(_CORE_ID + 4, 4)}, num_cores=4
     )  # a different spelling of the same owners
-    different = TensorWorkDivision({x: 2}, {x: Mod(_CORE_ID, 2)}, num_cores=4)
+    different = TensorWorkDivision.create({x: 2}, {x: Mod(_CORE_ID, 2)}, num_cores=4)
 
     assert same.same_ownership(same_again)
     assert not same.same_ownership(different)

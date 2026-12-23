@@ -366,8 +366,10 @@ def test_emitted_script_round_trips_a_work_division():
     without ``num_cores``."""
     c0 = sympify("c0")
     divisions = [
-        TensorWorkDivision({c0: 2}, {c0: sympify("floor(core_id/16)")}, num_cores=32),
-        TensorWorkDivision({c0: 32}, {c0: sympify("core_id")}),
+        TensorWorkDivision.create(
+            {c0: 2}, {c0: sympify("floor(core_id/16)")}, num_cores=32
+        ),
+        TensorWorkDivision.create({c0: 32}, {c0: sympify("core_id")}),
     ]
     op = _add_op()
     op.args[0].work_division, op.args[2].work_division = divisions

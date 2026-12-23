@@ -61,10 +61,10 @@ def _mark_as_lx_relayout(op: OpSpec) -> None:
     source, destination = op.args
     source.allocation = {"lx": 0}
     destination.allocation = {"lx": 128}
-    source.work_division = TensorWorkDivision(
+    source.work_division = TensorWorkDivision.create(
         {_C_ROW: 2}, {_C_ROW: sympy.floor(_CORE_ID / 2)}, num_cores=4
     )
-    destination.work_division = TensorWorkDivision(
+    destination.work_division = TensorWorkDivision.create(
         {_C_ROW: 4}, {_C_ROW: _CORE_ID}, num_cores=4
     )
     op.op_info[LX_RELAYOUT_INFO_KEY] = "broadcast"

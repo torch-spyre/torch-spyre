@@ -308,7 +308,7 @@ class TestKernelProvenanceDescriptor:
         )
         owned_arg = dataclasses.replace(
             arg,
-            work_division=TensorWorkDivision({c0: 2}, {c0: Symbol("core_id")}),
+            work_division=TensorWorkDivision.create({c0: 2}, {c0: Symbol("core_id")}),
         )
         changed_owner = dataclasses.replace(first, args=[owned_arg])
         changed_owner_cores = dataclasses.replace(
@@ -316,7 +316,7 @@ class TestKernelProvenanceDescriptor:
             args=[
                 dataclasses.replace(
                     arg,
-                    work_division=TensorWorkDivision(
+                    work_division=TensorWorkDivision.create(
                         {c0: 2}, {c0: Symbol("core_id")}, num_cores=4
                     ),
                 )
@@ -473,7 +473,7 @@ class TestKernelProvenanceDescriptor:
         [
             (OpSpec, "iteration_space"),
             (TensorArg, "device_coordinates"),
-            (TensorWorkDivision, "work_slices"),
+            (TensorWorkDivision, "core_division"),
             (LoopSpec, "body"),
         ],
     )

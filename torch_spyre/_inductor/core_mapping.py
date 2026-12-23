@@ -588,7 +588,7 @@ def select_unique_partition_division(
                 tuple(split_by_dim[dim] for dim in order),
                 num_cores,
             )
-            candidate = TensorWorkDivision(
+            candidate = TensorWorkDivision.create(
                 candidate_splits,
                 {dim: mapping.get(dim, Integer(0)) for dim in candidate_splits},
                 num_cores=num_cores,
@@ -922,7 +922,7 @@ def remap_work_division(
             new_splits[new_dim] = factor
             new_core_map[new_dim] = new_slot
             slot_stride *= factor
-    return TensorWorkDivision(
+    return TensorWorkDivision.create(
         new_splits,
         new_core_map,
         num_cores=num_cores,
@@ -958,7 +958,7 @@ def finalize_tensor_work_divisions(
             raise ValueError(
                 f"tensor ownership has no owner for {exc.args[0]}"
             ) from exc
-        verified = TensorWorkDivision(
+        verified = TensorWorkDivision.create(
             work_slices,
             core_map,
             num_cores=division.physical_core_count,
@@ -1413,7 +1413,7 @@ def work_division_from_view(
         owners[loop] = slots[first]
 
     if not any_fused:
-        return TensorWorkDivision(splits, owners, num_cores=n)
+        return TensorWorkDivision.create(splits, owners, num_cores=n)
     # The physical slices already determine every loop owner. Search only for
     # the existing supported spelling, never re-prove the access per candidate.
     expected_rows = tuple(

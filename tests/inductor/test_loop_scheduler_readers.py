@@ -149,7 +149,7 @@ class _OwnedOp:
         self.name = name
         write = MemoryDep(f"{name}_out", 8 * i0 + i1, (i0, i1), (8, 8))
         self.rw = type("ReadWrites", (), {"writes": [write], "reads": []})()
-        self.iteration_space_ownership = TensorWorkDivision(
+        self.iteration_space_ownership = TensorWorkDivision.create(
             {i0: 2}, {i0: sympy.Integer(0)}
         )
 
