@@ -225,7 +225,6 @@ test_suite_config:
             - TestCommon::test_out_requires_grad_error
             - TestCommon::test_errors
             - TestCommon::test_compare_cpu
-            - TestCommon::test_python_ref_executor
           mode: xfail  # xfail: NotImplementedError, torch._inductor.exc.InductorError
         - names:
             - TestCommon::test_python_ref_executor
