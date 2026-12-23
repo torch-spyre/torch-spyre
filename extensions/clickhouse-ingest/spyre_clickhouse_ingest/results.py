@@ -202,6 +202,9 @@ def _model_shape(op_name: str, tags: dict):
 
 KERNEL_CLASSNAME = "kernel_benchmark"
 PERF_SUITE_NAME = "spyre-perf-suite"
+# The subject class's prop root, as spyre_bench.engine.ATTR_ROOTS spells it; a key outside it
+# belongs to another class and the store keeps none.
+SUBJECT_ROOT = "subject."
 # version_info must name these four with a real commit. spyre-perf-suite is
 # not required until that SHA is emitted (#150).
 _REQUIRED_PROVENANCE_KEYS = ("torch-spyre", "flex", "deeptools", "spyre-comms")
@@ -791,6 +794,29 @@ def _purpose_props(args) -> dict:
     return {"run.purpose": value} if value else {}
 
 
+def _attr_pair(value: str) -> tuple:
+    """KEY=VALUE under the `subject.` root, which is the only class this flag may write."""
+    key, sep, val = value.partition("=")
+    key, val = key.strip(), val.strip()
+    if not (sep and key):
+        raise argparse.ArgumentTypeError(f"wants KEY=VALUE, got {value!r}")
+    if not key.startswith(SUBJECT_ROOT):
+        raise argparse.ArgumentTypeError(
+            f"{key!r}: a subject attribute key starts with {SUBJECT_ROOT!r}"
+        )
+    return key, val
+
+
+def _subject_attr_props(args) -> dict:
+    """The subject's attrs as run-level props, under the keys the engine already writes them by.
+
+    The engine records these itself on the one bundle kind that carries a Result (`bench`), but a
+    run ingested as measurements -- the perf XML, or a vLLM/benchmarks bundle -- has no Result and
+    so no record of which commit each component was at. The flag is how a caller supplies them.
+    """
+    return {k: v for k, v in sorted(getattr(args, "subject_attr", None) or []) if v}
+
+
 def _refuse_purpose(why: str) -> None:
     """--purpose that cannot reach benchmark_runs.props is an error, not a silent drop."""
     print(f"  [error] --purpose cannot be recorded: {why}", file=sys.stderr)
@@ -839,8 +865,12 @@ def _model_list_props(args) -> dict:
 
 
 def _run_level_props(args) -> dict:
-    """Every run-level prop a CLI flag gives: run.purpose and the model list."""
-    return {**_purpose_props(args), **_model_list_props(args)}
+    """Every run-level prop a CLI flag gives: run.purpose, the model list and the subject's attrs."""
+    return {
+        **_purpose_props(args),
+        **_model_list_props(args),
+        **_subject_attr_props(args),
+    }
 
 
 def _workload_description(path: str) -> dict:
@@ -2044,6 +2074,17 @@ def build_parser() -> argparse.ArgumentParser:
         "merge runs join verdict baselines (benchmark_baseline_purposes); empty records none.",
     )
     parser.add_argument(
+        "--subject-attr",
+        action="append",
+        type=_attr_pair,
+        default=[],
+        metavar="KEY=VALUE",
+        help="What rode on the artifact, as the engine's own --subject-attr spells it "
+        "(subject.dep.<component>=<sha>, subject.lineage=<branch>); recorded as run props on "
+        "benchmark_runs so a regression can be read back to the component that moved. "
+        "Repeatable. A key outside the subject. root belongs to another class and is refused.",
+    )
+    parser.add_argument(
         "--jenkins-run-key",
         default="",
         help="This leg's own Jenkins externalizable id, e.g. 'Spyre/component-build#417'. "
@@ -2128,6 +2169,13 @@ def _ingest_kind(argv, args) -> int:
     from spyre_clickhouse_ingest import bundle, offline
 
     off, _ = offline.parser().parse_known_args(argv)
+    # The subject's attrs reach a bundle kind as bundle props: these rows carry no Result, so there
+    # is no run_props document to merge them into, and `extra` is the one channel into props.
+    attrs = _subject_attr_props(args)
+    if attrs:
+        args.bundle_prop = list(getattr(args, "bundle_prop", None) or []) + sorted(
+            attrs.items()
+        )
     with tempfile.TemporaryDirectory(prefix="results-") as tmp:
         off.out = str(Path(tmp) / "bundle")
         try:
