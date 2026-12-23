@@ -184,6 +184,18 @@ def test_the_watermark_comes_back_tz_aware_and_the_second_poll_starts_from_it(st
     assert gh_prs.watermark(store, None, "h1", "other/repo") is None
 
 
+def test_a_future_dated_run_cannot_push_the_watermark_into_the_future(store):
+    prs = [_pr(1, "2026-02-20T00:00:00Z")]
+    _run(
+        store,
+        FakeGitHub({"org/a": prs}),
+        now=NOW + timedelta(days=800),
+        max_catchup_days=2000,
+    )
+    mark = gh_prs.watermark(store, None, "h1", "R_org/a")
+    assert mark <= datetime.now(UTC) + timedelta(minutes=1)
+
+
 def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
     prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
     _run(store, FakeGitHub({"org/a": prs[:2]}), max_catchup_days=60)

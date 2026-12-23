@@ -14,8 +14,10 @@
 
 """gh_prs over a fake GraphQL client: classification, pagination, windows, reconcile and unreadable repos."""
 
+import http.client
 import io
 import json
+import ssl
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,7 +59,7 @@ class Store:
             pass
 
         r = R()
-        if "max(window_to)" in sql:
+        if "max(least(window_to" in sql:
             r.result_rows = [(self.mark or EPOCH,)]
         elif "truncated_seconds" in sql:
             r.result_rows = []
@@ -1028,15 +1030,82 @@ def test_a_backfill_from_after_now_is_an_error_not_an_index_error(inserted):
         )
 
 
-def test_main_rejects_a_backfill_start_in_the_future(monkeypatch, tmp_path):
+def test_main_rejects_a_backfill_start_in_the_future(monkeypatch, tmp_path, capsys):
     cfg = tmp_path / "c.yaml"
     cfg.write_text(EXAMPLE.read_text())
     monkeypatch.setenv("GH_PRS_TOKEN_PUBLIC", "t")
     monkeypatch.setenv("GH_PRS_TOKEN_GHE", "t")
-    with pytest.raises(SystemExit, match="not before now"):
-        gh_prs.main(
-            ["--config", str(cfg), "--dry-run", "backfill", "--from", "2999-01"]
-        )
+    argv = ["--config", str(cfg), "--dry-run", "backfill", "--from", "2999-01"]
+    assert gh_prs.main(argv) == gh_prs.EXIT_USAGE
+    assert "not before now" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("order", ["after", "before"])
+def test_the_flags_work_before_or_after_the_command(monkeypatch, tmp_path, order):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(EXAMPLE.read_text())
+    monkeypatch.setenv("GH_PRS_TOKEN_PUBLIC", "t")
+    monkeypatch.setenv("GH_PRS_TOKEN_GHE", "t")
+    seen = {}
+    monkeypatch.setattr(gh_prs, "run", lambda *a, **k: seen.update(k) or 0)
+    flags = ["--config", str(cfg), "--dry-run", "--repo", "example-org/alpha"]
+    argv = ["poll", *flags] if order == "after" else [*flags, "poll"]
+    assert gh_prs.main(argv) == 0
+    assert seen["dry_run"] is True and seen["only"] == {"example-org/alpha"}
+
+
+def test_usage_errors_do_not_look_like_an_unreadable_repo(tmp_path, capsys):
+    assert gh_prs.EXIT_USAGE not in (0, gh_prs.EXIT_UNREADABLE, gh_prs.EXIT_BUDGET)
+    for argv in (
+        ["poll"],
+        ["--config", "x.yaml", "bogus"],
+        ["--config", "x.yaml", "backfill"],
+    ):
+        with pytest.raises(SystemExit) as stop:
+            gh_prs.main(argv)
+        assert stop.value.code == gh_prs.EXIT_USAGE
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("hosts: {}\n")
+    assert gh_prs.main(["--config", str(bad), "poll"]) == gh_prs.EXIT_USAGE
+
+
+def test_a_repo_filter_that_matches_nothing_is_a_usage_error(inserted, capsys):
+    status = _run(FakeGitHub({"org/a": []}), Store(), only={"org/none"})
+    assert status == gh_prs.EXIT_USAGE and inserted["gh_fetch_status"] == []
+    assert "matches no configured repo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "boom", [KeyError("x"), http.client.BadStatusLine("x"), ssl.SSLError("tls")]
+)
+def test_an_unexpected_exception_is_one_repos_status_row_not_the_end_of_the_run(
+    inserted, boom
+):
+    class Boom(FakeGitHub):
+        def query(self, text, variables):
+            if text == gh_prs.SEARCH_QUERY and "repo:org/a " in variables["q"]:
+                raise boom
+            return super().query(text, variables)
+
+    cfg = _cfg([("h1", "org/a"), ("h1", "org/b")])
+    fake = Boom({r: [_node(1, _ts(25))] for r in ("org/a", "org/b")})
+    status = _run(fake, Store(mark=datetime(2026, 2, 1, tzinfo=UTC)), cfg=cfg)
+    states = {s["repo"]: s["state"] for s in inserted["gh_fetch_status"]}
+    assert status == gh_prs.EXIT_UNREADABLE
+    assert states["org/a"] in ("partial", "unreadable") and states["org/b"] == "ok"
+
+
+def test_a_failing_watermark_query_is_a_partial_status_not_a_crash(inserted):
+    class Down(Store):
+        def query(self, sql, parameters=None):
+            if "max(least" in sql:
+                raise RuntimeError("clickhouse down")
+            return super().query(sql, parameters)
+
+    status = _run(FakeGitHub({"org/a": [_node(1, _ts(25))]}), Down())
+    (st,) = inserted["gh_fetch_status"]
+    assert status == gh_prs.EXIT_UNREADABLE and st["state"] == "partial"
+    assert st["props"]["internal_error"] == "RuntimeError"
 
 
 def test_the_base_branch_is_classified_and_never_stored():

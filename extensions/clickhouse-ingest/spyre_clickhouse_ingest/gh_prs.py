@@ -60,10 +60,10 @@ The base branch is classified into base_ref_kind and not stored.
 Rate limits: HTTP 429, 403 with Retry-After or "rate limit" in the message, and a 200 with a
 RATE_LIMITED error are retried after the Retry-After or reset time; a wait longer than --max-wait
 stops the run (exit 4), as does reaching --reserve without --wait-for-reset. The rows already read
-are written as a partial status, and each repo not yet run gets a skipped_rate_stop status row.
+are written as a partial status, and each repo of the same host not yet run gets a skipped_rate_stop status row.
 
 Exit status: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
-rate limit.
+rate limit, 64 a usage or config error (bad flags or config, a --repo that matches nothing).
 """
 
 import argparse
@@ -87,6 +87,7 @@ from .schema import Table
 
 EXIT_UNREADABLE = 2
 EXIT_BUDGET = 4
+EXIT_USAGE = 64
 SEARCH_CAP = 1000
 PAGE = 100
 WINDOW_RETRIES = 3
@@ -307,12 +308,7 @@ class GraphQL:
                     wait = float(2**attempt)
                 else:
                     raise GraphQLError(kind, err.code) from None
-            except (
-                urllib.error.URLError,
-                TimeoutError,
-                ConnectionError,
-                http.client.IncompleteRead,
-            ):
+            except (urllib.error.URLError, OSError, http.client.HTTPException):
                 status, kind, wait = 0, "network", float(2**attempt)
             except ValueError:  # a 200 that is not JSON (a proxy's HTML page)
                 status, kind, wait = 200, "server", float(2**attempt)
@@ -791,8 +787,17 @@ def collect(
             True,
         )
         return out
+    except Exception as err:  # noqa: BLE001 -- one repo's surprise must not end the run
+        out.state, out.error_class = "unreadable", "client"
+        out.props["internal_error"] = type(err).__name__
+        return out
     out.repo, out.repo_id = current, repo_id
-    pl = plan(repo_id)
+    try:
+        pl = plan(repo_id)
+    except Exception as err:  # noqa: BLE001 -- e.g. the watermark query failed
+        out.state, out.error_class = "partial", "client"
+        out.props["internal_error"] = type(err).__name__
+        return out
     out.window_from, out.window_to = pl.span
     if pl.skipped:
         out.props["skipped_truncated"] = pl.skipped
@@ -819,6 +824,9 @@ def collect(
             err.error_class,
             err.status,
         )
+    except Exception as err:  # noqa: BLE001 -- keep what was read, flag the window
+        out.state, out.error_class = "partial", "client"
+        out.props["internal_error"] = type(err).__name__
     out.rows = sorted(seen.values(), key=lambda r: (r["updated_at"], r["number"]))
     if skipped:
         out.props["truncated_seconds"] = ",".join(
@@ -861,9 +869,10 @@ def watermark(client, db: str, host: str, repo_id: str) -> datetime | None:
     Failed (partial, error) and skipped runs never advance it, so whatever they missed is read again; a reconcile
     or backfill never advances it either, because it may cover only part of the time since the last poll.
     window_to is the run's own clock, so the maximum is used instead of the latest row: a step back in time or
-    two runs in one second cannot make a later clean run fail to count."""
+    two runs in one second cannot make a later clean run fail to count. It is capped by the server's insert time,
+    so a collector clock set ahead cannot push the mark into the future and skip a later gap."""
     row = client.query(
-        f"SELECT max(window_to) FROM {GhFetchStatus.qualified(db)} "
+        f"SELECT max(least(window_to, audit_timestamp)) FROM {GhFetchStatus.qualified(db)} "
         "WHERE host = {h:String} AND repo_id = {r:String} AND entity = 'pr' "
         "AND mode = 'poll' AND state IN ('ok', 'truncated')",
         parameters={"h": host, "r": repo_id},
@@ -944,6 +953,12 @@ def run(
         for host, repo in cfg.repos
         if not only or f"{host}/{repo}" in only or repo in only
     ]
+    if only and not todo:
+        print(
+            f"[error] --repo matches no configured repo: {sorted(only)}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     status, budget, stopped = 0, False, set()
     for host, repo in todo:
         if host in stopped:
@@ -1054,40 +1069,64 @@ def _month(value: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--database", default="", help="default: $CLICKHOUSE_DB_V2")
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # exit 2 would read as "a repo unreadable" to a scheduler
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+
+def _common(parser, top: bool) -> None:
+    """Flags shared by every command, accepted before or after it (the later spelling wins)."""
+    d = (lambda v: v) if top else (lambda v: argparse.SUPPRESS)
+    parser.add_argument("--config", default=d(None))
+    parser.add_argument("--database", default=d(""), help="default: $CLICKHOUSE_DB_V2")
     parser.add_argument(
-        "--repo", action="append", help="host/owner/name or owner/name; repeatable"
+        "--repo",
+        action="append",
+        default=d(None),
+        help="host/owner/name or owner/name; repeatable",
     )
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", default=d(False))
     parser.add_argument(
-        "--min-interval", type=float, default=1.0, help="seconds between requests"
+        "--min-interval", type=float, default=d(1.0), help="seconds between requests"
     )
     parser.add_argument(
-        "--reserve", type=int, default=100, help="stop at this many requests left"
+        "--reserve", type=int, default=d(100), help="stop at this many requests left"
     )
-    parser.add_argument("--wait-for-reset", action="store_true")
+    parser.add_argument("--wait-for-reset", action="store_true", default=d(False))
     parser.add_argument(
         "--max-wait",
         type=float,
-        default=900.0,
+        default=d(900.0),
         help="stop (exit 4) rather than wait longer than this many seconds for a rate limit",
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+
+
+def main(argv=None) -> int:
+    parser = _Parser(description=__doc__.splitlines()[0])
+    _common(parser, True)
+    sub = parser.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
     p = sub.add_parser("poll")
+    _common(p, False)
     p.add_argument("--overlap-days", type=float, default=1.0)
     p.add_argument("--max-catchup-days", type=float, default=35.0)
     r = sub.add_parser("reconcile")
+    _common(r, False)
     r.add_argument("--days", type=float, default=35.0)
     b = sub.add_parser("backfill")
+    _common(b, False)
     b.add_argument(
         "--from", dest="since", type=_month, required=True, help="YYYY-MM or a date"
     )
     args = parser.parse_args(argv)
+    if not args.config:
+        parser.error("--config is required")
 
-    cfg = Config.load(args.config)
+    try:
+        cfg = Config.load(args.config)
+    except ConfigError as err:
+        print(f"[error] {err}", file=sys.stderr)
+        return EXIT_USAGE
     clients: dict[str, Client] = {}
     for name in {h for h, _ in cfg.repos}:
         host = cfg.hosts[name]
@@ -1112,7 +1151,10 @@ def main(argv=None) -> int:
         store, db = connect(args.database)
     now = datetime.now(timezone.utc).replace(microsecond=0)
     if args.cmd == "backfill" and args.since >= now:
-        sys.exit(f"[error] --from {args.since:%Y-%m-%d} is not before now")
+        print(
+            f"[error] --from {args.since:%Y-%m-%d} is not before now", file=sys.stderr
+        )
+        return EXIT_USAGE
     return run(
         cfg,
         clients,

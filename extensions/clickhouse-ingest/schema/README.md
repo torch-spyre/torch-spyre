@@ -85,6 +85,10 @@ Applying them in filename order works from an empty database.
   `needs_reconcile = 1` is a property of that one row; `v_gh_pr_open_truncations` lists the seconds still open,
   meaning no reconcile or backfill that covers the second has since finished `ok` (one that meets the second again
   records it again). A PR missed because it was updated while its window was being paged is read by the next poll.
+- Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
+  duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
+- Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
+  rate limit, 64 a usage or config error (bad flags, bad config, a `--repo` that matches nothing).
 - No append-only event table (draft, ready, reopen transitions) is included: no metric in the views needs
   history, and timeline ingest would widen the GraphQL cost. Revisit when defects trends are scoped
   (a `gh_pr_events` table keyed the same way).
