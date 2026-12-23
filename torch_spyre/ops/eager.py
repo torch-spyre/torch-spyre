@@ -1387,12 +1387,8 @@ def spyre__copy_from(self, dst, non_blocking=False):
             eval_frame, "_is_eager_on_nested_compile", None
         )
 
-        if (
-            torch._C._dispatch_tls_is_dispatch_key_excluded("Python")
-            or (
-                is_eager_on_nested_compile is not None
-                and is_eager_on_nested_compile()
-            )
+        if torch._C._dispatch_tls_is_dispatch_key_excluded("Python") or (
+            is_eager_on_nested_compile is not None and is_eager_on_nested_compile()
         ):
             cpu_tmp = self.to("cpu")
             copy_tensor(cpu_tmp, dst, non_blocking)

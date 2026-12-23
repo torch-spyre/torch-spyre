@@ -538,24 +538,6 @@ flex::HostComputeBuffer* SpyreStream::launchHostCompute(
   return resolveRuntimeHandle()->launchOperation(params);
 }
 
-flex::CorrectionReservationHandle SpyreStream::reserveCorrections(
-    const std::vector<size_t>& sizes) const {
-  RECORD_FUNCTION("launch::ReserveCorrections", {});
-  return resolveRuntimeHandle()->reserveCorrections(sizes);
-}
-
-size_t SpyreStream::correctionArenaCapacity() const {
-  return resolveRuntimeHandle()->correctionArenaCapacity();
-}
-
-void SpyreStream::validateCorrectionSizes(const std::vector<size_t>& sizes) const {
-  resolveRuntimeHandle()->validateCorrectionSizes(sizes);
-}
-
-flex::CorrectionArenaUsage SpyreStream::correctionArenaUsage() const {
-  return resolveRuntimeHandle()->correctionArenaUsage();
-}
-
 namespace {
 
 using CorrectionKey = std::pair<uint64_t, uint64_t>;
@@ -628,8 +610,11 @@ void SpyreStream::launch(const JobPlan& plan,
 
   // Two-stream overlap topology:
   //   S_dev  = this stream (the default) — Compute (+ D2H).
-  //   S_prep = the persistent host-compute stream — HostCompute + separate H2D.
-  // Batched correction uploads instead travel with their compute on S_dev.
+  //   S_prep = the persistent host-compute stream — correction
+  //   storage/production.
+  // Prepared corrections upload on S_dev, either in a compound submission or
+  // as separate uploads ordered before their compute. Non-folded Prep steps
+  // retain their original routing.
   // HostCompute runs inline on the caller; only uploads and compute are queued.
   // S_dev compute can overlap preparation for subsequent launches. Every op
   // keeps pipeline_barrier=true (per-stream FIFO). S_prep must be the same
@@ -644,8 +629,6 @@ void SpyreStream::launch(const JobPlan& plan,
   // JobPlanStepHostCompute::construct can capture it by value without an extra
   // copy.
   LaunchContext ctx{args, std::move(symbolic_args)};
-  const size_t max_corrections =
-      s_dev.resolveRuntimeHandle()->maxProgramCorrections();
 
   // Allocate the job's dynamic region for this execution only. Unlike
   // plan.job_allocation (allocated during PrepareKernel, alive for the
@@ -669,9 +652,16 @@ void SpyreStream::launch(const JobPlan& plan,
   // single-stream floor). Routing keys on role(), so all-Dev plans never split.
   // This switch controls stream splitting only: eligible correction batching is
   // enabled in both topologies, including the single-stream path.
+  struct CorrectionOwners {
+    std::vector<at::Tensor> tensors;
+    std::vector<std::shared_ptr<HostBuffer>> inputs;
+    std::shared_ptr<std::vector<flex::CompositeAddress>> allocations;
+    std::shared_ptr<c10::DataPtr> dynamic;
+  };
+  ctx.correction_owners = std::make_shared<CorrectionOwners>(CorrectionOwners{
+      args, plan.pinned_buffers, plan.allocation_owner, ctx.dynamic_alloc});
   const bool should_split = get_hazard_tracker_enabled();
   CorrectionDestinationLock destination_lock;
-  size_t correction_reservation_end = 0;
   for (size_t i = 0; i < plan.steps.size(); ++i) {
     const auto& step = plan.steps[i];
     const auto kind = classifyStep(*step);
@@ -691,51 +681,24 @@ void SpyreStream::launch(const JobPlan& plan,
              classifyStep(*plan.steps[end]) == StepKind::HostCompute) {
         ++end;
       }
-      // Preflight the entire group, including the separate-upload fallback,
-      // before any producer can reserve storage or submit an upload.
-      std::vector<size_t> sizes;
-      sizes.reserve(end - i);
-      for (size_t j = i; j < end; ++j) {
-        const auto& host_compute =
-            static_cast<const JobPlanStepHostCompute&>(*plan.steps[j]);
-        host_compute.validateDestination();
-        sizes.push_back(host_compute.correctionSize());
-      }
-      target.validateCorrectionSizes(sizes);
-
-      // Hold the destinations until the consuming compute is admitted.
+      // Only adjacent producers followed immediately by their consumer are
+      // folded. Keep the legacy admission lock for non-folded paths too; Flex
+      // supplies the completion dependencies for prepared groups, independently
+      // of this lock.
       destination_lock.acquire(plan, i, end);
-
-      // Reserve the whole group at once, but only if it can be batched and fits
-      // in the arena. Otherwise each step reserves its own buffer and uploads
-      // before the next reservation, so no partial group is ever held while
-      // waiting.
-      ctx.batch_program_corrections = false;
-      ctx.correction_reservation.reset();
-      ctx.next_correction = 0;
-      correction_reservation_end = end;
-      const size_t count = end - i;
-      const size_t batch_limit =
-          std::min(max_corrections, target.correctionArenaCapacity());
-      if (max_corrections > 0 && end < plan.steps.size() &&
-          classifyStep(*plan.steps[end]) == StepKind::Compute &&
-          count <= batch_limit) {
-        ctx.correction_reservation = target.reserveCorrections(sizes);
-        ctx.batch_program_corrections = true;
+      if (end < plan.steps.size() &&
+          classifyStep(*plan.steps[end]) == StepKind::Compute) {
+        ctx.correction_preparation.emplace();
+        ctx.correction_preparation->producer_stream =
+            target.resolveRuntimeHandle();
       }
     }
     step->construct(ctx, target);
-    if (kind == StepKind::HostCompute && i + 1 == correction_reservation_end) {
-      // Flex owns consumed buffers; release any unconsumed reservation at this
-      // group boundary.
-      ctx.correction_reservation.reset();
-      ctx.next_correction = 0;
-    }
     if (kind == StepKind::Compute) {
       destination_lock.release();
     }
   }
-  TORCH_CHECK(ctx.program_corrections.empty(),
+  TORCH_CHECK(!ctx.correction_preparation,
               "Program correction has no consuming compute step");
 }
 

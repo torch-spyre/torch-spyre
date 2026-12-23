@@ -27,10 +27,12 @@
 #include <util/utils.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>     // std::getenv
 #include <filesystem>  // NOLINT(build/c++17)
 #include <flex/flex.hpp>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -74,6 +76,15 @@
 namespace fs = std::filesystem;
 
 namespace spyre {
+
+// A native blocking point inside the host-compute binding's GIL-release scope.
+// Arena admission itself is tested privately in Flex.
+struct HostComputeGilGate {
+  std::atomic<bool> entered{false};
+  std::atomic<bool> released_once{false};
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+};
 
 static constexpr int32_t kSpyreTensorLayoutPickleVersion = 5;
 static constexpr int32_t kPoolDescriptorPickleVersion = 1;
@@ -922,26 +933,22 @@ PYBIND11_MODULE(_C, m) {
   m.def("synchronize", &spyre::synchronizeDevice,
         py::arg("device") = py::none(), "Synchronize a device or all devices");
 
-  // Test seams for a deterministic blocked-reader/GIL test. The capsule owns
-  // only C++ state; destroying it releases capacity without a Python callback.
-  m.def("_reserve_corrections_for_test", [](const std::vector<size_t>& sizes) {
-    auto holder = std::make_unique<flex::CorrectionReservationHandle>();
-    {
-      py::gil_scoped_release release;
-      *holder = spyre::getCurrentStream().reserveCorrections(sizes);
-    }
-    py::capsule result(holder.get(), [](void* pointer) {
-      delete static_cast<flex::CorrectionReservationHandle*>(pointer);
+  m.def("_host_compute_gate_for_test", []() {
+    return py::capsule(new spyre::HostComputeGilGate, [](void* pointer) {
+      delete static_cast<spyre::HostComputeGilGate*>(pointer);
     });
-    holder.release();
-    return result;
   });
-  m.def("_correction_arena_usage", []() {
-    auto stream = spyre::getCurrentStream();
-    const auto usage = stream.correctionArenaUsage();
-    return py::make_tuple(usage.busy_slots, usage.waiting_groups,
-                          usage.effective_capacity);
-  });
+  m.def(
+      "_release_host_compute_gate_for_test",
+      [](py::capsule capsule, bool force) {
+        auto* gate =
+            static_cast<spyre::HostComputeGilGate*>(capsule.get_pointer());
+        const bool entered = gate->entered.load();
+        if ((entered || force) && !gate->released_once.exchange(true))
+          gate->release.set_value();
+        return entered;
+      },
+      py::arg("gate"), py::arg("force") = false);
 
   // Expose SpyreStream class to Python
   py::class_<spyre::SpyreStream>(m, "_SpyreStreamBase")
@@ -1136,7 +1143,8 @@ PYBIND11_MODULE(_C, m) {
   // of the stable public API.
   m.def(
       "_host_compute_bytes",
-      [](const std::string& hcm_json, size_t correction_size) {
+      [](const std::string& hcm_json, size_t correction_size,
+         py::object gate_object) {
         auto hcm = std::make_unique<deeptools::Hcm>();
         TORCH_CHECK(hcm->importJsonStr(hcm_json), "Failed to import Hcm");
         auto handle = flex::createHostComputeHandle(std::move(hcm));
@@ -1151,8 +1159,19 @@ PYBIND11_MODULE(_C, m) {
         std::unique_ptr<flex::HostComputeBuffer,
                         decltype(&flex::destroyHostComputeBuffer)>
             buffer(nullptr, flex::destroyHostComputeBuffer);
+        auto* gate =
+            gate_object.is_none()
+                ? nullptr
+                : static_cast<spyre::HostComputeGilGate*>(
+                      py::cast<py::capsule>(gate_object).get_pointer());
         {
           py::gil_scoped_release release;
+          if (gate) {
+            gate->entered.store(true);
+            TORCH_CHECK(gate->released.wait_for(std::chrono::seconds(10)) ==
+                            std::future_status::ready,
+                        "host compute GIL gate timed out");
+          }
           // Flex waits for arena capacity and produces the bytes synchronously.
           buffer.reset(spyre::getCurrentStream().launchHostCompute(params));
         }
@@ -1160,6 +1179,7 @@ PYBIND11_MODULE(_C, m) {
                          buffer->size());
       },
       py::arg("hcm_json"), py::arg("correction_size"),
+      py::arg("gate") = py::none(),
       "Test-only: run one HostCompute (no args) and return the produced "
       "bytes.");
 

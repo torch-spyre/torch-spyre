@@ -89,7 +89,7 @@ class TestLaunchJobPlan(TestCase):
         _run_compiled_op("mul")
 
     def test_program_corrections_on_repeated_launches(self):
-        """Corrections survive queued launches; VF uploads travel with compute."""
+        """Prepared corrections survive repeated launches and produce correct outputs."""
         torch._dynamo.reset()
         torch.manual_seed(42)
 
@@ -121,12 +121,10 @@ class TestLaunchJobPlan(TestCase):
             torch.testing.assert_close(output.cpu(), fn(*pair), atol=0.01, rtol=0.1)
 
         names = {event.name for event in prof.events()}
-        self.assertIn("launch::HostCompute", names)
         self.assertIn("launch::Compute", names)
-        if os.environ.get("FLEX_DEVICE") == "VF":
-            self.assertNotIn("launch::H2D", names)
-        elif os.environ.get("FLEX_DEVICE") == "PF":
-            self.assertIn("launch::H2D", names)
+        # Prepared uploads are internal to Flex; Torch no longer emits H2D scopes
+        # for this group. Backend-specific compound/fallback behavior is tested in Flex.
+        self.assertNotIn("launch::H2D", names)
 
     def test_concurrent_launches_share_correction_arena(self):
         """Use explicit streams and a simultaneous start for cached launches.
@@ -166,16 +164,15 @@ class TestLaunchJobPlan(TestCase):
         device_inputs = [tuple(t.to("spyre") for t in pair) for pair in inputs]
         compiled(*device_inputs[0])  # compile on the main thread
         torch.spyre.synchronize()
-        if require_depth_one and torch_spyre._C._correction_arena_usage()[2] != 1:
-            self.skipTest("requires an effective pooled correction arena depth of 1")
+        if require_depth_one:
+            self.assertEqual(os.environ.get("SPYRE_CORRECTION_ARENA_DEPTH"), "1")
 
         results = [None] * len(device_inputs)
         errors = []
         tracking = torch_spyre._C.get_hazard_tracker_enabled()
         shared_stream = torch.Stream("spyre")
         streams = [
-            torch.Stream("spyre") if tracking else shared_stream
-            for _ in device_inputs
+            torch.Stream("spyre") if tracking else shared_stream for _ in device_inputs
         ]
         start = threading.Barrier(len(device_inputs) + 1, timeout=30)
 
@@ -349,56 +346,46 @@ class TestLaunchJobPlan(TestCase):
                 json.dumps({"vdci": {}, "senConstants": []}), 128
             )
 
-    @pytest.mark.skipif(
-        os.environ.get("SPYRE_CORRECTION_ARENA_DEPTH") != "1",
-        reason="requires SPYRE_CORRECTION_ARENA_DEPTH=1 at process startup",
-    )
-    def test_host_reader_releases_gil_while_waiting_for_arena(self):
-        """Python can release the slot that a C++ host reader is waiting for."""
+    def test_host_reader_releases_gil_during_native_wait(self):
+        """The binding releases the GIL while native host-compute work blocks.
+
+        Flex separately tests actual arena admission and waiter wakeups. This
+        native gate deterministically verifies the Python-specific half without
+        exposing Flex's private arena diagnostics.
+        """
         payload = b"\x53" * 16
         hcm = json.dumps(self._payload_hcm(payload))
-        # Initialize the runtime with the process's configured arena depth.
-        torch_spyre._C._host_compute_bytes(hcm, 128)
-        torch.spyre.synchronize()
-        reader_stream = torch.Stream("spyre")
-        with reader_stream, _deadlock_deadline(30):
-            held = None
-            reader = None
-            result = []
-            errors = []
+        gate = torch_spyre._C._host_compute_gate_for_test()
+        result, errors = [], []
+
+        def read():
             try:
-                _, _, capacity = torch_spyre._C._correction_arena_usage()
-                if capacity != 1:
-                    self.skipTest("requires an effective pooled correction arena depth of 1")
-                held = torch_spyre._C._reserve_corrections_for_test([1024])
-                self.assertEqual(torch_spyre._C._correction_arena_usage(), (1, 0, 1))
+                result.append(torch_spyre._C._host_compute_bytes(hcm, 128, gate))
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
 
-                def read():
-                    try:
-                        with reader_stream:
-                            result.append(torch_spyre._C._host_compute_bytes(hcm, 128))
-                    except Exception as error:  # noqa: BLE001
-                        errors.append(error)
-
-                reader = threading.Thread(target=read)
-                reader.start()
+        with _deadlock_deadline(30):
+            reader = threading.Thread(target=read)
+            reader.start()
+            released = False
+            try:
                 deadline = time.monotonic() + 5
-                while torch_spyre._C._correction_arena_usage()[1] != 1:
-                    self.assertLess(time.monotonic(), deadline, "reader never waited")
+                while not released:
+                    released = torch_spyre._C._release_host_compute_gate_for_test(gate)
+                    if released:
+                        break
+                    self.assertLess(
+                        time.monotonic(), deadline, "native reader never entered"
+                    )
                     time.sleep(0.001)
-                self.assertTrue(reader.is_alive())
-                self.assertEqual(result, [])
-                # Reaching here while the reader is blocked proves GIL progress.
-                held = None
                 reader.join(timeout=5)
                 self.assertFalse(reader.is_alive())
                 self.assertEqual(errors, [])
                 self.assertEqual(result, [payload + b"\x00" * 112])
-                self.assertEqual(torch_spyre._C._correction_arena_usage()[:2], (0, 0))
             finally:
-                held = None
-                if reader is not None:
-                    reader.join(timeout=5)
+                if not released:
+                    torch_spyre._C._release_host_compute_gate_for_test(gate, True)
+                reader.join(timeout=5)
                 torch.spyre.synchronize()
 
 

@@ -176,7 +176,8 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                  &program_address_, std::move(tensor_allocs), name_,
                  bootstrap_offset_, {}, /*op_name=*/"", dynamic_address),
              flex::destroyComputeParams);
-  params->program_corrections = std::move(ctx.program_corrections);
+  params->correction_preparation = std::move(ctx.correction_preparation);
+  ctx.correction_preparation.reset();
   params->pipeline_barrier = pipeline_barrier_;
   if (ctx.dynamic_alloc) {
     // Keeps the allocation alive until flex runs the completion callback for
@@ -185,6 +186,16 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                            void*, const flex::FlexCallbackMetadata*) {};
   }
   stream.launchCompute(params.get());
+  if (params->correction_preparation) {
+    auto& counters = correction_upload_counters();
+    for (const auto& producer : params->correction_preparation->producers) {
+      ++counters.launches;
+      counters.bytes_full += producer.correction_size;
+      counters.bytes_sent += producer.uploaded_size;
+      if (producer.uploaded_size < producer.correction_size)
+        ++counters.prefixed;
+    }
+  }
 }
 
 void JobPlanStepCompute::write(std::ostream& os) const {
@@ -271,11 +282,10 @@ std::pair<uint64_t, uint64_t> JobPlanStepHostCompute::destinationKey() const {
 }
 
 void JobPlanStepHostCompute::validateDestination() const {
-  TORCH_CHECK(
-      correction_size_ == device_address_.total_size(),
-      "HostCompute correction size ", correction_size_,
-      " does not match its destination allocation size ",
-      device_address_.total_size());
+  TORCH_CHECK(correction_size_ == device_address_.total_size(),
+              "HostCompute correction size ", correction_size_,
+              " does not match its destination allocation size ",
+              device_address_.total_size());
 }
 
 bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
@@ -431,11 +441,9 @@ bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
   return true;
 }
 
-void JobPlanStepHostCompute::construct(LaunchContext& ctx,
-                                       const SpyreStream& stream) const {
-  // Check the destination before reserving or producing anything.
+flex::CorrectionProducer JobPlanStepHostCompute::describeCorrection(
+    const LaunchContext& ctx) const {
   validateDestination();
-
   std::vector<flex::HostComputeArg> args;
   bool symbolic = false;
 
@@ -454,17 +462,36 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     }
   }
 
-  // Flex exclusively claims the selected entry, or reserves one automatically
-  // for a separate upload.
+  flex::CorrectionProducer producer;
+  producer.handle = handle_;
+  producer.args = std::move(args);
+  producer.input_buffer = input_buffer_;
+  producer.correction_size = correction_size_;
+  producer.device_address = std::make_shared<flex::CompositeAddress>(
+      device_address_.clone_non_owning());
+  producer.owners.push_back(ctx.correction_owners);
+  size_t prefix = correction_size_;
+  if (symbolic && loopCorrectionPrefix(ctx, &prefix) &&
+      prefix < correction_size_) {
+    producer.prefix_upload_size = prefix;
+  }
+  return producer;
+}
+
+void JobPlanStepHostCompute::construct(LaunchContext& ctx,
+                                       const SpyreStream& stream) const {
+  if (ctx.correction_preparation) {
+    ctx.correction_preparation->producers.push_back(describeCorrection(ctx));
+    return;
+  }
+  auto producer = describeCorrection(ctx);
+
   std::unique_ptr<flex::HostComputeParams,
                   decltype(&flex::destroyHostComputeParams)>
       params(flex::createHostComputeParams(handle_.get(), correction_size_,
-                                           input_buffer_, std::move(args)),
+                                           input_buffer_,
+                                           std::move(producer.args)),
              flex::destroyHostComputeParams);
-  params->correction_reservation = ctx.correction_reservation;
-  if (ctx.correction_reservation) {
-    params->correction_index = ctx.next_correction++;
-  }
 
   // Flex RuntimeStream::launchOperation(const HostComputeParams*) resolves
   // arguments and calls deeptools::processComputeOnHostCommand[Fast] inline
@@ -487,9 +514,8 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // the cut was measured against a separate upload only, and a batched
   // correction keeps the path it has.
   size_t upload_bytes = host_buffer->size();
-  bool cut = symbolic && !ctx.batch_program_corrections &&
-             loopCorrectionPrefix(ctx, &upload_bytes) &&
-             upload_bytes < host_buffer->size();
+  bool cut = producer.prefix_upload_size.has_value();
+  if (cut) upload_bytes = *producer.prefix_upload_size;
   if (cut) {
     cut = uploadPrefix(stream, *host_buffer, upload_bytes);
   }
@@ -502,13 +528,6 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                         << " bytes";
   if (cut) {
     counters.prefixed++;
-    return;
-  }
-
-  if (ctx.batch_program_corrections) {
-    ctx.program_corrections.push_back(
-        {std::move(host_buffer), std::make_shared<flex::CompositeAddress>(
-                                     device_address_.clone_non_owning())});
     return;
   }
 
