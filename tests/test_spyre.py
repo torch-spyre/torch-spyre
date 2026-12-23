@@ -2539,7 +2539,6 @@ class TestSpyre(TestCase):
     @parametrize(
         "view",
         [
-            subtest(lambda t: t[::40], name="rows_step_40"),
             subtest(lambda t: t[:, ::40], name="cols_step_40"),
             subtest(lambda t: t.view(-1)[::3][:42], name="flat_step_3"),
         ],
@@ -2549,9 +2548,8 @@ class TestSpyre(TestCase):
         # has fit == 1, so the split loop cannot split it into rows. A copy
         # into it used to spin in that loop until std::bad_alloc (#6981); now
         # it raises and leaves the tensor unchanged. These views' copies to
-        # the CPU take the staging path and stay correct.
-        # TODO(#7051): rows_step_40 covers whole rows; make it a positive test
-        # once copies into whole-row views are supported.
+        # the CPU take the staging path and stay correct. (d[::40] covers whole
+        # rows and is now copied: test_copy_into_whole_row_view.)
         base = self._flattened_source((64, 64), torch.float16)
         d = base.to("spyre")
         self.assertTrue(torch.equal(view(d).cpu(), view(base)))
@@ -2559,6 +2557,46 @@ class TestSpyre(TestCase):
         with self.assertRaisesRegex(RuntimeError, "cannot be split into rows"):
             view(d).copy_(new)
         self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize(
+        "shape,view",
+        [
+            subtest(((64, 64), lambda t: t[::40]), name="64x64_rows_step_40"),
+            subtest(((64, 64), lambda t: t[::32]), name="64x64_rows_step_32"),
+            subtest(((64, 64), lambda t: t[::16]), name="64x64_rows_step_16"),
+            subtest(((64, 64), lambda t: t[::2]), name="64x64_rows_step_2"),
+            subtest(((64, 64), lambda t: t[1::3]), name="64x64_rows_from_1_step_3"),
+            subtest(((128, 64), lambda t: t[::2]), name="128x64_rows_step_2_64_pieces"),
+            subtest(((64, 128), lambda t: t[3::20]), name="64x128_rows_from_3_step_20"),
+            subtest(((8, 64, 64), lambda t: t[::2]), name="8x64x64_step_2"),
+            subtest(((8, 64, 64), lambda t: t[1:3, ::32]), name="8x64x64_rows_step_32"),
+        ],
+    )
+    def test_copy_into_whole_row_view(self, shape, view):
+        # A view of whole rows with a step, such as d[::40] (rows 0 and 40), is
+        # not one run of each dim of the allocation, so a direct copy cannot
+        # describe it and the copy raised (#6981, #7355). It is now one copy
+        # with a piece per row, which writes those rows and nothing else
+        # (#7051).
+        base = self._flattened_source(shape, torch.float16)
+        d = base.to("spyre")
+        expected = base.clone()
+        new = -self._flattened_source(view(base).shape, torch.float16) - 1
+        view(d).copy_(new)
+        view(expected).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    def test_copy_into_whole_row_view_from_strided_host(self):
+        # The host source is itself a view with gaps: each piece reads its row
+        # at the host's own offset.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        host = -self._flattened_source((4, 64), torch.float16) - 1
+        new = host[::2]
+        d[::40].copy_(new)
+        expected = base.clone()
+        expected[::40] = new
+        self.assertTrue(torch.equal(d.cpu(), expected))
 
     @parametrize(
         "shape",
@@ -2582,21 +2620,21 @@ class TestSpyre(TestCase):
     @parametrize(
         "shape,view",
         [
-            subtest(((64, 64), lambda t: t[::2]), name="64x64_rows_step_2"),
-            subtest(((64, 64), lambda t: t[::16]), name="64x64_rows_step_16"),
-            subtest(((64, 64), lambda t: t[::32]), name="64x64_rows_step_32"),
             subtest(((64, 64), lambda t: t[:, ::2]), name="64x64_cols_step_2"),
             subtest(((64, 128), lambda t: t[:, ::64]), name="64x128_cols_step_64"),
-            subtest(((8, 64, 64), lambda t: t[::2]), name="8x64x64_step_2"),
             subtest(((8, 64, 64), lambda t: t[:, ::2]), name="8x64x64_rows_step_2"),
+            subtest(((130, 64), lambda t: t[::2]), name="130x64_rows_step_2"),
         ],
     )
     def test_copy_into_stepped_view_rejected(self, shape, view):
         # A direct copy moves one run of each dim of the allocation, so a copy
         # into a stepped view wrote the first rows instead (d[::32] wrote rows
-        # 0 and 1, #7355). Now it raises and leaves the tensor unchanged; its
-        # copy to the CPU stages the allocation and is right.
-        # TODO(#7051): copy into whole-row views exactly.
+        # 0 and 1, #7355). A view of whole rows is copied one piece per row
+        # (test_copy_into_whole_row_view), but not these: a column step would
+        # write part of each stick (#3976), and 8x64x64_rows_step_2 (256 rows)
+        # and 130x64_rows_step_2 (65 rows) take more than 64 pieces. They raise
+        # and leave the tensor unchanged; their copies to the CPU stage the
+        # allocation and are right.
         base = self._flattened_source(shape, torch.float16)
         d = base.to("spyre")
         self.assertTrue(torch.equal(view(d).cpu(), view(base)))
