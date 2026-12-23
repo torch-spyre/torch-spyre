@@ -73,7 +73,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     work_division_from_view,
 )
 from torch_spyre._inductor.core_mapping import CompletedReduction
-from torch_spyre._inductor.optimizer.tiling import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
     OpSpec,

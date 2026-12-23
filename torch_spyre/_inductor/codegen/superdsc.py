@@ -67,7 +67,7 @@ from torch_spyre._inductor.indirect_access import (
     is_indirect_value_tensor,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.tiling import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.op_spec import (
     DebugHandle,
     IndirectAccess,

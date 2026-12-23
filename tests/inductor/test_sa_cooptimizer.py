@@ -78,7 +78,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
     cost_expr_record,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,

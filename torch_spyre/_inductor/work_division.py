@@ -93,7 +93,7 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .optimizer.tiling import (
+from .optimizer.work_division import (
     Axis,
     CoreDivision,
     CoreDivisionAndTiling,
@@ -1260,7 +1260,7 @@ def work_division_context_for_op(
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
-    When ``tiling`` is a non-empty :class:`~.optimizer.tiling.TileSpec`
+    When ``tiling`` is a non-empty :class:`~.optimizer.work_division.TileSpec`
     the context describes the *per-tile* frame: each tiled dim's iteration
     extent is divided by its tile count, so factor domains and per-core spans
     are the tiled op's, not the whole op's. A division is only meaningful

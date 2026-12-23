@@ -52,7 +52,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     Axis,
     CoreDivision,
     CoreDivisionAndTiling,

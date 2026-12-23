@@ -102,7 +102,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .optimizer.tiling import CoreDivision, RadixAssignment
+from .optimizer.work_division import CoreDivision, RadixAssignment
 from .loop_facts import (
     access_advance,
     enclosing_loops,

@@ -21,7 +21,10 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
+from torch_spyre._inductor.optimizer.work_division import (
+    CoreDivisionAndTiling,
+    TileSpec,
+)
 
 from enum import Enum
 

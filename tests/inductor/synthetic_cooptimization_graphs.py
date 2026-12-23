@@ -56,7 +56,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 

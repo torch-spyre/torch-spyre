@@ -69,7 +69,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -745,7 +745,7 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
     the accumulator, which the apply added too. Both take the drained op's output
     split. An added op that reads another planned op too takes none, whether the
     solve divided that op or not (``buf2``)."""
-    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
     from torch_spyre._inductor.work_division_constraints import (
         JOINT_TILING_AND_DIVISION_ATTR,
     )
@@ -1103,7 +1103,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
     from types import SimpleNamespace
 
-    from torch_spyre._inductor.optimizer.tiling import TileSpec
+    from torch_spyre._inductor.optimizer.work_division import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
     op = SimpleNamespace(

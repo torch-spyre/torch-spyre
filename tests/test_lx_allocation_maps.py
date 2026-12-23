@@ -184,7 +184,7 @@ import os
 from types import SimpleNamespace
 
 import torch
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver

@@ -28,7 +28,7 @@ import torch
 from torch_spyre import _C
 
 from .constants import IDENTITY_OP
-from .optimizer.tiling import CoreDivision
+from .optimizer.work_division import CoreDivision
 
 
 LX_RELAYOUT_INFO_KEY = "lx_relayout_certified"

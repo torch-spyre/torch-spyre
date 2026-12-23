@@ -101,7 +101,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     Axis,
     CoreDivision,
     CoreDivisionAndTiling,

@@ -128,7 +128,7 @@ from .loop_facts import (
     is_looped,
     strict_loop_vars,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from .op_spec import (
     IndirectAccess,
     LX_RELAYOUT_INFO_KEY,

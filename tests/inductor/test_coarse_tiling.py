@@ -116,7 +116,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -7234,7 +7234,7 @@ class TestPredictFrame(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionBuffer,
         )
-        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+        from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
         op = self._reading_rows((10, 64), held=12, name="sized")
         even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
@@ -9040,7 +9040,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.plan_solver import (
             _check_in_place_relationships,
         )
-        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+        from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
         ops = [
             _LoopOp("carry"),

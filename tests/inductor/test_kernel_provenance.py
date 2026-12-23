@@ -33,7 +33,7 @@ from torch_spyre._C import (
     SymbolicArgKind,
 )
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
-from torch_spyre._inductor.optimizer.tiling import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.op_spec import (
     CountSource,
     DebugHandle,

@@ -28,7 +28,7 @@ from sympy import Integer, Symbol
 
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config
-from torch_spyre._inductor.optimizer.tiling import CoreDivision
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
     IndirectAccess,

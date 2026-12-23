@@ -58,7 +58,7 @@ from torch_spyre._inductor.op_spec import (
     TensorArg,
     LX_RELAYOUT_INFO_KEY,
 )
-from torch_spyre._inductor.optimizer.tiling import Axis, CoreDivision
+from torch_spyre._inductor.optimizer.work_division import Axis, CoreDivision
 from torch_spyre._inductor.pass_utils import PerCoreView, per_core_views_equal
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 from torch_spyre._inductor.views import (

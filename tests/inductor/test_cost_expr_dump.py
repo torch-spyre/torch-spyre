@@ -33,7 +33,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,

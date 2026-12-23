@@ -510,7 +510,7 @@ def staged_transport_graph():
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.loop_node import LoopMember
     from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
-    from torch_spyre._inductor.optimizer.tiling import CoreDivision
+    from torch_spyre._inductor.optimizer.work_division import CoreDivision
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
     from torch_spyre._inductor.propagate_hints import DimHint
 
@@ -893,7 +893,9 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 CoreDivisionBuffer,
                 RelayoutCopyBuffer,
             )
-            from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+            from torch_spyre._inductor.optimizer.work_division import (
+                CoreDivisionAndTiling,
+            )
 
             build = allocator._build_cd_bound_buffers
 

@@ -28,7 +28,10 @@ from sympy import Expr, Integer, Mod, Symbol, floor, sympify
 from sympy.utilities.misc import as_int
 
 from torch_spyre._C import DataFormats, get_device_size_in_bytes
-from torch_spyre._inductor.optimizer.tiling import CoreDivision, PartitionAssignment
+from torch_spyre._inductor.optimizer.work_division import (
+    CoreDivision,
+    PartitionAssignment,
+)
 from .op_spec import TensorArg
 from .slice_ownership import factor_slice_axis, project_slice_axis
 

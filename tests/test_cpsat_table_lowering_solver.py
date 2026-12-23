@@ -31,7 +31,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
