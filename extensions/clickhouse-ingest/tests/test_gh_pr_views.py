@@ -15,7 +15,6 @@
 """schema/93 on chdb with synthetic PRs: the creation-month and first-review views, values computed by hand."""
 
 import json
-import math
 from datetime import datetime, timedelta
 
 import pytest
@@ -70,7 +69,7 @@ def _pr(
 def test_created_monthly_counts_by_creation_month_with_the_splits(s):
     for row in (
         _pr(1),
-        _pr(2, author_kind="bot"),
+        _pr(2, author_kind="bot", is_revert=1),
         _pr(3, author_kind="agent"),
         _pr(4, author_kind="ghost", author_key=""),
         _pr(5, head_ref_kind="promotion"),
@@ -88,7 +87,7 @@ def test_created_monthly_counts_by_creation_month_with_the_splits(s):
     }
     r1 = got[("h1", "org/r1", "2026-01-01")]
     assert {k: r1[k] for k in r1 if k.startswith("created")} == {
-        "created": 8, "created_human": 4, "created_bot": 2, "created_agent": 1, "created_ghost": 1,
+        "created": 8, "created_revert": 1, "created_human": 4, "created_bot": 2, "created_agent": 1, "created_ghost": 1,
         "created_promotion": 1, "created_backport": 2,
         "created_human_promotion": 1, "created_human_backport": 1,
     }  # fmt: skip
@@ -163,11 +162,34 @@ def test_first_review_human_cut_is_nan_when_only_bots_were_reviewed(s):
     row = _rows(s, "SELECT * FROM v_gh_pr_first_review_monthly")[0]
     assert (row["reviewed"], row["reviewed_human"]) == (1, 0)
     assert row["ttfr_h_median_all"] == pytest.approx(2.0)
-    human = [row["ttfr_h_median_human"], row["ttfr_h_p90_human"]]
-    assert all(
-        v is None or (isinstance(v, float) and math.isnan(v)) or v == "nan"
-        for v in human
+    # JSON renders nan as null, so ask the engine: NaN, not NULL
+    nan = _rows(
+        s,
+        "SELECT isNaN(ttfr_h_median_human) AS m, isNaN(ttfr_h_p90_human) AS p, "
+        "isNull(ttfr_h_median_human) AS mn FROM v_gh_pr_first_review_monthly",
     )
+    assert nan == [{"m": 1, "p": 1, "mn": 0}]
+
+
+def test_a_review_before_creation_is_left_out(s):
+    _insert(s, _pr(1, review_h=4))
+    _insert(s, _pr(2, review_h=-5))
+    row = _rows(s, "SELECT * FROM v_gh_pr_first_review_monthly")[0]
+    assert row["reviewed"] == 1
+    assert row["ttfr_h_median_all"] == pytest.approx(4.0)
+    assert row["ttfr_h_p90_all"] == pytest.approx(4.0)
+
+
+def test_first_review_month_is_the_utc_creation_month(s):
+    _insert(s, _pr(1, created="2026-01-31 23:30:00", review_h=48))
+    _insert(s, _pr(2, created="2026-02-01 00:00:00", review_h=1))
+    got = _rows(
+        s, "SELECT month, reviewed FROM v_gh_pr_first_review_monthly ORDER BY month"
+    )
+    assert got == [
+        {"month": "2026-01-01", "reviewed": 1},
+        {"month": "2026-02-01", "reviewed": 1},
+    ]
 
 
 def test_first_review_uses_the_newest_version(s):
@@ -177,24 +199,48 @@ def test_first_review_uses_the_newest_version(s):
     assert got == [{"ttfr_h_median_all": 10.0}]
 
 
-def test_the_parity_query_sums_the_merged_view_per_host_and_month(s):
-    for n, over in enumerate(({}, {"author_kind": "bot"}, {"repo": "org/r2"}), start=1):
-        _insert(
-            s,
-            _pr(
-                n,
-                state="merged",
-                merged_at="2026-01-12 00:00:00",
-                closed_at="2026-01-12 00:00:00",
-                **over,
-            ),
-        )
-    sql = (SCHEMA_DIR / "parity" / "gh_pr_merged_by_host.sql").read_text()
-    sql = sql.replace("{from_month:Date}", "'2026-01-01'").replace(
-        "{to_month:Date}", "'2026-01-01'"
+def test_the_parity_query_is_per_host_and_month_in_order(s):
+    merged = {"state": "merged", "closed_at": "2026-01-12 00:00:00"}
+    rows = (
+        _pr(1, merged_at="2026-01-12 00:00:00", review_h=None, **merged),
+        _pr(2, merged_at="2026-01-12 00:00:00", author_kind="bot", **merged),
+        _pr(
+            3,
+            merged_at="2026-01-12 10:00:00",
+            author_kind="ghost",
+            author_key="",
+            repo="org/r2",
+            **merged,
+        ),
+        _pr(4, merged_at="2026-01-12 00:00:00", author_kind="agent", **merged),
+        _pr(5, merged_at="2026-02-12 00:00:00", **merged),
+        _pr(6, merged_at="2026-01-12 00:00:00", host="h0", repo="org/z1", **merged),
+        _pr(7, merged_at="2025-12-12 00:00:00", **merged),
     )
-    got = _rows(s, sql.rstrip().rstrip(";"))
-    assert len(got) == 1
-    assert {k: got[0][k] for k in ("host", "month", "merged", "merged_human", "merged_bot", "repos")} == {
-        "host": "h1", "month": "2026-01-01", "merged": 3, "merged_human": 2, "merged_bot": 1, "repos": 2,
-    }  # fmt: skip
+    for row in rows:
+        _insert(s, row)
+    sql = (
+        (SCHEMA_DIR / "parity" / "gh_pr_merged_by_host.sql")
+        .read_text()
+        .rstrip()
+        .rstrip(";")
+    )
+    s.query("SET param_from_month = '2026-01-01'")
+    s.query("SET param_to_month = '2026-02-01'")
+    got = _rows(s, sql)
+    assert [(r["host"], r["month"]) for r in got] == [
+        ("h0", "2026-01"),
+        ("h1", "2026-01"),
+        ("h1", "2026-02"),
+    ]
+    jan = got[1]
+    assert (jan["merged"], jan["merged_excl_bot"], jan["merged_excl_bot_ghost"]) == (
+        4,
+        3,
+        2,
+    )
+    assert (jan["merged_human"], jan["merged_agent"]) == (1, 1)
+    # human hours: PR1 created 2026-01-10 merged 01-12 = 48 h, the only human PR in h1/2026-01
+    assert jan["tt_merge_h_median"] == pytest.approx(48.0)
+    assert jan["tt_merge_h_p90"] == pytest.approx(48.0)
+    assert got[0]["merged"] == 1
