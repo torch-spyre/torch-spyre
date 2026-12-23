@@ -550,6 +550,48 @@
         "system.max_num_batched_tokens"
       ],
       "description": "The per-step token budget for the whole batch. Distinct from prefill_chunk_size, which caps one request's prefill chunk."
+    },
+    {
+      "name": "dtype",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Model compute dtype as the engine resolved it."
+    },
+    {
+      "name": "spyre_devices",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Comma-separated device indices the run used."
+    },
+    {
+      "name": "prefix_caching_enabled",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Whether prefix caching was enabled: `true` or `false`."
+    },
+    {
+      "name": "speculative_decoding",
+      "type": "string",
+      "role": "context",
+      "stability": "development",
+      "description": "Speculative decoding method, `enabled` when none is named, `none` when unset, `invalid` when unparsable."
+    },
+    {
+      "name": "actual_input_len",
+      "type": "number",
+      "role": "context",
+      "stability": "development",
+      "description": "Measured mean input tokens per completed request; never the hashed input_len."
+    },
+    {
+      "name": "actual_output_len",
+      "type": "number",
+      "role": "context",
+      "stability": "development",
+      "description": "Measured mean output tokens per completed request; never the hashed output_len."
     }
   ]
 }
