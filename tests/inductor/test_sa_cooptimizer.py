@@ -74,12 +74,14 @@ from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 from cooptimization_capture_loader import load_captures
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCharge,
+    cost_expr_record,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-    cost_expr_record,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (
@@ -1901,6 +1903,18 @@ class ReorderSweepTest(TestCase):
                 )
                 self.assertEqual(list(fresh.addresses), list(s.packer.addresses), tag)
                 self.assertEqual(fresh.quality(), s.packer.quality(), tag)
+
+    def test_seed_buffers_carry_the_served_reads(self):
+        """The FirstFit seed's buffers are copies; they must keep ``served_reads``,
+        or the seed would see the flat count of a loop read."""
+        case, gi, buffers = next(iter(_all_cases()))
+        buffers = copy.deepcopy(buffers)
+        for i, b in enumerate(buffers):
+            b.served_reads = i + 7
+        s = _primed(buffers, max(1, _seed_footprint(buffers)))
+        sizes = [s._per_core_size(i, s.chosen[i]) for i in range(len(s._bufs))]
+        got = [b.served_reads for b in s._lifetime_buffers(sizes)]
+        self.assertEqual(got, [b.served_reads for b in s._bufs], f"{case}[{gi}]")
 
     def test_cold_sweep_takes_a_non_worsening_position_when_one_exists(self):
         """At a temperature that accepts nothing uphill, the sweep must accept some

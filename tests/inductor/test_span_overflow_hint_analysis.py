@@ -90,7 +90,8 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.loop_facts import enclosing_loops
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.pass_utils import IndirectSide
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
     ChunkingInfo,
     SpanOverflowTileLevel,
@@ -170,6 +171,12 @@ def _output_write_dep(name, shape, layout):
 
 def _default_read_writes_for_output(name, shape, layout):
     return SimpleNamespace(reads=set(), writes={_output_write_dep(name, shape, layout)})
+
+
+# Stands in for indirect_info_from_op(op) on an op with an indirect read.
+_GATHER_INFO = SimpleNamespace(load=IndirectSide(present=True))
+# Stands in for indirect_info_from_op(op) whose layout side sizes no symbol.
+_EMPTY_SIZES_INFO = SimpleNamespace(layout_side=IndirectSide(present=True))
 
 
 def _pointwise_op(shape, name="buf0"):
@@ -601,8 +608,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 lambda layout, dep, indirect: list(producer_coords),
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -743,8 +750,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -806,8 +813,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -868,8 +875,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.coarse_tile_span_overflow._bmm_k_symbol",
@@ -940,8 +947,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1014,8 +1021,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1059,8 +1066,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1109,8 +1116,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1218,8 +1225,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1264,8 +1271,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1340,8 +1347,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1399,8 +1406,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1499,8 +1506,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1567,8 +1574,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1633,8 +1640,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1756,8 +1763,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.coarse_tile_span_overflow._bmm_k_symbol",
@@ -1920,8 +1927,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -2092,8 +2099,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
         ):
@@ -2278,14 +2285,15 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         op.get_read_writes.return_value = SimpleNamespace(
             reads={MemoryDep("idx", h, (h,), (_E2E_SHAPE[1],))}, writes=writes
         )
-        access = SimpleNamespace(args=(SimpleNamespace(name="idx"),))
         overflow = _overflowing_candidate()
 
         with (
             patch.object(
                 soha,
-                "indirect_access_subs_from_op",
-                return_value={sympy.Symbol("tmp0"): access},
+                "indirect_info_from_op",
+                return_value=SimpleNamespace(
+                    load=IndirectSide(present=True, names=frozenset({"idx"})),
+                ),
             ),
             patch.object(soha, "_stick_host_dim", return_value=3),
         ):
@@ -3913,7 +3921,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with patch(
             "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
-            return_value=({"arg1"}, {}, {sympy.Symbol("indirect0"): 8}),
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 
@@ -3933,7 +3941,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         with (
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
-                return_value=({"arg0"}, {}, {sympy.Symbol("indirect0"): 8}),
+                return_value=_GATHER_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -4991,7 +4999,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         with patch.object(
             soha,
             "indirect_info_from_op",
-            return_value=({"arg0"}, {}, {sympy.Symbol("indirect0"): 8}),
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 

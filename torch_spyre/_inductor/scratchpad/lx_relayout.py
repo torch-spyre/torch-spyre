@@ -73,6 +73,7 @@ from ..pass_utils import (
     commit_tensor_work_division,
     completed_reduction_on_buf,
     indirect_info_from_op,
+    is_mutation_relayout_copy,
     iteration_space_from_op,
     iteration_space_with_splits,
     make_iteration_space_ownership,
@@ -80,7 +81,8 @@ from ..pass_utils import (
     origin_in_graph,
     try_device_coordinates,
 )
-from .utils import _op_num_cores, is_loop_carry_storage, storage_has_single_writer
+from ..loop_node import is_loop_carry_storage
+from .utils import _op_num_cores, storage_has_single_writer
 
 logger = get_inductor_logger("lx_relayout")
 _DESTINATION_PREFIX = "__spyre_lx_relayout__"
@@ -1170,8 +1172,8 @@ def prefix_lx_contraction_axis(producer: Operation, consumer: Operation) -> int 
         or any(x != 1 for x in layout.size[:-2])
         or is_looped(producer)
         or is_looped(consumer)
-        or getattr(producer, "_input_layout_overrides", None)
-        or getattr(consumer, "_input_layout_overrides", None)
+        or is_mutation_relayout_copy(producer)
+        or is_mutation_relayout_copy(consumer)
     ):
         return None
     m, physical = map(int, layout.size[-2:])
@@ -1342,7 +1344,7 @@ def _local_lx_pointwise_read(graph, producer, consumer):
         or sibling.get_device() != consumer.get_device()
         or sibling.get_dtype() != consumer.get_dtype()
         or is_looped(sibling)
-        or getattr(sibling, "_input_layout_overrides", None)
+        or is_mutation_relayout_copy(sibling)
         or not storage_has_single_writer(graph, sibling)
         or is_partial_lx_read(sibling, dep)
     ):
@@ -1395,7 +1397,7 @@ def _local_lx_scatter_geometry(graph, producer, consumer):
         or producer.get_dtype() != consumer.get_dtype()
         or producer.layout.offset != 0
         or any(
-            is_looped(op) or getattr(op, "_input_layout_overrides", None)
+            is_looped(op) or is_mutation_relayout_copy(op)
             for op in (producer, consumer)
         )
         or not storage_has_single_writer(graph, producer)
@@ -1407,7 +1409,7 @@ def _local_lx_scatter_geometry(graph, producer, consumer):
     rw = op_read_writes(consumer)
     reads = [dep for dep in rw.reads if dep.name == producer.get_name()]
     write = _single_write(producer, producer.get_name())
-    index_names, _, _ = indirect_info_from_op(consumer)
+    index_names = indirect_info_from_op(consumer).store.names
     if (
         write is None
         or len(reads) != 1
@@ -1472,9 +1474,7 @@ def local_lx_subrange_geometry(graph, producer, consumer):
         or producer.get_device() != consumer.get_device()
         or producer.get_dtype() != consumer.get_dtype()
         or any(
-            is_looped(op)
-            or getattr(op, "_input_layout_overrides", None)
-            or op.layout.offset != 0
+            is_looped(op) or is_mutation_relayout_copy(op) or op.layout.offset != 0
             for op in (producer, consumer)
         )
         or not storage_has_single_writer(graph, producer)

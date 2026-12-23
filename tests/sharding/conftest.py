@@ -157,6 +157,23 @@ def pytest_sessionfinish(session, exitstatus):
     if hasattr(session.config, "workerinput"):
         return
 
+    # An early stop (-x, --maxfail, Ctrl-C) is user intent or an already
+    # reported failure, not silent rot: the wrapper cases that never got
+    # to run must not pile onto the "none executed ... fix the wrapper"
+    # banner (which would also run the lazy vf_capable probe — up to
+    # 180 s, possibly against a card the interrupted run just gave up
+    # waiting for — and turn pytest's own interrupted exit code into
+    # TESTS_FAILED). Judged before anything else: a Ctrl-C during the
+    # first owed child of a promoted run leaves no call-phase report,
+    # so the base verdict would otherwise look like "nothing executed".
+    early_stop = (
+        bool(getattr(session, "shouldfail", None))
+        or bool(getattr(session, "shouldstop", None))
+        or exitstatus == pytest.ExitCode.INTERRUPTED
+    )
+    if early_stop:
+        return
+
     # TORCH_DEVICE_BACKEND_AUTOLOAD=0 (a supported mode, see device_env)
     # leaves torch.spyre unregistered; is_initialized would raise there.
     try:
@@ -177,17 +194,7 @@ def pytest_sessionfinish(session, exitstatus):
         runtime_open=runtime_open,
         collect_only=session.config.option.collectonly,
     )
-    # An early stop (-x, --maxfail, Ctrl-C) is user intent or an already
-    # reported failure, not silent rot: the wrapper cases that never got
-    # to run must not pile onto the "never ran the wrapper case(s)"
-    # banner (and a Ctrl-C run keeps pytest's own interrupted exit code
-    # instead of being turned into TESTS_FAILED).
-    early_stop = (
-        bool(getattr(session, "shouldfail", None))
-        or bool(getattr(session, "shouldstop", None))
-        or exitstatus == pytest.ExitCode.INTERRUPTED
-    )
-    if session_promoted() and not session.config.option.collectonly and not early_stop:
+    if session_promoted() and not session.config.option.collectonly:
         # The promotion ran the device tests in-process at one shape only;
         # the wrappers owe a child run for every other shape and mode. A
         # case that never reached its body means the second shape silently

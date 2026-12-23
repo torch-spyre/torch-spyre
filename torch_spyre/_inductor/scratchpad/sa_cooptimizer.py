@@ -100,10 +100,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
-    TileAxis,
-    TileSpec,
     ceil_div,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor import config as spyre_config
@@ -114,7 +113,7 @@ from torch_spyre._inductor.pass_utils import iteration_space_from_op
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
@@ -2292,6 +2291,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                     ],
                     residency_reason=b.residency_reason,
                     lifetime=b.lifetime,
+                    served_reads=b.served_reads,
                 )
             )
         return out
@@ -2360,13 +2360,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         The reads residency would have served from LX, plus the producer's write,
         which residency turns into a free LX write -- a graph input has no producer
         write to save and a graph output's write-out is unavoidable either way, so
-        both cancel, exactly ``boundary != Intermediate``. The
-        ``first_use_is_read`` discount drops an input's first read, the clone-in
-        that pinning cannot avoid; a computed buffer's first use is the producing
-        write, which ``read_count`` already excludes.
+        both cancel, exactly ``boundary != Intermediate``. The reads served are
+        ``residency_reads``: each read once per time its loop nest transfers it,
+        without an input's clone-in, which pinning cannot avoid.
         """
         is_intermediate = buffer.boundary == BufferType.Intermediate
-        reads_served = buffer.read_count - (1 if buffer.first_use_is_read else 0)
+        reads_served = buffer.residency_reads
         return (reads_served + (1 if is_intermediate else 0)) * max(0, buffer.size)
 
     def _companion_bytes(self, resident: AbstractSet[int]) -> int:

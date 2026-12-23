@@ -114,14 +114,6 @@ def pool_allocated_by_frontend() -> bool:
 # it also lowers conv1d (3D input).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
-# Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
-# with a size-1 spatial output, whose result reads from the wrong batch (the
-# guard in lowering.py says which shapes are correct). It lives here, not as
-# an os.environ read next to the guard, so that save_config_portable folds it
-# into the Inductor cache key: the guard decides whether the lowering raises,
-# so an entry compiled under one value must not be reused under the other.
-pool_unsafe: bool = os.environ.get("TORCH_SPYRE_POOL_UNSAFE", "0") == "1"
-
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
 # buffer in addition to its input buffers. Off by default until the
 # interaction with downstream span limits is fully validated.
@@ -138,6 +130,15 @@ ndo_matmul_output_reorder: bool = (
 # out (e.g. to measure the shuffle or once the planner models strided spans).
 disable_conv2d_spatial_split: bool = (
     os.environ.get("SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT", "1") == "1"
+)
+
+# Allow splitting a padded pool's padded output spatial dims across cores, as
+# long as each core keeps more outputs than the pad (the backend's own work
+# division applies the same limit).  Off by default: the backend cannot run
+# these splits correctly yet (torch-spyre#7087).  Padded spatial dims then
+# stay whole on each core.
+pool_padded_spatial_split: bool = (
+    os.environ.get("SPYRE_POOL_PADDED_SPATIAL_SPLIT", "0") == "1"
 )
 
 # Opt-in OpSpec->KTIR emitter (experimental, #3380). When enabled the scheduler
@@ -179,6 +180,26 @@ def _timeout_from_env(name: str, default: str) -> float:
 backend_compile_timeout_seconds: float = _timeout_from_env(
     "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS", "60"
 )
+
+
+def _backend_pass_timing_from_env() -> bool:
+    value = os.environ.get("SPYRE_BACKEND_PASS_TIMING", "0")
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes"):
+        return True
+    if normalized in ("0", "false", "no"):
+        return False
+    raise ValueError(
+        f"SPYRE_BACKEND_PASS_TIMING must be 1/true/yes or 0/false/no, got {value!r}"
+    )
+
+
+# Debug aid: record each dbo-opt run, and through its --dbo-pass-trace-to each of
+# its passes, under <temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/, and add them
+# to the profiler traces this process exports (see "Timing the backend's passes" in
+# docs/source/user_guide/profiling/environment_variables.md).
+# It does not change the compiled code, so it is left out of the cache key.
+backend_pass_timing: bool = _backend_pass_timing_from_env()
 
 # Enable certified LX ownership changes: movement, exact fused-axis views,
 # consumer-compatible producer order, and same-core restickify residency.
@@ -466,6 +487,10 @@ k_fast_plain_reductions: bool = (
 # split their in-channel loop.
 k_fast_conv2d: bool = os.environ.get("SPYRE_K_FAST_CONV2D", "1") == "1"
 
+# The same order for topk and the index-masking ops (keep_by_index,
+# mask_by_index) when they split k.
+k_fast_topk: bool = os.environ.get("SPYRE_K_FAST_TOPK", "1") == "1"
+
 # When True (default), HBM tensor addresses are emitted as runtime symbols
 # with !sdscbundle.input_arg<index> parameters and input_arg_extract ops
 # in the bundle.mlir.
@@ -748,6 +773,8 @@ _cache_config_ignore_prefix: list[str] = [
     # Whether the SA co-optimizer forks its restarts: the plan is the same
     # either way, only the wall time differs.
     "sa_coopt_parallel",
+    # Measures the backend compiler; the code it produces is the same.
+    "backend_pass_timing",
     # Where logs go and whether kernels are kept on disk: these do not change
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes
@@ -762,6 +789,10 @@ _cache_config_ignore_prefix: list[str] = [
     # Read at call time; the generated code is the same for every value.
     "precomputed_kernel_key",
 ]
+
+# Strict mode assumes that a block of uninitialized memory contains NaN
+# values, that can corrupt operations if unmitigated
+padding_strict_mode: bool = os.environ.get("SPYRE_PADDING_STRICT_MODE", "0") == "1"
 
 
 def _precomputed_kernel_key_from_env() -> str:

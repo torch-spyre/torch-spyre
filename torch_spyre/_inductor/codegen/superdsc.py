@@ -14,7 +14,6 @@
 
 import dataclasses
 import math
-import struct
 from collections import Counter
 from collections.abc import Iterable
 from typing import Any
@@ -25,6 +24,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.constants import (
+    is_fp32_held_index,
     BATCH_MATMUL_OP,
     CONV2D_DIM_LABELS,
     CONV2D_FWD_OP,
@@ -32,8 +32,6 @@ from torch_spyre._inductor.constants import (
     CONV_DIM_LABELS,
     CONV_OPS,
     DEPTHWISE_CONV2D_OP,
-    FP16_MAX,
-    FP16_MIN,
     FP32TOINT32_OP,
     COUNT_NON_ZERO_OPS,
     FP8TODL16_OP,
@@ -232,121 +230,6 @@ class SDSCSpec:
         return "SDSCSpec(\n" + "\n".join(parts) + "\n)"
 
 
-# Pointwise ops whose *output* padding lanes are seeded to a deterministic value
-# rather than left as allocator garbage. The mask covers the out-of-logical-range
-# padding lanes of every padded output dim of the op (see _get_coordinate_mask:
-# for an allowlisted op it masks each dim with padding > 0, not only the stick
-# dim), so seeding them is safe for ANY consumer:
-#   - a downstream contraction (matmul) reads them as an operand → the value is
-#     chosen contraction-neutral so they add nothing;
-#   - a downstream reduction masks its own padding anyway;
-#   - a direct host read-out never includes padding lanes.
-#
-# The motivating case is the flash-attention numerator matmul (exp_scores @
-# value): with an unpadded kv sequence (seqlen_kv % stick_size != 0) the final
-# kv-stick's padding lanes are uninitialized, exp() of that garbage overflows
-# fp16, and the overflow poisons the matmul. Value: SAMV substitutes it at the
-# masked input coordinate before the op runs (same semantics as the reduction
-# path, where "max" uses -inf), so exp(-inf) = 0 → the padded lanes contribute
-# nothing.
-#
-# BANDAGE — scope is deliberately narrow, do not read this as general support:
-#   - Only "exp" is covered: it is the one pointwise op on the SDPA kv axis that
-#     turns garbage into a non-finite value. Other overflow-prone ops
-#     (reciprocal, rsqrt, ...) are NOT handled and CANNOT be by this mechanism —
-#     SAMV masks the op's INPUT, and for those ops no finite input maps to a
-#     neutral output (there is no x with 1/x == 0). See #3290.
-#   - Multi-dim masking is UNTESTED. SDPA only pads the stick dim, so in practice
-#     _get_coordinate_mask emits a single-dim mask here. The comprehension will
-#     emit a mask per padded dim if an op ever has more than one, but that path
-#     has no test coverage — treat multi-padded-dim pointwise ops as unverified.
-#   - Masking is unconditional by op-name, not gated on whether the output
-#     actually feeds a contraction (that consumer analysis is not available at
-#     this point in codegen). Safe (padding lanes are never valid data), but
-#     broader than necessary. TODO(consumer-gating).
-#
-# STOPGAP: this op allowlist bakes a consumer-specific neutral value at
-# production time because SpyreTensorLayout carries no record of the padded-stick
-# state. The principled replacement is a padded-stick-state enum on the layout
-# (set at DMA-in and at buffer allocation), which would let the compiler pick the
-# right neutral value per consumer and elide pad/zero copies — tracked in #3290.
-# Retire this dict once that lands.
-#
-# NOTE: the mask value is a large finite negative, not -inf. encode_constant()
-# (module.cpp -> deeptools::FloatToFp16Bin) mis-encodes IEEE +-inf as a NaN bit
-# pattern instead of the fp16 infinity encoding (confirmed empirically: -inf
-# round-trips to NaN, not 0xFC00), so exp(-inf) never reaches the runtime as
-# exp(-inf) -- it reaches it as exp(NaN), which poisons the output instead of
-# masking it to 0. -1e4 is finite (encodes correctly) and still underflows
-# exp() to exactly 0 in fp16 (fp16's smallest positive value is ~6e-8; anything
-# below about -12 already underflows), so it produces the same masking effect
-# without going through the broken infinity path.
-#
-# The max/min reduction identities below have the same encode_constant bug:
-# _get_mask_value("max") fed float("-inf") through the same broken path, so a
-# max-reduction's padded lanes were seeded with NaN instead of -inf. Unlike
-# exp's poisoned-but-locally-contained NaN, max(x, NaN) == NaN -- the identity
-# failure propagates through the whole reduction result, not just the padded
-# lanes, which would poison any block_max = torch.amax(scores, dim=-1) whose
-# padded lanes get reduced over. _FP16_MAX/_FP16_MIN are the most extreme
-# finite fp16 values, so they lose (max)/win (min) against any real fp16 score
-# while still encoding correctly.
-# Aliases for the shared definitions in constants.py, which the pool lowering
-# also needs (it cannot import codegen).  See the rationale for the finite
-# extremes recorded alongside them there.
-_FP16_MAX = FP16_MAX
-_FP16_MIN = FP16_MIN
-
-# 32-bit coordinate masking uses a repeating 16-bit pattern for the mask
-# value. 0.0 (used for sum/mean) already satisfies this requirement.
-# For max and min, the largest finite values with matching upper and lower
-# 16-bit halves are constructed directly from their bit patterns.
-_FP32_MIN = struct.unpack("<f", struct.pack("<I", 0xFF7FFF7F))[0]  # -3.40279751e38
-_FP32_MAX = struct.unpack("<f", struct.pack("<I", 0x7F7F7F7F))[0]  # 3.39617752e38
-_FP32_ALMOST_1 = struct.unpack("<f", struct.pack("<I", 0x3F803F80))[
-    0
-]  # 1.0019378662109375
-
-_PADDING_MASK_VALUES: dict[str, dict[DataFormats, float]] = {
-    "max": {
-        DataFormats.SEN169_FP16: _FP16_MIN,
-        DataFormats.IEEE_FP32: _FP32_MIN,
-    },
-    "min": {
-        DataFormats.SEN169_FP16: _FP16_MAX,
-        DataFormats.IEEE_FP32: _FP32_MAX,
-    },
-    "exp": {
-        DataFormats.SEN169_FP16: -1e4,  # exp(-1e4) underflows to 0 in fp16; see NOTE above.
-        DataFormats.IEEE_FP32: _FP32_MIN,
-    },
-    "reciprocal": {
-        DataFormats.SEN169_FP16: float("inf"),
-        DataFormats.IEEE_FP32: _FP32_MAX,
-    },
-    "rsqrt": {
-        DataFormats.SEN169_FP16: float("inf"),
-        DataFormats.IEEE_FP32: _FP32_MAX,
-    },
-    "log": {
-        DataFormats.SEN169_FP16: 1,
-        DataFormats.IEEE_FP32: _FP32_ALMOST_1,
-    },
-    "realdiv": {
-        DataFormats.SEN169_FP16: float("inf"),
-        DataFormats.IEEE_FP32: _FP32_MAX,
-    },
-}
-
-_POINTWISE_PADDING_OPS: set[str] = {"exp", "reciprocal", "rsqrt", "log", "realdiv"}
-
-
-def _get_mask_value(
-    op: str, data_format: DataFormats = DataFormats.SEN169_FP16
-) -> float:
-    return _PADDING_MASK_VALUES.get(op, {}).get(data_format, 0.0)
-
-
 def _get_matmul_coordinate_mask(
     iteration_space: dict,
     arg: SDSCArgs,
@@ -395,12 +278,12 @@ def _get_coordinate_mask(
     iteration_space: dict,
     arg: SDSCArgs,
     dim_padding: dict,
-    op: str = "",
+    op_spec: OpSpec,
     inputs: list[SDSCArgs] | None = None,
 ) -> dict:
     # Matmul path: mask the kernel's pure-padding columns (N) with 0, see
     # _get_matmul_coordinate_mask.
-    if op == BATCH_MATMUL_OP:
+    if op_spec.op == BATCH_MATMUL_OP:
         return _get_matmul_coordinate_mask(
             iteration_space, arg, dim_padding, inputs or []
         )
@@ -409,7 +292,7 @@ def _get_coordinate_mask(
     # Pointwise path: for allowlisted ops (e.g. exp feeding a matmul), also mask
     # EVERY padded output dim so its lanes are contraction-neutral. In practice
     # SDPA pads only the stick dim, so this emits a single-dim mask; the multi-dim
-    # case is unexercised (see the BANDAGE note on _PADDING_MASK_VALUES).
+    # case is unexercised.
     #
     # Skip the pointwise mask when an input is broadcast along a padded dim
     # (scale != 1, e.g. x / x.sum(-1, keepdim=True)). SAMV then substitutes the
@@ -417,7 +300,7 @@ def _get_coordinate_mask(
     # inf / y == inf instead of 0. Worse, for some widths (e.g. 6 sticks) the
     # backend applies the mask to valid lanes and corrupts the result,
     # whatever the mask value. Unmasked, the valid lanes are correct.
-    mask_pointwise = op in _POINTWISE_PADDING_OPS and all(
+    mask_pointwise = (not op_spec.is_reduction) and all(
         inp.scales.get(dim) == 1
         for inp in inputs or []
         for dim, padding in dim_padding.items()
@@ -432,8 +315,116 @@ def _get_coordinate_mask(
     }
 
 
+# Pool spatial dim -> its window dim (POOL_DIM_LABELS order mb,i,j,out,ki,kj).
+_POOL_WINDOW_OF = {
+    Symbol(POOL_DIM_LABELS[1]): Symbol(POOL_DIM_LABELS[4]),
+    Symbol(POOL_DIM_LABELS[2]): Symbol(POOL_DIM_LABELS[5]),
+}
+
+
+def _insert_unit_spatial_dim(
+    dim_order: list[Symbol], dim: Symbol, ref_order: list[Symbol] | None
+) -> list[Symbol]:
+    """Insert a reinstated size-1 pool spatial ``dim`` at its physical position.
+
+    ``dim_order`` runs innermost first.  A pool input addresses a spatial axis as
+    ``out * stride + window``, so the spatial dim sits immediately OUTSIDE its
+    window dim.  An arg without that window dim (the output) follows
+    ``ref_order`` -- the input's order -- placing ``dim`` after the nearest dim
+    that precedes it there.  Innermost is only the fallback when neither applies.
+    """
+    window = _POOL_WINDOW_OF.get(dim)
+    if window in dim_order:
+        pos = dim_order.index(window) + 1
+        return dim_order[:pos] + [dim] + dim_order[pos:]
+    if ref_order is not None and dim in ref_order:
+        for prev in reversed(ref_order[: ref_order.index(dim)]):
+            if prev in dim_order:
+                pos = dim_order.index(prev) + 1
+                return dim_order[:pos] + [dim] + dim_order[pos:]
+    return [dim] + dim_order
+
+
 def _calculate_device_stride(dev_dim_idx: int, device_size: list) -> int:
     return math.prod(device_size[-dev_dim_idx - 2 :])
+
+
+def _pool_spatial_pitch_scale(
+    arg, op_spec, symbol_mapping, window_symbols=()
+) -> dict[int, tuple[int, int]]:
+    """``{physical_axis: (numerator, denominator)}`` correcting a short W pitch.
+
+    ``arg.device_size`` is BOTH the read set AND the stride basis (a stride is
+    ``prod(device_size[axis+1:])``).  A windowed read factorizes a spatial axis
+    into (outer, window) factors covering only the positions the window visits:
+    a 128-wide axis pooled ``k=5 s=5`` becomes ``25 * 5 = 125``.  That read set is
+    correct, and ``device_size`` cannot express the 3-element remainder -- 128 is
+    not a multiple of the 5-wide window, which is exactly why ``paddingSizes_``
+    carries ``totalSize_``/``unneededPad_`` separately.
+
+    Only the INNERMOST spatial axis (W) matters, and only for strides whose
+    product SPANS its whole (outer, window) pair.  W's own two strides are already
+    right; the H strides above it are short because W's pitch is a factor in them:
+
+        ki (H window) = W_pitch * C        8000 vs 8192
+        i  (H out)    = s_h * W_pitch * C  40000 vs 40960
+
+    H slack is harmless; W slack alone corrupts BOTH the column advance and the
+    row advance, because W's pitch is a factor in every stride above it.
+
+    Returns an empty dict when there is nothing to scale, so non-pool ops and
+    exactly-tiling geometries are untouched.  Pairs with the residual clamp in
+    views.py normalize_coordinates: the clamp raises the SPLIT dim's residual
+    so the loop range fits; this scales the STRIDES that span the pair.
+    """
+    pool_params = (op_spec.op_info or {}).get("pool_params") or {}
+    try:
+        # Lowering stores the extent from ``x.get_size()`` (a sympy Integer); a
+        # symbolic extent raises here and is left unscaled.
+        in_w = int(pool_params["in_w"])
+    except (KeyError, TypeError):
+        return {}
+    device_size = [int(v) for v in arg.device_size]
+
+    # Identify W's (outer, window) pair from the COORDINATES, not from sizes.
+    # Matching on ``device_size[axis] == kernel_w`` alone is unsafe: any unrelated
+    # axis of that size collides, and a batch of 2 pooled with kernel_w 2 did
+    # exactly that (device_size [1,4,2,4,2,2,64] for 2x3x8x8 k2 s2, where the
+    # batch axis at index 5 equals kernel_w) -- the scan matched the batch and
+    # rescaled strides on a geometry with no slack at all.
+    #
+    # The window axis is the one whose coordinate is the pool's *window* symbol.
+    # The pair is (outer, window) adjacent with the window inside, and the SDSC
+    # emits the W pair innermost of the two spatial pairs, so take the last such
+    # pair before the stick.
+    window_syms = {str(sym) for sym in (window_symbols or ())}
+    if not window_syms:
+        return {}
+    pair_outer = None
+    for outer in range(len(device_size) - 2, -1, -1):
+        # device_coordinates carry the kernel's raw loop symbols; map them to the
+        # SDSC dim labels the same way the surrounding code does.
+        coord = arg.device_coordinates[outer + 1].subs(symbol_mapping)
+        if {str(sym) for sym in coord.free_symbols} & window_syms:
+            pair_outer = outer
+            break
+    if pair_outer is None:
+        return {}
+    covered = device_size[pair_outer] * device_size[pair_outer + 1]
+    # ``covered`` may sit on EITHER side of the true extent, and both directions
+    # corrupt the strides built above the pair by the same ratio:
+    #   under (covered < in_w): windows tile a 128-wide axis as 25*5 = 125, so
+    #     every enclosing stride is short by the 3-element remainder;
+    #   over  (covered > in_w): a stride > kernel pool declares its window half as
+    #     the STRIDE, so 13*10 = 130 overshoots 128 and the strides run long --
+    #     measured as a 20-column-per-output-row drift on 1x64x128x128 k5 s10
+    #     (``s * (covered - in_w) = 10 * 2``).
+    # Only an exactly-tiling axis needs no correction.
+    if covered <= 0 or covered == in_w:
+        return {}
+
+    # Only strides formed strictly OUTSIDE the pair span it.
+    return {axis: (in_w, covered) for axis in range(pair_outer)}
 
 
 def _unambiguous_physical_axis(
@@ -978,6 +969,52 @@ def _align_conv2d_dim_labels(
     return [label for idx, (label, _) in enumerate(candidates) if idx not in dropped]
 
 
+def _absorbed_window_padding(
+    total: int, span: int, pad: int, stride: int, window: str
+) -> dict:
+    """``paddingSizes_`` entry for a symmetrically padded pool window axis.
+
+    ``total`` is the padded extent ``in + 2*pad`` and ``span`` the extent the
+    windows actually read.  The difference is ``unneededPad_``, which the
+    backend absorbs from padBack_, then the valid region, then padFront_ (same
+    order as ``_conv2d_sdsc_fields``), so the
+    emitted padFront_/padBack_ are the post-absorption residuals.  E.g. in=128
+    k4 s4 p1: total 130, span 128 -> padFront_ 1, padBack_ 0, unneededPad_ 2,
+    unneededPadBack_ 1.
+    """
+    unneeded = total - span
+    if unneeded < 0:
+        # Unreachable from _lower_pool2d (out = (total - k)//s + 1 keeps
+        # span = (out-1)*s + k <= total), but reported as Unsupported, not a
+        # crash, should another caller reach it.
+        raise Unsupported(
+            f"pool window span {span} exceeds the padded input extent {total}"
+        )
+    pad_front, pad_back = pad, pad
+    valid = total - 2 * pad
+    unneeded_front = unneeded_back = 0
+    remaining = unneeded
+    take = min(pad_back, remaining)
+    pad_back -= take
+    unneeded_back += take
+    remaining -= take
+    remaining -= min(valid, remaining)
+    take = min(pad_front, remaining)
+    pad_front -= take
+    unneeded_front += take
+    return {
+        "padFront_": pad_front,
+        "padBack_": pad_back,
+        "unneededPad_": unneeded,
+        "unneededPadFront_": unneeded_front,
+        "unneededPadBack_": unneeded_back,
+        "totalSize_": total,
+        "stride_": stride,
+        "dilation_": 1,
+        "windowDim_": window,
+    }
+
+
 def _avgpool_sdsc_fields(
     iteration_space: dict, pool_params: dict, dim_splits: dict | None = None
 ) -> dict:
@@ -1026,9 +1063,45 @@ def _avgpool_sdsc_fields(
         # unneededPad_=4).  Fall back to the span when the lowering supplied no
         # extent (older callers, conv paths).
         in_declared = pool_params.get(f"in_{'h' if spatial == 'i' else 'w'}")
+        window_dims.add(window)
+        if p > 0:
+            # A padded axis follows the backend's contract for windowed
+            # padding: the HBM input
+            # stays UNPADDED and is tagged padded_nozeropad, while totalSize_ and
+            # the input coordinates span the padded extent ``in + 2p``.  The
+            # backend fills the LX pad lanes from the ``padval`` constant (see
+            # isZeroPadded in compute_ops._memorg_extra).
+            # The lowering's in_h/in_w may be sympy Integers; the padded extent
+            # cannot be recovered from the span, so require it.
+            if in_declared is None:
+                raise Unsupported(
+                    f"padded pool axis {spatial} needs the input extent "
+                    "(pool_params in_h/in_w)"
+                )
+            try:
+                in_size = int(in_declared)
+            except TypeError as e:
+                # A symbolic (dynamic-shape) extent.
+                raise Unsupported(
+                    f"padded pool axis {spatial} needs a static input extent, "
+                    f"got {in_declared!r}"
+                ) from e
+            padding_sizes[spatial] = _absorbed_window_padding(
+                in_size + 2 * p, span, p, s, window
+            )
+            input_coord_padding[spatial] = "padded_nozeropad"
+            input_coord_sizes[spatial] = in_size + 2 * p
+            continue
         in_size = span
-        if isinstance(in_declared, int) and in_declared > span:
-            in_size = in_declared
+        # Coerce like the padded branch: the lowering stores x.get_size()
+        # entries (sympy Integers), so an int-only check depends on them being
+        # converted on the way here.  A symbolic extent falls back to the span.
+        try:
+            declared = int(in_declared) if in_declared is not None else None
+        except TypeError:
+            declared = None
+        if declared is not None and declared > span:
+            in_size = declared
         unneeded = in_size - span
         padding_sizes[spatial] = {
             "padFront_": p,
@@ -1039,7 +1112,6 @@ def _avgpool_sdsc_fields(
             "dilation_": 1,
             "windowDim_": window,
         }
-        window_dims.add(window)
         input_coord_padding[spatial] = fullspan
         input_coord_sizes[spatial] = in_size
 
@@ -1063,18 +1135,28 @@ def _avgpool_sdsc_fields(
             s_ = int(entry["stride_"])
             k_ = int(iteration_space.get(Symbol(entry["windowDim_"]), 1))
             span_pc = (out_pc - 1) * s_ + k_
-            # A split strided pool (e.g. 1x64x16x16 k4 s5, i split 3 ways) gives
-            #   pc i: padFront_=-1 padBack_=-1 totalSize_=6 unneededPad_=2
-            # The slack is CARRIED per core, not zeroed, and totalSize_ is the
-            # span PLUS that slack (4 + 2 = 6) -- not the bare span.  The -1
-            # front/back sentinels mark an interior slice whose halo comes from
-            # its neighbours; a real 0 would claim this slice starts the axis.
-            unneeded = int(entry.get("unneededPad_", 0))
+            # A split axis' per-core entry covers exactly that core's read span,
+            # with no unread slack: e.g. 1x64x16x16 k4 s5, i split 3 ways, gives
+            #   pc i: padFront_=-1 padBack_=-1 totalSize_=4 unneededPad_=0
+            # The axis' global slack (the rows/columns after the last window)
+            # lies only past the LAST core's slice, so it is not repeated on
+            # every core.  Carrying it per core (totalSize_ = span + slack) is
+            # also rejected by the backend scheduler once a batch dim is present:
+            # 2x64x128x128 k5 s5 failed "initial chunk parameters must fit in
+            # LX".  The -1 front/back sentinels mark an interior slice whose halo
+            # comes from its neighbours; a real 0 would claim this slice starts
+            # the axis.
             per_core = dict(entry)
             per_core["padFront_"] = -1
             per_core["padBack_"] = -1
-            per_core["totalSize_"] = span_pc + unneeded
-            per_core["unneededPad_"] = unneeded
+            if input_coord_padding.get(spatial) == "padded_nozeropad":
+                # A padded split axis reads exactly its window span, halo
+                # included (e.g. 7 outputs per core, k9 s1: totalSize_ 15 =
+                # (7-1)*1 + 9, unneededPad_ 0).
+                per_core["unneededPadFront_"] = 0
+                per_core["unneededPadBack_"] = 0
+            per_core["totalSize_"] = span_pc
+            per_core["unneededPad_"] = 0
             padding_sizes_per_core[spatial] = per_core
 
     return {
@@ -1344,10 +1426,11 @@ def _get_data_format(op, device_dtype):
 def _get_sdsc_spec_data_format(op, arg_data_format):
     """Return the SDSC compute format for an operation.
 
-    dtype-conversion ops (fp32↔int32), native int32 ops (addi32toi32,
-    muli32toi32) and the int16-word-to-fp32 ops (i16_low24_to_fp32,
-    i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops pass the tensor
-    format through unchanged.
+    Bitwise ops compute in the format of their data, which the back end requires
+    of every operand. dtype-conversion ops (fp32↔int32),
+    native int32 ops (addi32toi32, muli32toi32) and the int16-word-to-fp32 ops
+    (i16_low24_to_fp32, i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops
+    pass the tensor format through unchanged.
     """
     if op in (
         FP32TOINT32_OP,
@@ -1472,6 +1555,9 @@ def _create_sdsc_tensors(
     index_stick_syms = injected_dims.get("index_stick_syms")
     indirect_stick_sym = injected_dims.get("indirect_stick_sym")
     unit_spatial_dims: list[Symbol] = injected_dims.get("unit_spatial_dims") or []
+    # The pool input's dim order after reinstating unit spatial dims; the output
+    # (which has no window dims to anchor on) is ordered consistently with it.
+    unit_spatial_ref_order: list[Symbol] | None = None
     # Spatial dims of a pool that carry a paddingSizes_ window entry; their
     # device-vs-iteration gap is described by totalSize_/unneededPad_, so they
     # must not also get a backGap (see the emit site below).
@@ -1598,6 +1684,18 @@ def _create_sdsc_tensors(
                     ) * int(arg.device_size[tiled_axis])
                     break
 
+        pool_pitch_scale = (
+            _pool_spatial_pitch_scale(
+                arg,
+                op_spec,
+                symbol_mapping,
+                # kj is the W window symbol (POOL_DIM_LABELS order mb,i,j,out,ki,kj).
+                window_symbols=(Symbol(POOL_DIM_LABELS[5]),),
+            )
+            if _is_pool(op_spec.op) and arg.is_input
+            else {}
+        )
+
         scales: dict = {}
         strides: dict = {}
         offsets: dict = {}
@@ -1613,12 +1711,27 @@ def _create_sdsc_tensors(
         # window dim unmappable.  They are ordinary size-1 data dims (scale_ 1),
         # NOT reductions, so insert them here, ahead of Step 2, rather than letting
         # them fall into reduced_dims (scale -1).
+        #
+        # Their POSITION matters even though their extent is 1: the backend walks
+        # the tensor in layoutDimOrder_ order, and a spatial dim placed innermost
+        # (the old behavior) is declared inside every dim that is physically
+        # inside it.  For 2x64x8x8 k8 s8 that declared [j, i, mb] where memory
+        # holds mb innermost, so each core walked 64 consecutive sticks as one
+        # 8x8 window -- rows 0-3 of BOTH images -- and every batch read the wrong
+        # image.  Placing i innermost ([i, j]) likewise declared H inside W for
+        # H_out == 1, so each W output read a transposed window.
         if unit_spatial_dims and not (
             has_indirect_access and i in index_tensor_indices
         ):
             for _usd in unit_spatial_dims:
                 if _usd not in dim_order:
-                    dim_order = [_usd] + dim_order
+                    dim_order = _insert_unit_spatial_dim(
+                        dim_order, _usd, unit_spatial_ref_order
+                    )
+            if unit_spatial_ref_order is None and any(
+                w in dim_order for w in _POOL_WINDOW_OF.values()
+            ):
+                unit_spatial_ref_order = list(dim_order)
 
         # Step 2: Handle reduced dimensions — skip for index tensors.
         if (
@@ -1774,6 +1887,23 @@ def _create_sdsc_tensors(
                     math.prod(arg.device_size[physical_axis:]) * physical_gap_factor
                 )
                 dim_device_stride = math.prod(arg.device_size[physical_axis + 1 :])
+                # A pool input's innermost spatial axis under-reports the
+                # physical pitch; scale the strides that span it (see
+                # _pool_spatial_pitch_scale).  dim_device_stride is deliberately
+                # NOT rescaled: it feeds the coordinate fold's own extent, and
+                # overriding it collapses the H advance.
+                pitch_scale = pool_pitch_scale.get(physical_axis)
+                if pitch_scale is not None:
+                    num, den = pitch_scale
+                    # The stride contains the (outer, window) pair's product as a
+                    # factor by construction; a miss means a broken invariant, so
+                    # raise rather than silently keep a known-short stride.
+                    if strides[dim] % den != 0:
+                        raise ValueError(
+                            f"pool pitch scale {num}/{den} does not divide "
+                            f"stride {strides[dim]} of dim {dim}"
+                        )
+                    strides[dim] = strides[dim] // den * num
             # Injected stick dims don't exist in device_size; use stride=1.
             elif (
                 has_indirect_access
@@ -2058,13 +2188,18 @@ def _create_sdsc_tensors(
                 layout_labels,
             )
 
-        # Index tensors carry 32-bit integer indices; re-label as SENUINT32 since
-        # the backend's gather index conversion requires SENUINT32.
-        arg_data_format = (
-            DataFormats.SENUINT32
-            if (has_indirect_access and i in index_tensor_indices)
-            else _get_data_format(op_spec.op, arg.device_dtype)
-        )
+        # Index tensors carry 32-bit integer indices; the backend's index
+        # conversion reads SENUINT32 or IEEE_FP32 (integers held in a float).
+        # Keep fp32 as it is: relabelling it would read the float bits as
+        # integers. An index is int32 on the host (PyTorch refuses a float
+        # one), so its device format alone tells an fp32-held one apart.
+        if has_indirect_access and i in index_tensor_indices:
+            if is_fp32_held_index(None, arg.device_dtype):
+                arg_data_format = DataFormats.IEEE_FP32
+            else:
+                arg_data_format = DataFormats.SENUINT32
+        else:
+            arg_data_format = _get_data_format(op_spec.op, arg.device_dtype)
 
         # allocation keys are mutually exclusive (see TensorArg.allocation
         # docstring in op_spec.py); this chain just reads whichever one is
@@ -2976,6 +3111,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     conv_params = (
         dict(op_spec.op_info.get("conv_params", {})) if op_spec.op_info else {}
     )
+
     # Pool geometry lives under pool_params (like conv_params); "constants"
     # carries only the SDSC-level op constants, as for every other op.
     pool_params_out: dict = (
@@ -2984,19 +3120,36 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         else {}
     )
     constants = dict(op_spec.op_info.get("constants", {})) if op_spec.op_info else {}
-    coordinate_masking = _get_coordinate_mask(
-        sdsc_iteration_space,
-        args[-1],
-        padding,
-        op_spec.op,
-        args[:-1],
-    )
+    mask_value = op_spec.args[0].mask_value
+    coordinate_masking = {}
     masking_const_id = -1
-    if coordinate_masking:
-        # Constant ids follow insertion order, so capture the index here rather
-        # than assuming 0 -- ops with their own constants shift it (see #4390).
-        masking_const_id = len(constants)
-        constants["samv-maskvalue"] = _get_mask_value(op_spec.op, args[0].data_format)
+    if mask_value is not None:
+        coordinate_masking = _get_coordinate_mask(
+            sdsc_iteration_space,
+            args[-1],
+            padding,
+            op_spec,
+            args[:-1],
+        )
+        if coordinate_masking:
+            # Constant ids follow insertion order, so capture the index here rather
+            # than assuming 0 -- ops with their own constants shift it (see #4390).
+            masking_const_id = len(constants)
+            constants["samv-maskvalue"] = mask_value
+        elif (
+            not op_spec.is_reduction
+            and op_spec.op != BATCH_MATMUL_OP
+            and any(p > 0 for p in padding.values())
+        ):
+            # track_padding_value asked for this mask and propagated the output
+            # padding it gives, because padding._drops_pointwise_mask, its copy
+            # of the broadcast rule in _get_coordinate_mask, said codegen
+            # keeps it. Unmasked, the padding it propagated would be wrong.
+            raise AssertionError(
+                f"{op_spec.op}: padding analysis expects a coordinate mask "
+                f"(value {mask_value}) that codegen drops; "
+                "padding._drops_pointwise_mask disagrees with _get_coordinate_mask"
+            )
 
     # Forward conv2d (#3284), like matmul, counts only the non-output args as
     # inputs. Depthwise conv2d (#3510) is a reduction that feeds its output
@@ -3192,7 +3345,7 @@ def compile_op_spec(
     op_spec: OpSpec,
     symbols: list[int],
     symbol_id_offset: int = 0,
-) -> tuple[Any, list[int], list[list[dict]], list[SymbolKind]]:
+) -> tuple[Any, list[tuple], list[list[dict]], list[SymbolKind]]:
     sdsc_spec, symbol_mapping = parse_op_spec(op_spec)
     logger.debug("%s", sdsc_spec)
     # Translate tiled_symbols from OpSpec's per-level inductor symbols (innermost-

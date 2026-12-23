@@ -22,10 +22,12 @@ raises Unsupported when not compatible. It runs after
 after ``insert_restickify``. It finds the ops that mix STANDARD and
 staggered operands and not broadcast (layout propagation case 3.3), the copies
 from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
-and the reductions along the stick of a staggered operand whose live elements
-coordinate masking cannot select. It inserts a shuffle op for each EA mismatched
-operand. The committed output EA is retained, so layouts are not re-propagated.
-It first marks all such ops, then inserts the shuffles.
+the reductions along the stick of a staggered operand whose live elements
+coordinate masking cannot select, the matmuls whose staggered operands cannot
+be read in place, the staggered index of an indirect access, and the one-operand
+copies that un-stagger an operand while moving its stick. It inserts a shuffle op
+for each EA mismatched operand. The committed output EA is retained, so layouts
+are not re-propagated. It first marks all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -55,6 +57,7 @@ from .loop_node import all_ops, flat_view, move_before
 from .pass_utils import (
     concretize_expr,
     drop_loop_terms,
+    identify_matmul_inputs,
     indirect_info_from_op,
     is_scan,
     is_topk,
@@ -63,6 +66,7 @@ from .pass_utils import (
     reduced_loop_vars,
     try_device_coordinates,
 )
+from .nonstick_dim_order import redirect_deferred_reorders
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -199,6 +203,10 @@ def _log_ea_decision(
             target_str,
             in_str,
         )
+
+
+def _no_log(*args, **kwargs) -> None:
+    pass
 
 
 def _insert_shuffle_op(
@@ -480,6 +488,94 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
+def _matmul_shuffle_targets(
+    op, stls: dict[str, SpyreTensorLayout], out_ea: ElementArrangement
+) -> dict[str, ElementArrangement]:
+    """Operands of a matmul to shuffle to STANDARD.
+
+    A staggered x is shuffled: its K order would pair its elements with the wrong
+    rows of y. A y staggered along N is read in place when the output carries its
+    arrangement (``_matmul_output_arrangement`` in layout propagation), since each
+    output column comes from one column of y; otherwise it is shuffled too.
+    """
+    (out_dep,) = op.get_read_writes().writes
+    x_dep, y_dep = identify_matmul_inputs(_memory_reads(op), out_dep)
+    targets = {}
+    for dep in (x_dep, y_dep):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement == EA.STANDARD or _is_broadcast(stl):
+            continue
+        keeps_order = (
+            dep is y_dep
+            and dep.name != x_dep.name
+            and stl.element_arrangement == out_ea
+        )
+        if not keeps_order:
+            targets[dep.name] = EA.STANDARD
+    # Layout propagation gives the output y's arrangement only when y is read in
+    # place (``_matmul_output_arrangement``), so the two must agree here.
+    y_stl = stls.get(y_dep.name)
+    assert out_ea == EA.STANDARD or (
+        y_dep.name not in targets
+        and y_stl is not None
+        and y_stl.element_arrangement == out_ea
+    ), f"{op.get_name()}: a {out_ea.name} matmul output needs y in {out_ea.name}"
+    return targets
+
+
+def _staggered_index_targets(
+    graph: GraphLowering, indirect_names
+) -> dict[str, ElementArrangement]:
+    """Staggered index operands of an indirect access, mapped to STANDARD.
+
+    A gather or scatter reads its index element by element as an address, so a
+    staggered index (the int64 index of a float16 ``topk``, which goes through
+    float32) would give each position another position's index.
+    """
+    return {
+        name: EA.STANDARD
+        for name in indirect_names
+        if (stl := _committed_stl(graph, name)) is not None
+        and stl.element_arrangement in STAGGERED_EAS
+    }
+
+
+def _stick_moving_pointwise_targets(
+    op, out_stl: SpyreTensorLayout, stls: dict[str, SpyreTensorLayout]
+) -> dict[str, ElementArrangement]:
+    """Staggered operand of a one-operand pointwise that moves its stick, to STANDARD.
+
+    A one-operand pointwise from a staggered operand into a STANDARD output of the
+    same device dtype changes the EA itself, as a ``shuffle`` that reorders elements
+    within the sticks it reads, so the operand's stick must advance with the
+    output's. When the op moves or broadcasts the stick instead (widening a
+    staggered index with ``x[..., None].expand(..., n)``), the operand is shuffled
+    first and the op runs on STANDARD data. That holds whatever the op computes, so
+    a copy and an elementwise op alike are covered. A restickify
+    (``is_restickify_op``) is marked earlier; this covers the broadcast onto a new
+    stick dim, which is not one.
+    """
+    if not isinstance(op.data, Pointwise) or len(stls) != 1:
+        return {}
+    ((name, stl),) = stls.items()
+    if (
+        stl.element_arrangement not in STAGGERED_EAS
+        or out_stl.element_arrangement != EA.STANDARD
+        or stl.device_dtype != out_stl.device_dtype
+        or _is_broadcast(stl)
+    ):
+        return {}
+    (out_dep,) = op.get_read_writes().writes
+    out_coords = try_device_coordinates(out_stl, out_dep, None, op=op)
+    for dep in _memory_reads(op):
+        coords = try_device_coordinates(stl, dep, None, op=op)
+        if out_coords and (
+            coords is None or coords[-1].free_symbols != out_coords[-1].free_symbols
+        ):
+            return {name: EA.STANDARD}
+    return {}
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -491,12 +587,15 @@ def _without_constants(
 
 
 def _mark_mismatched_ea(
-    graph: GraphLowering,
+    graph: GraphLowering, log: bool = True
 ) -> list[tuple[ComputedBuffer, dict[str, ElementArrangement]]]:
     """Mark ops with operands whose EA must be shuffled to the output EA.
 
-    Returns ``(op, {operand name: target EA})`` for each such op.
+    Returns ``(op, {operand name: target EA})`` for each such op. ``log=False``
+    skips the decision logs, for a caller that only reads the plan (see
+    ``shuffle_plan``).
     """
+    log_decision = _log_ea_decision if log else _no_log
     from .padding import is_restickify_op
 
     marked = []
@@ -507,7 +606,7 @@ def _mark_mismatched_ea(
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())
-        indirect_names, _, _ = indirect_info_from_op(op)
+        indirect_names = indirect_info_from_op(op).layout_side.names
         stls = _operand_stls(graph, op, indirect_names)
         if out_stl is None:
             continue
@@ -535,16 +634,14 @@ def _mark_mismatched_ea(
             reason = (
                 f"{kind}_requires_STANDARD" if targets else f"{kind}_already_STANDARD"
             )
-            _log_ea_decision(
-                op_name, op_type, out_shape, out_ea, in_str, targets, reason
-            )
+            log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
             if targets:
                 marked.append((op, targets))
             continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:
             targets = {name: EA.STANDARD for name in staggered_reduced}
-            _log_ea_decision(
+            log_decision(
                 op_name,
                 op_type,
                 out_shape,
@@ -564,7 +661,7 @@ def _mark_mismatched_ea(
                 if s.element_arrangement in STAGGERED_EAS
             }
             if targets:
-                _log_ea_decision(
+                log_decision(
                     op_name,
                     op_type,
                     out_shape,
@@ -577,7 +674,7 @@ def _mark_mismatched_ea(
                 continue
         if _copies_into_partial_stick_pair(graph, op, stls_no_const):
             targets = {name: EA.STANDARD for name in stls_no_const}
-            _log_ea_decision(
+            log_decision(
                 op_name,
                 op_type,
                 out_shape,
@@ -588,11 +685,46 @@ def _mark_mismatched_ea(
             )
             marked.append((op, targets))
             continue
+        if isinstance(op.data, Reduction) and op.data.reduction_type == BATCH_MATMUL_OP:
+            targets = _matmul_shuffle_targets(
+                op, stls_no_const, out_stl.element_arrangement
+            )
+            reason = "matmul_needs_STANDARD" if targets else "matmul_no_shuffle"
+            log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
+            if targets:
+                marked.append((op, targets))
+            continue
+        targets = _staggered_index_targets(graph, indirect_names)
+        if targets:
+            _check_indirect_op(op, stls)
+            log_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                targets,
+                "indirect_index_requires_STANDARD",
+            )
+            marked.append((op, targets))
+            continue
         if len(stls) < 2:
+            targets = _stick_moving_pointwise_targets(op, out_stl, stls_no_const)
+            if targets:
+                log_decision(
+                    op_name,
+                    op_type,
+                    out_shape,
+                    out_ea,
+                    in_str,
+                    targets,
+                    "stick_moving_copy_requires_STANDARD",
+                )
+                marked.append((op, targets))
             continue
         if _has_indirect_access(op, indirect_names):
             _check_indirect_op(op, stls)
-            _log_ea_decision(
+            log_decision(
                 op_name, op_type, out_shape, out_ea, in_str, {}, "indirect_access_skip"
             )
             continue
@@ -600,11 +732,22 @@ def _mark_mismatched_ea(
         targets, reason = _shuffle_targets_with_reason(
             stls_no_const, out_stl.element_arrangement
         )
-        _log_ea_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
+        log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
         if not targets:
             continue
         marked.append((op, targets))
     return marked
+
+
+def shuffle_plan(graph: GraphLowering) -> dict[str, dict[str, ElementArrangement]]:
+    """The EA each operand of each op is shuffled to by ``insert_ea_shuffle``.
+
+    Maps op name -> {operand name: target EA}. For a pass that runs before the
+    shuffles are inserted and needs the arrangement an op will read.
+    """
+    return {
+        op.get_name(): targets for op, targets in _mark_mismatched_ea(graph, log=False)
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -655,12 +798,18 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
                     moved_terms[src] = term
             name_map[src] = shuffles[key]
         drop_loop_terms(op, moved_terms)
-        redirect_computed_buffer_reads(
+        new_op = redirect_computed_buffer_reads(
             op,
             name_map,
             flat_view(graph.operations),
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
+        )
+        redirect_deferred_reorders(
+            graph,
+            op,
+            new_op,
+            {src: (name_map[src], ea) for src, ea in targets.items()},
         )
     if shuffles:
         logger.info(
