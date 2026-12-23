@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -135,7 +136,7 @@ class Axis:
     reduction: bool = False
 
 
-class CoreAssignment:
+class CoreAssignment(ABC):
     """Which slice of a :class:`CoreDivision` each physical core takes.
 
     A division says how many slices each axis has. Its assignment says which
@@ -147,8 +148,9 @@ class CoreAssignment:
 
     num_cores: int | None
 
+    @abstractmethod
     def owners(self, splits: Mapping[Symbol, int]) -> dict[Symbol, Expr]:
-        raise NotImplementedError
+        """The owner expression of each axis of ``splits``."""
 
 
 @dataclass(frozen=True)
