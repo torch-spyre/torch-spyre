@@ -21,6 +21,11 @@ IDENTITY_OP = "identity"
 SHUFFLE_OP = "shuffle"
 RESTICKIFY_OP = "ReStickifyOpHBM"
 
+# The card's physical figures.
+SPYRE_LX_BYTES = 2 << 20  # per core
+SPYRE_LX_ALLOCATION_GRANULARITY_BYTES = 128
+SPYRE_STICK_BYTES = 128  # for every DataFormats
+
 # Relative restickify cost per device byte, by device dtype. The restickify cost
 # is (device size in bytes) x this weight. 32-bit formats take 2 passes per stick,
 # so they are 2x slower than fp16 for the same number of bytes (and therefore 4x
@@ -224,8 +229,8 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
-# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane:
-# every operand (int32 or fp32) is described as fp32, whatever the data.
+# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane.
+# The operands they take are checked in spyre_kernel._require_bitwise_operands.
 SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
     {
         "bitwiseand",
@@ -236,6 +241,7 @@ SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
         "bitwiserightshift",
     }
 )
+SPYRE_SHIFT_OPS: frozenset[str] = frozenset({"bitwiseleftshift", "bitwiserightshift"})
 # Dtypes a same-width view(dtype) may join. The device holds each at PyTorch's
 # element size, so the view reads the device's bytes unchanged. For float32 and
 # int32 these are PyTorch's bits. float16 is held as DLFloat16, so a view of

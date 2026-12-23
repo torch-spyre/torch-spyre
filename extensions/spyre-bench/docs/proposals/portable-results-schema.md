@@ -1,6 +1,7 @@
 # Proposal: a portable results schema for LLM serving benchmarks
 
-**Status:** Draft, for review
+**Status:** Draft, for review. The resolver, the two registries and the `run_mode` flip have since
+landed in this repository; the dashboard branch (precondition 6) has not.
 **Audience:** spyre-bench maintainers, spyre-dashboard maintainers, and any team uploading
 benchmark results (vLLM, SGLang, llm-d/BR producers, custom wrappers)
 **Scope:** the file a producing team writes, and what spyre-bench accepts. No store or table change.
@@ -196,7 +197,9 @@ BenchmarkResults  ──spyre-bench resolves──>  {"benchmarks": [...]}  ─�
 (what a team writes)                         (internal intermediate)
 ```
 
-The resolved rows are shown in `portable-results-schema/examples/resolved/` **for review only**, so
+The rows in `portable-results-schema/examples/resolved/` are what `spyre-bench resolve-results`
+actually emits for the envelope beside each of them, regenerated from it rather than written by
+hand, and `tests/test_resolve_results.py` pins each pair. They are kept here **for review only**, so
 the correspondence can be checked. A team neither writes nor uploads one.
 
 Resolution belongs in spyre-bench rather than in each team's script, for two reasons that matter:
@@ -207,20 +210,22 @@ Resolution belongs in spyre-bench rather than in each team's script, for two rea
 - **`run.repeat_count` must not be self-reported.** It is trustworthy only because the resolver
   counts the cases that folded; this is why the schema forbids `run.*` in an authored file.
 
-#### Neither upload path accepts the envelope yet
+#### The CLI path resolves the envelope; the dashboard still does not
 
-Worth stating plainly, because it is the actual work item:
+Worth stating plainly, because what is left is now one work item rather than two:
 
 - The ingest's `offline.benchmark_entries` requires a top-level `{"benchmarks": [...]}` list and
-  **refuses** a `BenchmarkResults` file outright.
+  **refuses** a `BenchmarkResults` file outright. That refusal stays, and is why the resolver is a
+  pre-pass: `spyre-bench resolve-results` runs before the ingest sees anything, so what reaches
+  `benchmark_entries` is already generic rows.
 - The dashboard's `_json_kind` sniffer tests for `kind == "Result"` with a `bench/` apiVersion, then
   for a `benchmarks` list. An envelope matches neither, so it falls through to the `vllm` default
-  and is **misclassified**, silently.
+  and `check_vllm` then refuses it with a misleading error.
 
-So the minimum to make the envelope uploadable is: the resolver, plus one `_json_kind` branch that
-recognises `kind: BenchmarkResults`. Until both exist, the only uploadable form is the resolved one.
-The full list, with the call sites named, is under "Preconditions" below; one of the two items above
-is in another repository.
+So the resolver exists and the remaining gap is one `_json_kind` branch that recognises
+`kind: BenchmarkResults`. Until it lands, what a dashboard upload has to carry is the resolved form,
+which `spyre-bench resolve-results --out` writes. The full list, with the call sites named, is under
+"Preconditions" below; that remaining item is in another repository.
 
 ### Who performs the conversion is a deployment choice, not a schema one
 
@@ -418,10 +423,11 @@ rejected or renamed existing kinds — those are now input aliases onto the decl
 `serving` is likewise accepted as input and written as `serve`. Every rewrite is write-time: rows
 already recorded under any of these values keep their id and history untouched.
 
-**Both write routes must change together, in the resolver's release.** `convert_vllm`'s default
-still writes `serving` (`RUN_MODE_OF_SCHEMA`), and the dashboard's run-mode select defaults to
-"Detected from the file", which takes that path. Until both write `serve`, the converter and an
-envelope produce different values for the same run — and the divergence is doubled, because
+**Both write routes must change together, in the resolver's release.** `convert_vllm`'s default now
+writes `serve` (`RUN_MODE_OF_SCHEMA`), flipped in the resolver's own change for exactly that reason;
+the dashboard's run-mode select still defaults to "Detected from the file", which takes that path,
+so it follows only once the dashboard picks the change up. Until both write `serve`, the converter
+and an envelope produce different values for the same run — and the divergence is doubled, because
 `run_mode` is both a hashed prop **and** the first token of the derived name, which is itself a hash
 input. Two ids, one configuration. One line in each, and a precondition of this proposal rather than
 a follow-up — items 3 and 6 under "Preconditions", where the second line turns out to live in
@@ -461,8 +467,10 @@ file the schema requires `props.model`, `props.load_model_type`, `props.token_co
 `props.warmup_included`, under their flat canonical names, exactly as the grouped form requires
 their dotted spellings. Enforcing it costs nothing, which is why it is worth doing: all three load
 fields are omit-if-default, so stating them adds no resolved prop and changes no id.
-`examples/vllm-serve-sweep.json` gained the three fields and its
-`examples/resolved/vllm-serve-sweep.json` is byte-identical to before — that is the check. An
+`examples/vllm-serve-sweep.json` gained the three fields and
+`examples/resolved/vllm-serve-sweep.json` carries none of them: each matches the registry default, so
+omit-if-default drops all three and the resolved props, the derived name and the id are the ones
+from before the fields were stated — that is the check. An
 exempt flat form would have become the way to avoid thinking about the semantics, which is the
 opposite of what the contract is for.
 
@@ -563,6 +571,13 @@ One `insert_benchmarks` call per repeat group, with the index carried as the `ru
 A resolver that put the index anywhere else would either re-key every stored vLLM benchmark or
 collapse a benchmark's repeats into one row, so `separate` is not a new mechanism — it is the
 existing one, reached from the envelope.
+
+One consequence is worth stating, because it is the one place the resolver's own safety check has to
+bend. A benchmark resolved twice is otherwise refused, rather than left for the writer to merge
+silently with its samples concatenated — but under `separate` the rows of one benchmark *do* share a
+`benchmark_id`, on purpose, and are told apart only by `run.repeat`. So the duplicate check runs per
+`run.repeat` cohort: two rows with the same identity and the same repeat index are still a mistake,
+two rows with the same identity and different indices are the fold working.
 
 **And here is what `samples` costs on the read side**, which this section previously did not say.
 The repeat-aware view `v_bench_results`
@@ -720,6 +735,14 @@ This is the one thing in the proposal that cannot be fixed later, because it is 
 > **A fact goes in `props` if two runs differing in it are not comparable. It goes in `run_props`
 > if they are still comparable.**
 
+Where a fact is written is what decides which it becomes: a dimension stated under `system`, `load`
+or `props` resolves to a prop, and one stated under `run_props` resolves to run context. The
+registry's `role` field is therefore a **cross-check, not a router** — a dimension the registry calls
+`context` found in an identity position, or one it calls `identity` found under `run_props`, warns
+and is refused under `--strict`. Nothing is quietly moved to the side the registry prefers, because
+moving it would change the `benchmark_id` of a row whose author believed they had written something
+else; the producer is told it disagrees with the registry and decides.
+
 Applied:
 
 | Fact | Where | Why |
@@ -874,6 +897,19 @@ exists to stop. An unknown name warns by default, but a **`--strict` resolve fai
 name colliding with a `stable` one in a different spelling fails always. CI uploads should run
 strict; a person exploring should not be blocked.
 
+Which unknown `--strict` refuses is narrower than "unknown", and the asymmetry is deliberate. An
+unregistered **prop** name is the one it refuses, because an unregistered spelling in an identity
+position is how one dimension becomes three incomparable series. An unregistered **run prop** name
+only ever warns: run props are never hashed, so a spelling there cannot split anything, and refusing
+them would make `llm-d-br-imported.json` — whose `br_*` provenance fields belong to the importing
+harness, not to us — unresolvable under strict, which is the one file the import exists to prove.
+An unregistered **metric** name only ever warns for the same kind of reason: a run's
+`--metric-percentiles` decide which percentile names exist, so an unseen one is normal and keys
+nothing. What fails whatever `--strict` says is a value that cannot be keyed at all — a float in an
+`integer` dimension (`4.0`, which JSON Schema calls an integer, so only the resolver can catch it)
+and two spellings of one dimension in one block. `--strict --no-schema` is itself refused as
+contradictory: a strict resolve includes the schema by definition.
+
 ## A vocabulary, not a restriction
 
 Open props solve extensibility and create a new problem: three teams spelling one dimension
@@ -938,9 +974,15 @@ Seed dimension vocabulary: `run_mode`, `system.model.{name,revision}`,
 
 ### Provenance and validity
 
-Recorded as `run_props` keys, so none of it splits a series: `producer.{tool,tool_version}`, a
-**redacted** `command`, `seed`, `image` digest, `ci_run_url`, and `invalid_reasons` — a list of why a
-run should not be trusted, which AIPerf carries. GuideLLM's split of metrics
+Recorded as `run_props` keys, so none of it splits a series: `producer.{tool,tool_version}`, `seed`,
+`image` digest, `ci_run_url`, and `invalid_reasons` — a list of why a run should not be trusted,
+which AIPerf carries. The envelope's `producer.command` and `producer.adapter` are accepted in the
+authored file and deliberately **not** stamped onto a row. The schema tells a producer to redact
+secrets and hostnames from `command`, but that is an instruction, not an enforced rule: a command
+line carries filesystem paths and sometimes a token, nothing here specifies what redaction means, and
+a row is readable by everyone the store is. Stamping it would move the redacting onto whoever next
+reads the row, so it stays in the file the producer wrote, where they can still see it.
+GuideLLM's split of metrics
 by successful / incomplete / errored requests is the related idea on the measurement side; it is
 expressible today as metric names and needs no schema change.
 
@@ -1006,14 +1048,14 @@ being the only way in, which is what makes the next request a file rather than a
 
 ## Preconditions: what has to exist before an envelope can be uploaded
 
-**None of this is implemented, and saying so precisely is part of the proposal.** Every claim above
-about what the resolver does is a claim about code that has to be written:
-`grep -rn "BenchmarkResults" --include="*.py"` returns no hit anywhere in this repository, so
-nothing reads the envelope today, and the files in `portable-results-schema/examples/resolved/` are
-**hand-written illustrations of the intended output**, not the output of anything. The call sites
-are named below so whoever implements this does not have to find them again.
+**Everything here is now implemented except item 6, which is not in this repository, and saying so
+precisely is still part of the proposal.** The resolver reads the envelope, so every claim above
+about what it does is a claim about shipped code, and the files in
+`portable-results-schema/examples/resolved/` are its output, regenerated from the envelope beside
+each of them. The call sites stay named below, because each one is the argument for why the item is
+shaped the way it is, and because item 6 still has to be found by whoever picks it up.
 
-### 1. The resolver, which does not exist
+### 1. The resolver, `spyre-bench resolve-results`
 
 `BenchmarkResults` → `{"benchmarks": [...]}`: merge `defaults` per flattened leaf, canonicalise each
 grouped path to its flat registry name, drop omit-if-default values, rewrite metric aliases, derive
@@ -1021,25 +1063,37 @@ each `name`, fold repeats, and stamp the trust chain. Everything the sections ab
 place, because "name derivation must be one implementation" is the reason it is not in each team's
 script.
 
+Done, as `spyre_bench/resolve_results.py`, registered in `cli.py` as
+`spyre-bench resolve-results FILE [FILE ...] [--out PATH] [--strict] [--no-schema]`. Both registries
+and the envelope schema ship inside the package, at
+`spyre_bench/core/registries/{dimension-registry,metric-registry,results.schema}.json` — copies of
+this folder's `examples/well-known-names.json`, `examples/metric-registry.json` and
+`results.schema.json`, which a test holds byte-identical. They are copied rather than read out of
+the docs tree because an installed package has no docs tree, and the drift that copying risks is the
+worst kind there is: the registry is what decides which spelling is canonical, so a package
+resolving against a different one would write a different benchmark under the same name.
+
 ### 2. The ingest refuses the envelope twice, and keeps doing so
 
 `spyre_clickhouse_ingest/offline.py:489-497` (`benchmark_entries`) hard-requires a non-empty
 top-level `"benchmarks"` list and raises `BundleError` otherwise, and `offline.py:506-516` then
 enforces a closed per-row key set — `{name, props, backend, measurements, iterations, run_props,
-tags}` — rejecting anything outside it. **Neither check is to be relaxed.** The resolver must produce
-generic rows *before* `benchmark_entries` ever sees the file, which is what fixes the shape of the
-work: a pre-pass in spyre-bench, not a second accepted shape in the ingest.
+tags}` — rejecting anything outside it. **Neither check is to be relaxed, and neither was.** The
+resolver produces generic rows *before* `benchmark_entries` ever sees the file, which is what fixed
+the shape of the work: a pre-pass in spyre-bench, not a second accepted shape in the ingest. Nothing
+under `extensions/clickhouse-ingest/` had to change for the envelope at all.
 
-### 3. `RUN_MODE_OF_SCHEMA` flips to `serve`, in the resolver's release and never before
+### 3. `RUN_MODE_OF_SCHEMA` has flipped to `serve`, in the resolver's own release
 
-`convert_vllm.RUN_MODE_OF_SCHEMA` still maps the `serve` schema to the label `serving`
-(`spyre_bench/convert_vllm.py:75`, read at `:304`). It must become `serve` — but in the **same**
-release as the resolver, because `run_mode` is both a hashed prop **and** the first token of the
-derived name, which is itself a hash input. Flipping it alone gives two ids for one configuration.
+`convert_vllm.RUN_MODE_OF_SCHEMA` now maps the `serve` schema to the label `serve`
+(`spyre_bench/convert_vllm.py:76`, read at `:305`), flipped in the **same** change as the resolver,
+because `run_mode` is both a hashed prop **and** the first token of the derived name, which is itself
+a hash input. Flipping it alone would have given two ids for one configuration. `serving` stays an
+accepted *input* spelling (`_SCHEMA_OF_RUN_MODE`), so no file a producer already writes is rejected.
 
-The comment at `convert_vllm.py:73-74` justifies the current value as matching "the sweep cases in
-the shared catalog (catalogs/llm, examples/real-vllm-bench)". That justification no longer holds and
-should be corrected along with the flip:
+The comment that justified the old value as matching "the sweep cases in the shared catalog
+(catalogs/llm, examples/real-vllm-bench)" was rewritten with the flip, because that justification
+did not hold:
 
 - the shared catalog it names, `spyre_bench/catalogs/llm`, declares no `run_mode` anywhere — it
   holds datasets, models, environments and stores, not benchmark cases — so it cannot be what pins
@@ -1052,52 +1106,71 @@ should be corrected along with the flip:
   are `profile: vllm-sweep` — the **native** ingest path, whose discriminators are authored in the
   YAML and are not read from a converter default.
 
-So the flip is one line in `convert_vllm.py` and no change to any shipped suite. Its other half is
-in the dashboard (item 6).
+So the flip was one line in `convert_vllm.py` and no change to any shipped suite. Its other half is
+in the dashboard (item 6), and is the one part of this still outstanding.
 
-### 4. A golden test pinning the name builder
+### 4. The golden test pinning the name builder
 
-The registry-driven name builder must be proved **equal** to `convert_vllm.case_name`
-(`convert_vllm.py:276-285`) over every case in `examples/` and in the shipped suites, because the
-name is a hash input and a single changed token is a new `benchmark_id`. `case_name` is a pure token
-join over two hard-coded tables, `_NAME_SLUG_TOKENS` and `_NAME_TOKENS`
-(`convert_vllm.py:121-127`), so the test is cheap, and the registry's `name_token`,
+The registry-driven name builder has to be proved **equal** to `convert_vllm.case_name`
+(`convert_vllm.py:277-286`), because the name is a hash input and a single changed token is a new
+`benchmark_id`. `case_name` is a pure token join over two hard-coded tables, `_NAME_SLUG_TOKENS` and
+`_NAME_TOKENS` (`convert_vllm.py:122-128`), so the test is cheap, and the registry's `name_token`,
 `name_token_style` and `name_order` fields are exactly those two tables restated as data. Until that
 test is green the registry is not allowed to own the name.
+
+Done, in `tests/test_resolve_results.py`, and over more than a sample: every subset of the ten
+dimensions that carry a token, against three models and three run modes, plus a check that the
+registry's token list *is* the converter's two tables in the converter's order — a strict superset by
+exactly one entry, `request_rate`, which the converter has no flag for. Anything else appearing there
+would change a derived name and so re-key a benchmark, which is why it is pinned as data equality and
+not only as output equality.
 
 ### 5. `unit.<metric>` run props: yes, the resolver emits them
 
 Decided here rather than left open. The native path already writes one `unit.<metric>` run prop per
 metric from `metric_unit` (`vllm.py:496-499`, with the suffix rules at `vllm.py:184-195`), and the
-generic converter path writes none — `convert_vllm.build_run_props` (`convert_vllm.py:233-247`)
+generic converter path writes none — `convert_vllm.build_run_props` (`convert_vllm.py:234-248`)
 emits only `arch`, the uploader's notes and the trust chain. The metric registry carries the unit
 per name anyway, so a resolver that emits nothing here is a gratuitous asymmetry: the same metric,
 uploaded two ways, would be labelled on the dashboard one way and not the other. Run props are never
 hashed, so adding them re-keys nothing and no existing row changes.
 
+Done, and the **source order matters**, because the two sources can disagree: the metric registry's
+own `unit` wins, and the suffix rules of `metric_unit` fill in only for a metric the registry does not
+know — `_ms` → ms, `latency` → s, `_pct_` → %, `_mb` → MB, nothing otherwise, in which case no
+`unit.<metric>` prop is written at all. That way a registered metric is labelled by the definition
+that was reviewed, an unregistered percentile is still labelled the way the native path labels it,
+and a name whose unit nobody knows is not guessed at. A metric whose registry unit contradicts its
+suffix is a registry bug to fix in the registry, not something for the resolver to arbitrate.
+
 ### 6. Two items are in `spyre-dashboard` and cannot be done in this repository
 
-There is no dashboard code here. It lives in `spyre-dashboard`, referenced from
-`extensions/clickhouse-ingest/docs/table-formats.md:213`, so two of these preconditions are out of
-reach from this repository:
+**The one precondition still open**, and the reason is that there is no dashboard code here. It
+lives in `spyre-dashboard`, referenced from
+`extensions/clickhouse-ingest/docs/table-formats.md:213`, so two of these items are out of reach
+from this repository:
 
 - the `_json_kind` sniffer needs a branch for `kind: BenchmarkResults`, or an envelope falls through
   to the `vllm` default and `check_vllm` refuses it with a misleading error;
 - the run-mode select defaults to "Detected from the file", which takes `RUN_MODE_OF_SCHEMA`'s
   value, so it has to flip to `serve` with item 3.
 
-**A companion issue must be filed in that repository and linked from this one**, because the
-`RUN_MODE_OF_SCHEMA` flip must never be released without its other half: a converter writing `serve`
-while the dashboard writes `serving` is two ids for one configuration, which is the exact failure
-the flip exists to remove.
+**A companion issue must be filed in that repository and linked from this one**, and item 3 having
+landed here is what makes it urgent rather than hypothetical: until the dashboard picks the new
+default up, a converter writing `serve` and a dashboard still writing `serving` are two ids for one
+configuration, which is the exact failure the flip exists to remove. Nothing in the store moved — the
+rows already written under either spelling keep their id — but the window in which the two routes
+disagree is open now, and closing it is the dashboard's half.
 
 ## Migration
 
 1. **Nothing breaks.** The envelope converts to exactly the rows `convert-vllm` emits today; the
    store sees no new shape, so existing identities and trend lines are untouched.
-2. **First:** publish the schema and a reference post-processor, and teach `spyre-bench` to read a
-   `BenchmarkResults` file into ingest rows. A team's custom JSON becomes compliant by changing
-   their post-process step — the only thing that has to move for the first team to be unblocked.
+2. **First, and done:** publish the schema and teach `spyre-bench` to read a `BenchmarkResults` file
+   into ingest rows — `spyre-bench resolve-results`, with the schema and both registries shipped in
+   the package. A team's custom JSON becomes compliant by changing their post-process step, which is
+   the only thing that has to move for the first team to be unblocked. The reference post-processor
+   named here is still unwritten; the seven examples are what a team has to read from instead.
 3. `convert-vllm`'s output becomes `BenchmarkResults` (see review question 0), so the fallback route
    and the team route share one format and one resolver.
 4. `convert-vllm` gains `--props k=v` / `--run-props k=v`, making its 15 value flags a shorthand
@@ -1112,9 +1185,12 @@ the flip exists to remove.
 - **No table or store change.** `benchmarks` / `benchmark_runs` already take open prop maps.
 - **No change to the fixed-key profiles.** They cannot absorb new keys without re-keying history;
   new dimensions go through `generic`.
-- **No implementation.** This is the format, for review, before any code moves. What the
-  implementation would have to touch is listed under "Preconditions", with the call sites named, so
-  the size of it can be judged from this document rather than discovered afterwards.
+- **No change to any stored row.** The resolver has since landed, so this is no longer a document
+  with no code behind it, but what it added is a pre-pass: an envelope becomes the generic rows the
+  ingest already took, and the two deliberate additions to those rows — a `unit.<metric>` prop per
+  metric and `registry_version` — are both run props, which are never hashed. No `benchmark_id`
+  moved. "Preconditions" still names the call sites, now as the record of what it touched and of the
+  one item left.
 
 ## Who writes each field
 
@@ -1159,9 +1235,12 @@ Small, but each is something an earlier draft of this document asserted wrongly.
   can set `purpose: nightly` and so join baseline windows. That is deliberate, but it is an
   exception, and the receiving channel should be able to override it. `run.trust` stays unwritable,
   which is the part that cannot be relaxed.
-- **The native path writes `unit.<metric>` run props and the generic path does not.** Settled: the
-  resolver emits them, because the registry carries the unit anyway and run props are not hashed.
-  Precondition 5.
+- **The native path writes `unit.<metric>` run props and the generic converter path does not.**
+  Settled and done: the resolver emits them, because the registry carries the unit anyway and run
+  props are not hashed. Precondition 5, which also states which of the two unit sources wins.
+- **`producer.command` is accepted but not recorded.** An earlier draft of this document said a
+  redacted `command` was recorded as a run prop. It is not, and neither is `producer.adapter`: see
+  "Provenance and validity" for why a command line is left in the authored file.
 
 ## Deferred to follow-ups
 
@@ -1200,11 +1279,11 @@ envelope keeps a **hand-maintained schema outside `gen-schemas`**, validated in 
   surface of the validator that does gate real resources.
 
 Instead `extensions/spyre-bench/tests/test_docs_proposal_results.py` validates the schema and all
-seven examples with `Draft202012Validator`, checks that each mutation the prose calls refused really
-is, and re-derives every prop count and every `benchmark_id` quoted in the prose from the
-`resolved/` file it describes. It is wired into the `bench-conformance` workflow beside the other
-docs tests, so a claim in this document that stops reproducing fails CI. That is the part worth
-having: the counts and the ids are what rotted between review rounds.
+seven examples with `Draft202012Validator` and re-derives the figures and `benchmark_id`s this
+document quotes from the `resolved/` file each describes, and `tests/test_resolve_results.py` pins
+the resolver's own output against those same files. Both are wired into the `bench-conformance`
+workflow beside the other docs tests, so a claim in this document that stops reproducing fails CI.
+That is the part worth having: the counts and the ids are what rotted between review rounds.
 
 ## Known gaps in this draft
 
@@ -1279,10 +1358,14 @@ stays context, and is never hashed.
    - Escalation when the SLA is missed is `x-<team>.`, which costs nothing and can be renamed once
      the entry lands. A team is never blocked on the registry.
 
-7. **`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.** Should
-   the shipped converter's default change to match? It alters the content of rows that command
-   writes — one sample becomes three — so it is a deliberate change, not a tidy-up. Recommendation:
-   change it, in the same release as the resolver, and say so in the release note.
+7. ~~**`convert-vllm --repeats` defaults to `mean`; the envelope now defaults to `samples`.**~~
+   **Settled: changed, in the resolver's own release.** `convert_vllm.DEFAULT_REPEAT_METRICS` is
+   now `samples`, so a folded row carries every repeat's value and one configuration lands the same
+   whether it arrived through the converter or through `resolve-results`. This alters the content
+   of rows that command writes — one sample becomes three — so it is called out as a behaviour
+   change, not a tidy-up, and `--repeat-metrics mean` restores the old output exactly. The store
+   means a multi-sample metric for display, so the headline number is unchanged and the spread now
+   survives as `cv_pct`; no identity moves, because `measurements` is not hashed.
 8. **Is the metric registry in scope here, or a follow-up?** It is the highest-value item in the
    review and the largest: writing a defensible one-line definition for every serving metric is the
    work, not the file format. A credible split is the *mechanism* here (registry file, alias
