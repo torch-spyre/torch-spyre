@@ -53,10 +53,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     solved_bindings,
 )
 from torch_spyre._inductor.optimizer.work_division import (
-    Axis,
     CoreDivision,
     CoreDivisionAndTiling,
-    OpCoreDivision,
     TileAxis,
     TileSpec,
 )
@@ -140,22 +138,6 @@ class TestCoreDivisionAndTiling(TestCase):
         self.assertEqual(division.output_splits, {y: 1, x: 4})
         self.assertEqual(division.reduction_splits, {k: 2})
         self.assertEqual(division.cores_used, 8)
-
-    def test_its_splits_make_the_core_division_of_an_ops_axes(self):
-        """A candidate is keyed by symbol alone. Read over an op's axes, in any
-        order and with a factor of 1, it is that op's core division."""
-        x, y, k = sympy.symbols("x y k")
-        rows = Axis(x, sympy.Integer(64))
-        cols = Axis(y, sympy.Integer(128))
-        depth = Axis(k, sympy.Integer(32), reduction=True)
-        candidate = CoreDivisionAndTiling.create(
-            splits={k: 2, y: 1, x: 4}, reduction_syms=frozenset({k})
-        )
-
-        self.assertEqual(
-            OpCoreDivision.over((rows, cols, depth), candidate.splits),
-            OpCoreDivision(((rows, 4), (depth, 2))),
-        )
 
 
 class TestAllocatorSpillReasons(TestCase):

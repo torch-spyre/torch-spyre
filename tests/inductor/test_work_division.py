@@ -102,9 +102,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.optimizer.work_division import (
-    Axis,
     CoreDivisionAndTiling,
-    OpCoreDivision,
     TileAxis,
     TileSpec,
 )
@@ -132,6 +130,8 @@ from torch_spyre._inductor.work_division import (
     deferred_work_division,
     enumerate_work_division_candidates,
     multi_dim_iteration_space_split,
+    Axis,
+    OpCoreDivision,
     op_axes,
     span_floors,
     work_division_context_for_op,

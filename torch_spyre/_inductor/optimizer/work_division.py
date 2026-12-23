@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -122,68 +122,6 @@ class TileSpec:
         )
 
 
-# A core division has two forms, each its own type, because they hold
-# different invariants:
-#
-# * :class:`CoreDivision`: split factors keyed by iteration symbol, as given.
-#   The solver's candidate (:class:`CoreDivisionAndTiling`) and the ownership
-#   committed to the IR and to codegen (``op_spec.AssignedCoreDivision``) both
-#   hold one.
-# * :class:`OpCoreDivision`: the division of one op over that op's axes. Only
-#   the split axes, in the op's axis order, each with its extent and role.
-#
-# ``OpCoreDivision.over(axes, splits)`` builds the second from symbol-keyed
-# splits, and ``CoreDivision.create(op_division.by_symbol())`` the first from
-# the second.
-
-
-@dataclass(frozen=True)
-class Axis:
-    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
-    extent; padding is derived from it, the core division and the tiling."""
-
-    symbol: sympy.Symbol
-    extent: sympy.Expr
-    reduction: bool = False
-
-
-@dataclass(frozen=True)
-class OpCoreDivision:
-    """How an op's work divides across cores (parallelism only): a factor above 1
-    per split axis, in the op's axis order (``work_division.op_axes``).
-    :class:`CoreDivision` is the same division keyed by symbol alone."""
-
-    factors: tuple[tuple[Axis, int], ...] = ()
-
-    @classmethod
-    def over(
-        cls, axes: Iterable[Axis], factors: Mapping[sympy.Symbol, int]
-    ) -> "OpCoreDivision":
-        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
-        A symbol with no factor, or a factor of 1, stays whole. Raises
-        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
-        1, since that split would otherwise be lost."""
-        axes = tuple(axes)
-        symbols = {axis.symbol for axis in axes}
-        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
-        if unknown:
-            raise ValueError(
-                f"core division over unknown axes: {sorted(map(str, unknown))}"
-            )
-        return cls(
-            tuple(
-                (axis, int(factors[axis.symbol]))
-                for axis in axes
-                if int(factors.get(axis.symbol, 1)) > 1
-            )
-        )
-
-    def by_symbol(self) -> dict[sympy.Symbol, int]:
-        """The factor of each split axis, keyed by its iteration symbol: the form
-        the work-division transport and the ownership commit read."""
-        return {axis.symbol: factor for axis, factor in self.factors}
-
-
 @dataclass(frozen=True)
 class CoreDivision:
     """How work divides across cores (parallelism only), keyed by iteration
@@ -193,7 +131,12 @@ class CoreDivision:
     included; a symbol with no entry is not split. The solver's candidate
     (:class:`CoreDivisionAndTiling`) and a committed ownership
     (``op_spec.AssignedCoreDivision``) both hold one. Two divisions are equal when
-    their entries are equal, in order."""
+    their entries are equal, in order.
+
+    ``work_division.OpCoreDivision`` is the division of one op over that op's
+    axes: only the split axes, in the op's axis order, each with its extent and
+    role. ``CoreDivision.create(op_division.by_symbol())`` is that division in
+    this form."""
 
     factors: tuple[tuple[sympy.Symbol, int], ...] = ()
 
