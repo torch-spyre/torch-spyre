@@ -161,11 +161,13 @@ interleaved layout such as `[rows // 32, trips, 32]` inserts other trips between
 the row's sticks and is unsupported when both outer axes have extent greater
 than one. `SpyreKernel._check_indirect_index_step` rejects this layout during
 code generation; it previously could produce incorrect rows without an error.
-For the index of a gather in the loop body, such as an embedding, the
-`reorder_nonstick_dims` pass lays the index out this way itself
-(`_compute_loop_index_row_constraint`, #6545): a graph input gets a relayout
-copy and an index the body computes is relaid out in place. Both use the rule
-in `pass_utils.interleaved_index_row_axes`. A scatter index still needs the
+For the index of a gather in the loop body, such as an embedding, whose read
+advances with the loop, the `reorder_nonstick_dims` pass lays the index out
+this way itself (`_compute_loop_index_row_constraint`, #6545); a graph input
+gets a relayout copy, which runs every trip until #7036. An index read the
+same way every trip, or computed by the body, does not advance and keeps its
+layout. The pass and the check share the rule in
+`pass_utils.interleaved_index_row_axes`. A scatter index still needs the
 layout above.
 
 An accumulator carry is declared, not rewritten, by `splice_while_loop`: a

@@ -4402,6 +4402,32 @@ def _embedding_rows_nested_tiled_fn(
     return out
 
 
+def _embedding_held_row_tiled_fn(
+    ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """F.embedding by row 1 of a ``[K, B, S]`` index, tiling B four at a time."""
+
+    def body(carry, tiles):
+        (tile,) = tiles
+        return carry, F.embedding(tile[1], table)
+
+    _, out = for_each_tile(body, (ids,), dims=(1,), tile_size=4, out_dim=0)
+    return out
+
+
+def _embedding_loop_invariant_index_fn(
+    x: torch.Tensor, ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """x tiled four rows at a time, plus F.embedding by the same index each trip."""
+
+    def body(carry, tiles):
+        (x_tile,) = tiles
+        return carry, x_tile + F.embedding(ids, table)
+
+    _, out = for_each_tile(body, (x,), dims=(0,), tile_size=4, out_dim=0)
+    return out
+
+
 class TestForEachTileMultiStickIndexRowE2E(_DynamoResetTestCase):
     """An embedding whose index rows span several sticks, inside a loop (#6545).
 
@@ -4474,10 +4500,12 @@ class TestForEachTileMultiStickIndexRowE2E(_DynamoResetTestCase):
                 self._check_static(fn, self.ROWS, seq, [[self.ROWS, 2, 32]], scale)
 
     def test_embedding_multi_stick_body_index_row(self):
-        """An index the body computes is a loop buffer: relaid out in place."""
-        self._check_static(
-            _embedding_rows_body_index_tiled_fn, self.ROWS, self.SEQ, [[4, 2, 32]]
-        )
+        """An index the body computes is rewritten every trip at one address.
+
+        Its read does not advance with the loop, so the walker never steps
+        across trips and the interleaved ``[2, 4, 32]`` layout is kept.
+        """
+        self._check_static(_embedding_rows_body_index_tiled_fn, self.ROWS, self.SEQ, [])
 
     def test_embedding_multi_stick_index_row_nested_loops(self):
         """The inner gather reads the outer loop's tile of the index, relaid out.
@@ -4489,6 +4517,52 @@ class TestForEachTileMultiStickIndexRowE2E(_DynamoResetTestCase):
         self._check_static(
             _embedding_rows_nested_tiled_fn, self.ROWS, self.SEQ, [[8, 2, 32]]
         )
+
+    def test_embedding_held_row_of_3d_index(self):
+        """Row 1 of a ``[K, B, S]`` index, read one tile of B per trip.
+
+        The default layout ``[B, S/32, K, 32]`` puts the held K axis between a
+        row's sticks. The held-row constraint cannot read this index (its read
+        carries the trip counter), so the row constraint moves K out alone:
+        ``[B, K, S/32, 32]``.
+        """
+        gen = torch.Generator().manual_seed(0)
+        table = torch.randn(self.VOCAB, self.HIDDEN, generator=gen).to(torch.float16)
+        ids = torch.randint(0, self.VOCAB, (3, self.ROWS, self.SEQ), generator=gen)
+        ids = ids.int()
+        with self._recording_layouts() as chosen:
+            compiled = torch.compile(
+                _embedding_held_row_tiled_fn, dynamic=False, fullgraph=True
+            )
+            out = compiled(ids.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        self.assertEqual(chosen, [[self.ROWS, 3, 2, 32]])
+        ref = F.embedding(ids[1].long(), table).float()
+        torch.testing.assert_close(out.cpu().float(), ref, atol=1e-2, rtol=1e-2)
+
+    def test_embedding_loop_invariant_index_keeps_layout(self):
+        """An index read the same every trip does not advance: no relayout.
+
+        The walker does not step between trips, so its rows may stay
+        interleaved (``[2, 4, 32]``) and the index needs no per-trip copy.
+        """
+        gen = torch.Generator().manual_seed(0)
+        table = torch.randn(self.VOCAB, self.HIDDEN, generator=gen).to(torch.float16)
+        ids = torch.randint(0, self.VOCAB, (4, self.SEQ), generator=gen).int()
+        x = torch.randn(self.ROWS, 4, self.SEQ, self.HIDDEN, generator=gen)
+        x = x.to(torch.float16)
+        with self._recording_layouts() as chosen:
+            compiled = torch.compile(
+                _embedding_loop_invariant_index_fn, dynamic=False, fullgraph=True
+            )
+            out = compiled(
+                x.to(DEVICE_NAME), ids.to(DEVICE_NAME), table.to(DEVICE_NAME)
+            )
+        self.assertEqual(chosen, [])
+        # The add runs in DL16 (9 mantissa bits; half-ulp rounding ~1e-3
+        # relative). Both operands are rounded on the way in (|v| <= ~4.5) and
+        # the sum (|v| <= ~9) once more: worst case ~1.7e-2 absolute.
+        ref = x.float() + F.embedding(ids.long(), table).float()
+        torch.testing.assert_close(out.cpu().float(), ref, atol=2e-2, rtol=2e-2)
 
     def test_embedding_single_stick_index_row_keeps_layout(self):
         """A row within one stick has no gap to close: the layout is kept."""

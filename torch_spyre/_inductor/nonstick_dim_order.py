@@ -38,8 +38,8 @@ Pass 1 — ``reorder_nonstick_dims``
       index) must sit outside the dims it walks.  Not a hint either: other
       layouts read wrong indices (see _compute_gather_index_constraint).
     counted-loop index row constraint
-      Inside a counted loop, the sticks of one row of a gather's index must be
-      adjacent: dims that do not carry the row sit outside the dims that do
+      When a gather's index read advances with a counted loop, the sticks of
+      one row of the index must be adjacent: dims between them move outside
       (see _compute_loop_index_row_constraint).
 
   Phase 2 — performance transforms (run second, respect pinned_dims):
@@ -96,7 +96,7 @@ from torch_spyre._C import (
 
 from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
-from .loop_facts import is_looped
+from .loop_facts import read_advances_anywhere
 from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
@@ -980,7 +980,6 @@ def _compute_loop_index_row_constraint(
     dep: MemoryDep,
     op: ComputedBuffer,
     sizes: Any,
-    stl: SpyreTensorLayout | None = None,
 ) -> tuple[SpyreTensorLayout, set[int]] | None:
     """Put a counted-loop gather index's row axes next to its stick (#6545).
 
@@ -991,15 +990,28 @@ def _compute_loop_index_row_constraint(
     row's stick-block dim and its stick dim. Move the axes between a row's
     sticks outside them: ``[B, S/32, 32]`` (see _index_row_adjacent_order).
 
-    ``stl`` is the layout to start from, when another constraint already
-    relaid the index out; by default the buffer's own.
+    Only a read that advances with its loop needs this: the walker steps from
+    trip to trip only then, and only then does the check run (it needs a
+    ``device_tile_advance_expr``). A loop-invariant index keeps its layout.
 
-    Returns (new_stl, pinned positions), or None outside a counted loop or when
-    the row's sticks are already adjacent.
+    For a graph-input index the relaid-out copy sits inside the loop and runs
+    every trip; moving such a copy before the loop is #7036.
+
+    TODO(#7140): if the indirect walker learns to skip a gap between a row's
+    sticks (a stride per stick block, as #7140 proposes for a held row), this
+    constraint and its copy can go, together with
+    _compute_gather_index_constraint's.
+
+    Returns (new_stl, pinned positions), or None when the read does not advance
+    with a loop or the row's sticks are already adjacent.
     """
-    if not is_looped(op):
+    try:
+        if not read_advances_anywhere(op, dep):
+            return None
+    except Unsupported:
+        # A non-affine advance: _check_indirect_index_step decides.
         return None
-    stl = stl if stl is not None else _buf_stl(buf)
+    stl = _buf_stl(buf)
     if stl is None:
         return None
     try:
@@ -1036,8 +1048,9 @@ def _apply_gather_ia_constraints(
     For each dep whose buffer has an indirectly-indexed device coordinate,
     rotates the buffer's layout so the indirect dim is at device position 0.
     An index buffer gets the dims its read holds constant outermost (see
-    _compute_gather_index_constraint), or, read inside a counted loop, the
-    sticks of each row adjacent (see _compute_loop_index_row_constraint).
+    _compute_gather_index_constraint), or, when its read advances with a
+    counted loop, the sticks of each row adjacent (see
+    _compute_loop_index_row_constraint).
     Graph inputs are recorded as _DeferredReorder entries (cannot update
     committed_stl in place). ComputedBuffers are rotated immediately.
     ComputedBuffers without committed_stl were never restickified to a Spyre
@@ -1055,16 +1068,13 @@ def _apply_gather_ia_constraints(
         # The value-tensor constraint wins: an index that is itself gathered (a
         # nested gather) and relaid out for that does not get the index one.
         if result is None and dep.name in index_names:
+            # The two index constraints never both apply. The held one reads
+            # coordinates without op=, which a read carrying a trip counter
+            # fails ("indirect symbol u0 not found"), so it covers only reads
+            # that do not advance with a loop; the row one only reads that do.
             result = _compute_gather_index_constraint(buf, dep, sizes)
-            # Putting a held row's dims outermost can still leave a dim the
-            # loop walks between that row's sticks, so the row constraint
-            # starts from the held constraint's layout. It keeps that
-            # constraint's outermost dims in place, so the pins add up.
-            row = _compute_loop_index_row_constraint(
-                buf, dep, op, sizes, result[0] if result else None
-            )
-            if row is not None:
-                result = (row[0], row[1] | (result[1] if result else set()))
+            if result is None:
+                result = _compute_loop_index_row_constraint(buf, dep, op, sizes)
         if result is None:
             continue
         new_stl, pinned = result

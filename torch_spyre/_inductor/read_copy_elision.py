@@ -453,7 +453,7 @@ def _prove_matmul_direct_read(
                 direct_coords = device_coordinates(
                     source_layout.device_layout, source_dep, None, op=direct_op
                 )
-            except Exception as exc:
+            except Unsupported as exc:
                 return None, f"direct index read is not readable: {exc}"
             if interleaved_index_row_axes(
                 source_layout.device_layout.device_size, direct_coords
