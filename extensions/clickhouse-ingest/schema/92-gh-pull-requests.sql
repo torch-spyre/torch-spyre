@@ -67,7 +67,8 @@ ORDER BY (host, repo_id, number);
 -- The next poll starts at max(window_to) of this repo's poll rows in state ok or truncated, minus the overlap;
 -- partial, error, unreadable and skipped rows, and any reconcile or backfill row, never move it.
 -- needs_reconcile=1 marks a row that left something unread; it is a property of that row only, so read
--- v_gh_pr_open_truncations for what is still open.
+-- v_gh_pr_open_truncations for what is still open. A reconcile cuts the still-open seconds out of its windows
+-- and ends ok with them unread (props cut_seconds); only a backfill covering a second closes it.
 CREATE TABLE IF NOT EXISTS gh_fetch_status
 (
     host            LowCardinality(String),
@@ -85,7 +86,7 @@ CREATE TABLE IF NOT EXISTS gh_fetch_status
     window_to       Nullable(DateTime64(3, 'UTC')),
     error_class     LowCardinality(String) DEFAULT '',       -- '' | not_found | auth | rate_limit | server | network | client | count_mismatch | truncated
     needs_reconcile UInt8 DEFAULT 0,
-    props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift, truncated_seconds, write_error
+    props           Map(LowCardinality(String), String),     -- dup_prs, stored_drift, truncated_seconds, cut_seconds, skipped_truncated, write_error
     audit_uuid      UUID DEFAULT generateUUIDv7(),
     audit_timestamp DateTime64(3) DEFAULT now64(3),
 
@@ -200,9 +201,9 @@ FROM
 GROUP BY host, month;
 
 
--- Seconds a run could not list (truncated) that no later reconcile or backfill covering them has finished ok.
--- A covering run that meets the second again records it again, and one that cut it out (props cut_seconds)
--- did not read it; either way it stays open. Order is by the server's
+-- Seconds a run could not list (truncated) that no later backfill, or reconcile that read them, has finished ok.
+-- A reconcile cuts a still-open second out of its windows (props cut_seconds) and ends ok without reading it, so
+-- it never closes one; a covering run that meets the second again records it again. Order is by the server's
 -- audit_timestamp, not the collector's clock (fetched_at), which may step back or repeat.
 CREATE VIEW IF NOT EXISTS v_gh_pr_open_truncations AS
 SELECT

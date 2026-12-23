@@ -311,6 +311,41 @@ def test_reconcile_reports_drift_and_passes_when_counts_agree(inserted):
     assert len(inserted["gh_pull_requests"]) == 5
 
 
+class OpenSecond(Store):
+    def query(self, sql, parameters=None):
+        if "v_gh_pr_open_truncations" in sql:
+            super().query(sql, parameters)
+
+            class R:
+                result_rows = [(datetime(2026, 2, 21, 0, 0, 0, tzinfo=UTC),)]
+
+            return R()
+        return super().query(sql, parameters)
+
+
+def test_a_cut_reconcile_says_so_and_leaves_the_cut_second_out_of_the_drift(
+    inserted, capsys
+):
+    prs = [_node(n, _ts(20 + n)) for n in range(1, 4)]
+    store = OpenSecond(stored=3)
+    assert _run(FakeGitHub({"org/a": prs}), store, "reconcile", days=30) == 0
+    err = capsys.readouterr().err
+    assert "cut 1 open truncated seconds" in err and "v_gh_pr_open_truncations" in err
+    (st,) = inserted["gh_fetch_status"]
+    assert st["props"]["cut_seconds"] == "2026-02-21T00:00:00Z"
+    stored_sql = [q for q, _ in store.queries if "uniqExact" in q]
+    assert len(stored_sql) == 1 and "!= 1771632000" in stored_sql[0]
+
+
+def test_the_open_truncation_lookup_floors_a_fractional_lower_bound():
+    store = Store()
+    lo = datetime(2026, 2, 1, 0, 0, 0, 500000, tzinfo=UTC)
+    gh_prs.open_truncated_seconds(store, "db", "h1", "R", lo)
+    assert (
+        store.queries[-1][1]["lo"] == int(lo.replace(microsecond=0).timestamp()) * 1000
+    )
+
+
 def test_reconcile_flags_a_count_mismatch(inserted):
     fake = FakeGitHub({"org/a": [_node(n, _ts(20 + n)) for n in range(1, 4)]}, lie=2)
     assert _run(fake, Store(stored=3), "reconcile") == gh_prs.EXIT_UNREADABLE

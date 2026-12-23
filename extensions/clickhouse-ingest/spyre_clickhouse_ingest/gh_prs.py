@@ -39,8 +39,10 @@ A window GitHub would truncate (search lists at most 1000) is split in halves un
 second that still exceeds it cannot be listed: it is skipped, recorded in props.truncated_seconds, and the
 run ends state truncated (needs_reconcile=1, exit 2). A truncated poll does advance the watermark, and later
 polls cut the remembered second out of their windows, so they do not fail on it again. The PRs of that second
-are not collected; v_gh_pr_open_truncations lists such seconds until a reconcile or backfill that covers one
-finishes ok. Each leaf window is recounted after paging, and the run is an error (count_mismatch) when the PRs
+are not collected; v_gh_pr_open_truncations lists such seconds until a backfill that covers one finishes ok.
+A reconcile cuts the still-open seconds out of its windows like a poll and ends ok with them unread (the
+[ok] line says how many, props.cut_seconds names them), so it never closes one; the collector login needs
+SELECT on that view. Each leaf window is recounted after paging, and the run is an error (count_mismatch) when the PRs
 delivered differ from that recount. A PR updated while paging leaves the window and is read by the next poll.
 Rows are keyed by (host, repo_id, number), repo_id being the repository's immutable node id, and read as the
 newest updatedAt per PR. The readability probe runs first, because GitHub search answers 0 for a repo the
@@ -937,7 +939,8 @@ def remembered_seconds(
 def open_truncated_seconds(
     client, db: str, host: str, repo_id: str, lo: datetime
 ) -> list[datetime]:
-    """Seconds still open in v_gh_pr_open_truncations from `lo` on."""
+    """Seconds still open in v_gh_pr_open_truncations from `lo` (floored to the second) on."""
+    lo = lo.replace(microsecond=0)
     view = f"{db}.v_gh_pr_open_truncations" if db else "v_gh_pr_open_truncations"
     rows = client.query(
         f"SELECT toDateTime64(sec, 3, 'UTC') FROM {view} "
@@ -965,12 +968,19 @@ def without_seconds(windows: list, seconds: list) -> list:
     return windows
 
 
-def stored_in_window(client, db: str, host: str, repo_id: str, lo: datetime) -> int:
+def stored_in_window(
+    client, db: str, host: str, repo_id: str, lo: datetime, cut: tuple = ()
+) -> int:
+    """Stored PRs updated since `lo`, leaving out those in the `cut` seconds (never read, so no drift)."""
+    skip = "".join(
+        f" AND toUnixTimestamp(updated_at, 'UTC') != {int(sec.timestamp())}"
+        for sec in cut
+    )
     return int(
         client.query(
             f"SELECT uniqExact(number) FROM {GhPullRequests.qualified(db)} "
             "WHERE host = {h:String} AND repo_id = {r:String} "
-            "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')",
+            "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')" + skip,
             parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
         ).result_rows[0][0]
     )
@@ -1027,15 +1037,15 @@ def run(
                 return Plan(month_windows(since, now), (since, now))
             if mode == "reconcile":
                 lo = now - timedelta(days=days)
-                stored = (
-                    stored_in_window(store, db, host, repo_id, lo)
-                    if store is not None
-                    else None
-                )
                 known = (
                     open_truncated_seconds(store, db, host, repo_id, lo)
                     if store is not None
                     else []
+                )
+                stored = (
+                    stored_in_window(store, db, host, repo_id, lo, tuple(known))
+                    if store is not None
+                    else None
                 )
                 return Plan(
                     without_seconds([(lo, now)], known),
@@ -1071,6 +1081,11 @@ def run(
         if res.state == "ok":
             drift = res.props.get("stored_drift")
             tail = "" if drift is None else f", drift vs stored {drift:+d}"
+            if res.props.get("cut_seconds"):
+                tail += (
+                    f", cut {res.props['skipped_truncated']} open truncated seconds"
+                    " (unread, see v_gh_pr_open_truncations)"
+                )
             print(
                 f"[ok] {label}: {len(res.rows)} PRs of {res.issue_count}{tail}",
                 file=sys.stderr,

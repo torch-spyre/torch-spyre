@@ -81,10 +81,11 @@ Applying them in filename order works from an empty database.
   own `window_to`, not by `fetched_at`, so a clock step or two runs in one second cannot hide a clean run.
 - Truncated seconds: a single second holding more PRs than search can list is skipped and recorded in
   `props['truncated_seconds']`; the run ends `truncated` (exit 2) once, the watermark moves past it, and later
-  polls cut the remembered second out of their windows, and a reconcile cuts the still-open seconds the same way (it ends `ok`, they stay open). Those PRs are not collected.
+  polls cut the remembered second out of their windows, and a reconcile cuts the still-open seconds the same way: it ends `ok` with those seconds unread (`props['cut_seconds']`), so only a backfill covering a second closes it, and `stored_drift` leaves the cut seconds out. Those PRs are not collected.
   `needs_reconcile = 1` is a property of that one row; `v_gh_pr_open_truncations` lists the seconds still open,
-  meaning no reconcile or backfill that covers the second has since finished `ok` (one that meets the second again
+  meaning no backfill (or reconcile that actually read it) covering the second has since finished `ok` (one that meets the second again
   records it again; one that cut it out, `props['cut_seconds']`, does not count). A PR missed because it was updated while its window was being paged is read by the next poll.
+  The collector's login needs SELECT on `v_gh_pr_open_truncations` for reconcile. An older copy of the view already applied on dev or a sandbox keeps the old coverage rule (`CREATE VIEW IF NOT EXISTS` is a no-op): drop and recreate it there.
 - Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
   duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
 - Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the

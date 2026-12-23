@@ -221,6 +221,14 @@ def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
     assert last
 
 
+def test_stored_count_leaves_the_cut_seconds_out(store):
+    prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
+    _run(store, FakeGitHub({"org/a": prs}), max_catchup_days=60)
+    lo = NOW - timedelta(days=30)
+    cut = (datetime(2026, 2, 12, tzinfo=UTC),)
+    assert gh_prs.stored_in_window(store, None, "h1", "R_org/a", lo, cut) == 2
+
+
 def test_equal_updated_at_and_a_new_rules_version_reach_the_views(store):
     prs = [_pr(1, "2026-02-20T00:00:00Z")]
     _run(store, FakeGitHub({"org/a": prs}), max_catchup_days=60)
