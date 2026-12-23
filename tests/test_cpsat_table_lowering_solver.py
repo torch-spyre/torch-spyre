@@ -28,10 +28,10 @@ import sympy
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     solved_bindings,
 )
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,

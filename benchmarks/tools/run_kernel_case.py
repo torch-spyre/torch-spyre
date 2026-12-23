@@ -124,8 +124,25 @@ def is_model(tags, op):
     return bool(tags.get("model")) or op.startswith("granite_")
 
 
+# The ingest's name for a model record whose report names no model at all (results.py
+# LEGACY_GRANITE_MODEL), and the model hf-adapters puts in a granite_ op name
+# (granite_<model>_bs1_pl512_...). Copies of results.py's patterns:
+# extensions/clickhouse-ingest/tests/test_model_name_parity.py fails when they disagree.
+LEGACY_GRANITE_MODEL = "granite-8b-fms"
+GRANITE_OP_MODEL = re.compile(r"^granite_(?P<model>.+?)_bs\d")
+GRANITE_LEGACY_OP = re.compile(r"^granite_bs\d")
+
+
 def model_name(tags, op):
-    return "granite" if op.startswith("granite_") else tags.get("model", "")
+    """The model a model record measured, as the ingest names it (results._model_operation_name):
+    the explicit `model` tag, else the model in a granite_ op name, never the bare family "granite".
+    The legacy name is only for `granite_bs<N>_...`; any other op name that names no model keeps its own name."""
+    if tags.get("model"):
+        return tags["model"]
+    if GRANITE_LEGACY_OP.match(op):
+        return LEGACY_GRANITE_MODEL
+    m = GRANITE_OP_MODEL.match(op)
+    return m["model"] if m else op
 
 
 def ints(text):
@@ -149,9 +166,13 @@ class Case:
         """Whether a testcase's tags put it in this case (kernel breakdowns and model rows)."""
         op = tags.get("op", "")
         if self.model:
+            model = model_name(tags, op)
+            matches_model = (model == self.model) or (
+                self.model == "granite" and model == LEGACY_GRANITE_MODEL
+            )
             return (
                 is_model(tags, op)
-                and model_name(tags, op) == self.model
+                and matches_model
                 and tags.get("config") == self.config
                 and tags.get("mode") == self.mode
             )

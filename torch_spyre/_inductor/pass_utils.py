@@ -89,6 +89,7 @@ from .core_mapping import (
 from .constants import (
     ABSMAX_OP,
     CONV2D_FWD_OP,
+    DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -134,11 +135,18 @@ _SPYRE_METADATA_ATTRS = (
     "loop_member",
     "_restickify_plan",
     "_input_layout_overrides",
+    # Marks the copy-in of a mutation relayout; see is_mutation_relayout_copy.
+    "_mutation_relayout_copy",
     "_emit_set_layout",
     # Links a tiled reduction op to its accumulation buffer; set by
     # loop_tiling_lowering.lower_loop_tiling, read by finalize_layouts in
     # insert_restickify.py to promote accum_full to FixedTiledLayout when needed.
     "_tiled_reduction_accum_name",
+    # The coordinate-mask value track_padding_value chose for the op's inputs,
+    # read by SpyreKernel.load. Passes after it (insert_ea_shuffle,
+    # insert_restickify) redirect reads by rebuilding the op, which must keep
+    # the mask.
+    "input_mask_values",
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
@@ -285,6 +293,19 @@ def input_layout_for_operation(op: Operation, name: str, default: Any) -> Any:
     overrides = getattr(op, "_input_layout_overrides", {})
     override = overrides.get(name)
     return default if override is None else override
+
+
+def is_mutation_relayout_copy(op: Operation) -> bool:
+    """Whether ``op`` is the copy-in of a mutation relayout.
+
+    Both relayout paths set this on the copy-in they insert ahead of a mutation:
+    ``insert_post_mutation_restickify`` for a graph-input target and
+    ``_insert_mutation_relayout_copy`` (nonstick_dim_order) for an internal one.
+    Only the graph-input path also records an input-layout override, because only
+    there does the copy read its input with a layout other than the input's own,
+    so ask this rather than whether the op has an override.
+    """
+    return bool(getattr(op, "_mutation_relayout_copy", False))
 
 
 def _fixed_read_layout(buf) -> "FixedTiledLayout":
@@ -497,6 +518,19 @@ def op_read_writes(op: Operation) -> ReadWrites:
         rw = op.get_read_writes()
         op.__dict__["_ts_cached_read_writes"] = rw
     return rw
+
+
+def is_cpu_host_buffer(op: Operation) -> bool:
+    """True for a ComputedBuffer that is not on the Spyre device.
+
+    CPU/host buffers participate in the joint division map (as producers or
+    consumers in the slicing-match) but never reside in LX and are never
+    re-sliced, so they keep their committed division.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return False
+    layout = op.maybe_get_layout()
+    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def op_short_name(op: Operation) -> str:

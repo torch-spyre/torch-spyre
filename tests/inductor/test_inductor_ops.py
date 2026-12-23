@@ -1830,18 +1830,18 @@ def _stag_arg_param_sets():
         for tag in ("up", "down"):
             add(tag, name, shape, dim, kind)
     # A dim past 1024 is ranked in chunks, with and without a tail. On a staggered
-    # upcast the chunk hint splits by fp32 sticks (32 elements) but the tensor is
-    # counted in stick pairs (16 of them in 1024 elements), so the work division
-    # rejects it ("size=16 is not evenly divisible by split=32").
-    # TODO(#7215): fix the chunk hint of a DL16_TO_FP32 tensor. Then these cases must
-    # become positive tests: remove them from expect_raise.
-    for name, shape in (
-        ("2d_last_n2048_chunks", (8, 2048)),
-        ("2d_last_n1025_tail", (8, 1025)),
+    # upcast with a tail the chunk hint splits by fp32 sticks (32 elements) but the
+    # tensor is counted in stick pairs (16 of them in 1024 elements), so the work
+    # division rejects it ("size=16 is not evenly divisible by split=32").
+    # TODO(#7215): fix the chunk hint of a DL16_TO_FP32 tensor. Then the tail cases
+    # must become positive tests: remove them from expect_raise.
+    for name, shape, upcast_rejected in (
+        ("2d_last_n2048_chunks", (8, 2048), False),
+        ("2d_last_n1025_tail", (8, 1025), True),
     ):
         for tag in ("up", "down", "up_bf16", "down_bf16"):
             add(tag, name, shape, 1, "ties")
-            if tag.startswith("up"):
+            if upcast_rejected and tag.startswith("up"):
                 rejected.append(f"{tag}_{name}")
     for tag in ("up", "down_bf16"):
         for keepdim in (False, True):
@@ -20101,6 +20101,42 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         index = torch.tensor([0, 64])
         src = torch.randn(4, 2)
         self.compare_with_cpu(fn, dst, 1, index, src, run_compile=False, run_eager=True)
+
+    def test_index_copy_zero_sized(self):
+        """A write into an empty tensor compiles as a no-op (#4929).
+
+        The scatter has zero elements, so it is scheduled as a no-op and needs
+        no stick layout for its empty target.
+        """
+
+        def fn(dst, index, src):
+            out = dst.clone()
+            out.index_copy_(1, index, src)
+            return out
+
+        self.compare_with_cpu(
+            fn,
+            torch.zeros(4, 8, 0),
+            torch.tensor([1, 4]),
+            torch.zeros(4, 2, 0),
+            run_eager=False,
+        )
+
+    def test_index_put_zero_sized(self):
+        """``index_put_`` into an empty tensor compiles as a no-op (#4929)."""
+
+        def fn(dst, index, values):
+            out = dst.clone()
+            out.index_put_((index,), values, accumulate=False)
+            return out
+
+        self.compare_with_cpu(
+            fn,
+            torch.zeros(4, 0),
+            torch.tensor([0, 2]),
+            torch.zeros(2, 0),
+            run_eager=False,
+        )
 
     def test_index_copy_compiled_cpu(self):
         """torch.compile'd index_copy / index_copy_ / index_copy(out=) match CPU.
