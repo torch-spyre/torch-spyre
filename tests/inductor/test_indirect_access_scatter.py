@@ -751,9 +751,10 @@ class _ScatterScenarios:
     def test_per_head_index_copy_with_partial_index_stick_e2e(self):
         """Per-head index_copy_ by the rows of a [KV, T] index, as a paged KV
         cache is written: T = 136 fills four index sticks and part of a fifth,
-        and the heads interleave between the sticks on the device. At 32 cores
-        each core writes 8 of the 136 entries, so most cores start inside a
-        stick; every head's rows must land where its index row says."""
+        and the heads interleave between the sticks on the device. With 32 cores
+        available the entries split 8 per core over 17 cores, so most cores
+        start inside a stick; every head's rows must land where its index row
+        says."""
         kv, tokens, rows, head_dim = 8, 136, 4096, 128
         key = ((torch.arange(tokens * kv * head_dim) % 257) - 128).to(torch.float16)
         key = key.reshape(tokens, kv, head_dim)

@@ -222,12 +222,13 @@ def core_idx_to_slice_offset(
 def _sub_stick_slice_start(
     arg, dim, span, slice_idx, num_slices, iteration_space, layouts
 ) -> int | None:
-    """Start of a slice of a stick dim split below one stick, or None.
+    """Start of a slice of an index's stick dim split below one stick, or None.
 
-    The dim's entries sit in ``ceil(size / stick)`` sticks, ``span // n_sticks``
-    elements apart (other dims, such as an index's heads, interleave between
-    them), and the last stick may be partial. Entry ``e`` is at
-    ``(e // stick) * stick_pitch + e % stick``.
+    Only an indirect-access index is split by entries; every other split owns
+    whole sticks. The dim's entries sit in ``ceil(size / stick)`` sticks,
+    ``span // n_sticks`` elements apart (other dims, such as an index's heads,
+    interleave between them), and the last stick may be partial. Entry ``e`` is
+    at ``(e // stick) * stick_pitch + e % stick``.
     """
     if iteration_space is None or layouts is None or dim not in iteration_space:
         return None
@@ -236,8 +237,20 @@ def _sub_stick_slice_start(
         return None
     (stick,) = layout["stick_size"]
     size = int(iteration_space[dim])
-    per_core = size // num_slices
-    if per_core % stick == 0:
+    per_core, uneven = divmod(size, num_slices)
+    sub_stick = per_core % stick != 0
+    if not arg.is_index_tensor:
+        if sub_stick and not uneven:
+            # TODO: only an indirect index is split below one stick today; check
+            # that the backend reads such a slice of another tensor the same way.
+            raise NotImplementedError(f"sub-stick split of non-index dim {dim}")
+        return None
+    if uneven:
+        # TODO: address uneven slices; work division splits into equal ones.
+        raise NotImplementedError(
+            f"index dim {dim} of {size} entries in {num_slices} uneven slices"
+        )
+    if not sub_stick:
         return None
     n_sticks = -(-size // stick)
     if span % n_sticks:
