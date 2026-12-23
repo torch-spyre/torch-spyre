@@ -1028,6 +1028,8 @@ SpyreTensorLayout get_layout_in_current_strides(const at::Tensor& tensor) {
                                            : impl->spyre_layout;
 }
 
+namespace {
+
 // The dims of a view of a sliced device tensor, each inside one dim of the
 // allocation (split_into_rows). cpu_strides holds the host strides.
 struct RowPieces {
