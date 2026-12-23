@@ -191,7 +191,7 @@
         "properties": {
           "path": {
             "type": "string",
-            "pattern": "^(results/[^/]+\\.(xml|json|txt)|attachments/[^\\s]+)$"
+            "pattern": "^(results/(repeat-[0-9]+/)?[^/]+\\.(xml|json|txt)|attachments/[^\\s]+)$"
           },
           "sha256": {
             "type": "string",
