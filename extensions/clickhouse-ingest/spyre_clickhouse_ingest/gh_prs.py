@@ -28,8 +28,9 @@ poll       GraphQL search `repo:R is:pr updated:A..B sort:updated-asc`, B = now 
            month is read in month windows. Failed (partial, error) and skipped runs never advance A, so
            everything they missed is read again by the next poll, however many fail in a row. With no such
            poll yet (an empty table) A is --max-catchup-days back: the cap applies to the first run only.
-reconcile  the last --days days re-read whole; every PR GitHub counts must be delivered (a PR updated
-           mid-run may appear in two windows and is kept once), and the drift against what was stored
+reconcile  the last --days days re-read whole, except seconds still open in v_gh_pr_open_truncations (cut out
+           like a poll does, and kept open), so a known burst does not fail every run; every other PR GitHub
+           counts must be delivered (a PR updated mid-run may appear in two windows and is kept once), and the drift against what was stored
            is reported. A mismatch is a status row (state error) and exit 2. Reconcile and backfill never
            advance the poll watermark (they may cover only part of the time since the last poll).
 backfill   every PR updated since --from, in month windows.
@@ -720,6 +721,7 @@ class Plan:
     span: tuple
     stored: int | None = None
     skipped: int = 0
+    cut: tuple = ()
 
 
 @dataclass
@@ -804,6 +806,8 @@ def collect(
     out.window_from, out.window_to = pl.span
     if pl.skipped:
         out.props["skipped_truncated"] = pl.skipped
+    if pl.cut:
+        out.props["cut_seconds"] = ",".join(_stamp(sec) for sec in pl.cut)
     seen: dict[int, dict[str, Any]] = {}
     total = read = 0
     skipped: list = []
@@ -930,6 +934,20 @@ def remembered_seconds(
     return sorted(found)
 
 
+def open_truncated_seconds(
+    client, db: str, host: str, repo_id: str, lo: datetime
+) -> list[datetime]:
+    """Seconds still open in v_gh_pr_open_truncations from `lo` on."""
+    view = f"{db}.v_gh_pr_open_truncations" if db else "v_gh_pr_open_truncations"
+    rows = client.query(
+        f"SELECT toDateTime64(sec, 3, 'UTC') FROM {view} "
+        "WHERE host = {h:String} AND repo_id = {r:String} "
+        "AND sec >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC') ORDER BY sec",
+        parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
+    ).result_rows
+    return [_aware(sec) for (sec,) in rows]
+
+
 def without_seconds(windows: list, seconds: list) -> list:
     """The windows with each listed second cut out (inclusive one-second bounds)."""
     one = timedelta(seconds=1)
@@ -1014,7 +1032,18 @@ def run(
                     if store is not None
                     else None
                 )
-                return Plan([(lo, now)], (lo, now), stored)
+                known = (
+                    open_truncated_seconds(store, db, host, repo_id, lo)
+                    if store is not None
+                    else []
+                )
+                return Plan(
+                    without_seconds([(lo, now)], known),
+                    (lo, now),
+                    stored,
+                    len(known),
+                    tuple(known),
+                )
             mark = watermark(store, db, host, repo_id) if store is not None else None
             if mark is None:  # the cap applies to the first run only
                 lo = now - timedelta(days=max_catchup_days)

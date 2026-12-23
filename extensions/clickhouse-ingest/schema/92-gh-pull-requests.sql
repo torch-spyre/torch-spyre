@@ -201,7 +201,8 @@ GROUP BY host, month;
 
 
 -- Seconds a run could not list (truncated) that no later reconcile or backfill covering them has finished ok.
--- A covering run that meets the second again records it again, so it stays open. Order is by the server's
+-- A covering run that meets the second again records it again, and one that cut it out (props cut_seconds)
+-- did not read it; either way it stays open. Order is by the server's
 -- audit_timestamp, not the collector's clock (fetched_at), which may step back or repeat.
 CREATE VIEW IF NOT EXISTS v_gh_pr_open_truncations AS
 SELECT
@@ -223,10 +224,11 @@ FROM
 LEFT JOIN
 (
     SELECT host, repo_id,
-           groupArray((ifNull(window_from, toDateTime64(0, 3, 'UTC')), ifNull(window_to, toDateTime64(0, 3, 'UTC')), audit_timestamp)) AS covers
+           groupArray((ifNull(window_from, toDateTime64(0, 3, 'UTC')), ifNull(window_to, toDateTime64(0, 3, 'UTC')), audit_timestamp,
+                arrayMap(s -> parseDateTimeBestEffort(s, 'UTC'), arrayFilter(s -> s != '', splitByChar(',', props['cut_seconds']))))) AS covers
     FROM gh_fetch_status
     WHERE entity = 'pr' AND state = 'ok' AND mode IN ('reconcile', 'backfill')
     GROUP BY host, repo_id
 ) AS c USING (host, repo_id)
-WHERE NOT arrayExists(x -> x.3 >= t.recorded_at AND x.1 <= t.sec AND x.2 >= t.sec, c.covers)
+WHERE NOT arrayExists(x -> x.3 >= t.recorded_at AND x.1 <= t.sec AND x.2 >= t.sec AND NOT has(x.4, t.sec), c.covers)
 GROUP BY t.host, t.repo_id, t.sec;

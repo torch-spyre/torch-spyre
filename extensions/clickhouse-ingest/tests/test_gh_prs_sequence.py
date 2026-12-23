@@ -83,14 +83,16 @@ def test_a_truncated_second_advances_the_poll_and_later_polls_skip_it(
     assert store.rows("SELECT toString(sec) AS s, pr_count FROM v_gh_pr_open_truncations") == [
         {"s": "2026-03-01 10:00:00", "pr_count": 4}
     ]  # fmt: skip
-    # a reconcile that meets the second again records it again; a poll never closes it
-    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=5), days=2) == 2  # fmt: skip
+    # a reconcile cuts the known second like a poll: it ends ok and the second stays open
+    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=5), days=2) == 0  # fmt: skip
     assert len(store.rows("SELECT 1 FROM v_gh_pr_open_truncations")) == 1
+    # a second not yet known still ends the reconcile truncated
+    prs += [_pr(n, "2026-03-01T10:30:00Z") for n in range(6, 10)]
+    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=6), days=2) == 2  # fmt: skip
+    assert {r["s"] for r in store.rows("SELECT toString(sec) AS s FROM v_gh_pr_open_truncations")} == {"2026-03-01 10:00:00", "2026-03-01 10:30:00"}  # fmt: skip
 
 
-def test_a_covering_reconcile_that_finishes_ok_closes_the_truncation(
-    store, monkeypatch
-):
+def test_a_covering_backfill_that_finishes_ok_closes_the_truncation(store, monkeypatch):
     monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
     burst = [_pr(n, "2026-03-01T10:00:00Z") for n in range(1, 5)]
     assert _run(store, FakeGitHub({"org/a": burst}), max_catchup_days=60) == 2
@@ -98,7 +100,7 @@ def test_a_covering_reconcile_that_finishes_ok_closes_the_truncation(
     burst[:] = [
         _pr(n, "2026-03-01T10:00:00Z") for n in range(1, 3)
     ]  # the second now fits
-    assert _run(store, FakeGitHub({"org/a": burst}), mode="reconcile", now=T0 + timedelta(hours=1), days=2) == 0  # fmt: skip
+    assert _run(store, FakeGitHub({"org/a": burst}), mode="backfill", now=T0 + timedelta(hours=1), since=datetime(2026, 2, 28, tzinfo=UTC)) == 0  # fmt: skip
     assert store.rows("SELECT 1 FROM v_gh_pr_open_truncations") == []
 
 
@@ -291,6 +293,7 @@ def _sequence(seed, rng, st):
     # the open truncations are the recorded seconds no later ok reconcile/backfill has covered
     runs = st.rows(
         "SELECT mode, state, toString(window_from) AS wf, toString(window_to) AS wt, props['truncated_seconds'] AS t, "
+        "props['cut_seconds'] AS cut, "
         "toUnixTimestamp64Milli(audit_timestamp) AS seq FROM gh_fetch_status ORDER BY audit_timestamp, fetched_at"
     )
     open_model = set()
@@ -306,6 +309,10 @@ def _sequence(seed, rng, st):
             later["mode"] != "poll"
             and later["state"] == "ok"
             and later["wf"][:19] <= sec <= later["wt"][:19]
+            and sec
+            not in [
+                c.replace("T", " ").rstrip("Z") for c in (later["cut"] or "").split(",")
+            ]
             for later in runs[i + 1 :]
         )
         if not covered:

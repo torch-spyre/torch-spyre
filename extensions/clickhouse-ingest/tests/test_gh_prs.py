@@ -61,7 +61,7 @@ class Store:
         r = R()
         if "max(least(window_to" in sql:
             r.result_rows = [(self.mark or EPOCH,)]
-        elif "truncated_seconds" in sql:
+        elif "truncated_seconds" in sql or "v_gh_pr_open_truncations" in sql:
             r.result_rows = []
         else:
             r.result_rows = [(self.stored,)]
