@@ -232,6 +232,23 @@ def test_results_reject_any_other_nesting(tmp_path, bad):
     assert "belong in results/" in _rejected(root)
 
 
+@pytest.mark.parametrize("subdir", ["", "repeat-001"])
+def test_the_startup_companion_carries_no_metric_and_is_let_through(tmp_path, subdir):
+    root = _vllm_bundle(tmp_path, f"startup-{subdir or 'flat'}", subdir)
+    (root / "results" / subdir / "serve_granite33-8b_tp1_cics_startup.json").write_text(
+        json.dumps({"mode": "default", "starts": {"1": {"server_startup_sec": 42.0}}})
+    )
+    assert offline.check(root)["test_type"] == "perf"
+
+
+def test_a_result_that_is_not_the_companion_still_needs_a_metric(tmp_path):
+    root = _vllm_bundle(tmp_path, "nometric")
+    (root / "results" / "serve_granite33-8b_tp1_cics.json").write_text(
+        json.dumps({"mode": "default"})
+    )
+    assert "no vLLM latency/throughput/serve metric" in _rejected(root)
+
+
 def test_a_bundle_with_no_cases_records_nothing(tmp_path):
     root = _minimal(tmp_path)
     (root / "results" / "junit.xml").write_text(
