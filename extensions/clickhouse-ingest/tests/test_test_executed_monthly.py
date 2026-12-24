@@ -44,8 +44,8 @@ DIRECT = (
 
 
 class Chdb:
-    def __init__(self):
-        self.s = session.Session()
+    def __init__(self, path):
+        self.s = session.Session(str(path))
 
     def command(self, sql):
         return str(self.s.query(sql, "TSV")).rstrip("\n")
@@ -93,8 +93,8 @@ LATER = [
 
 
 @pytest.fixture
-def db():
-    c = Chdb()
+def db(tmp_path):
+    c = Chdb(tmp_path / "chdb")
     for stmt in STATEMENTS:
         if stmt is not MV:
             c.command(stmt)
