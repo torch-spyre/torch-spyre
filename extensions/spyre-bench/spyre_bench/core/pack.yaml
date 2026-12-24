@@ -12,7 +12,10 @@ spec:
     - {name: filesystem, for: Store, schema: schemas/store-filesystem.json}
     - {name: http, for: Store, schema: schemas/store-http.json}
   vocabularies:
-    test_types: [perf, quality]
+    # fvt*/svt*: a suite stage whose cases measure rather than assert. The
+    # tier rides to the store as the bundle's test_type, so the Suite is
+    # recorded as SVT/FVT performance, not flattened into perf (#7437).
+    test_types: [perf, quality, fvt, fvt-static, fvt-dynamic, svt, svt-static, svt-dynamic]
     levels: [service]
     # on-demand: a hand-requested run, never a baseline; CI has recorded it for a while.
     purposes: [pr, nightly, weekly, release, reference, qualification, investigate, on-demand]

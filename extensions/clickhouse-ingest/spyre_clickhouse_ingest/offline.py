@@ -100,17 +100,28 @@ RESERVED_PREFIXES = ("claim.",)
 BENCH_API = "bench/"
 MAX_REPEAT = 65535
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# A benchmarks bundle's tiers: perf numbers, accuracy evals, or spyre-bench's own two legs
-# (schema.BENCH_TYPE_VALUES), which the DDL's chk_test_type and bundle.schema.json already admit.
-BENCHMARK_TEST_TYPES = ("perf", "quality", "bench", "bench-quality")
-# Those tiers as prose, derived so the two cannot drift: "perf, quality, bench or bench-quality".
+# schema.SUITE_STAGE_VALUES, repeated: this module imports no package.
+SUITE_STAGE_TIERS = (
+    "fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic",
+)  # fmt: skip
+# A benchmarks bundle's tiers: perf numbers, accuracy evals, spyre-bench's
+# own two legs (schema.BENCH_TYPE_VALUES), or a suite stage that measures
+# rather than asserts -- an SVT leg reporting TTFT keeps its tier instead
+# of being flattened into perf, its verdict still result_kind
+# 'performance', so a reader facets perf by tier (torch-spyre#7437). The
+# DDL's chk_test_type and bundle.schema.json admit every one of them.
+BENCHMARK_TEST_TYPES = ("perf", "quality", "bench", "bench-quality") + SUITE_STAGE_TIERS
+# Those tiers as prose, derived so the two cannot drift. The six stages
+# collapse to one phrase: naming each makes it a ten-item list.
 BENCHMARK_TIERS = (
-    f"{', '.join(BENCHMARK_TEST_TYPES[:-1])} or {BENCHMARK_TEST_TYPES[-1]}"
+    f"{', '.join(t for t in BENCHMARK_TEST_TYPES if t not in SUITE_STAGE_TIERS)} "
+    "or an fvt*/svt* stage"
 )
 # The tiers that carry benchmark rows INSTEAD of functional ones. Not the same set: a bench leg
 # times a selection and reports it as JUnit too (bench-on-demand.yml ingests that XML with
 # --trigger-type bench, landing test_case_runs at this tier), so a bench bundle may carry either
-# and the exclusion below must not reject it for carrying both.
+# and the exclusion below must not reject it for carrying both. So does a
+# suite stage: a functional tier first, benchmark rows only when it measures.
 FUNCTIONAL_EXCLUSIVE_TEST_TYPES = ("perf", "quality")
 VLLM_COMPONENT = "spyre-inference"
 # serving: a concurrency sweep (serving_<model>_c<N>_n<N>_..._len<N>_seqs<N>).
@@ -123,6 +134,9 @@ SHAPE_PREFIXES = (
 )  # fmt: skip
 # The host resource sampler's file: records of {test_name, metric, value[, model]}.
 HOST_RESOURCES_SUFFIX = ".host_resources.json"
+# The serve runner's per-start timings, written beside the result. The result carries
+# server_startup_sec itself, so this companion holds no metric and the live path skips it.
+STARTUP_SUFFIX = "_startup.json"
 # A record carrying any of these is a vLLM bench result (native) or vLLM's pytorch format.
 VLLM_SIGNATURES = (
     "avg_latency", "requests_per_second", "tokens_per_second", "request_throughput",
@@ -381,6 +395,14 @@ def _repeat_prefix(path: Path) -> str:
     return parent if parent.startswith(REPEAT_DIR_PREFIX) and stem.isdigit() else ""
 
 
+def _results_path_ok(path: str) -> bool:
+    """`results/x.json`, or one repeat level as the staging keeps it: `results/repeat-003/x.json`."""
+    rest = path.removeprefix("results/")
+    return "/" not in rest or (
+        bool(_repeat_prefix(Path(path))) and rest.count("/") == 1
+    )
+
+
 def bundle_files(root: Path) -> list:
     """Every file under `root` but bundle.json and macOS tar litter, as relative posix paths."""
     return sorted(
@@ -461,6 +483,8 @@ def check_vllm(root: Path, meta: dict, results: list) -> None:
         )
         if name.split("_")[0] not in RUN_MODES:
             raise BundleError(f"{p}: the name must start with one of {RUN_MODES}_")
+        if Path(p).name.endswith(STARTUP_SUFFIX):
+            continue
         records = [r for r in read_records(root / p) if isinstance(r, dict)]
         if host:
             # The host resource sampler's records: {test_name, metric, value[, model]}.
@@ -1016,10 +1040,11 @@ def check(root: Path) -> dict:
     present = bundle_files(root)
     stray = [p for p in present if not p.startswith(("results/", "attachments/"))]
     if stray or any(
-        "/" in p.removeprefix("results/") for p in present if p.startswith("results/")
+        not _results_path_ok(p) for p in present if p.startswith("results/")
     ):
         errors.append(
-            f"files belong in results/ (flat) or attachments/: {stray or present}"
+            "files belong in results/ (flat, or one repeat-NNN level) or "
+            f"attachments/: {stray or present}"
         )
     if "files" in meta:
         listed = [f["path"] for f in meta["files"]]

@@ -1062,6 +1062,9 @@ def _apply_correctness_constraints(
             continue
         if not hasattr(op, "data"):
             continue
+        # A zero-element op emits no kernel, so it constrains no layout (#4929).
+        if op.is_no_op():
+            continue
 
         if not isinstance(op.data, Scatter):
             load = indirect_info_from_op(op).load
@@ -1271,7 +1274,6 @@ def _insert_mutation_relayout_copy(
     )
 
     buf_tmp_layout = _fixed_tiled(target_layout, required_stl)
-    orig_stl_layout = target_layout
 
     # Step 1: copy-in: target (current layout) -> buf_tmp (required_stl).
     _, buf_tmp = _create_restickify_node(
@@ -1284,7 +1286,12 @@ def _insert_mutation_relayout_copy(
         mutation_op,
     )
     buf_tmp_name = buf_tmp.get_name()
-    buf_tmp._input_layout_overrides = {target_name: orig_stl_layout}
+    # The copy-in reads the target with the target's own layout, which is what
+    # work division and codegen use for an input without an override, so record
+    # none: a snapshot of that layout would go stale once a later pass (restickify
+    # padding, for one) replaces it (#4404). Mark the copy-in instead, so the LX
+    # relayout gates still recognize it.
+    buf_tmp._mutation_relayout_copy = True
 
     # Step 2: retarget the mutation to buf_tmp, preserving any slice offset.
     mutation_name = mutation_op.get_name()
