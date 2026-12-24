@@ -44,8 +44,8 @@ DIRECT = (
 
 
 class Chdb:
-    def __init__(self, path):
-        self.s = session.Session(str(path))
+    def __init__(self):
+        self.s = session.Session()
 
     def command(self, sql):
         return str(self.s.query(sql, "TSV")).rstrip("\n")
@@ -92,13 +92,29 @@ LATER = [
 ]
 
 
+def reset(c):
+    # The embedded engine is process-wide, so tables outlive a session; start and leave clean.
+    for obj in (
+        "VIEW test_executed_monthly_mv",
+        "VIEW run_case_counters_mv",
+        "TABLE test_executed_monthly",
+        "TABLE run_case_counters",
+        "TABLE test_case_runs",
+        "TABLE test_cases",
+    ):
+        kind, name = obj.split()
+        c.command(f"DROP {kind} IF EXISTS {name}")
+
+
 @pytest.fixture
-def db(tmp_path):
-    c = Chdb(tmp_path / "chdb")
+def db():
+    c = Chdb()
+    reset(c)
     for stmt in STATEMENTS:
         if stmt is not MV:
             c.command(stmt)
     yield c
+    reset(c)
     c.s.close()
 
 
