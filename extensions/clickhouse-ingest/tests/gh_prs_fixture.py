@@ -16,7 +16,6 @@
 
 from datetime import datetime, timedelta, timezone
 
-import regex as re
 from spyre_clickhouse_ingest import gh_prs
 from spyre_clickhouse_ingest.gh_prs import Config, GraphQLError, Host, Rules
 
@@ -60,13 +59,13 @@ def _ts(day, hour=0):
 
 
 class FakeGitHub:
-    """GraphQL stand-in: per-repo PR nodes, a readable set, paging, and a record of the searches made."""
+    """GraphQL stand-in: per-repo PR nodes served as a pullRequests connection (updatedAt descending, offset cursors)."""
 
-    def __init__(self, prs, readable=None, page=2, lie=0, renamed=None):
-        self.prs, self.page, self.lie = prs, page, lie
+    def __init__(self, prs, readable=None, page=2, renamed=None):
+        self.prs, self.page = prs, page
         self.renamed = renamed or {}
         self.readable = set(prs) if readable is None else set(readable)
-        self.searches = []
+        self.pages = []  # (repo, after) of every page request
 
     def query(self, text, variables):
         if text == gh_prs.PROBE_QUERY:
@@ -80,25 +79,29 @@ class FakeGitHub:
                     "nameWithOwner": self.renamed.get(repo, repo),
                 }
             }
-        m = re.match(
-            r"repo:(\S+) is:pr updated:(\S+)\.\.(\S+) sort:updated-asc$", variables["q"]
+        assert text == gh_prs.PULLS_QUERY
+        repo = f"{variables['owner']}/{variables['name']}"
+        self.pages.append((repo, variables["after"]))
+        return self.connection(repo, variables["after"])
+
+    def connection(self, repo, after):
+        if repo not in self.readable:
+            return {"repository": None}
+        nodes = sorted(
+            self.prs.get(repo, []),
+            key=lambda n: (n["updatedAt"], n["number"]),
+            reverse=True,
         )
-        repo, lo, hi = m.group(1), m.group(2), m.group(3)
-        # GitHub answers 0, not an error, for a repo the token cannot see.
-        hits = sorted(
-            (n for n in self.prs.get(repo, []) if lo <= n["updatedAt"] <= hi and repo in self.readable),
-            key=lambda n: n["number"],
-        )  # fmt: skip
-        if variables["after"] is None:
-            self.searches.append((repo, lo, hi))
-        start = int(variables["after"] or 0)
-        chunk = hits[start : start + self.page]
-        more = start + self.page < len(hits)
+        start = int(after or 0)
         return {
-            "search": {
-                "issueCount": len(hits) + self.lie,
-                "pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page)},
-                "nodes": chunk,
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {
+                        "hasNextPage": start + self.page < len(nodes),
+                        "endCursor": str(start + self.page),
+                    },
+                    "nodes": nodes[start : start + self.page],
+                }
             }
         }
 

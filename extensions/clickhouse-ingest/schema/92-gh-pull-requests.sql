@@ -59,16 +59,16 @@ ORDER BY (host, repo_id, number);
 
 -- One row per repo, entity (pr | issue) and collector run. state: ok | unreadable (the readability probe failed) |
 -- partial (a failure after the probe, or a failed insert (error_class write_failed): the rows written are real, the
--- window is not complete) | error (count_mismatch) | truncated (one or more seconds GitHub search cannot list: skipped,
--- listed in props.truncated_seconds as '<ISO second>:<PR count>', and cut out of later polls' windows) |
+-- window is not complete) | error and truncated (written only by earlier collector versions: a count_mismatch, or
+-- seconds search could not list, in props.truncated_seconds as '<ISO second>:<PR count>') |
 -- skipped_rate_stop (the run stopped at the rate reserve before this repo; readable=0 there means "not confirmed
--- this run"). issue_count is GitHub's own count and is NULL when none was obtained: an unreadable or failed repo is a
--- missing figure, never a zero (GitHub search answers 0 for a repo the token cannot see).
--- The next poll starts at max(window_to) of this repo's poll rows in state ok or truncated, minus the overlap;
+-- this run"). issue_count is the number of distinct PRs the run read in its window (earlier versions: GitHub's own
+-- count) and is NULL when none was obtained: an unreadable or failed repo is a missing figure, never a zero.
+-- The next poll starts at max(window_to) of this repo's poll rows in state ok or truncated (earlier versions), minus the overlap;
 -- partial, error, unreadable and skipped rows, and any reconcile or backfill row, never move it.
 -- needs_reconcile=1 marks a row that left something unread; it is a property of that row only, so read
--- v_gh_pr_open_truncations for what is still open. A reconcile cuts the still-open seconds out of its windows
--- and ends ok with them unread (props cut_seconds); only a backfill covering a second closes it.
+-- v_gh_pr_open_truncations for what is still open (rows of earlier versions only: the collector lists PRs by cursor
+-- and no longer truncates); a reconcile or backfill that finishes ok over a second closes it.
 CREATE TABLE IF NOT EXISTS gh_fetch_status
 (
     host            LowCardinality(String),
@@ -201,10 +201,9 @@ FROM
 GROUP BY host, month;
 
 
--- Seconds a run could not list (truncated) that no later backfill, or reconcile that read them, has finished ok.
--- A reconcile cuts a still-open second out of its windows (props cut_seconds) and ends ok without reading it, so
--- it never closes one; a covering run that meets the second again records it again. Order is by the server's
--- audit_timestamp, not the collector's clock (fetched_at), which may step back or repeat.
+-- Seconds an earlier collector version could not list (truncated) that no later backfill or reconcile has finished ok.
+-- A run that lists the second again closes it; props cut_seconds (earlier reconciles) marks a window that left it out.
+-- Order is by the server's audit_timestamp, not the collector's clock (fetched_at), which may step back or repeat.
 CREATE VIEW IF NOT EXISTS v_gh_pr_open_truncations AS
 SELECT
     t.host                                   AS host,
