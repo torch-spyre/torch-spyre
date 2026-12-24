@@ -2536,40 +2536,28 @@ def _trip_advance_stick_offset(
     synthetic stick of a sparse layout) takes nothing. An advance the strides do
     not account for exactly is not judged here.
 
-    A size-1 dim never advances inside ``stl``, so its recorded stride only says
-    how wide the host dim it splits is: a ``[32]`` tile is ``[1, 64]`` with
-    stride 32 on its stick row. It counts as at least one whole stick of the
-    stick dim here, which is the step its next row would take in the stacked
-    buffer the advance moves over. A size-1 dim with the stride of a dim that
-    does advance (``[1, 128, 64]`` with stride map ``[6, 6, 1]``) only splits
-    that dim, and takes nothing.
+    A size-1 dim never advances, so it takes nothing: its recorded stride only
+    says how wide the host dim it splits is, and need not nest inside the other
+    strides (``[64, 1, 416, 64]`` with stride map ``[1, 4096, 3072, 64]`` has a
+    size-1 dim wider than the batch dim). The part a stick dim takes counts
+    modulo its extent, so in a layout of one tile, where the stick dim takes the
+    whole advance (``[1, 64]``), an advance of 64 is one whole stick and one of
+    48 lands inside a stick.
     """
-    elems = stl.elems_per_stick()
-    stick_stride = max((int(stl.stride_map[d]) for d in stick), default=0)
-    wide = {
-        int(st) for d, st in enumerate(stl.stride_map) if int(stl.device_size[d]) != 1
-    }
-
-    def advance_stride(d: int, st: int) -> int:
-        if int(stl.device_size[d]) != 1 or d in stick or st <= 0:
-            return st
-        if st in wide:
-            # A size-1 split of a dim another device dim walks: no step of its
-            # own.
-            return 0
-        return max(st, stick_stride * elems)
-
-    strides = [advance_stride(d, int(st)) for d, st in enumerate(stl.stride_map)]
     order = sorted(
-        (d for d in range(len(strides)) if int(strides[d]) > 0),
-        key=lambda d: (-int(strides[d]), d in stick),
+        (
+            d
+            for d, st in enumerate(stl.stride_map)
+            if int(st) > 0 and (int(stl.device_size[d]) != 1 or d in stick)
+        ),
+        key=lambda d: (-int(stl.stride_map[d]), d in stick),
     )
     rest = advance
     offset = 0
     for d in order:
-        part, rest = divmod(rest, int(strides[d]))
-        if d in stick and part:
-            offset = int(part)
+        part, rest = divmod(rest, int(stl.stride_map[d]))
+        if d in stick and part % int(stl.device_size[d]):
+            offset = int(part % int(stl.device_size[d]))
     return offset if rest == 0 else 0
 
 

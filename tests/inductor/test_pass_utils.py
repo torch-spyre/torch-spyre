@@ -1428,8 +1428,9 @@ def _stacked_tile(tile, dtype):
         (96, torch.float16, True),
         (400, torch.float16, True),
         (80, torch.float32, True),
-        # Narrower than a stick but not dividing it: the size-1 row counts as
-        # a whole stick, so the advance of 48 lands inside one.
+        # Narrower than a stick but not dividing it: the tile's layout is
+        # [1, 64], its stick dim takes the whole advance, and 48 lands inside
+        # a stick.
         (48, torch.float16, True),
     ],
 )
@@ -1454,6 +1455,30 @@ def test_trip_advance_misaligned_skips_duplicate_size1_split():
         "x", 6 * _TRIP_D0 + _TRIP_D1 + 96 * _TRIP_U0, (_TRIP_D0, _TRIP_D1), (16, 6)
     )
     assert pass_utils.trip_advance_misaligned(stl, dep) is None
+
+
+def test_trip_advance_misaligned_ignores_a_wide_size1_dim():
+    """A size-1 dim never advances, however wide its recorded stride.
+
+    The restickified rhs of a batched ``a @ b.T`` over a declared batch:
+    ``[64, 1, 416, 64]`` with stride map ``[1, 4096, 3072, 64]``, whose size-1
+    dim is wider than the batch dim. Twenty-six batches a trip are a whole
+    number of batches; splitting 4096 off first would leave 32 elements inside
+    a stick. Twenty-four rows along the stick dim do start mid-stick.
+    """
+    d2, d3 = sympy.symbols("d2 d3", integer=True, nonnegative=True)
+    stl = SpyreTensorLayout(
+        [64, 1, 416, 64],
+        [1, 4096, 3072, 64],
+        _FP16,
+        {(0,): 64, (2,): 416, (1, 3): 48},
+        ElementArrangement.STANDARD,
+    )
+    base = 3072 * _TRIP_D0 + 64 * d2 + d3
+    batches = MemoryDep("w", base + 79872 * _TRIP_U0, (_TRIP_D0, d2, d3), (26, 48, 64))
+    rows = MemoryDep("w", base + 1536 * _TRIP_U0, (_TRIP_D0, d2, d3), (26, 24, 64))
+    assert pass_utils.trip_advance_misaligned(stl, batches) is None
+    assert pass_utils.trip_advance_misaligned(stl, rows) == _TRIP_U0
 
 
 def test_trip_advance_misaligned_relocated_stick_is_aligned():
