@@ -80,6 +80,7 @@ uv pip install .                      # or: uv pip install ".[jsonschema]" for f
 
 spyre-bench suites                    # the bundles
 spyre-bench catalogs                  # the shared Models/Datasets/Stores they refer to
+spyre-bench catalogs --models         # and what each declares: also --datasets, --environments
 
 C=$(spyre-bench catalogs --path llm)
 spyre-bench validate examples/real-perf-suite --central "$C"
@@ -184,8 +185,11 @@ spyre-bench convert-vllm run1/bench_all_seq_c5.json run2/bench_all_seq_c5.json \
 #   -> one results/serving_..._tp4_c5_n200.json, each metric carrying all three
 #      values, iterations 600, run_props["run.repeat_count"] = "3"
 
-# The Dataset defaults this package ships (the dashboard picker offers the same list)
+# What this package ships, as the dashboard's cards and the converter's picker read it. Most Models
+# carry no description; the listing reports an empty one rather than inventing text.
 spyre-bench catalogs --datasets --json
+spyre-bench catalogs --models --json
+spyre-bench catalogs --environments --json
 ```
 
 `--dataset` and `--machine-config` are part of the benchmark's identity (`props`), so one model on
