@@ -2441,6 +2441,7 @@ def device_coordinates(
     *,
     check_stick_expr: bool = True,
     op: "Operation | None" = None,
+    check_trip_advance: bool = True,
 ) -> list[sympy.Expr]:
     """Compute device-space coordinate expressions for a tensor access.
 
@@ -2452,10 +2453,18 @@ def device_coordinates(
             matching) where indirect coordinates are irrelevant.
         op: when given, splice trip counters in the dep index are pinned to trip
             zero (``per_trip_index``), matching codegen's base coordinates.
+        check_trip_advance: with ``check_stick_expr``, also refuse an access
+            whose per-trip advance starts a trip mid-stick (see
+            :func:`trip_advance_misaligned`). Off only for a caller that handles
+            such an access itself (``_find_alt_target_stl``).
 
     Returns:
         One coordinate expression per device dimension; the last element is
         the stick expression.
+
+    Raises:
+        Unsupported: the stick expression is one the backend cannot represent,
+            or a trip of a counted loop starts mid-stick.
     """
     if COUNTERS.enabled:
         # Defined as constructions, not asks, so the count is the work. The
@@ -2473,7 +2482,157 @@ def device_coordinates(
                 _check_stick_expr_supported(coords[d], stl.device_size[d])
         else:
             _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+        if check_trip_advance:
+            var = trip_advance_misaligned(stl, dep, indirect_sizes, op=op)
+            if var is not None:
+                raise Unsupported(
+                    f"{dep.name}: one trip of the counted loop over {var} advances "
+                    f"{dep.name} by a step that is not a whole number of sticks, "
+                    f"so a trip would start mid-stick (index {dep.index})"
+                )
     return coords
+
+
+def trip_vars(dep: MemoryDep, op: "Operation | None" = None) -> list[sympy.Symbol]:
+    """The counted-loop trip counters ``dep``'s index advances with.
+
+    ``loop_induction_symbols`` finds them (``u0`` in ``d0 + 96*u0``), plus the
+    splice loop vars of ``op``'s dim hints when ``op`` is given.
+    """
+    found = set(loop_induction_symbols(dep.index, dep.ranges))
+    if op is not None:
+        free = dep.index.free_symbols
+        found.update(v for v in loop_var_ranges_from_dim_hints(op) if v in free)
+    return sorted(found, key=lambda s: s.name)
+
+
+def trip_advanced_index(
+    index: sympy.Expr, var: sympy.Symbol, all_vars: "Sequence[sympy.Symbol]"
+) -> sympy.Expr:
+    """``index`` one trip in along ``var``: ``var`` at 1, the other trip vars at 0.
+
+    The access a trip makes starts at ``k`` times one trip's advance, so if trip
+    one along each var starts on a stick boundary, every trip does. The result is
+    an ordinary offset access (``d0 + 96`` for ``d0 + 96*u0``), whose offset
+    ``device_coordinates`` keeps in the stick coordinate, where the trip var
+    itself would be pinned to zero or floored into an outer dim.
+    """
+    return sympy_subs(index, {v: sympy.Integer(1 if v == var else 0) for v in all_vars})
+
+
+def _trip_advance_stick_offset(
+    stl: SpyreTensorLayout, advance: int, stick: "list[int]"
+) -> int:
+    """How far into a stick of ``stl`` a host-element ``advance`` lands, or 0.
+
+    Returns the stick-dim part of the advance, in elements of that dim, when the
+    advance lands inside a stick, and 0 when it lands on a stick boundary.
+
+    The advance is split over the device dims by their host strides
+    (``stride_map``), widest first, as an address is: the part a stick dim takes
+    is how far into a stick the advanced access starts. Worked out from the strides
+    alone, it does not depend on the extent of ``stl``, which may describe one tile
+    while the advance steps over the whole stacked buffer. A dim of stride 0 (the
+    synthetic stick of a sparse layout) takes nothing. An advance the strides do
+    not account for exactly is not judged here.
+
+    A size-1 dim never advances inside ``stl``, so its recorded stride only says
+    how wide the host dim it splits is: a ``[32]`` tile is ``[1, 64]`` with
+    stride 32 on its stick row. It counts as at least one whole stick of the
+    stick dim here, which is the step its next row would take in the stacked
+    buffer the advance moves over. A size-1 dim with the stride of a dim that
+    does advance (``[1, 128, 64]`` with stride map ``[6, 6, 1]``) only splits
+    that dim, and takes nothing.
+    """
+    elems = stl.elems_per_stick()
+    stick_stride = max((int(stl.stride_map[d]) for d in stick), default=0)
+    wide = {
+        int(st) for d, st in enumerate(stl.stride_map) if int(stl.device_size[d]) != 1
+    }
+
+    def advance_stride(d: int, st: int) -> int:
+        if int(stl.device_size[d]) != 1 or d in stick or st <= 0:
+            return st
+        if st in wide:
+            # A size-1 split of a dim another device dim walks: no step of its
+            # own.
+            return 0
+        return max(st, stick_stride * elems)
+
+    strides = [advance_stride(d, int(st)) for d, st in enumerate(stl.stride_map)]
+    order = sorted(
+        (d for d in range(len(strides)) if int(strides[d]) > 0),
+        key=lambda d: (-int(strides[d]), d in stick),
+    )
+    rest = advance
+    offset = 0
+    for d in order:
+        part, rest = divmod(rest, int(strides[d]))
+        if d in stick and part:
+            offset = int(part)
+    return offset if rest == 0 else 0
+
+
+def trip_advance_misaligned(
+    stl: SpyreTensorLayout,
+    dep: MemoryDep,
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
+    *,
+    op: "Operation | None" = None,
+) -> "sympy.Symbol | None":
+    """The trip var whose per-trip advance starts a trip mid-stick on ``stl``.
+
+    Device coordinates pin a counted loop's trip counter to trip zero, so they
+    only see that trip zero starts on a stick boundary. A ``for_each_tile`` tile
+    of 96 fp16 elements along the stick advances one and a half sticks a trip,
+    and the backend starts such a trip at the stick boundary below it, so it
+    reads or writes the wrong elements (issue #6898). Trip ``k`` starts ``k``
+    advances in, so checking one advance per trip var covers every trip.
+
+    Returns None when every trip starts on a stick boundary, when trip zero
+    already does not (an access at an offset, which the existing offset handling
+    owns), or when a trip var does not advance the index by a constant number of
+    elements.
+
+    An advance that tiles one stick evenly (smaller than a stick and dividing
+    it, such as 32 fp16 elements) is not misaligned: no trip crosses a stick
+    boundary, and such tiles are already read and written correctly. Where they
+    are not supported, codegen refuses them with its own error (a sub-stick
+    indirect index advance, a 1-D tile narrower than a stick).
+    """
+    variables = trip_vars(dep, op)
+    if not variables:
+        return None
+    dims = stick_dims(stl)
+    moduli = (
+        [(d, stl.device_size[d]) for d in dims]
+        if dims
+        else [(len(stl.device_size) - 1, stl.elems_per_stick())]
+    )
+    base_index = sympy_subs(dep.index, dict.fromkeys(variables, sympy.Integer(0)))
+    base = alignment_coordinates(stl, base_index, dep.ranges, indirect_sizes)
+    if not all(is_stick_expr_offset_free(base[d], m) for d, m in moduli):
+        return None
+    stick = [d for d, _ in moduli]
+    for var in variables:
+        advance = sympy.expand(
+            trip_advanced_index(dep.index, var, variables) - base_index
+        )
+        if not advance.is_Integer:
+            continue
+        offset = _trip_advance_stick_offset(stl, abs(int(advance)), stick)
+        if not offset:
+            continue
+        stick_stride = max(int(stl.stride_map[d]) for d in stick)
+        if (
+            abs(int(advance)) == offset * stick_stride
+            and stl.elems_per_stick() % offset == 0
+        ):
+            # The trips tile one stick evenly (a tile of 32 fp16 elements
+            # along a 64-element stick): no trip crosses a stick boundary.
+            continue
+        return var
+    return None
 
 
 def alignment_coordinates(
@@ -3965,8 +4124,17 @@ def dense_relocation_serves_read(
     # substitution is the offset, constant or symbolic.
     # TODO(#5872): carry the offset into the restickified buffer's read instead,
     # and the relocation serves these too.
+    #
+    # A counted loop's trip counter (``u0`` in ``d0 + 96*u0``) is zeroed too: it
+    # is the per-trip advance, not where the read starts, and the relocation that
+    # serves a read whose trips start mid-stick (#6898) carries it to an outer dim.
+    loop_vars = set(trip_vars(dep, op))
     zeroed = dict.fromkeys(
-        (s for s in dep.index.free_symbols if s in dep.ranges or is_indirect(s.name)),
+        (
+            s
+            for s in dep.index.free_symbols
+            if s in dep.ranges or is_indirect(s.name) or s in loop_vars
+        ),
         0,
     )
     if dep.index.xreplace(zeroed) != 0:

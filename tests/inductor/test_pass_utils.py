@@ -1397,3 +1397,106 @@ def test_stick_compatible_allows_one_variable_per_stick_dim():
     assert not pass_utils.stick_compatible(
         [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
     )
+
+
+# --- Counted-loop trips that start mid-stick (#6898) ------------------------
+
+_TRIP_D0, _TRIP_D1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+_TRIP_U0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+
+
+def _stacked_tile(tile, dtype):
+    """The layout of one 1-D tile and the stacked write ``d0 + tile*u0``."""
+    stl = SpyreTensorLayout([tile], dtype)
+    dep = MemoryDep("buf", _TRIP_D0 + tile * _TRIP_U0, (_TRIP_D0,), (tile,))
+    return stl, dep
+
+
+@pytest.mark.parametrize(
+    "tile, dtype, misaligned",
+    [
+        # Whole sticks: every trip starts on a stick boundary.
+        (64, torch.float16, False),
+        (128, torch.float16, False),
+        (32, torch.float32, False),
+        # One stick split evenly: no trip crosses a stick boundary. The tile's
+        # layout is [1, 64] with stride 32 or 16 on its size-1 row.
+        (32, torch.float16, False),
+        (16, torch.float16, False),
+        (16, torch.float32, False),
+        # Neither: trips start mid-stick, the shapes of issue #6898.
+        (96, torch.float16, True),
+        (400, torch.float16, True),
+        (80, torch.float32, True),
+        # Narrower than a stick but not dividing it: the size-1 row counts as
+        # a whole stick, so the advance of 48 lands inside one.
+        (48, torch.float16, True),
+    ],
+)
+def test_trip_advance_misaligned_stacked_tile(tile, dtype, misaligned):
+    stl, dep = _stacked_tile(tile, dtype)
+    expected = _TRIP_U0 if misaligned else None
+    assert pass_utils.trip_advance_misaligned(stl, dep) == expected
+
+
+def test_trip_advance_misaligned_skips_duplicate_size1_split():
+    """A size-1 split that shares a walking dim's stride takes no step.
+
+    Sixteen rows of six per trip advance 96 elements, a whole number of rows.
+    The layout ``[1, 128, 64]`` with stride map ``[6, 6, 1]`` has a size-1 dim
+    with the row stride; counting it as a whole stick would split the advance
+    as 64 + 5 * 6 + 2 and place the trip mid-stick.
+    """
+    stl = SpyreTensorLayout([128, 6], [6, 1], torch.float16, [0, 1])
+    assert list(stl.device_size) == [1, 128, 64]
+    assert list(stl.stride_map) == [6, 6, 1]
+    dep = MemoryDep(
+        "x", 6 * _TRIP_D0 + _TRIP_D1 + 96 * _TRIP_U0, (_TRIP_D0, _TRIP_D1), (16, 6)
+    )
+    assert pass_utils.trip_advance_misaligned(stl, dep) is None
+
+
+def test_trip_advance_misaligned_relocated_stick_is_aligned():
+    """Tiled along the stick dim, the trip starts mid-stick; with the stick
+    moved to the other dim, which the trip leaves alone, it does not."""
+    dep = MemoryDep(
+        "x", 576 * _TRIP_D0 + _TRIP_D1 + 96 * _TRIP_U0, (_TRIP_D0, _TRIP_D1), (6, 96)
+    )
+    on_tiled = SpyreTensorLayout([6, 96], [576, 1], torch.float16, [0, 1])
+    relocated = SpyreTensorLayout([6, 96], [576, 1], torch.float16, [1, 0])
+    assert pass_utils.trip_advance_misaligned(on_tiled, dep) == _TRIP_U0
+    assert pass_utils.trip_advance_misaligned(relocated, dep) is None
+
+
+def test_trip_advance_misaligned_sparse_layout_is_aligned():
+    """One stick per element: any element offset starts a stick."""
+    host = FixedLayout(torch.device("cpu"), torch.float16, [576], [1])
+    stl = pass_utils.sparse_stl_from_host(host)
+    _, dep = _stacked_tile(96, torch.float16)
+    assert pass_utils.trip_advance_misaligned(stl, dep) is None
+
+
+def test_trip_advance_misaligned_leaves_other_accesses_alone():
+    """No trip var, or a trip zero already at an offset (owned by the existing
+    offset handling), is not judged."""
+    stl = SpyreTensorLayout([96], torch.float16)
+    plain = MemoryDep("x", _TRIP_D0 + 96, (_TRIP_D0,), (96,))
+    offset = MemoryDep("x", _TRIP_D0 + 32 + 96 * _TRIP_U0, (_TRIP_D0,), (96,))
+    assert pass_utils.trip_vars(plain) == []
+    assert pass_utils.trip_advance_misaligned(stl, plain) is None
+    assert pass_utils.trip_advance_misaligned(stl, offset) is None
+
+
+def test_trip_advanced_index_pins_the_other_trip_vars():
+    u1 = sympy.Symbol("u1", integer=True, nonnegative=True)
+    index = _TRIP_D0 + 96 * _TRIP_U0 + 1024 * u1
+    advanced = pass_utils.trip_advanced_index(index, _TRIP_U0, [_TRIP_U0, u1])
+    assert advanced == _TRIP_D0 + 96
+
+
+def test_device_coordinates_refuses_a_trip_that_starts_mid_stick():
+    stl, dep = _stacked_tile(96, torch.float16)
+    with pytest.raises(Unsupported, match="start mid-stick"):
+        pass_utils.device_coordinates(stl, dep, None)
+    coords = pass_utils.device_coordinates(stl, dep, None, check_trip_advance=False)
+    assert coords[-1] == sympy.Mod(_TRIP_D0, 64)

@@ -16,6 +16,7 @@
 from collections import Counter
 from typing import AbstractSet, NamedTuple
 
+import dataclasses
 import logging
 import math
 
@@ -134,6 +135,9 @@ from .pass_utils import (
     sparse_stl_from_host,
     sparse_stl_from_sizes_strides,
     sparse_target_for_unservable_read,
+    trip_advance_misaligned,
+    trip_advanced_index,
+    trip_vars,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
 from .split_multi_ops import lone_cast_target
@@ -365,10 +369,14 @@ def _make_output_stl(
     stick_size = get_elem_in_stick(dtype)
     dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
     stl = SpyreTensorLayout(c_size, c_stride, dtype, dim_order, ea)
-    coords = device_coordinates(stl, output_dep, None)
-    if is_stick_expr_offset_free(coords[-1], stick_size):
-        return stl
-    return None
+    coords = device_coordinates(stl, output_dep, None, check_trip_advance=False)
+    if not is_stick_expr_offset_free(coords[-1], stick_size):
+        return None
+    # A candidate whose counted-loop trips would start mid-stick is not one
+    # (#6898); the caller tries the next.
+    if trip_advance_misaligned(stl, output_dep, None) is not None:
+        return None
+    return stl
 
 
 def _make_sparse_output_stl(
@@ -3568,6 +3576,7 @@ def _scan_mutation_layout_inputs(
                 # overflow it in the copy-back.  An internal target is
                 # allocated in the alt layout, so it can take one.
                 allow_sparse_stick=not is_graph_input,
+                loop_vars=tuple(trip_vars(output_dep, op)),
             )
             if alt_stl is None:
                 continue
@@ -3921,10 +3930,21 @@ def _find_alt_target_stl(
     in_arg: PropArg | None = None,
     *,
     allow_sparse_stick: bool = False,
+    loop_vars: "tuple[sympy.Symbol, ...]" = (),
 ) -> SpyreTensorLayout | None:
     """Alt SpyreTensorLayout with an offset-free stick expression for a mutation
     target, or None if the current layout already works; raises Unsupported if no
     alternative exists.
+
+    ``loop_vars`` are the writer's counted-loop trip counters (``u0`` in the
+    ``d0 + 96*u0`` write of a ``for_each_tile`` stacked output). Device
+    coordinates pin them to trip zero, so on their own they can only say that
+    trip zero starts on a stick boundary. Each trip var is therefore also checked
+    one trip in (that var at 1, the others at 0, see ``trip_advanced_index``):
+    trip ``k`` starts at ``k`` times that advance, so if one trip's advance is
+    stick-aligned, every trip's is. A trip that starts mid-stick needs the same
+    relocation as a ``torch.cat`` piece that does, and the alt must be offset-free
+    for every trip var (issue #6898).
 
     An offset write, or an offset-free sub-stick write (see
     ``_is_substick_write``), needs its stick dim relocated. The first candidate
@@ -3948,11 +3968,30 @@ def _find_alt_target_stl(
     """
     dtype_for_layout = _mutation_layout_dtype(target_layout, target_stl)
     stick_size = get_elem_in_stick(dtype_for_layout)
-    write_stick = device_coordinates(target_stl, output_dep, None)[-1]
+    # The trip advance is checked here, against every candidate, rather than
+    # refused by device_coordinates.
+    write_stick = device_coordinates(
+        target_stl, output_dep, None, check_trip_advance=False
+    )[-1]
+    trip_dep = output_dep
     if is_stick_expr_offset_free(write_stick, stick_size) and not (
         _is_substick_write(write_stick, target_layout, output_dep, stick_size)
     ):
-        return None
+        var = trip_advance_misaligned(target_stl, output_dep, None)
+        if var is None:
+            return None
+        # Trip zero is aligned but a later trip starts mid-stick: look for the
+        # alt with that trip's write, as for a torch.cat piece at an offset.
+        # Every trip var other than ``var`` is pinned to trip zero, those the
+        # caller passed and those the index itself shows.
+        all_vars = sorted(
+            set(loop_vars) | set(trip_vars(output_dep)), key=lambda s: s.name
+        )
+        output_dep = dataclasses.replace(
+            output_dep,
+            index=trip_advanced_index(output_dep.index, var, all_vars),
+        )
+        write_stick = device_coordinates(target_stl, output_dep, None)[-1]
 
     c_size = [concretize_expr(s) for s in target_layout.size]
     c_stride = [concretize_expr(s) for s in target_layout.stride]
@@ -3966,6 +4005,11 @@ def _find_alt_target_stl(
         dtype_for_layout,
         allow_sparse_stick=allow_sparse_stick,
     )
+    # Every trip var must land on a stick boundary in the alt, not only the one
+    # whose write the candidates were built from.
+    candidates = [
+        c for c in candidates if trip_advance_misaligned(c, trip_dep, None) is None
+    ]
     if not candidates:
         raise Unsupported(
             f"no offset-free alternative stick dim for mutation target "
