@@ -2886,6 +2886,26 @@ class TestMatmulPaddingNaN(unittest.TestCase):
         expected = fn(a_cpu, b_cpu)
         self._assert_matches_cpu_and_has_no_nan(result, expected)
 
+    def _check_slice_narrowing_the_stick(self, fn) -> None:
+        # The slice keeps whole sticks, so the dropped columns, NaN here,
+        # become the tail of x that the matmul reads past K.
+        full, half = full_half_stick(self.DTYPE)
+        src_cpu = torch.full((full, full), 0.5, dtype=self.DTYPE)
+        src_cpu[:, half:] = float("nan")
+        y_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(src_cpu.to("spyre"), y_cpu.to("spyre"))
+        self._assert_matches_cpu_and_has_no_nan(result, fn(src_cpu, y_cpu))
+
+    def test_view_of_a_slice_narrowing_the_stick(self) -> None:
+        half = full_half_stick(self.DTYPE)[1]
+        self._check_slice_narrowing_the_stick(lambda s, y: s[:, :half] @ y)
+
+    def test_copy_of_a_slice_narrowing_the_stick(self) -> None:
+        half = full_half_stick(self.DTYPE)[1]
+        self._check_slice_narrowing_the_stick(lambda s, y: s[:, :half].clone() @ y)
+
 
 @instantiate_parametrized_tests
 class TestGraphInputPadding(unittest.TestCase):

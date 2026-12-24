@@ -2214,6 +2214,38 @@ def _user_values():
     return values
 
 
+def _valid_element_values():
+    """Values a tensor's valid elements can hold: any real, or NaN.
+
+    Unlike _user_values, which stands for unknown padding bytes, these are
+    user data, so NaN is possible whatever the mode.
+    """
+    return S.Reals.union(FiniteSet(_NAN))
+
+
+def _extends_k_past_read(op: Operation, dep, graph: GraphLowering) -> bool:
+    """Whether op is a matmul that reads dep as x past the K it was given.
+
+    Codegen rounds a matmul's K up to the stick boundary
+    (_extend_matmul_k_to_padded), so x's lanes from K to the boundary are read
+    and multiplied by y's zero rows.
+    """
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
+        return False
+    if op.data.reduction_type not in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
+        return False
+    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+    if len(reads) != 2:  # noqa: PLR2004
+        return False
+    x_dep, _ = identify_matmul_inputs(reads, next(iter(op.get_read_writes().writes)))
+    if x_dep.name != dep.name:
+        return False
+    k_val = op.data.reduction_ranges[0]
+    if not k_val.is_Integer:
+        return True
+    return compute_padding(int(k_val), graph.get_buffer(dep.name).get_dtype()) != 0
+
+
 class DomainRangeSolver(DefaultHandler):
     """
     Validates input set and propagate to image.
@@ -2807,9 +2839,17 @@ class DomainRangeTracer(DomainRangeSolver):
             reads_valid_into_padding = is_sliced or (
                 self.buffer_range[dep.name] is EmptySet
             )
-            if padded and reads_valid_into_padding:
+            # A matmul reads x past K even when its own output is not padded:
+            # a slice of x that narrows the stick leaves the source's next
+            # columns in those lanes.
+            # TODO: like is_sliced, this also fires for a slice that does not
+            # narrow the stick, which only costs an unneeded mask.
+            matmul_reads_past_slice = is_sliced and _extends_k_past_read(
+                op, dep, self.graph
+            )
+            if (padded and reads_valid_into_padding) or matmul_reads_past_slice:
                 self.current_reads[dep.name] = self.current_reads[dep.name].union(
-                    _user_values()
+                    _valid_element_values()
                 )
                 buf_is_padded = True
             any_input_padded = any_input_padded or buf_is_padded
