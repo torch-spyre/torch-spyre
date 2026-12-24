@@ -10,7 +10,7 @@ Applying them in filename order works from an empty database.
 
 | file | declares | depends on |
 |---|---|---|
-| `10-functional-tests.sql` | `test_cases`, `test_case_runs` | — |
+| `10-functional-tests.sql` | `test_cases`, `test_case_runs`, `run_case_counters` and `test_executed_monthly` with their MVs | — |
 | `20-artifacts.sql` | `artifacts`, `artifact_refs`, `artifact_tags`, `artifact_results`, `artifact_result_reasons` | — |
 | `25-artifact-dispatch.sql` | `artifact_subscriptions` + its `artifact_subscription_versions` log and MV, `dispatch_requests`, `artifact_dispatches` | — |
 | `26-dispatch-targets.sql` | `dispatch_targets` | — |
@@ -53,6 +53,15 @@ Applying them in filename order works from an empty database.
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
 | `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
 | `93-gh-pr-views.sql` | `v_gh_pr_created_monthly`, `v_gh_pr_first_review_monthly` (PRs by creation month; hours from creation to first review, human cut and all) | 92 |
+
+### Tests executed per month (10)
+
+`test_executed_monthly` holds one `uniqExactState(test_case_id)` plus `minState(ts)`/`maxState(ts)` per
+(component, month), filled by `test_executed_monthly_mv`; read it with `uniqExactMerge(tests)`,
+`minMerge(first_ts)` and `maxMerge(last_ts)` instead of scanning `test_case_runs`.
+Set and min/max states merge, so a repeated insert never double counts, and `migrations/033` backfills history with no
+cutoff and can be rerun. A run's rows deleted from `test_case_runs` are not removed from the aggregate.
+`parity/test_executed_monthly.sql` compares it with a direct read, counts and first/last ts, for a month.
 
 ### GitHub pull requests (92)
 
@@ -297,7 +306,7 @@ EXISTS` and `ADD ... IF NOT EXISTS`/`DROP ... IF EXISTS` are idempotent; an `INS
 If a migration still fails part-way (a sync times out, a replica goes down), the DDL it started may
 keep running on the other replicas, and its ledger row is not written. Migrations marked
 `-- RERUNNABLE` (`grep -l RERUNNABLE schema/migrations/*.sql`: today `007`, `009`, `010`, `012`, `023`,
-`025`, `028`, `029`, `031` and `032`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
+`025`, `028`, `029`, `031`, `032` and `033`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
 tables it inserts into are Replicated. Any other migration must not be rerun, in particular the
 unmarked ones that insert rows (`002`, `003`, `006`, `013`, `019`): look at what ran
 (`system.query_log`), run its remaining statements by hand on the connected replica, and record it.
