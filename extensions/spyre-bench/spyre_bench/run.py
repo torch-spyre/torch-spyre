@@ -793,6 +793,7 @@ def ingest_commands(outcomes, recs, ctx):
             "case": rec["name"],
             "profile": profile,
             "test_type": rec.get("test_type") or "perf",
+            "purpose": (ctx.get("plan") or {}).get("purpose") or "",
             "dataset": dataset,
             "machine_config": machine_config,
         }
@@ -815,6 +816,10 @@ def ingest_commands(outcomes, recs, ctx):
             for key, value in sorted((ctx.get("subject_attrs") or {}).items()):
                 if value:
                     argv += ["--subject-attr", f"{key}={value}"]
+            # Same reason: a measurement ingest has no Result to read the plan's purpose from, so
+            # without the flag its rows reach the warehouse with no cadence and join no baseline.
+            if vals["purpose"]:
+                argv += ["--purpose", vals["purpose"]]
         entry = seen.setdefault(
             tuple(argv), {"cases": [], "default": not custom, "threads": custom or profile in THREADS_RUN_ID}
         )
