@@ -101,36 +101,70 @@ ATOL = 0.1
 RTOL = 0.1
 
 
-def _known_failure(reason, strict=True, raises=InductorError):
-    return pytest.mark.xfail(strict=strict, raises=raises, reason=reason)
+def _known_failure(reason, match, strict=True, raises=InductorError):
+    """Xfail on ``raises`` whose message must also match ``match``: a fix that moves
+    the failure to another error of the same type fails instead of staying xfailed."""
+
+    def mark(fn):
+        @functools.wraps(fn)
+        def test(self):
+            try:
+                fn(self)
+            except raises as e:
+                if not re.search(match, str(e)):
+                    pytest.fail(
+                        f"Expected a failure matching {match!r}, "
+                        f"got {type(e).__name__}: {e}",
+                        pytrace=False,
+                    )
+                raise
+
+        return pytest.mark.xfail(
+            strict=strict, raises=raises, reason=reason, match=match
+        )(test)
+
+    return mark
 
 
+_SPAN = r"per-core tensor span \S+ MB .* exceeds hardware limit of 256\.00 MB"
 WEIGHT_COPY_SPAN = _known_failure(
-    "#6882: the whole-weight copy exceeds the 256 MB per-core span"
+    "#6882: the whole-weight copy exceeds the 256 MB per-core span", _SPAN
 )
 OUT_DIM_STACK_SPAN = _known_failure(
-    "#7448: the stacked out_dim result exceeds the 256 MB per-core span"
+    "#7448: the stacked out_dim result exceeds the 256 MB per-core span",
+    r"while_loop_body_graph_\w+: " + _SPAN,
 )
 PER_TRIP_OUTPUT_SPAN = _known_failure(
-    "#7449: the per-trip expert output tile exceeds the 256 MB per-core span"
+    "#7449: the per-trip expert output tile exceeds the 256 MB per-core span",
+    r"while_loop_body_graph_\w+: " + _SPAN,
 )
 BMM_OUTPUT_STICK = _known_failure(
-    "#7450: batchmatmul stick constraint violated on the N-tiled expert bank"
+    "#7450: batchmatmul stick constraint violated on the N-tiled expert bank",
+    r"batchmatmul stick constraint violated",
 )
 SPLIT_K_NEGATIVE_PAD = _known_failure(
-    "#7451: insert_bmm_padding computes a negative pad for the K-tiled matmul"
+    "#7451: insert_bmm_padding computes a negative pad for the K-tiled matmul",
+    r"lower_pad_sequence: pad_extent=-\d+",
+)
+SPLIT_K_BARE_ASSERT = _known_failure(
+    "#7451: insert_bmm_padding asserts with no message at tile_size=1",
+    r"^AssertionError: \s*\n",
 )
 NESTED_ARG_CARDINALITY = _known_failure(
-    "#7452: nested read-copy elision changes the inner_fn argument cardinality"
+    "#7452: nested read-copy elision changes the inner_fn argument cardinality",
+    r"inner_fn argument cardinality changed",
 )
 CPSAT_TABLE_OVERFLOW = _known_failure(
-    "#7453: CP-SAT table lowering overflows 2^50 on the gathered MoE block"
+    "#7453: CP-SAT table lowering overflows 2^50 on the gathered MoE block",
+    r"TableLoweringError: a table entry of \S+, past 2\^50",
 )
 GATHER_LOOP_MEMBER = _known_failure(
-    "#7454: lower_loop_tiling overwrites a loop_member on the embedding gather"
+    "#7454: lower_loop_tiling overwrites a loop_member on the embedding gather",
+    r"would overwrite the existing loop_member",
 )
 DBO_OPT_TIMEOUT = _known_failure(
     "#7455: dbo-opt can exceed the 60 s backend compile timeout",
+    r"dbo-opt timed out after",
     strict=False,
     raises=BackendCompilerFailed,
 )
@@ -749,7 +783,10 @@ _add_sweep(
     "test_experts_down_proj_matmul_reduction_gemma4_26b",
     DOWN_K_TILES,
     lambda self, t: self._down_k(t),
-    known_failures=_all(DOWN_K_TILES, SPLIT_K_NEGATIVE_PAD, but=(64,)),
+    known_failures={
+        1: SPLIT_K_BARE_ASSERT,
+        **_all(DOWN_K_TILES, SPLIT_K_NEGATIVE_PAD, but=(1, 64)),
+    },
 )
 # router.proj under LX planning.
 _add_sweep(
