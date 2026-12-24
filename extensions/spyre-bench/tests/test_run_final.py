@@ -547,14 +547,23 @@ class RunContractTests(unittest.TestCase):
         with mock.patch.object(run_cmd, "execute", side_effect=FileNotFoundError(errno.ENOENT, "gone")):
             self.assertEqual(capture(run_cmd.main, ["--plan", "x"])[0], cliutil.EXIT_INVALID)
 
-    def test_the_node_name_comes_only_from_the_probe_file_or_node_name(self):
-        env = FTMP / "node-env.json"
-        env.write_text("{}")
-        out = fresh("node-out")
-        with mock.patch.dict(os.environ, {"GHA_RUNNER_POD_NAME": "pod-a"}):
-            run_main(make_plan(FTMP / "node.json", "--cases", "op_add_fp16"), out, "--env-file", str(env))
-        res = json.loads((out / manifest(out)["cases"][0]["result"]).read_text())
-        self.assertEqual(res["status"]["repeats"][0]["placement"]["nodes"], [])
+    def test_the_node_name_comes_from_the_probe_file_then_the_runner_pod_then_node_name(self):
+        rows = (
+            ({"node": "from-file"}, {"GHA_RUNNER_POD_NODE_NAME": "gha", "NODE_NAME": "jenkins"}, ["from-file"]),
+            ({}, {"GHA_RUNNER_POD_NODE_NAME": "gha", "NODE_NAME": "jenkins"}, ["gha"]),
+            ({}, {"GHA_RUNNER_POD_NODE_NAME": "", "NODE_NAME": "jenkins"}, ["jenkins"]),
+            ({}, {"GHA_RUNNER_POD_NODE_NAME": "", "NODE_NAME": ""}, []),
+            ({}, {"GHA_RUNNER_POD_NAME": "pod-a", "GHA_RUNNER_POD_NODE_NAME": "", "NODE_NAME": ""}, []),
+        )
+        for i, (doc, environ, want) in enumerate(rows):
+            with self.subTest(row=i):
+                env = FTMP / f"node-env-{i}.json"
+                env.write_text(json.dumps(doc))
+                out = fresh(f"node-out-{i}")
+                with mock.patch.dict(os.environ, environ):
+                    run_main(make_plan(FTMP / f"node-{i}.json", "--cases", "op_add_fp16"), out, "--env-file", str(env))
+                res = json.loads((out / manifest(out)["cases"][0]["result"]).read_text())
+                self.assertEqual(res["status"]["repeats"][0]["placement"]["nodes"], want)
 
     def test_the_ingest_python_flag_names_the_interpreter(self):
         cmds = run_cmd.ingest_commands(
