@@ -442,7 +442,9 @@ results/bench/
   `--force-new-run`. A run that ingests refuses a `--run-id` an earlier run in the same `--out` may have ingested
   under; a run that does not ingest repeats ids freely; two runs in different directories that share `RUN_ID` are not
   detected. Tokens: `{python} {run_id} {run_key} {subject_id} {arch} {component} {raw_dir} {out_dir} {case}
-  {profile} {test_type}` (the Suite's tier; see [Suite tiers](#suite-tiers)). Tests drive the real bundle-ingest code with 2 and 3 cases per profile and a mixed plan (warehouse
+  {profile} {test_type}` (the Suite's tier; see [Suite tiers](#suite-tiers)) `{purpose}` (the plan's, which the
+  default argvs pass as `--purpose` so a measurement ingest's rows carry the cadence). Tests drive the real
+  bundle-ingest code with 2 and 3 cases per profile and a mixed plan (warehouse
   faked), build real offline bundles from the defaults and parse all four with the ingest's own argument parser when
   it is importable. The engine's tests do not run the ingest against a live ClickHouse.
 - **Rows landed.** With `--ingest` and `--store clickhouse`, the engine polls `benchmark_runs` for each stored run id (up

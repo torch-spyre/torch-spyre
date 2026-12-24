@@ -817,6 +817,21 @@ def _subject_attr_props(args) -> dict:
     return {k: v for k, v in sorted(getattr(args, "subject_attr", None) or []) if v}
 
 
+def _bundle_run_props(args) -> dict:
+    """The run-level facts a bundle kind has to carry as bundle props, under the keys the engine
+    writes them by.
+
+    A bundle kind with no Result of its own -- vLLM, benchmarks -- has no run_props document to
+    merge run-level facts into, and `extra` is the one channel into props. Both of these need it:
+    the subject's attrs (which commit each component was at) and the run's cadence. Without the
+    cadence the rows reach the warehouse with no `run.purpose`, which reads as baseline-eligible
+    but names no cadence, so no purpose-scoped reader can tell what the run was.
+    """
+    attrs = _subject_attr_props(args)
+    purpose = _purpose_value(getattr(args, "purpose", ""))
+    return {**attrs, "run.purpose": purpose} if purpose else attrs
+
+
 def _refuse_purpose(why: str) -> None:
     """--purpose that cannot reach benchmark_runs.props is an error, not a silent drop."""
     print(f"  [error] --purpose cannot be recorded: {why}", file=sys.stderr)
@@ -2169,12 +2184,10 @@ def _ingest_kind(argv, args) -> int:
     from spyre_clickhouse_ingest import bundle, offline
 
     off, _ = offline.parser().parse_known_args(argv)
-    # The subject's attrs reach a bundle kind as bundle props: these rows carry no Result, so there
-    # is no run_props document to merge them into, and `extra` is the one channel into props.
-    attrs = _subject_attr_props(args)
-    if attrs:
+    extra = _bundle_run_props(args)
+    if extra:
         args.bundle_prop = list(getattr(args, "bundle_prop", None) or []) + sorted(
-            attrs.items()
+            extra.items()
         )
     with tempfile.TemporaryDirectory(prefix="results-") as tmp:
         off.out = str(Path(tmp) / "bundle")
@@ -2193,6 +2206,10 @@ def main(argv=None, assigned_trust=""):
     args = build_parser().parse_args(argv)
     args.assigned_trust = assigned_trust
     args.purpose = _purpose_value(args.purpose)
+    # --vllm-results-dir and --benchmarks-dir are absent here: _ingest_kind carries the purpose into
+    # their rows as a bundle prop, the same channel --subject-attr already uses for the same reason.
+    # The kinds below still have nowhere to put it -- `bench` and `reference` carry the engine's own
+    # Result, which records its purpose itself, and the rest write no benchmark_runs row at all.
     if args.purpose and (
         args.offline
         or args.validate_only
@@ -2200,15 +2217,14 @@ def main(argv=None, assigned_trust=""):
         or args.check is not None
         or args.from_bundle
         or args.kind != "junit"
-        or args.vllm_results_dir
         or args.sendnn_report
-        or args.benchmarks_dir
         or args.tables_dir
         or getattr(args, "bench_dir", "")
         or getattr(args, "reference_dir", "")
     ):
         sys.exit(
-            "--purpose is recorded for the perf report.xml ingest only (--xml-dir/--xml-file); "
+            "--purpose is recorded for the perf report.xml, vLLM and benchmarks ingests "
+            "(--xml-dir/--xml-file/--vllm-results-dir/--benchmarks-dir); "
             "refusing to drop it for this input kind"
         )
     if args.offline or args.validate_only or args.upload or args.check is not None:

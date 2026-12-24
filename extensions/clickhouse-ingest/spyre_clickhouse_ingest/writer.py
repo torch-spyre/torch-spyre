@@ -120,11 +120,20 @@ class DryRunClient:
 
 # Per-upload tags a dashboard upload puts on every row it adds; never part of a row's identity.
 UPLOAD_ROW_PROPS = ("upload_id", "round")
+# Run-level facts a caller supplies for a bundle kind that carries no Result of its own, so there is
+# no run_props document to merge them into. Kept apart from UPLOAD_ROW_PROPS: those tag one upload,
+# these describe the run itself and the verdict views read them (schema 62/85).
+RUN_LEVEL_BUNDLE_PROPS = ("run.purpose",)
 
 
 def upload_row_props(props) -> dict:
     """The upload tags among `props`, for the fact rows of one upload."""
     return {k: str(props[k]) for k in UPLOAD_ROW_PROPS if (props or {}).get(k)}
+
+
+def run_level_bundle_props(props) -> dict:
+    """The run-level facts among `props`, for the fact rows of a bundle kind with no Result."""
+    return {k: str(props[k]) for k in RUN_LEVEL_BUNDLE_PROPS if (props or {}).get(k)}
 
 
 class _Rows:
