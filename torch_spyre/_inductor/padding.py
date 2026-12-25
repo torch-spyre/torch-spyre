@@ -114,7 +114,11 @@ from torch._inductor.ir import (
     TorchBindObject,
 )
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
-from torch._inductor.utils import ceildiv, sympy_product
+from torch._inductor.utils import (
+    ceildiv,
+    reduction_num_outputs,
+    sympy_product,
+)
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
@@ -2288,7 +2292,7 @@ class DomainRangeSolver(DefaultHandler):
         src_dtype: torch.dtype,
         reduction_type,
         value: Set | tuple[Set, ...],
-    ) -> Set:
+    ) -> Set | tuple[Set, ...]:
         if not isinstance(value, tuple):
             value = (value,)
         required_padding = FiniteSet(0)
@@ -2302,13 +2306,17 @@ class DomainRangeSolver(DefaultHandler):
             # 0 * inf and 0 * NaN are NaN.
             for i, v in enumerate(value):
                 if v.is_subset(required_padding) and value[1 - i].is_subset(S.Reals):
-                    return FiniteSet(0)
-            # Mask the operand that can hold inf or NaN, else the first one.
-            # TODO: verify which choice is optimal.
-            arg_index = next(
-                (i for i, v in enumerate(value) if not v.is_subset(S.Reals)), 0
-            )
-            raise InvalidDomain(required_padding, reduction_type, arg_index=arg_index)
+                    result = FiniteSet(0)
+                    break
+            else:
+                # Mask the operand that can hold inf or NaN, else the first one.
+                # TODO: verify which choice is optimal.
+                arg_index = next(
+                    (i for i, v in enumerate(value) if not v.is_subset(S.Reals)), 0
+                )
+                raise InvalidDomain(
+                    required_padding, reduction_type, arg_index=arg_index
+                )
         else:
             if (pad := get_pad_value(reduction_type, dtype)) is not None:
                 required_padding = FiniteSet(pad)
@@ -2317,7 +2325,16 @@ class DomainRangeSolver(DefaultHandler):
                     raise InvalidDomain(required_padding, reduction_type, arg_index)
             # Other reductions can leave anything in the output padding, NaN
             # included in strict mode.
-            return _user_values()
+            result = _user_values()
+
+        # Multi-output reductions (Welford, argmax/argmin_with_value,
+        # online softmax) return one value per output. Their consumers, e.g.
+        # MultiOutputReduction.store_reduction, index the result tuple, so the
+        # tracer must preserve its shape instead of collapsing it to one Set.
+        num_outputs = reduction_num_outputs(reduction_type)
+        if num_outputs == 1:
+            return result
+        return (result,) * num_outputs
 
     def _unary_op(self, op, x0, image) -> Set:
         if isinstance(x0, FiniteSet):
