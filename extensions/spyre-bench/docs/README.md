@@ -375,7 +375,8 @@ results/bench/
   "clean": {"exclusive": "observed"}}`; `qualified` must be a JSON boolean. Keys outside the registry are dropped and
   noted in `result_notes`. Without a file, and for what the file leaves out, the facts are unknown and lower validity
   (no qualification, no placement, unknown cleanliness), never raise it. A path that cannot be read, or is not a
-  well-typed JSON object, is exit 2.
+  well-typed JSON object, is exit 2. The `clean` facts also land on every repeat as `run.clean.*` props (`co_tenants`
+  as `run.clean.other_load`); keys the registry does not declare, `node` among them, stay on the placement only.
 - **Pinning.** When the Environment requests `host.cpu_pinning`, the process tree is sampled while it runs and the worst
   sample is recorded as `run.exec.*` on the repeat.
 - **CPU bandwidth.** The engine reads the command's cgroup either side of every case, whether or not pinning was
