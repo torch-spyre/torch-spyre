@@ -2671,6 +2671,41 @@ class TestSpyre(TestCase):
         view(expected).copy_(new)
         self.assertTrue(torch.equal(d.cpu(), expected))
 
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t[63], name="last_row"),
+            subtest(lambda t: t[60:64, 128:], name="last_box"),
+        ],
+    )
+    def test_copy_of_view_at_end_of_padded_allocation(self, view):
+        # A row stride of 256 for 192 columns: the strides address 16320
+        # elements, more than the 12288 the device holds. The storage was
+        # sized for the larger of the two element counts, and a view of the
+        # last rows ran past it in both directions (#7417).
+        base = self._flattened_source((64, 192), torch.float16)
+        d = torch.empty_strided(
+            (64, 192), (256, 1), dtype=torch.float16, device="spyre"
+        )
+        self.assertGreaterEqual(d.untyped_storage().nbytes(), (63 * 256 + 192) * 2)
+        d.copy_(base)
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = -1 - self._flattened_source(view(base).shape, torch.float16)
+        view(d).copy_(new)
+        expected = base.clone()
+        view(expected).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    def test_empty_with_layout_storage_covers_strides(self):
+        # spyre_empty_with_layout sizes its storage the same way (#7417).
+        from torch_spyre._C import SpyreTensorLayout, spyre_empty_with_layout
+
+        layout = SpyreTensorLayout([64, 192], torch.float16)
+        d = spyre_empty_with_layout(
+            (64, 192), (256, 1), torch.float16, layout, torch.device("spyre")
+        )
+        self.assertGreaterEqual(d.untyped_storage().nbytes(), (63 * 256 + 192) * 2)
+
     def test_copy_of_permuted_view_with_contiguous_host(self):
         # A permuted view whose host tensor is contiguous: within a dim of the
         # allocation the host strides do not follow the device's, and a direct
