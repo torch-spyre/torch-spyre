@@ -58,6 +58,7 @@ INGEST_TOKENS = (
     "case",
     "profile",
     "test_type",
+    "purpose",
     "dataset",
     "machine_config",
 )

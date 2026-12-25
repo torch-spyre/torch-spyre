@@ -109,3 +109,28 @@ GROUP BY run_id, component;
 
 -- The MV fires on INSERT only; migrations/002 backfills rows written before it existed. Every
 -- INSERT into run_case_counters names its columns, so adding one never breaks an older insert.
+
+
+-- Distinct tests executed per component-month; read with uniqExactMerge, and the first and last run
+-- ts with minMerge/maxMerge. Set and min/max states, so a repeated or overlapping insert (a rerun, a
+-- backfill beside the MV) only merges and never double counts.
+CREATE TABLE IF NOT EXISTS test_executed_monthly
+(
+    component LowCardinality(String),
+    month     Date,
+    tests     AggregateFunction(uniqExact, UUID),
+    first_ts  AggregateFunction(min, DateTime),
+    last_ts   AggregateFunction(max, DateTime)
+)
+ENGINE = AggregatingMergeTree()
+ORDER BY (component, month);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS test_executed_monthly_mv TO test_executed_monthly AS
+SELECT
+    component,
+    toStartOfMonth(ts)          AS month,
+    uniqExactState(test_case_id) AS tests,
+    minState(ts)                AS first_ts,
+    maxState(ts)                AS last_ts
+FROM test_case_runs
+GROUP BY component, month;

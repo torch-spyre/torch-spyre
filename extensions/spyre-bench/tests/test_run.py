@@ -1409,6 +1409,32 @@ class IngestHandoffTests(unittest.TestCase):
         self.assertEqual(run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"],
                          ["tool", "trace-cics", "spyre-4card"])  # fmt: skip
 
+    def test_the_plans_purpose_reaches_a_default_ingest(self):
+        # A measurement ingest has no Result to read it from, so without the flag the rows land
+        # with no cadence and join no baseline window.
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        for profile in ("serve", "vllm", "generic", "kernel", "perf-kernel"):
+            with self.subTest(profile=profile):
+                ctx = ingest_ctx(plan={"purpose": "nightly"})
+                rec = {"name": "c", "id_profile": profile, "ingest": None}
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+                self.assertEqual(argv[argv.index("--purpose") + 1], "nightly")
+
+    def test_no_purpose_passes_no_flag(self):
+        # An empty --purpose is not the same as none: the ingest refuses one it cannot record.
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        rec = {"name": "c", "id_profile": "serve", "ingest": None}
+        for plan in ({}, {"purpose": ""}):
+            with self.subTest(plan=plan):
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ingest_ctx(plan=plan))[0]["argv"]
+                self.assertNotIn("--purpose", argv)
+
+    def test_a_custom_ingest_takes_the_purpose_as_a_token_not_a_flag(self):
+        ctx = ingest_ctx(plan={"purpose": "weekly"})
+        rec = {"name": "c", "id_profile": "serve", "ingest": ["tool", "{purpose}"]}
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        self.assertEqual(run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"], ["tool", "weekly"])
+
     def test_case_ingest_override_and_cli_override_order(self):
         ctx = ingest_ctx()
         rec = {"name": "c", "id_profile": "vllm", "ingest": ["tool", "{case}", "{profile}"]}

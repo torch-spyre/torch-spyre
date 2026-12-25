@@ -632,7 +632,7 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
     """The live vLLM leg's v2 rows: benchmarks + benchmark_runs, then its performance verdict."""
     from .client import tables_present
     from .schema import ARTIFACT_RESULTS, BENCHMARK_RUNS, BENCHMARKS
-    from .writer import upload_row_props
+    from .writer import run_level_bundle_props, upload_row_props
 
     if not tables_present(
         client, db, tables=(BENCHMARKS, BENCHMARK_RUNS, ARTIFACT_RESULTS)
@@ -648,7 +648,11 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
             db,
             rows,
             rid,
-            row_props={**upload_row_props(props), **vllm.case_props(props)},
+            row_props={
+                **upload_row_props(props),
+                **run_level_bundle_props(props),
+                **vllm.case_props(props),
+            },
             append=is_append(props),
         )
         record_verdict(client, db, meta, aid, rid, props, perf.get("state", "passed"),
@@ -687,6 +691,7 @@ def write_generic(client, db, root, meta, aid, rid, props) -> int:
     from .writer import (
         benchmarks_already_ingested,
         insert_benchmarks,
+        run_level_bundle_props,
         upload_row_props,
     )
 
@@ -705,7 +710,8 @@ def write_generic(client, db, root, meta, aid, rid, props) -> int:
                 continue
             n += insert_benchmarks(client, db, component, rid, generic_entries(benchmark_entries(path)),
                                    report_kind=GENERIC_KIND, source_file=path.name,
-                                   row_props=upload_row_props(props))  # fmt: skip
+                                   row_props={**upload_row_props(props),
+                                              **run_level_bundle_props(props)})  # fmt: skip
         record_verdict(client, db, meta, aid, rid, props, "passed", 0.0)
     except Exception as err:  # noqa: BLE001 -- a write error is a retry; the writes dedup
         raise BundleError(f"benchmarks write failed: {err!r}", FAILED) from None
