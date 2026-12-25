@@ -124,6 +124,9 @@ UPLOAD_ROW_PROPS = ("upload_id", "round")
 # no run_props document to merge them into. Kept apart from UPLOAD_ROW_PROPS: those tag one upload,
 # these describe the run itself and the verdict views read them (schema 62/85).
 RUN_LEVEL_BUNDLE_PROPS = ("run.purpose",)
+# The subject's attrs are a class, not a fixed list: one `subject.dep.<component>` per component of
+# the run, so the root is the contract. results._attr_pair admits no other key under that flag.
+RUN_LEVEL_BUNDLE_ROOTS = ("subject.",)
 
 
 def upload_row_props(props) -> dict:
@@ -133,7 +136,13 @@ def upload_row_props(props) -> dict:
 
 def run_level_bundle_props(props) -> dict:
     """The run-level facts among `props`, for the fact rows of a bundle kind with no Result."""
-    return {k: str(props[k]) for k in RUN_LEVEL_BUNDLE_PROPS if (props or {}).get(k)}
+    named = {k: str(props[k]) for k in RUN_LEVEL_BUNDLE_PROPS if (props or {}).get(k)}
+    rooted = {
+        k: str(v)
+        for k, v in (props or {}).items()
+        if v and k.startswith(RUN_LEVEL_BUNDLE_ROOTS)
+    }
+    return {**named, **rooted}
 
 
 class _Rows:
