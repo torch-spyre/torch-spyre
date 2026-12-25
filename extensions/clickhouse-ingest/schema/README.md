@@ -141,6 +141,9 @@ Behaviour notes for consumers of the stack:
 - Record types in `benchmark_excluded_record_types` no longer get verdicts; history already in
   `benchmark_metric_verdicts` is kept, new refreshes skip them.
 - `benchmark_baseline_purposes` is a view: editing it changes baseline eligibility for all history.
+- `benchmark_metric_policy` is a view with the same reach: changing a metric's `floor_pct` or
+  `higher_is_better` re-judges every verdict already on record, so a tier-only edit is the additive
+  one. An unlisted metric is not unjudged -- it defaults to `informational` at a 5 % floor.
 
 The new tables are append-only and the rest are views, so rolling back is dropping the new views
 and reverting the edited ones.
