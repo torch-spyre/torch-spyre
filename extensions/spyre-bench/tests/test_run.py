@@ -706,6 +706,45 @@ class RunTests(unittest.TestCase):
         self.assertTrue(any("env.fp.bogus" in n for n in m["result_notes"]["op_add_fp16"]))
         self.assertEqual(m["result_checks"]["op_add_fp16"], [])
 
+    def test_clean_facts_reach_both_the_props_and_the_placement(self):
+        probe = {
+            "exclusive": "observed",
+            "co_tenants": "0/2",
+            "load_clean": False,
+            "devices_exclusive": "enforced",
+            "wait_s": 900.0,
+            "access": "",
+            "lease": "L1",
+            "node": "node-a",
+        }
+        f = TMP / "env-clean.json"
+        f.write_text(json.dumps({"node": "node-a", "qualified": True, "clean": probe}))
+        run_main(self.plan, self.out, "--env-file", str(f))
+        m = manifest(self.out)
+        doc = json.loads((self.out / m["cases"][0]["result"]).read_text())
+        res = doc["status"]
+        props = res["repeats"][0]["props"]
+        self.assertEqual(
+            {k: v for k, v in props.items() if k.startswith("run.clean.") and "throttl" not in k},
+            {
+                "run.clean.exclusive": "observed",
+                "run.clean.other_load": "0/2",
+                "run.clean.load_clean": "false",
+                "run.clean.devices_exclusive": "enforced",
+                "run.clean.wait_s": "900.0",
+            },
+        )
+        self.assertEqual(res["repeats"][0]["clean"], probe)  # the run_placements channel is unchanged
+        self.assertEqual(engine.shape_schema("result").errors(doc), [])
+        self.assertEqual(m["result_checks"]["op_add_fp16"], [])
+
+    def test_every_clean_prop_is_declared_and_stored_on_the_run(self):
+        reg = cliutil.open_catalog(str(DEMO), [str(CENTRAL)], None, implicit=False).reg
+        for prop in set(run_cmd.CLEAN_PROPS.values()):
+            attr = reg.lookup(prop)
+            self.assertIsNotNone(attr, prop)
+            self.assertEqual(attr.get("stored_in"), "benchmark_runs.props", prop)
+
     def test_some_failed_exits_1_and_keeps_going(self):
         with mock.patch.dict(os.environ, {"STUB_FAIL": "add"}):
             code, out, _ = run_main(self.plan, self.out, "--pass-env", "STUB_FAIL")
