@@ -73,3 +73,23 @@ def test_the_attrs_ride_beside_the_purpose_rather_than_replacing_it():
         )
     )
     assert got == {"run.purpose": "nightly", "subject.lineage": "main"}
+
+
+def test_the_attrs_survive_the_bundle_kinds_writer_filter():
+    """Reaching args is not reaching the rows: write_vllm and write_generic compose row_props from
+    this filter, which passed the cadence and dropped every subject key beside it."""
+    from spyre_clickhouse_ingest.writer import run_level_bundle_props
+
+    props = {
+        "subject.dep.torch-spyre": TS,
+        "subject.dep.hf-adapters": HF,
+        "subject.lineage": "main",
+        "run.purpose": "nightly",
+        "source": "bundle",
+    }
+    assert run_level_bundle_props(props) == {
+        "subject.dep.torch-spyre": TS,
+        "subject.dep.hf-adapters": HF,
+        "subject.lineage": "main",
+        "run.purpose": "nightly",
+    }
