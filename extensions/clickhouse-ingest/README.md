@@ -66,6 +66,7 @@ to change an id; if it ever does, those tests are the thing that must stop it.
 | `reference.py` | `bench-reference` bundles: file format and validation, identity, approval rules, lifecycle, and the writer that runs at approval (docs/references.md) |
 | `bundle.py` | `results --from-bundle`: record a bundle in spyre_v2 (the relay, and a connected vllm / sendnn / benchmarks run) |
 | `kernel_cost.py` | torch-spyre's `kernel_cost.<pid>.jsonl` sidecars -> a benchmarks results file, one row per `provenance_key` (`record_type` kernel_cost): what the cost model predicted for a compiled kernel, read against its measured time (docs/trace-views.md) |
+| `compile_cost.py` | the perf suite's `compile_summary.<pid>.json` summaries -> a benchmarks results file, one row per build, op and compiler pass (`record_type` compile_pass): how much of a nightly went into compiling, and which pass spent it (docs/trace-views.md) |
 | `gha_runs.py` | polls GitHub Actions runs and jobs into `pipeline_runs` (`source='gha'`); the Jenkins rows come from spyre-frameworks |
 | `gh_prs.py` | polls pull requests of the configured GitHub repos into `gh_pull_requests` and one `gh_fetch_status` row per repo and run (`python -m spyre_clickhouse_ingest gh-prs poll\|reconcile\|backfill --config prs.yaml`; example config `examples/gh_prs.example.yaml`; schema notes in `schema/README.md`) |
 | `ci_run_timings.py` | one orchestrator run's timeline into `ci_run_timings`, a row per build and test leg (`python -m spyre_clickhouse_ingest ci-run-timings write`); the batch comes from spyre-frameworks |

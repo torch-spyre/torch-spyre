@@ -72,3 +72,45 @@ folds those files by key (a run writes one per worker pid, and a cache replay re
 of the records for one key the one that priced the most of it is kept) and records them. In
 torch-spyre, `make bench-kernel-cost` is both steps. A torn last line from a process killed
 mid-append is skipped and counted, not fatal.
+
+## Compile cost records (`record_type` compile_pass)
+
+How much of a build's nightly went into *compiling*, beside the per-kernel predictions above.
+Same treatment: no new table and no view, and `compile_pass` is already in
+`benchmark_excluded_record_types`, so a slower compile never reads as a slower kernel.
+
+A vLLM trace already writes `compile_pass` rows per run; these are the perf suite's per *build*,
+and the two do not collide -- a trace reader selects by the `run_id`s of its own trace heads.
+
+| scope | `name` | identity props | measurements |
+|---|---|---|---|
+| `run` | `compile/total` | `record_type`, `scope` = `run` | `total_s`, `frontend_s`, `backend_s`, `n_processes`, `cache_entries`, `cache_hits`, `cache_misses` |
+| `process` | `compile/op/<op>` | plus `op`, `input_shapes` | the same, for that op |
+| `pass` | `compile/pass/<op>/<Pipeline>:<pass>` | plus `pass`, `pipeline` | `self_s` |
+
+`pass` and `self_s` are the slots the vLLM trace's compile rows already use, so one reader serves
+both. `iterations` counts the processes a row was folded from.
+
+**`total_s` is not the sum of the pass times.** It includes the backend compile, which is not a
+pass, and pass times are *self* time so that nesting does not double-count. `frontend_s` is
+`total_s - backend_s`, a subtraction rather than a span of its own.
+
+**An empty pass set is a real result, not a gap.** A compile served by a warm Inductor FX or Spyre
+kernel cache runs no pass at all. A row's `source` run prop says `no_compile_trace` when no
+profiled run compiled.
+
+## Writing the compile records
+
+`--compile-dir` makes each perf-suite worker write `compile_summary.<pid>.json`. Then
+
+```
+python -m spyre_clickhouse_ingest.compile_cost SUMMARY_DIR --out DIR
+results --kind benchmarks --benchmarks-dir DIR --component torch-spyre --artifact-id UUID --arch ARCH
+```
+
+In torch-spyre, `make bench-compile-cost` is both steps, and the nightly cell of
+`bench-on-demand.yml` runs it: collecting turns torch-spyre's compile spans on for every compile,
+which is cadence work rather than every-run work (`SPYRE_PERF_COMPILE_REPORT=1`). A summary a
+worker was killed mid-write of is skipped and counted, not fatal. A process is folded into its
+`(op, shape)`, never kept per pid -- a pid is not stable across nights, so a row keyed by one
+could never form a series.

@@ -55,6 +55,8 @@ KERNEL_CLASS = "kernel_benchmark"
 # `make bench-kernel-cost` (spyre_clickhouse_ingest.kernel_cost), not by the perf-kernel profile:
 # these are the cost model's predictions, not rows of the perf report.
 KERNEL_COST_DIR = "kernel_cost"
+# Where the suite's compile_summary.<pid>.json land; bench-compile-cost folds them.
+COMPILE_DIR = "compile"
 # Report metric -> the measurement key the ingest stores it under.
 SAMPLE_KEYS = {
     "wall_clock": "total_duration_ms",
@@ -95,9 +97,10 @@ def suite_report(suite_dir):
     if finished:
         for xml in sorted(Path(finished).glob("*.xml")):
             shutil.copyfile(xml, suite_dir / xml.name)
-        src = Path(finished) / KERNEL_COST_DIR
-        if src.is_dir():
-            shutil.copytree(src, suite_dir / KERNEL_COST_DIR, dirs_exist_ok=True)
+        for sidecars in (KERNEL_COST_DIR, COMPILE_DIR):
+            src = Path(finished) / sidecars
+            if src.is_dir():
+                shutil.copytree(src, suite_dir / sidecars, dirs_exist_ok=True)
     else:
         cmd = shlex.split(os.environ.get("BENCH_SUITE_CMD", "")) or [
             "make", "-C", str(ROOT), "tests", "TEST_TYPE=perf", f"RESULTS_DIR={suite_dir}",

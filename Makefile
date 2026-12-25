@@ -117,8 +117,20 @@ ifeq ($(TEST_TYPE),perf)
 	@mkdir -p "$(RESULTS_DIR)"
 	@# --ops-only: OPS here; models run in hf-adapters-dev (--hf-only), which has the
 	@# transformers pin they need. Needs a spyre-perf-suite wheel declaring the flag.
-	SENPERFORMANCE="$${SENPERFORMANCE:-2}" spyre-perf-suite --no-experimental --stacks torch-spyre \
-		--ops-only \
+	@# The suite collects compile cost by default; that is cadence work, so opt out.
+	@# Probed: an image older than spyre-perf-suite #301 knows neither flag.
+	set -e; \
+	set -- --no-experimental --stacks torch-spyre --ops-only; \
+	if spyre-perf-suite --help 2>/dev/null | grep -q -- '--no-compile-report'; then \
+		if [ "$(SPYRE_PERF_COMPILE_REPORT)" = "1" ]; then \
+			set -- "$$@" --compile-dir "$(RESULTS_DIR)/compile"; \
+		else \
+			set -- "$$@" --no-compile-report; \
+		fi; \
+	elif [ "$(SPYRE_PERF_COMPILE_REPORT)" = "1" ]; then \
+		echo "WARNING: this spyre-perf-suite has no compile report (needs #301); no compile cost this run" >&2; \
+	fi; \
+	SENPERFORMANCE="$${SENPERFORMANCE:-2}" spyre-perf-suite "$$@" \
 		--report "$(RESULTS_DIR)/report.txt"
 	@test -f "$(RESULTS_DIR)/report.xml" || \
 		{ echo "ERROR: spyre-perf-suite did not emit $(RESULTS_DIR)/report.xml" >&2; \
