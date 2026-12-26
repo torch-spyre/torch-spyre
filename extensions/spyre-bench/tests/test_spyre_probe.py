@@ -296,7 +296,9 @@ class Chassis(unittest.TestCase):
     def test_sysinfo_names_a_z_machine(self):
         """s390x names itself in /proc/sysinfo, with the model split across two fields."""
         sysd, procd, etcd = host()
-        (procd / "sysinfo").write_text("Manufacturer:         IBM\nType:                 8561\nModel:                701  T01\n")
+        (procd / "sysinfo").write_text(
+            "Manufacturer:         IBM\nType:                 8561\nModel:                701  T01\n"
+        )
         code, doc = run((sysd, procd, etcd))
         self.assertEqual(doc["fingerprint"]["env.fp.host.vendor"], "IBM")
         self.assertEqual(doc["fingerprint"]["env.fp.host.product"], "8561 701  T01")

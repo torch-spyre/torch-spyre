@@ -916,7 +916,9 @@ def test_a_malformed_invalidation_is_rejected_at_seal(tmp_path, event_edit, prob
         )
 
 
-def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(tmp_path, db):
+def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(
+    tmp_path, db
+):
     """A leg on the `xml` route ingests its measurements as report.xml, because a bundle carries no
     per-kernel rows. That left it with no environment at all: fingerprint, cleanliness and placement
     reached nothing. These tables are keyed by env_id and run_id and share no row with benchmark_runs
@@ -931,7 +933,9 @@ def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(tmp_p
     assert db.rows("SELECT count() FROM benchmark_runs") == [(0,)]
     assert db.rows("SELECT count() FROM benchmarks") == [(0,)]
     assert rep["benchmark_runs"] == 0
-    assert db.rows("SELECT count() FROM artifact_results") == [(0,)], "no verdict is claimed"
+    assert db.rows("SELECT count() FROM artifact_results") == [(0,)], (
+        "no verdict is claimed"
+    )
 
 
 def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_path, db):

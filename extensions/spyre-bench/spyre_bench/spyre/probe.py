@@ -29,10 +29,21 @@ from spyre_bench import pinning_plan
 KHZ_PER_GHZ = 1_000_000
 CPU_MODEL_KEYS = ("model name", "cpu", "Model")  # x86_64/aarch64, ppc64le, device-tree arm
 # DMI's stand-ins for a field the board never had flashed; a placeholder is not a fact.
-DMI_PLACEHOLDERS = frozenset((
-    "to be filled by o.e.m.", "default string", "system product name", "system manufacturer",
-    "not specified", "not applicable", "unknown", "none", "n/a", "o.e.m.", "oem",
-))
+DMI_PLACEHOLDERS = frozenset(
+    (
+        "to be filled by o.e.m.",
+        "default string",
+        "system product name",
+        "system manufacturer",
+        "not specified",
+        "not applicable",
+        "unknown",
+        "none",
+        "n/a",
+        "o.e.m.",
+        "oem",
+    )
+)
 
 
 def _text(path):
@@ -186,8 +197,11 @@ def main(argv=None):
     # No env.fp.device.* keys: nothing here reads card firmware, driver or PCIe.
     # A failed probe must not cost the leg its measurements: exit 0 regardless.
     try:
-        fingerprint = {**host_facts(ns.sys_root), **chassis_facts(ns.sys_root, ns.proc_root),
-                       **os_facts(ns.sys_root, ns.proc_root, ns.etc_root)}
+        fingerprint = {
+            **host_facts(ns.sys_root),
+            **chassis_facts(ns.sys_root, ns.proc_root),
+            **os_facts(ns.sys_root, ns.proc_root, ns.etc_root),
+        }
     except (OSError, ValueError):
         fingerprint = {}
     print(json.dumps({"fingerprint": fingerprint, "observations": {}}, sort_keys=True))

@@ -249,7 +249,9 @@ def series_prefix(meta: dict, trust: str) -> str:
     return wf + "/"
 
 
-def ingest(client, db, root, meta, aid, rid, props, report, dry_run, env_only=False) -> dict:
+def ingest(
+    client, db, root, meta, aid, rid, props, report, dry_run, env_only=False
+) -> dict:
     """Record a bench bundle; `report` carries the run, artifact and trust the caller derived.
 
     `env_only` writes the environment alone -- fingerprints and placements, no benchmarks, no
@@ -311,7 +313,9 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run, env_only=Fa
             "purpose, validity, clean.exclusive and environment labels are stored as claims"
         )
     if dry_run:
-        pending = (new_envs or new_places) if env_only else (fresh or new_places or not prior)
+        pending = (
+            (new_envs or new_places) if env_only else (fresh or new_places or not prior)
+        )
         return {**report, "status": "would-ingest" if pending else "duplicate"}
     content = content_digest(root)
     base = {"run.trust": trust, "run.content_sha256": content, "run.bundle_sha256": report["bundle_sha256"],
