@@ -66,6 +66,7 @@ A complete script, with a second function that carries a running sum, is in
 | Compute over the declared dimension | a `for_each_tile` loop over it | a plain op on the declared tensor outside a loop |
 | Use the size as a number | pass the count in as a small device tensor | `x.shape[0]` in arithmetic, or as a start offset |
 | Put the declared axis somewhere else in the output | `out_dim=0`, then `movedim` after the loop, or a destination passed as `out=` | `out_dim` other than 0 without `out=` |
+| Keep a declared middle dimension in place, for the next compiled function | `out=` a destination declared the same way, and `torch._check` that its size is the input's | |
 | Join declared tensors | join on the host and declare the result, or one loop per input | `torch.cat` of declared tensors in the graph |
 
 ## Compiling
@@ -181,7 +182,10 @@ Three rules are particular to it:
   from PyTorch's `resize_`, which keeps elements in flat order. Growing a KV cache
   therefore keeps the rows already written.
 
-The loop's output still has the declared axis first (`out_dim=0`), see below.
+A loop's output has the declared axis first (`out_dim=0`) unless it is written
+into a destination. To keep L at dimension 1, so the output can feed the next
+compiled function, see
+[Keeping a declared dimension in place](#keeping-a-declared-dimension-in-place).
 
 ## Loop Outputs
 
@@ -216,6 +220,45 @@ The loop's output still has the declared axis first (`out_dim=0`), see below.
   `tile.reshape(-1, G, C)`, is not supported yet. Depending on the tile's
   layout it can fail at compile with `affine stride ... is not divisible by the
   loop step`.
+
+### Keeping a declared dimension in place
+
+A model runs blocks one after another, each taking `[B, L, H]` with L declared
+and giving back `[B, L, H]`. For one block's output to feed the next, it must
+keep L at dimension 1 and keep its declaration. Write the loop's tiles into a
+destination declared the same way:
+
+```python
+def block(x, dest):                     # x, dest: [B, L, H], L declared
+    ...                                 # torch._check on x.shape[1]
+    torch._check(dest.shape[1] == x.shape[1])
+
+    def body(_carry, tiles):
+        (tile,) = tiles                 # [B, G, H]
+        return None, torch.nn.functional.gelu(tile)
+
+    for_each_tile(body, (x,), dims=(1,), tile_size=G, out_dim=1, out=dest)
+    return dest
+
+
+x = host.to("spyre", dynamic={1: SPEC})
+dest = torch.empty_like(host).to("spyre", dynamic={1: SPEC})
+y = torch.compile(block)(x, dest)       # y is dest: L at dim 1, still declared
+```
+
+Resize `dest` with `x` before each call. `y` can then be passed to a second
+compiled function that loops over L again; both compile one graph each for the
+whole range, and both load from the compile cache.
+
+The `torch._check` line is needed. Each declared tensor gets its own size
+symbol, so without it the compiler cannot prove that `dest` holds every tile
+the loop writes, and it refuses:
+
+```text
+... its destination has size s25 along dim 1, less than the (s27//64) tiles of 64
+it writes. If out is as long as the dim the loop walks, say so before the loop,
+e.g. torch._check(out.shape[1] == x.shape[d]) for an operand x tiled along d
+```
 
 ## Ops Over the Declared Size Outside a Loop
 
