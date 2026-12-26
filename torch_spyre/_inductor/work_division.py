@@ -20,7 +20,7 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
@@ -93,7 +93,13 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
+from .optimizer.tiling import (
+    Axis,
+    CoreDivision,
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
+)
 from .work_division_constraints import (
     ConstraintResult,
     WorkDivConstraintContext,
@@ -992,53 +998,6 @@ def _mark_restickify_sweep_dim(
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class Axis:
-    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
-    extent; padding is derived from it, the core division and the tiling."""
-
-    symbol: Symbol
-    extent: Expr
-    reduction: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class CoreDivision:
-    """How an op's work divides across cores (parallelism only): a factor above 1
-    per split axis, in the op's axis order (:func:`op_axes`). Tiling is a separate
-    choice; the solver's candidate pairs the two as ``CoreDivisionAndTiling``."""
-
-    factors: tuple[tuple[Axis, int], ...] = ()
-
-    @classmethod
-    def over(
-        cls, axes: Iterable[Axis], factors: Mapping[Symbol, int]
-    ) -> "CoreDivision":
-        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
-        A symbol with no factor, or a factor of 1, stays whole. Raises
-        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
-        1, since that split would otherwise be lost."""
-        axes = tuple(axes)
-        symbols = {axis.symbol for axis in axes}
-        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
-        if unknown:
-            raise ValueError(
-                f"core division over unknown axes: {sorted(map(str, unknown))}"
-            )
-        return cls(
-            tuple(
-                (axis, int(factors[axis.symbol]))
-                for axis in axes
-                if int(factors.get(axis.symbol, 1)) > 1
-            )
-        )
-
-    def by_symbol(self) -> dict[Symbol, int]:
-        """The factor of each split axis, keyed by its iteration symbol: the form
-        the work-division transport and the ownership commit read."""
-        return {axis.symbol: factor for axis, factor in self.factors}
-
-
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     """``op``'s iteration variables as axes, in iteration-space order.
 
@@ -1433,10 +1392,10 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
-        tiling=tiling if tiling is not None else TileSpec(),
+        tiling=tiling,
         tile_splits=tile_splits,
     )
 
@@ -1568,7 +1527,7 @@ class OpSplitSpace:
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivisionAndTiling(
+        return CoreDivisionAndTiling.create(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes

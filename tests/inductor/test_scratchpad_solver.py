@@ -44,15 +44,17 @@ from torch_spyre._inductor.scratchpad.allocator import (
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
     CoreDivisionBuffer,
-    LifetimeBoundBuffer,
     solved_bindings,
 )
 from torch_spyre._inductor.optimizer.tiling import (
+    Axis,
+    CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -106,7 +108,7 @@ def _signature_key(cd: CoreDivisionAndTiling):
 class TestCoreDivisionAndTiling(TestCase):
     def test_symbol_keys_are_sortable_for_signature_and_label(self):
         x, y, rx, ry = sympy.symbols("x y rx ry")
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.create(
             splits={y: 2, x: 4, ry: 8, rx: 16}, reduction_syms=frozenset({rx, ry})
         )
 
@@ -116,26 +118,63 @@ class TestCoreDivisionAndTiling(TestCase):
         )
         self.assertIsNone(_signature_key(division))
         self.assertEqual(
-            _signature_key(CoreDivisionAndTiling(splits={y: 2, x: 4})),
+            _signature_key(CoreDivisionAndTiling.create(splits={y: 2, x: 4})),
             ((x, 4), (y, 2)),
         )
+
+    def test_create_keeps_every_split_in_its_order(self):
+        """The solvers key their variables by ``splits`` in its order, a factor
+        of 1 included, so ``create`` changes neither."""
+        x, y, k = sympy.symbols("x y k")
+        division = CoreDivisionAndTiling.create(
+            splits={k: 2, y: 1, x: 4}, reduction_syms=frozenset({k})
+        )
+
+        self.assertEqual(
+            division.core_division,
+            CoreDivision(
+                (
+                    (Axis(k, None, reduction=True), 2),
+                    (Axis(y, None), 1),
+                    (Axis(x, None), 4),
+                )
+            ),
+        )
+        self.assertEqual(list(division.splits.items()), [(k, 2), (y, 1), (x, 4)])
+        self.assertEqual(division.reduction_syms, frozenset({k}))
+        self.assertEqual(division.output_splits, {y: 1, x: 4})
+        self.assertEqual(division.reduction_splits, {k: 2})
+        self.assertEqual(division.cores_used, 8)
+
+    def test_holds_the_core_division_of_an_ops_axes(self):
+        x, k = sympy.symbols("x k")
+        rows = Axis(x, sympy.Integer(64))
+        depth = Axis(k, sympy.Integer(32), reduction=True)
+        division = CoreDivisionAndTiling(CoreDivision.over((rows, depth), {x: 4, k: 2}))
+
+        self.assertEqual(division.splits, {x: 4, k: 2})
+        self.assertEqual(division.reduction_syms, frozenset({k}))
+        self.assertEqual(division.label, "sx/4 ~sk/2")
+
+    def test_create_rejects_a_reduction_axis_with_no_split(self):
+        x, k = sympy.symbols("x k")
+        with self.assertRaisesRegex(ValueError, "reduction axes with no split"):
+            CoreDivisionAndTiling.create(splits={x: 4}, reduction_syms=frozenset({k}))
 
 
 class TestAllocatorSpillReasons(TestCase):
     """The allocator reports spill reasons from the solved buffers alone."""
 
     def _solve(self, *extra):
-        barred = LifetimeBoundBuffer(
-            "barred", 64, [0, 1], residency_reason="op not allowed"
-        )
-        first = LifetimeBoundBuffer("first", 128, [0, 1])
+        barred = MemoryBlock("barred", 64, [0, 1], residency_reason="op not allowed")
+        first = MemoryBlock("first", 128, [0, 1])
         return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
 
     def test_placement_allocator(self):
         # "first" and "late" contend for the one 128-byte slot. "first" has
         # the shorter lifetime, so first-fit's shortest-first order places it
         # and "late" cannot fit.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
+        allocation = self._solve(MemoryBlock("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
@@ -145,7 +184,7 @@ class TestAllocatorSpillReasons(TestCase):
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
+        allocation = self._solve(MemoryBlock("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
@@ -317,7 +356,7 @@ def _relayout_candidate_costs(place_parent_in_body):
         else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
     )
     program = LoopProgram(tree, input_names=())
-    division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
+    division = CoreDivisionAndTiling.create(splits={sympy.Symbol("m"): 8})
     allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
@@ -404,9 +443,9 @@ class TestDrainLifetimeBoundary(TestCase):
     def test_extended_end_excludes_the_loop_end_boundary_sharer(self):
         # Storage fill at tick 0, tagged update read/write at tick 5
         # (loop_end = 5, so N = 7 with the post-loop drain op's slot).
-        storage = LifetimeBoundBuffer("carry", 100, [0, 5], lifetime=(0, 7))
+        storage = MemoryBlock("carry", 100, [0, 5], lifetime=(0, 7))
         self.assertEqual(storage.end_time, 7)
-        sharer = LifetimeBoundBuffer("sharer", 100, [6])
+        sharer = MemoryBlock("sharer", 100, [6])
         self.assertTrue(
             storage.overlaps_in_time(sharer),
             "end=7 must overlap a buffer born at the loop's textual end",
@@ -414,21 +453,21 @@ class TestDrainLifetimeBoundary(TestCase):
 
     def test_unextended_end_would_allow_the_boundary_sharer(self):
         """Un-extended, the same pair shares: this is the bug the plan fix closes."""
-        storage = LifetimeBoundBuffer("carry", 100, [0, 5])
+        storage = MemoryBlock("carry", 100, [0, 5])
         self.assertEqual(storage.end_time, 6)
-        sharer = LifetimeBoundBuffer("sharer", 100, [6])
+        sharer = MemoryBlock("sharer", 100, [6])
         self.assertFalse(storage.overlaps_in_time(sharer))
 
     def test_lifetime_extending_beyond_nominal_end_is_kept(self):
-        storage = LifetimeBoundBuffer("carry", 100, [0, 9], lifetime=(0, 12))
+        storage = MemoryBlock("carry", 100, [0, 9], lifetime=(0, 12))
         self.assertEqual(storage.end_time, 12)
 
     def test_lifetime_starting_before_first_use_is_kept(self):
-        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 10))
+        storage = MemoryBlock("carry", 100, [3, 9], lifetime=(1, 10))
         self.assertEqual((storage.start_time, storage.end_time), (1, 10))
 
     def test_no_lifetime_takes_its_times_from_uses(self):
-        storage = LifetimeBoundBuffer("plain", 100, [2, 4, 9])
+        storage = MemoryBlock("plain", 100, [2, 4, 9])
         self.assertIsNone(storage.lifetime)
         self.assertEqual((storage.start_time, storage.end_time), (2, 10))
 
@@ -436,27 +475,27 @@ class TestDrainLifetimeBoundary(TestCase):
         # A lifetime from the program covers every use, so it can never be this
         # narrow; the constructor is the backstop for any other caller.
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("bad", 100, [0, 9], lifetime=(0, 9))
+            MemoryBlock("bad", 100, [0, 9], lifetime=(0, 9))
 
     def test_lifetime_starting_after_first_use_is_rejected(self):
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("bad", 100, [2, 9], lifetime=(3, 10))
+            MemoryBlock("bad", 100, [2, 9], lifetime=(3, 10))
 
     def test_uses_reassigned_outside_the_lifetime_fail_at_read(self):
         # ``__post_init__`` sees only the constructor's uses; a pass that moves a
         # use outside the lifetime without rebuilding it must fail when the
         # stale lifetime is read, not place the buffer by it.
-        early = LifetimeBoundBuffer("early", 100, [3, 9], lifetime=(3, 10))
+        early = MemoryBlock("early", 100, [3, 9], lifetime=(3, 10))
         early.uses = [2, 9]
         with self.assertRaises(AssertionError):
             early.start_time
-        late = LifetimeBoundBuffer("late", 100, [3, 9], lifetime=(3, 10))
+        late = MemoryBlock("late", 100, [3, 9], lifetime=(3, 10))
         late.uses = [3, 10]
         with self.assertRaises(AssertionError):
             late.end_time
 
     def test_uses_reassigned_inside_the_lifetime_keep_it(self):
-        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 12))
+        storage = MemoryBlock("carry", 100, [3, 9], lifetime=(1, 12))
         storage.uses = [4, 8]
         self.assertEqual((storage.start_time, storage.end_time), (1, 12))
 
@@ -476,10 +515,10 @@ def _two_gap_buffers():
     FirstFit picks (0,40) → addr=0; BestFit picks (100,120) → addr=100.
     """
     return [
-        LifetimeBoundBuffer("b_mid", 40, [2, 3]),
-        LifetimeBoundBuffer("b_left", 30, [1, 4]),
-        LifetimeBoundBuffer("b_right", 30, [3, 7]),
-        LifetimeBoundBuffer("x", 10, [4, 8]),
+        MemoryBlock("b_mid", 40, [2, 3]),
+        MemoryBlock("b_left", 30, [1, 4]),
+        MemoryBlock("b_right", 30, [3, 7]),
+        MemoryBlock("x", 10, [4, 8]),
     ]
 
 
@@ -487,7 +526,7 @@ def _divs():
     # Two valid loop divisions: split output stride-256 axis four ways
     # (per-core footprint = total / 4), or keep the buffer whole.
     return [
-        CoreDivisionAndTiling(splits={256: 4}),
+        CoreDivisionAndTiling.create(splits={256: 4}),
         CoreDivisionAndTiling(),
     ]
 
@@ -584,12 +623,12 @@ class BaseLayoutSolverTests:
         """Build the buffer flavour the solver under test consumes.
 
         The placement-only solvers (first-fit/best-fit) read only the
-        fields on :class:`LifetimeBoundBuffer`, so the base suite constructs
+        fields on :class:`MemoryBlock`, so the base suite constructs
         those. :class:`JointDivisionSolverTests` overrides this to emit
         :class:`CoreDivisionBuffer`s carrying whole-buffer divisions, since the
         joint solver requires enumerated core divisions on every buffer.
         """
-        return LifetimeBoundBuffer(name, size, uses, **kwargs)
+        return MemoryBlock(name, size, uses, **kwargs)
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         self.last_solver = self.solver_class(buffers, size, alignment)
@@ -618,7 +657,7 @@ class BaseLayoutSolverTests:
 
     def verify_layout(
         self,
-        buffers: list[LifetimeBoundBuffer],
+        buffers: list[MemoryBlock],
         expected_addresses: set[tuple[int | None]] | list[int | None],
         size=SMALL_SIZE,
         alignment=1,
@@ -970,16 +1009,16 @@ class BaseLayoutSolverTests:
         )
 
     def test_rejects_wrong_end_time(self):
-        p = LifetimeBoundBuffer("P", 20, [0, 4])
-        c = LifetimeBoundBuffer(
+        p = MemoryBlock("P", 20, [0, 4])
+        c = MemoryBlock(
             "C", 15, [3, 8], in_place_parents=["P"]
         )  # uses[0]=3, need P.uses[-1]+1==4
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
 
     def test_rejects_oversized_child(self):
-        p = LifetimeBoundBuffer("P", 10, [0, 4])
-        c = LifetimeBoundBuffer(
+        p = MemoryBlock("P", 10, [0, 4])
+        c = MemoryBlock(
             "C", 15, [4, 8], in_place_parents=["P"]
         )  # child larger than parent
         with self.assertRaises(ValueError):
@@ -990,8 +1029,8 @@ class BaseLayoutSolverTests:
         # storage holding data nothing consumes, and the two would come alive on
         # the same tick. P.end_time == C.start_time + 1 still holds, so only the
         # read-count invariant rejects this.
-        p = LifetimeBoundBuffer("P", 20, [3])
-        c = LifetimeBoundBuffer("C", 15, [3, 8], in_place_parents=["P"])
+        p = MemoryBlock("P", 20, [3])
+        c = MemoryBlock("C", 15, [3, 8], in_place_parents=["P"])
         self.assertEqual(p.end_time, c.start_time + 1)
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
@@ -1000,8 +1039,8 @@ class BaseLayoutSolverTests:
         # A graph input's single use is a read, so handing its storage over is
         # legitimate; first_use_is_read is what distinguishes it from the
         # computed buffer above.
-        p = LifetimeBoundBuffer("P", 20, [3], first_use_is_read=True)
-        c = LifetimeBoundBuffer("C", 15, [3, 8], in_place_parents=["P"])
+        p = MemoryBlock("P", 20, [3], first_use_is_read=True)
+        c = MemoryBlock("C", 15, [3, 8], in_place_parents=["P"])
         _check_in_place_relationships([p, c])
 
     def test_uses_must_be_strictly_increasing(self):
@@ -1009,25 +1048,25 @@ class BaseLayoutSolverTests:
         # written and read by the same operation, i.e. with a single live tick,
         # and would make read_count overstate the reads.
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("P", 20, [3, 3])
+            MemoryBlock("P", 20, [3, 3])
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("P", 20, [4, 3])
-        LifetimeBoundBuffer("P", 20, [3, 4])  # fine
-        LifetimeBoundBuffer("P", 20, [3])  # fine
+            MemoryBlock("P", 20, [4, 3])
+        MemoryBlock("P", 20, [3, 4])  # fine
+        MemoryBlock("P", 20, [3])  # fine
         # Empty is allowed: buffers may be registered before their uses are
         # known and filled in afterwards.
-        LifetimeBoundBuffer("P", 20, [])
+        MemoryBlock("P", 20, [])
 
     def test_residency_reads_prefer_the_served_count(self):
         # served_reads is what residency serves (loop trips included);
         # read_count stays one per accessing op.
-        b = LifetimeBoundBuffer("I", 20, [3], first_use_is_read=True, served_reads=3)
+        b = MemoryBlock("I", 20, [3], first_use_is_read=True, served_reads=3)
         self.assertEqual(b.read_count, 1)
         self.assertEqual(b.residency_reads, 3)
         # Without it, the flat count less the first use (the write or clone-in).
-        inp = LifetimeBoundBuffer("I", 20, [3, 5], first_use_is_read=True)
+        inp = MemoryBlock("I", 20, [3, 5], first_use_is_read=True)
         self.assertEqual(inp.residency_reads, 1)
-        self.assertEqual(LifetimeBoundBuffer("C", 20, [3, 5, 8]).residency_reads, 2)
+        self.assertEqual(MemoryBlock("C", 20, [3, 5, 8]).residency_reads, 2)
 
     def test_read_count_counts_every_use_of_a_read_first_buffer(self):
         # A computed buffer's first use is its producing write, so only the later
@@ -1035,17 +1074,15 @@ class BaseLayoutSolverTests:
         # including the first -- that read is the clone-in, which is still a read
         # of the buffer even though pinning cannot save it (the cost models
         # discount it themselves; see CpSat's ``spill_cost``).
-        self.assertEqual(LifetimeBoundBuffer("C", 20, [3, 5, 8]).read_count, 2)
-        self.assertEqual(LifetimeBoundBuffer("C", 20, [3]).read_count, 0)
-        inp = LifetimeBoundBuffer("I", 20, [3, 5, 8], first_use_is_read=True)
+        self.assertEqual(MemoryBlock("C", 20, [3, 5, 8]).read_count, 2)
+        self.assertEqual(MemoryBlock("C", 20, [3]).read_count, 0)
+        inp = MemoryBlock("I", 20, [3, 5, 8], first_use_is_read=True)
         self.assertEqual(inp.read_count, 3)
-        single = LifetimeBoundBuffer("I", 20, [3], first_use_is_read=True)
+        single = MemoryBlock("I", 20, [3], first_use_is_read=True)
         self.assertEqual(single.read_count, 1)
         # Empty uses is a transient registration state, not a negative count.
-        self.assertEqual(LifetimeBoundBuffer("E", 20, []).read_count, 0)
-        self.assertEqual(
-            LifetimeBoundBuffer("E", 20, [], first_use_is_read=True).read_count, 0
-        )
+        self.assertEqual(MemoryBlock("E", 20, []).read_count, 0)
+        self.assertEqual(MemoryBlock("E", 20, [], first_use_is_read=True).read_count, 0)
 
     def test_repeated_index_cannot_pass_as_a_read(self):
         # The in-place rule tests for a use strictly after the first rather than
@@ -1058,8 +1095,8 @@ class BaseLayoutSolverTests:
         # that moved the tail would trip the abutment check first and this would
         # pass without ever reaching the rule it is named for. Matched on the
         # message for the same reason.
-        p = LifetimeBoundBuffer("P", 20, [2, 3])
-        c = LifetimeBoundBuffer("C", 15, [3, 8], in_place_parents=["P"])
+        p = MemoryBlock("P", 20, [2, 3])
+        c = MemoryBlock("C", 15, [3, 8], in_place_parents=["P"])
         _check_in_place_relationships([p, c])  # baseline: accepted
         p.uses = [3, 3]  # bypasses __post_init__
         self.assertEqual(p.end_time, c.start_time + 1)  # geometry still holds
@@ -1074,11 +1111,11 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 
 _DETERMINISM_SNIPPET_TEMPLATE = """
 import json
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from {solver_module} import {solver_class}
 def b(n, s, st, en, ipp=None):
     uses = [st] if en - 1 == st else [st, en - 1]
-    return LifetimeBoundBuffer(name=n, size=s, uses=uses, in_place_parents=ipp or [])
+    return MemoryBlock(name=n, size=s, uses=uses, in_place_parents=ipp or [])
 # c has two in-place parents at distinct addresses, both in-place candidates for
 # its gap -> _build_gaps' iteration order decides in_place_parents[0].
 bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5, ["pA", "pB"])]
@@ -1151,8 +1188,8 @@ class ScoreOrderingTests:
         # buffer with more uses scores lower and is placed first, winning the
         # slot — regardless of input order. The old span-only tiebreak would
         # tie (both span 5) and keep input order, pinning `few` instead.
-        many = LifetimeBoundBuffer("many", 10, [0, 1, 2, 3, 4])  # 5 / 5 = 1.0
-        few = LifetimeBoundBuffer("few", 10, [0, 4])  # 5 / 2 = 2.5
+        many = MemoryBlock("many", 10, [0, 1, 2, 3, 4])  # 5 / 5 = 1.0
+        few = MemoryBlock("few", 10, [0, 4])  # 5 / 2 = 2.5
         # `few` first in input order, to prove ordering is by score not input.
         result = self.solve([few, many], size=10)
         by_name = {b.name: b.address for b in result}
@@ -1165,9 +1202,9 @@ class ScoreOrderingTests:
         # `child`, earning a 0.25 discount → score (5 - 0.25) / 2 = 2.375 <
         # 2.5, so it is placed first and wins the single contested slot. The
         # old heuristic would tie and keep input order, pinning `plain`.
-        plain = LifetimeBoundBuffer("plain", 10, [0, 4])  # 5 / 2 = 2.5
-        parent = LifetimeBoundBuffer("parent", 10, [0, 4])  # (5 - 0.25) / 2
-        child = LifetimeBoundBuffer("child", 10, [4, 8], in_place_parents=["parent"])
+        plain = MemoryBlock("plain", 10, [0, 4])  # 5 / 2 = 2.5
+        parent = MemoryBlock("parent", 10, [0, 4])  # (5 - 0.25) / 2
+        child = MemoryBlock("child", 10, [4, 8], in_place_parents=["parent"])
         # `plain` first in input order; without the discount the tie would
         # keep input order and pin `plain`.
         result = self.solve([plain, parent, child], size=10)
@@ -1177,9 +1214,9 @@ class ScoreOrderingTests:
         self.assertIsNone(by_name["plain"])
 
     def test_failed_inplace_reuse_does_not_overlap_live_parent(self):
-        parent = LifetimeBoundBuffer("parent", 20, [0, 4])
-        blocker = LifetimeBoundBuffer("blocker", 5, [5, 8])
-        child = LifetimeBoundBuffer("child", 10, [4, 8], in_place_parents=["parent"])
+        parent = MemoryBlock("parent", 20, [0, 4])
+        blocker = MemoryBlock("blocker", 5, [5, 8])
+        child = MemoryBlock("child", 10, [4, 8], in_place_parents=["parent"])
 
         result = self.solve([parent, blocker, child], size=30)
         by_name = {buffer.name: buffer.address for buffer in result}
@@ -1195,8 +1232,8 @@ class ScoreOrderingTests:
         # 5 / 2.5 = 2.0 vs `reader`'s 5 / 2.0 = 2.5. `writer` is placed first and
         # wins the single contested slot. Without the write bonus the scores tie
         # and input order would pin `reader`.
-        reader = LifetimeBoundBuffer("reader", 10, [0, 4], first_use_is_read=True)
-        writer = LifetimeBoundBuffer("writer", 10, [0, 4], first_use_is_read=False)
+        reader = MemoryBlock("reader", 10, [0, 4], first_use_is_read=True)
+        writer = MemoryBlock("writer", 10, [0, 4], first_use_is_read=False)
         # `reader` first in input order, to prove ordering is by score not input.
         result = self.solve([reader, writer], size=10)
         by_name = {b.name: b.address for b in result}
@@ -1502,8 +1539,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 1, "h": 4, "q": 2}),
-                CoreDivisionAndTiling(splits={"b": 2, "h": 4, "q": 4}),
+                CoreDivisionAndTiling.create(splits={"b": 1, "h": 4, "q": 2}),
+                CoreDivisionAndTiling.create(splits={"b": 2, "h": 4, "q": 4}),
             ],
             residency_reason="no consumer reads it from LX",
         )
@@ -1637,13 +1674,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             residency_reason="no consumer reads it from LX",
         )
         big = CoreDivisionBuffer(
-            "big", 1000, [0, 1], core_divisions=[CoreDivisionAndTiling(splits={256: 4})]
+            "big",
+            1000,
+            [0, 1],
+            core_divisions=[CoreDivisionAndTiling.create(splits={256: 4})],
         )
         C = CoreDivisionBuffer(
             "C",
             100,
             [1, 2],
-            core_divisions=[CoreDivisionAndTiling(splits={256: 4})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={256: 4})],
             parents=["big"],
             residency_reason="no consumer reads it from LX",
         )
@@ -1660,8 +1700,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_balance_prefers_balanced_division(self):
         # verify the solver prefers the balanced core split
-        unbalanced = CoreDivisionAndTiling(splits={256: 4})  # 4 cores, cost 16
-        balanced = CoreDivisionAndTiling(splits={256: 2, 128: 2})  # 4 cores, cost 8
+        unbalanced = CoreDivisionAndTiling.create(splits={256: 4})  # 4 cores, cost 16
+        balanced = CoreDivisionAndTiling.create(
+            splits={256: 2, 128: 2}
+        )  # 4 cores, cost 8
         self.assertEqual(unbalanced.cores_used, balanced.cores_used)
         a = CoreDivisionBuffer(
             "a",
@@ -1735,7 +1777,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # the more parallel division, which the parallelism stage would take
         # if the cut went uncounted.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        parallel = CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec)
+        parallel = CoreDivisionAndTiling.create(
+            splits={sympy.Symbol("x"): 2}, tiling=spec
+        )
         out = CoreDivisionBuffer(
             "out",
             128,
@@ -1785,7 +1829,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             [1, 2],
             core_divisions=[
                 CoreDivisionAndTiling(),
-                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
+                    splits={sympy.Symbol("x"): 2}, tiling=spec
+                ),
             ],
             parents=["a"],
             cd_parent_matches={"a": [(0, 0)]},
@@ -1816,7 +1862,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             [0, 2],
             core_divisions=[
                 CoreDivisionAndTiling(),
-                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
+                    splits={sympy.Symbol("x"): 2}, tiling=spec
+                ),
             ],
             residency_reason=barred,
         )
@@ -1928,9 +1976,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     size,
                     [0, 1],
                     core_divisions=[
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=d8),
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=d4),
-                        CoreDivisionAndTiling(splits={x: 1}, tiling=d2),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=d8),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=d4),
+                        CoreDivisionAndTiling.create(splits={x: 1}, tiling=d2),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -2016,8 +2064,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     128,
                     [0, 1],
                     core_divisions=[
-                        CoreDivisionAndTiling(splits={x: 2}, tiling=tiling),
-                        CoreDivisionAndTiling(splits={x: 1}, tiling=tiling),
+                        CoreDivisionAndTiling.create(splits={x: 2}, tiling=tiling),
+                        CoreDivisionAndTiling.create(splits={x: 1}, tiling=tiling),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -2180,8 +2228,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={out: 2}, tiling=spec),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(splits={out: 2}, tiling=spec),
+                CoreDivisionAndTiling.create(
                     splits={out: 2, red: 2},
                     reduction_syms=frozenset({red}),
                     tiling=spec,
@@ -2407,8 +2455,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 4, "m": 8}),
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(splits={"b": 4, "m": 8}),
+                CoreDivisionAndTiling.create(
                     splits={"b": 4, "m": 4, "k": 2}, reduction_syms=frozenset({"k"})
                 ),
             ],
@@ -2477,7 +2525,7 @@ class TestCpSatDivisionGate(TestCase):
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
-    """CP-SAT driven through ``plan_layout`` on plain ``LifetimeBoundBuffer``s.
+    """CP-SAT driven through ``plan_layout`` on plain ``MemoryBlock``s.
 
     This is the placement-only contract: the core division is already fixed
     upstream, so the footprint is just ``size`` and the division-dependent parts
@@ -2512,7 +2560,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # gate needs a consumer to match against). Placement-only has no such
         # gate, so the same buffer resides. This is the behavioural difference
         # between the two entry points.
-        solver = self.solver_class([LifetimeBoundBuffer("solo", 40, [0, 1])], 256, 1)
+        solver = self.solver_class([MemoryBlock("solo", 40, [0, 1])], 256, 1)
         (buf,) = solver.plan_layout()
         self.assertIsNotNone(buf.address)
         self.assertIsNone(buf.spill_reason)
@@ -2520,8 +2568,8 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
     def test_spilled_buffer_records_reason(self):
         # A buffer larger than capacity is pinned out up front and carries the
         # capacity cause; the one that fits resides with no reason.
-        small = LifetimeBoundBuffer("small", 40, [0, 1])
-        huge = LifetimeBoundBuffer("huge", 4000, [0, 1])
+        small = MemoryBlock("small", 40, [0, 1])
+        huge = MemoryBlock("huge", 4000, [0, 1])
         solver = self.solver_class([small, huge], 256, 1)
         result = {b.name: b for b in solver.plan_layout()}
         self.assertIsNone(result["huge"].address)
@@ -2534,13 +2582,13 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # ride on the buffer itself, so the placement-only path force-spills the
         # buffer up front and surfaces the allocator's reason verbatim -- the
         # same treatment the joint path gives it.
-        barred = LifetimeBoundBuffer(
+        barred = MemoryBlock(
             "barred",
             40,
             [0, 1],
             residency_reason="read by restickify (cross-frame barrier)",
         )
-        free = LifetimeBoundBuffer("free", 40, [0, 1])
+        free = MemoryBlock("free", 40, [0, 1])
         solver = self.solver_class([barred, free], 256, 1)
         result = {b.name: b for b in solver.plan_layout()}
         self.assertIsNone(result["barred"].address)
@@ -2553,8 +2601,8 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # In-place reuse is a placement-model feature (the merge relaxation of
         # no-overlap), not a division feature, so it must still fire when there
         # is no division to choose. Capacity fits only one of the two.
-        parent = LifetimeBoundBuffer("parent", 100, [0, 1])
-        child = LifetimeBoundBuffer("child", 100, [1, 2], in_place_parents=["parent"])
+        parent = MemoryBlock("parent", 100, [0, 1])
+        child = MemoryBlock("child", 100, [1, 2], in_place_parents=["parent"])
         result = {b.name: b for b in self.solve([parent, child], size=150)}
         self.assertIsNotNone(result["parent"].address)
         self.assertEqual(result["parent"].address, result["child"].address)
@@ -2950,9 +2998,9 @@ class TestSimulatedAnnealingLayoutSolver(
         # unlike other solvers, simulated annealing finds the optimal solution
         self.verify_layout(
             [
-                LifetimeBoundBuffer("a", 10, [0, 3]),
-                LifetimeBoundBuffer("b", 20, [0, 3]),
-                LifetimeBoundBuffer("c", 30, [0, 3]),
+                MemoryBlock("a", 10, [0, 3]),
+                MemoryBlock("b", 20, [0, 3]),
+                MemoryBlock("c", 30, [0, 3]),
             ],
             [None, 0, 20],
             size=50,
@@ -2976,9 +3024,9 @@ class TestTopologicalSort(TestCase):
         # A 3-level in-place chain gp -> p -> c. Each level has exactly one
         # ready node at a time, so topology alone fixes the order regardless of
         # the tie-break key or input order.
-        gp = LifetimeBoundBuffer("gp", 100, [0, 1])
-        p = LifetimeBoundBuffer("p", 100, [2, 3], in_place_parents=["gp"])
-        c = LifetimeBoundBuffer("c", 100, [4, 5], in_place_parents=["p"])
+        gp = MemoryBlock("gp", 100, [0, 1])
+        p = MemoryBlock("p", 100, [2, 3], in_place_parents=["gp"])
+        c = MemoryBlock("c", 100, [4, 5], in_place_parents=["p"])
         # Pass the inputs out of order to prove the result is driven by the
         # in-place edges, not the input order.
         self.assertEqual(self._names([c, p, gp], lambda b: 0), ["gp", "p", "c"])
@@ -2995,14 +3043,12 @@ class TestTopologicalSort(TestCase):
         # f sorts ascending by size, so the smaller buffer `a` must come first.
         # `a` deliberately has the LONGER lifetime, so the old lifetime-keyed
         # tie-break would (incorrectly) emit `b` before `a`.
-        root = LifetimeBoundBuffer("root", 100, [0])
-        mid = LifetimeBoundBuffer("mid", 100, [1], in_place_parents=["root"])
-        a = LifetimeBoundBuffer(
+        root = MemoryBlock("root", 100, [0])
+        mid = MemoryBlock("mid", 100, [1], in_place_parents=["root"])
+        a = MemoryBlock(
             "a", 1, [2, 101], in_place_parents=["mid"]
         )  # size 1, lifetime 100
-        b = LifetimeBoundBuffer(
-            "b", 100, [2], in_place_parents=["mid"]
-        )  # size 100, lifetime 1
+        b = MemoryBlock("b", 100, [2], in_place_parents=["mid"])  # size 100, lifetime 1
 
         self.assertEqual(
             self._names([root, mid, a, b], lambda buf: buf.size),
@@ -3172,7 +3218,10 @@ def _core_ladder(name, start):
         64,
         [start, start + 1],
         core_divisions=[CoreDivisionAndTiling()]
-        + [CoreDivisionAndTiling(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        + [
+            CoreDivisionAndTiling.create(splits={1: cores})
+            for cores in (2, 4, 8, 16, 32)
+        ],
         residency_reason="no consumer reads it from LX",
     )
 
@@ -3342,7 +3391,7 @@ class TestPaddingSymbol(TestCase):
             extent * cols * 2,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(
+                CoreDivisionAndTiling.create(
                     splits={0: split},
                     tiling=TileSpec((TileAxis(host_dim=0, count=count),))
                     if count > 1

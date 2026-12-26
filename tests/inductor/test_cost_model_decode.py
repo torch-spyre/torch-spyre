@@ -1366,7 +1366,7 @@ def _allocator_features(
     buffers = {
         "buf1": SimpleNamespace(
             sym_core_divs=menu[chosen] if isinstance(chosen, int) else chosen,
-            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
+            core_divisions=[CoreDivisionAndTiling.create(splits=dict(s)) for s in menu],
         )
     }
     with V.set_graph_handler(graph or _StubGraph()):

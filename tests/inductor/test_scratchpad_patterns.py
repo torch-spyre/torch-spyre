@@ -23,8 +23,8 @@ import os
 
 import torch
 
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 from torch_spyre._inductor.scratchpad.allocator import (
-    LifetimeBoundBuffer,
     _lx_planning_size,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -34,9 +34,9 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
+from torch_spyre._inductor.optimizer.memory_block import MemoryBlock as Buffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
-    LifetimeBoundBuffer as Buffer,
 )
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
@@ -354,7 +354,7 @@ class PatternTests:
                 )
 
     def verify_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, MemoryBlock]
     ):
         # Verify that the actual run's allocation is valid. We assume that any allocation is "live"
         # during the entire liveness of the corresponding buffer.
@@ -430,7 +430,7 @@ class PatternTests:
             live_buffers.difference_update(deallocate_at[i + 1])
 
     def hbm_usage_for_good_allocation(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, MemoryBlock]
     ) -> int:
         hbm_usage = 0
         allocation = pattern.good_allocation
@@ -443,7 +443,7 @@ class PatternTests:
         return hbm_usage
 
     def hbm_usage_for_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, MemoryBlock]
     ) -> int:
         hbm_usage = 0
 
