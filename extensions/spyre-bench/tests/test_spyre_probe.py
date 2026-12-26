@@ -229,5 +229,82 @@ class RegistryAgreement(unittest.TestCase):
         self.assertTrue(all(reg.lookup(k)["fingerprint"] for k in emitted))
 
     def test_the_device_facts_are_the_only_ones_left_unread(self):
-        missing = engine.Registry().fingerprint_keys() - set(run(host())[1]["fingerprint"])
+        # A complete host: the chassis keys need SMBIOS, which a bare fake root does not have, and
+        # nothing here reads card firmware, driver or PCIe.
+        missing = engine.Registry().fingerprint_keys() - set(run(with_dmi(host()))[1]["fingerprint"])
         self.assertEqual(sorted(missing), DEVICE_KEYS)
+
+
+def with_dmi(roots, vendor="Supermicro", product="SYS-821GE-TNHR"):
+    """The same fake host, with SMBIOS naming the machine."""
+    sysd, procd, etcd = roots
+    d = sysd / "class/dmi/id"
+    d.mkdir(parents=True, exist_ok=True)
+    if vendor is not None:
+        (d / "sys_vendor").write_text(vendor + "\n")
+    if product is not None:
+        (d / "product_name").write_text(product + "\n")
+    return sysd, procd, etcd
+
+
+class Chassis(unittest.TestCase):
+    """Who built the machine. Two hosts can agree on CPU, kernel, OS and topology and still be a
+    Supermicro and a Foxconn, which cool and clock differently; without these the fingerprint cannot
+    tell them apart."""
+
+    def test_dmi_names_the_machine(self):
+        code, doc = run(with_dmi(host()))
+        self.assertEqual(code, 0)
+        fp = doc["fingerprint"]
+        self.assertEqual(fp["env.fp.host.vendor"], "Supermicro")
+        self.assertEqual(fp["env.fp.host.product"], "SYS-821GE-TNHR")
+
+    def test_a_host_with_no_dmi_leaves_both_absent(self):
+        """Absent, never guessed: the probe's whole contract is that an unreadable fact is missing."""
+        code, doc = run(host())
+        self.assertEqual(code, 0)
+        self.assertNotIn("env.fp.host.vendor", doc["fingerprint"])
+        self.assertNotIn("env.fp.host.product", doc["fingerprint"])
+        # And the facts that ARE readable still arrive.
+        self.assertEqual(doc["fingerprint"]["env.fp.os.version"], "rhel-9.4")
+
+    def test_a_dmi_placeholder_is_not_a_fact(self):
+        """A board that was never flashed reports 'To Be Filled By O.E.M.', which is not a vendor."""
+        for junk in ("To Be Filled By O.E.M.", "Default string", "System manufacturer", "unknown", ""):
+            with self.subTest(junk=junk):
+                code, doc = run(with_dmi(host(), vendor=junk, product=junk))
+                self.assertEqual(code, 0)
+                self.assertNotIn("env.fp.host.vendor", doc["fingerprint"], junk)
+                self.assertNotIn("env.fp.host.product", doc["fingerprint"], junk)
+
+    def test_one_readable_half_is_still_reported(self):
+        code, doc = run(with_dmi(host(), vendor="Foxconn", product="To Be Filled By O.E.M."))
+        self.assertEqual(doc["fingerprint"]["env.fp.host.vendor"], "Foxconn")
+        self.assertNotIn("env.fp.host.product", doc["fingerprint"])
+
+    def test_the_device_tree_names_a_power_machine(self):
+        """ppc64le has no SMBIOS; its device tree NUL-pads the strings it carries."""
+        sysd, procd, etcd = host()
+        (procd / "device-tree").mkdir(parents=True)
+        (procd / "device-tree/vendor").write_text("IBM\x00")
+        (procd / "device-tree/model").write_text("IBM,9080-HEX\x00")
+        code, doc = run((sysd, procd, etcd))
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["fingerprint"]["env.fp.host.vendor"], "IBM")
+        self.assertEqual(doc["fingerprint"]["env.fp.host.product"], "IBM,9080-HEX")
+
+    def test_sysinfo_names_a_z_machine(self):
+        """s390x names itself in /proc/sysinfo, with the model split across two fields."""
+        sysd, procd, etcd = host()
+        (procd / "sysinfo").write_text("Manufacturer:         IBM\nType:                 8561\nModel:                701  T01\n")
+        code, doc = run((sysd, procd, etcd))
+        self.assertEqual(doc["fingerprint"]["env.fp.host.vendor"], "IBM")
+        self.assertEqual(doc["fingerprint"]["env.fp.host.product"], "8561 701  T01")
+
+    def test_dmi_wins_over_the_other_sources(self):
+        """One machine must not be named twice; the first source that answers is the only one read."""
+        sysd, procd, etcd = with_dmi(host())
+        (procd / "device-tree").mkdir(parents=True)
+        (procd / "device-tree/vendor").write_text("IBM\x00")
+        code, doc = run((sysd, procd, etcd))
+        self.assertEqual(doc["fingerprint"]["env.fp.host.vendor"], "Supermicro")
