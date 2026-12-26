@@ -232,14 +232,6 @@ BINCOUNT = _xfail(
     "#5857: aten::bincount has no Spyre kernel",
     r"aten::bincount",
 )
-# Eager: the topk reduction of the FP32 softmax of a BF16 [12, 128] input cannot
-# resolve the stick incompatibility of its DL16_TO_FP32 operand.
-TOPK_STICK_INCOMPATIBLE_EAGER = _xfail(
-    InductorError,
-    "#5856: eager topk of a DL16_TO_FP32 input raises no mechanism to resolve "
-    "stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
-)
 INDEX_2D = _xfail(
     NotImplementedError,
     "#1219: aten::index.Tensor supports only a 1-D index",
@@ -810,9 +802,7 @@ def _f32(tensors):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-    ),
+    _cases(),
 )
 def test_G4_RT_001_batch_routing(execution_mode, T):
     """Gemma 4-style FP32 router softmax followed by Top-K(K=8)."""
@@ -855,11 +845,7 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        decode_eager=NO_XFAIL,
-        sentinel="eager-decode1",
-    ),
+    _cases(),
 )
 def test_G4_RT_002_routing_weight_normalization(execution_mode, T):
     """
@@ -958,7 +944,7 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        eager=INDEX_2D,
         decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
@@ -1142,7 +1128,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=INDIRECT_RESTICKIFY_ARGS),
+    _cases(eager=INDEX_2D, compiled=INDIRECT_RESTICKIFY_ARGS),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1260,7 +1246,7 @@ def test_G4_EC_002_empty_expert_segments(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        eager=SORT_STICK_EXPRESSION_EAGER,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_eager=INDEX_PUT_EAGER,
         decode_compiled=SCATTER_IA_RETILE,
@@ -1510,7 +1496,7 @@ def _decoder_case(kind, execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        eager=INDEX_2D,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_eager=INDEX_2D,
         sentinel="eager-decode1",
@@ -1524,7 +1510,7 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        eager=INDEX_2D,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_eager=INDEX_2D,
         sentinel="eager-decode1",
