@@ -9,6 +9,8 @@
 -- failed jobs: the best available answer to "where did this fail", as the failing job is not
 -- recorded per case. runner_nodes are the nodes hw_failure_diagnostics recorded for the run_id
 -- (empty when no hardware-diagnostic job ran). base_sha is the PR base the run was started against, when the poller saw it.
+-- A Jenkins test leg names its own component-build run in orch_run_key, and that pipeline_runs row has no trigger_source,
+-- repo or pr_number of its own; those come from the run that dispatched it (its parent_run_key, the orchestrator).
 CREATE VIEW IF NOT EXISTS v_result_run_context AS
 WITH runs AS
 (
@@ -63,12 +65,12 @@ SELECT
     k.run_attempt AS run_attempt,
     if(k.run_attempt > 1 AND k.gha_run_key != '',
        replaceRegexpOne(k.gha_run_key, '#[0-9]+$', concat('#', toString(k.run_attempt - 1))), '') AS retry_of,
-    if(p.run_key != '', p.repo, g.repo) AS repo,
-    if(p.pr_number != 0, p.pr_number, g.pr_number) AS pr_number,
+    if(p.run_key != '', if(p.repo != '', p.repo, pp.repo), g.repo) AS repo,
+    if(p.pr_number != 0, p.pr_number, if(pp.pr_number != 0, pp.pr_number, g.pr_number)) AS pr_number,
     if(p.sha != '', p.sha, g.sha) AS head_sha,
     if(g.props['base_sha'] != '', g.props['base_sha'], p.props['base_sha']) AS base_sha,
     if(g.props['base_ref'] != '', g.props['base_ref'], p.props['base_ref']) AS base_ref,
-    if(p.run_key != '', p.trigger_source, g.trigger_source) AS trigger_source,
+    if(p.run_key != '', if(p.trigger_source != '', p.trigger_source, pp.trigger_source), g.trigger_source) AS trigger_source,
     if(p.run_key != '', p.started_at, g.started_at) AS run_started_at,
     if(p.run_key != '', p.queue_ms, g.queue_ms) AS run_queue_ms,
     if(p.run_key != '', p.result, g.result) AS run_result,
@@ -81,6 +83,11 @@ FROM keyed AS k
 LEFT JOIN (SELECT * FROM v_pipeline_runs WHERE pipeline_type IN ('orchestrator', 'component-build', 'product-test', 'gha-workflow')
            AND run_key IN (SELECT if(orch_run_key != '', orch_run_key, gha_run_key) FROM keyed)) AS p
        ON p.run_key = if(k.orch_run_key != '', k.orch_run_key, k.gha_run_key)
+LEFT JOIN (SELECT * FROM v_pipeline_runs WHERE pipeline_type = 'orchestrator'
+           AND run_key IN (SELECT parent_run_key FROM v_pipeline_runs
+                           WHERE pipeline_type IN ('component-build', 'product-test') AND parent_run_key != ''
+                             AND run_key IN (SELECT orch_run_key FROM keyed WHERE orch_run_key != ''))) AS pp
+       ON pp.run_key = p.parent_run_key AND p.parent_run_key != ''
 LEFT JOIN (SELECT * FROM v_pipeline_runs WHERE pipeline_type = 'gha-workflow'
            AND run_key IN (SELECT gha_run_key FROM keyed WHERE gha_run_key != '')) AS g
        ON g.run_key = k.gha_run_key AND k.gha_run_key != ''
