@@ -1835,6 +1835,67 @@ def spyre_signbit(input: torch.Tensor) -> torch.Tensor:
     return torch.lt(input, 0)
 
 
+@register_spyre_decompositions([torch.ops.aten.isnan.default])
+def spyre_isnan(input: torch.Tensor) -> torch.Tensor:
+    """isnan for float16, bfloat16, float32, integer and bool inputs.
+
+    float16 and bfloat16 use ``not (x == x)``, which is True only for NaN.
+
+    float32 needs two terms, because a NaN copied from the host and a NaN the
+    device computes are different values there (#5190, deeptools#5017):
+
+    - A NaN the device computes (``0/0``, ``x * nan`` that overflows,
+      ``(-1) ** 0.5``) reads back as ``0x7FFFFFFF`` or ``0xFFFFFFFF``. The device
+      treats it as NaN, so ``x == x`` is False for it.
+    - The device treats a host NaN as the finite value +-1.5 * 2**128, so it
+      equals itself. Two host NaNs are common: ``0x7FC00000`` (``float("nan")``)
+      and ``0xFFC00000`` (x86 ``0/0``, ``inf - inf``, ``-float("nan")``). The
+      constant ``nan`` encodes to the first, and ``abs`` maps the second onto it,
+      so ``abs(x) == nan`` matches both. A host NaN with any other payload is
+      not detected.
+
+    This depends on how the device handles fp32 NaN. When that is fixed, the
+    second term matches nothing and the fp32 ``test_isnan`` cases still check
+    the result.
+
+    Integer and bool tensors hold no NaN, so the result is all False.
+    """
+    if input.dtype in (torch.float16, torch.bfloat16):
+        return torch.logical_not(torch.eq(input, input))
+    if input.dtype == torch.float32:
+        return torch.logical_or(
+            torch.logical_not(torch.eq(input, input)),
+            torch.eq(torch.abs(input), float("nan")),
+        )
+    if not (input.dtype.is_floating_point or input.dtype.is_complex):
+        return torch.zeros_like(input, dtype=torch.bool)
+    raise Unsupported(f"isnan of {input.dtype}")
+
+
+@register_spyre_decompositions([torch.ops.aten.nanmean.default])
+def spyre_nanmean(
+    input: torch.Tensor,
+    dim: Optional[list[int]] = None,
+    keepdim: bool = False,
+    *,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """nanmean as nansum divided by the count of non-NaN values.
+
+    This is the ATen formula, but ATen counts the NaNs with ``at::native::isnan``,
+    which is ``self != self`` and does not go through the dispatcher. On Spyre an
+    fp32 NaN copied from the host equals itself, so that count misses it (see
+    ``spyre_isnan``). ``torch.isnan`` here goes through ``spyre_isnan``.
+    """
+    if not (input.dtype.is_floating_point or input.dtype.is_complex):
+        raise RuntimeError(
+            "nanmean(): expected input to have floating point or complex dtype "
+            f"but got {input.dtype}"
+        )
+    count = torch.logical_not(torch.isnan(input)).sum(dim, keepdim)
+    return torch.nansum(input, dim, keepdim, dtype=dtype).div(count)
+
+
 ###############################################################################
 ##                    Spyre decompositions for aten ops                      ##
 ###############################################################################
