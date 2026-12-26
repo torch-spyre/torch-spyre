@@ -901,10 +901,9 @@ def _compute_gather_index_constraint(
 
     Reading one row of a default-layout ``[R, T]`` index (``idx[r]``) leaves
     the row dim, at a constant coordinate, between the stick-block dim and the
-    stick dim of T. compute_indirect_max_dim_sizes then gives the walked dim the
-    index's stick count instead of 1 (for a 2-D table, at least), and the gather
-    reads the wrong indices (torch-spyre#7140). Once that is fixed, this
-    constraint and the relayout copy it costs a graph input can go.
+    stick dim of T. A gather split over cores then starts each core after the
+    first at the wrong index stick (torch-spyre#7140, backend). Once that is
+    fixed, this constraint and the relayout copy it costs a graph input can go.
 
     Returns (new_stl, pinned positions), or None if no non-unit constant dim
     lies inside a non-unit walked one.

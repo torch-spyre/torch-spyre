@@ -122,10 +122,10 @@ def _strict_size1_input_arm(fn, x, expected_arm):
     arms = []
     orig = _padding._pad_restickify_input
 
-    def capturing(op, graph):
+    def capturing(op, graph, *args):
         _in_dep, in_buf, _in_layout = _padding._restickify_input(op, graph)
         arms.append("producer" if isinstance(in_buf, ComputedBuffer) else "clone")
-        return orig(op, graph)
+        return orig(op, graph, *args)
 
     with patch.object(_padding, "_pad_restickify_input", capturing):
         spyre = _compile_and_run(fn, (x,), DEVICE)

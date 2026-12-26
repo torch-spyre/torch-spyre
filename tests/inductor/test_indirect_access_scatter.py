@@ -54,10 +54,6 @@ from torch_spyre._inductor.errors import Unsupported  # noqa: E402
 # The backend scheduler's rejection of a scatter bundle (#4409), as it appears in
 # the BackendCompilerFailed message.
 _INDEX_STICK_DIM_ERROR = "Expect index stick dim to be innermost in chunk loop order"
-
-# dbo-opt's rejection of a full-rank torch.scatter index on a non-leading dim of a
-# 5-D destination (GatherIndexConversion.cpp), as it appears in the compile error.
-_GATHER_INDEX_CONVERSION_ERROR = r"fmod\(dsDim, size\) == 0"
 _STICK_DIM_SCATTER = pytest.mark.xfail(
     strict=True,
     raises=InductorError,
@@ -323,7 +319,7 @@ class _ScatterScenarios:
         out[2,4,8,16,64], src[2,4,3,16,64], and an int64 index with src's shape
         whose entries along dim 2 are 3 unique rows (constant over every other
         dim, so there is no write collision). The frontend reaches a scatter op
-        spec, then dbo-opt rejects the bundle (#4844). The same compile with a
+        spec, then dbo-opt rejects the bundle (#4409). The same compile with a
         1-D index (index_copy_ / index_put, see test_index_copy_5d_each_dim_e2e)
         works.
         """
@@ -339,14 +335,15 @@ class _ScatterScenarios:
 
         self.check(kernel, out, src, index, expect=SCATTER_OP_SPEC)
 
-        # TODO(#4844): a full-rank torch.scatter index does not compile (dbo-opt
-        # asserts in GatherIndexConversion.cpp; torch.gather with a 2-D index fails
-        # the same way, see test_torch_gather). Once it is fixed turn this into a
-        # positive test that compares with the CPU result.
+        # TODO(#4409): a full-rank torch.scatter index does not compile (the
+        # backend scheduler rejects the bundle, as for torch.scatter on dim 0;
+        # torch.gather with a 2-D index fails the same way, see test_torch_gather).
+        # Once it is fixed turn this into a positive test that compares with the
+        # CPU result.
         torch._dynamo.reset()
         with pytest.raises(
             BackendCompilerFailed,
-            match=_GATHER_INDEX_CONVERSION_ERROR,
+            match=_INDEX_STICK_DIM_ERROR,
         ):
             torch.compile(kernel, dynamic=False)(out, src, index)
 

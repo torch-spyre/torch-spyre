@@ -320,46 +320,21 @@ def _map_test(cfg, op, hosts, atol=ATOL, rtol=RTOL):
 # ---------------------------------------------------------------------------
 
 
-def _gather_index_conversion_reason(what, issue="#6574"):
-    """xfail reason for the backend compile crash on a gather/scatter."""
+def _index_stick_dim_reason(what, issue="#4409"):
+    """xfail reason for the L3DlOpsScheduler index-stick-dim compile crash."""
     return (
-        f"{what}: GatherIndexConversion assertion "
-        f"std::fmod(dsDim, size) == 0 fails in the backend compile, {issue}"
+        f"{what}: L3DlOpsScheduler assertion "
+        "'Expect index stick dim to be innermost in chunk loop order' "
+        f"fails in the backend compile, {issue}"
     )
 
 
-def _xfail_gather_index_conversion(what, issue="#6574"):
-    """Strict xfail for the GatherIndexConversion compile crash (#6574)."""
-    return pytest.mark.xfail(
-        strict=True,
-        raises=InductorError,
-        reason=_gather_index_conversion_reason(what, issue),
-    )
-
-
-def _xfail_page_size_constraint(what):
-    """Strict xfail for the L3DlOpsScheduler page-size compile crash (#6575)."""
-    return pytest.mark.xfail(
-        strict=True,
-        raises=InductorError,
-        reason=(
-            f"{what}: L3DlOpsScheduler assertion "
-            "primaryDimToVal_st(dim) % pageSize == 0 fails in the backend compile, "
-            "#6575"
-        ),
-    )
-
-
-def _xfail_index_stick_dim(what, issue):
+def _xfail_index_stick_dim(what, issue="#4409"):
     """Strict xfail for the L3DlOpsScheduler index-stick-dim compile crash."""
     return pytest.mark.xfail(
         strict=True,
         raises=InductorError,
-        reason=(
-            f"{what}: L3DlOpsScheduler assertion "
-            "'Expect index stick dim to be innermost in chunk loop order' "
-            f"fails in the backend compile, {issue}"
-        ),
+        reason=_index_stick_dim_reason(what, issue),
     )
 
 
@@ -372,7 +347,7 @@ def _gather0(x, idx):
     return torch.gather(x, 0, idx)
 
 
-@_xfail_gather_index_conversion("gather at dim 0")
+@_xfail_index_stick_dim("gather at dim 0")
 def test_gather_dim0():
     """torch.gather(x, 0, i) — dynamic batch dim, tiles (tile, COLS, DEPTH)."""
     cfg = _CFG["gather_dim0"]
@@ -382,7 +357,7 @@ def test_gather_dim0():
     _map_test(cfg, _gather0, [x, i])
 
 
-@_xfail_page_size_constraint("gather at a non-leading dim")
+@_xfail_index_stick_dim("gather at a non-leading dim")
 def test_gather_non_leading_dim():
     """torch.gather(x, 1, i) — gather on static dim 1, batch on dim 0."""
     cfg = _CFG["gather_non_leading_dim"]
@@ -409,7 +384,7 @@ def test_gather_negative_dim():
     _map_test(cfg, lambda a, idx: torch.gather(a, -1, idx), [x, i])
 
 
-@_xfail_gather_index_conversion("gather with a float32 host dtype")
+@_xfail_index_stick_dim("gather with a float32 host dtype")
 def test_gather_dtypes():
     """torch.gather(x, 0, i) — float32 host dtype (the device stores fp16)."""
     cfg = _CFG["gather_dtypes"]
@@ -424,7 +399,7 @@ def test_gather_dtypes():
 # ---------------------------------------------------------------------------
 
 
-@_xfail_gather_index_conversion("scatter at dim 0")
+@_xfail_index_stick_dim("scatter at dim 0")
 def test_scatter_dim0_unique():
     """torch.scatter(x, 0, i, s) — per-tile permutation index (no repeats)."""
     cfg = _CFG["scatter_dim0_unique"]
@@ -435,7 +410,7 @@ def test_scatter_dim0_unique():
     _map_test(cfg, lambda a, idx, src: torch.scatter(a, 0, idx, src), [x, i, s])
 
 
-@_xfail_page_size_constraint("scatter at a non-leading dim")
+@_xfail_index_stick_dim("scatter at a non-leading dim")
 def test_scatter_non_leading_dim():
     """torch.scatter(x, 1, i, s) — scatter on static dim 1, distinct columns."""
     cfg = _CFG["scatter_non_leading_dim"]
@@ -459,7 +434,7 @@ def test_scatter_scalar_value():
         _map_test(cfg, lambda a, idx: torch.scatter(a, 0, idx, 2.5), [x, i])
 
 
-@_xfail_gather_index_conversion("scatter with a float32 host dtype")
+@_xfail_index_stick_dim("scatter with a float32 host dtype")
 def test_scatter_dtypes():
     """torch.scatter(x, 0, i, s) — float32 host dtype (the device stores fp16)."""
     cfg = _CFG["scatter_dtypes"]
@@ -470,7 +445,7 @@ def test_scatter_dtypes():
     _map_test(cfg, lambda a, idx, src: torch.scatter(a, 0, idx, src), [x, i, s])
 
 
-@_xfail_gather_index_conversion("scatter_add with duplicate indices")
+@_xfail_index_stick_dim("scatter_add with duplicate indices")
 def test_scatter_add_duplicates():
     """torch.scatter_add(x, 0, i, s) — duplicate indices (half the rows repeat)."""
     cfg = _CFG["scatter_add_duplicates"]
@@ -487,7 +462,7 @@ def test_scatter_add_duplicates():
     )
 
 
-# sum: GatherIndexConversion assertion (#6574), declared with strict_xfail.
+# sum: L3DlOpsScheduler index-stick-dim assertion (#4409), declared with strict_xfail.
 # TODO(#7207): mean/amax/amin — ScatterFallback in counted loop reads
 # loop-carried buffers. When fixed, remove the pytest.raises wrapper and
 # @expects_raise.
@@ -499,7 +474,7 @@ def test_scatter_reduce_modes(request, reduce):
         strict_xfail(
             request,
             InductorError,
-            _gather_index_conversion_reason("scatter_reduce(sum)"),
+            _index_stick_dim_reason("scatter_reduce(sum)"),
         )
     cfg = _CFG["scatter_reduce_modes"]
     torch.manual_seed(15)
@@ -686,7 +661,7 @@ def test_setitem_fancy():
     _map_test(cfg, _setitem_fancy, [x, i, s], FP16_ATOL, FP16_RTOL)
 
 
-@_xfail_gather_index_conversion("take_along_dim at dim 0")
+@_xfail_index_stick_dim("take_along_dim at dim 0")
 def test_take_along_dim0():
     """torch.take_along_dim(x, i, 0) — take along the dynamic batch dim."""
     cfg = _CFG["take_along_dim0"]
@@ -912,7 +887,7 @@ def _sort_roundtrip(x):
     return torch.gather(y, 0, inv_idx)  # recovers x
 
 
-@_xfail_gather_index_conversion("argsort/gather roundtrip")
+@_xfail_index_stick_dim("argsort/gather roundtrip")
 def test_sort_gather_scatter_roundtrip():
     """argsort -> gather -> inverse gather — permute rows then unpermute; z == x."""
     cfg = _CFG["sort_gather_scatter_roundtrip"]
@@ -966,7 +941,7 @@ def _backward_test(cfg, grad_op, fwd, hosts, wrt, atol=ATOL, rtol=RTOL):
     _run_dynamic(cfg, traced, hosts, ref, atol, rtol)
 
 
-@_xfail_gather_index_conversion("backward of gather")
+@_xfail_index_stick_dim("backward of gather")
 def test_backward_gather():
     """torch.gather(x, 0, i) + backward — grad_x via scatter_add."""
     cfg = _CFG["backward_gather"]
@@ -1009,7 +984,7 @@ def test_backward_scatter():
         )
 
 
-@_xfail_gather_index_conversion("backward of scatter_add")
+@_xfail_index_stick_dim("backward of scatter_add")
 def test_backward_scatter_add():
     """torch.scatter_add(x, 0, i, s) + backward — duplicate indices."""
     cfg = _CFG["backward_scatter_add"]
@@ -1031,7 +1006,7 @@ def test_backward_scatter_add():
     )
 
 
-@_xfail_gather_index_conversion("backward of scatter_reduce (sum, mean)")
+@_xfail_index_stick_dim("backward of scatter_reduce (sum, mean)")
 @pytest.mark.parametrize("reduce", ["sum", "mean"])
 def test_backward_scatter_reduce(reduce):
     """torch.scatter_reduce(…, include_self=True) + backward — sum and mean."""
@@ -1084,7 +1059,7 @@ def test_backward_index_select():
     )
 
 
-@_xfail_gather_index_conversion("backward of take_along_dim")
+@_xfail_index_stick_dim("backward of take_along_dim")
 def test_backward_take_along_dim0():
     """torch.take_along_dim(x, i, 0) + backward — grad_x is a scatter_add."""
     cfg = _CFG["backward_take_along_dim0"]

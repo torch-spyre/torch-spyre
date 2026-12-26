@@ -234,7 +234,7 @@ relabeling cannot hide it because device strides are contiguous over
 This change is for speed, not correctness, and applies only to a gather in a
 counted loop. Outside a loop the packed index already splits per entry
 ([section 3](#3-split-the-index-entry-dim-in-entries)), so
-`_spread_small_gather_index` skips the copy. Inside a loop the per-trip index
+`index_core_spread` asks for no move. Inside a loop the per-trip index
 advance must stay stick-aligned, so the padded copy is the only way to spread
 the entries.
 
@@ -253,9 +253,10 @@ on at most `ceil(Q / 32)` cores, and on one if the last stick is partial
 A gather on one core also writes an undivided output. That output cannot reside
 in LX, so a counted loop that reads it fetches it from HBM on every trip.
 
-**The fix.** `_spread_small_gather_index`
-([enforce_indirect_access_layout.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/enforce_indirect_access_layout.py))
-copies such an index to a layout with one entry per stick, `[Q, 32]` with
+**The fix.** Restickify planning (`compute_restickify_needed`) asks
+`index_core_spread`
+([pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py))
+for each index edge, and moves such an index to a layout with one entry per stick, `[Q, 32]` with
 strides `[1, 0]`:
 
 ```text
@@ -274,8 +275,9 @@ with a static entry count and it fills fewer sticks than there are cores. The sp
 largest divisor of `Q` within `SENCORES` must exceed the packed split, which is
 the stick count, or 1 when the last stick is partial. So a prime `Q = 37` keeps
 its layout and its one core, and so does `Q = 128` at 6 cores, which splits 4
-ways either way. A gather that reads several such indices spreads all of them
-or none, because one left packed would still cap the entry dim.
+ways either way. A gather that reads several indices keeps them packed: one left packed would
+still cap the entry dim, and the other's layout is not known while one is
+planned.
 
 When the loop body computes the index itself, say a per-token MoE step packing routing ids into a
 stick: the copy joins the gather's loop as a tiled member
@@ -287,7 +289,7 @@ companion issue, [#7036](https://github.com/torch-spyre/torch-spyre/issues/7036)
 for either, the copy would run once per trip on a value that does not actually
 change that way, and joining it as a tiled member miscounts it.
 
-**Cost.** The copy (`_insert_relayout_copy`, a restickify) is two kernels:
+**Cost.** The move (a restickify that planning inserts) is two kernels:
 `insert_restickify_padding` first pads the index to 32 sticks per index stick,
 and the restickify then writes one stick per entry. Each writes about `Q`
 sticks of 128 bytes, and at least 32: 4 KiB each for up to 32 entries, 32 KiB
@@ -456,7 +458,7 @@ In both cases the index sets the parallelism:
 | `_inductor/work_division.py` | consumes generic legal split domains; `prioritize_indirect_scatter_dimensions` promotes overwrite-scatter entry dims; split encoding and recovery use direct-read reference; `adjust_it_space_for_sticks` keeps `entry_vars` in entries |
 | `_inductor/views.py` | `align_tensors` takes `substick_vars` and does not round an entry dim up to a stick |
 | `_inductor/spyre_kernel.py` | non-indirect read index in `create_op_spec`; passes `indirect_index_entry_syms` to `simplify_op_spec` |
-| `_inductor/enforce_indirect_access_layout.py` | `_spread_small_gather_index`, in a counted loop only, lays a short 1-D int32 gather index out one entry per stick |
+| `_inductor/pass_utils.py` | `index_core_spread`, in a counted loop only, moves a short 1-D int32 gather index to one entry per stick during restickify planning |
 
 ## See also
 

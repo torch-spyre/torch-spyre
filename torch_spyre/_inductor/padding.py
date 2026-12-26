@@ -178,6 +178,8 @@ from .pass_utils import (
     redirect_computed_buffer_reads,
     replace_computed_buffer_body,
     try_device_coordinates,
+    index_readers,
+    is_linear_walk,
 )
 from .views import compute_coordinates, matching_dim
 
@@ -1174,6 +1176,89 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     )
 
 
+def _rows_outer_sparse_stl(sizes: list, strides: list, dtype) -> SpyreTensorLayout:
+    """A sparse layout with the host dims outermost first and the former stick dim
+    just outside the new stick.
+
+    The restickify sweeps the former stick dim out to a whole stick. Kept
+    innermost, each row's sweep stays inside its row and a split of the outer dims
+    shortens each core's span. Outermost, as ``sparse_stl_from_sizes_strides``
+    puts it, every core would span the whole buffer.
+    """
+    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
+    return SpyreTensorLayout(
+        sizes, strides, dtype, [outer_first[-1], *outer_first[:-1], -1]
+    )
+
+
+def _split_overlapping_restickify(
+    op: Operation, graph: GraphLowering
+) -> ComputedBuffer | None:
+    """Move a restickify whose rows would overlap into a buffer of its own, then
+    pack that buffer into ``op``'s layout with a plain copy.
+
+    A restickify writes the old-stick dim out to a whole stick. When ``op``'s
+    output merges that dim with outer loop variables on one device dim (a flat
+    one-entry-per-stick index, entry ``4 * i + j``), each row's sweep would run
+    into the rows after it. Instead, the restickify writes a sparse buffer of its
+    own iteration shape, where the old-stick dim has a device dim of its own and
+    takes the usual padding, and ``op`` becomes a copy of that buffer, which
+    keeps ``op``'s name and layout for its readers. Returns the new restickify,
+    or ``None`` when ``op`` is left as it is.
+    """
+    if not isinstance(op, ComputedBuffer) or not is_restickify_op(op, graph):
+        return None
+    in_dep, _in_buf, in_layout = _restickify_input(op, graph)
+    old_sym = _stick_symbol(in_layout.device_layout, in_dep)
+    if old_sym is None:
+        return None
+    stl = op.get_layout().device_layout
+    write_dep = _write_dep(op)
+    device_dim = _device_dim_carrying_sym(stl, write_dep, old_sym)
+    if device_dim is None:
+        return None
+    merged = _merged_old_stick_extent(stl, write_dep, device_dim, old_sym, in_layout)
+    if merged is None or merged <= stl.device_size[device_dim]:
+        return None
+
+    sizes = [int(concretize_expr(s)) for s in op.data.get_size()]
+    strides = [int(s) for s in FlexibleLayout.contiguous_strides(sizes)]
+    dtype = op.get_dtype()
+    rows = ComputedBuffer(
+        name=None,
+        layout=FixedTiledLayout(
+            op.get_device(),
+            dtype,
+            sizes,
+            strides,
+            _rows_outer_sparse_stl(sizes, strides, dtype),
+        ),
+        data=op.data,
+    )
+    rows.name = graph.register_buffer(rows)
+    rows.operation_name = graph.register_operation(rows)
+    rows.origins = OrderedSet(op.origins)
+    rows.origin_node = op.origin_node
+    move_before(graph.operations, op, rows)
+
+    def inner_fn(index):
+        return Buffer.make_loader(rows)(index)
+
+    op.data = Pointwise(
+        device=op.get_device(), dtype=dtype, inner_fn=inner_fn, ranges=sizes
+    )
+    invalidate_op_read_writes(op)
+    ComputedBuffer.get_default_sizes_body.clear_cache(op)
+    logger.debug(
+        "insert_restickify_padding: %s restickifies into sparse %s %s; %s packs it",
+        rows.get_name(),
+        sizes,
+        list(rows.get_layout().device_layout.device_size),
+        op.get_name(),
+    )
+    return rows
+
+
 def _writes_a_fresh_allocation(layout: MutationLayoutSHOULDREMOVE) -> bool:
     """Whether ``layout``'s target is a no-op allocation, the ``empty`` that the
     pieces of a ``torch.cat`` or ``constant_pad_nd`` are copied into."""
@@ -1466,6 +1551,39 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     )
 
 
+def _merged_old_stick_extent(
+    stl: SpyreTensorLayout,
+    write_dep: MemoryDep,
+    device_dim: int,
+    old_sym: Symbol,
+    in_layout: FixedTiledLayout,
+) -> int | None:
+    """Extent a restickify writes on an output dim that merges the old stick with other dims.
+
+    A restickify sweeps whole sticks of its input, so the loop over the input's
+    old stick runs to a stick multiple even when fewer elements are live. When
+    the output keeps that dim on its own, padding it to a stick multiple covers
+    the sweep. When one output device dim carries it together with other loop
+    variables (a flat one-entry-per-stick index, ``8 * t + k``), the sweep
+    reaches past the dim's size along the merged coordinate, so the dim needs the
+    largest coordinate reached plus one. Returns ``None`` when the dim carries the
+    old stick alone, or its coordinate is not a sum of non-negative integer
+    multiples of loop variables.
+    """
+    coord = device_coordinates(stl, write_dep, None)[device_dim]
+    syms = coord.free_symbols
+    if old_sym not in syms or len(syms) == 1 or not is_linear_walk(coord):
+        return None
+    poly = sympy.Poly(coord, *syms)
+    reached = poly.coeff_monomial(1)
+    for sym in syms:
+        extent = int(concretize_expr(write_dep.ranges[sym]))
+        if sym == old_sym:
+            extent = round_up_to_stick(extent, in_layout.dtype)
+        reached += poly.coeff_monomial(sym) * (extent - 1)
+    return int(reached) + 1
+
+
 def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
     """Pad the output dim carrying the input's old stick to a stick boundary, so
     the second+ stick block and every batch plane land at the correct offset.
@@ -1523,11 +1641,19 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
             f"cannot be padded in place"
         )
 
+    merged = _merged_old_stick_extent(stl, write_dep, device_dim, old_sym, in_layout)
+    if merged is not None:
+        # A sweep past the merged dim was moved to a buffer of its own by
+        # _split_overlapping_restickify, which runs first.
+        assert merged <= unpadded_dim_size, (
+            f"{op.get_name()}: restickify sweep reaches {merged} on a merged "
+            f"device dim of {unpadded_dim_size}"
+        )
+        return
     # Already a stick multiple: stick blocks land aligned, no padding needed.
     pad = compute_padding(unpadded_dim_size, out_layout.dtype)
     if pad == 0:
         return
-
     padded_dim_size = unpadded_dim_size + pad
     op.layout = _pad_device_dim(out_layout, device_dim, padded_dim_size)
 
@@ -1861,7 +1987,12 @@ def _clone_input_for_padding(
     return clone_buf
 
 
-def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
+def _pad_restickify_input(
+    op: Operation,
+    graph: GraphLowering,
+    gap_padded: set[str],
+    index_reads: dict[str, list[Operation]],
+) -> None:
     """Pad a restickify input's non-stick dim to cover codegen's stick-boundary
     read window.
 
@@ -1882,7 +2013,12 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
       that window.
 
     Does nothing when the read window already fits the allocation, or the input
-    has no device.
+    has no device.  ``gap_padded`` names the buffers that already carry a gap dim:
+    restickifies sharing one input sweep that same dim, so it is added once.
+
+    Padding in place changes the device layout every reader sees, and a gather
+    reads its index by that layout, so an input another op reads as an index
+    (``index_reads``, from ``index_readers``) is cloned and the clone padded.
     """
     assert isinstance(op, ComputedBuffer)
     in_dep, in_buf, in_layout = _restickify_input(op, graph)
@@ -1894,6 +2030,8 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     new_stick_dim = None
     device_dim = None
     padded_dim_size = None
+    if size1 and in_dep.name in gap_padded:
+        return
     if not size1:
         in_host_coords = _assert_input_paddable(op, in_dep, in_layout, out_stick_sym)
         new_stick_dim = _host_dim_carrying_sym(in_host_coords, out_stick_sym)
@@ -1925,7 +2063,10 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     # --- Get a buffer we can pad: the producer's output, or a graph-input clone. ---
     # Run AFTER the gate: cloning mutates the graph (insert + redirect), so
     # cloning for an input we then skip would strand a redundant clone.
-    if not isinstance(in_buf, ComputedBuffer):
+    read_as_index_elsewhere = any(
+        reader is not op for reader in index_reads.get(in_dep.name, ())
+    )
+    if not isinstance(in_buf, ComputedBuffer) or read_as_index_elsewhere:
         clone_buf = _clone_input_for_padding(
             op, in_dep, in_buf, graph, "insert_restickify_padding"
         )
@@ -1938,6 +2079,7 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         # Add a size-64 gap dim so the elided size-1 dim's allocation covers the
         # full stick the restickify sweeps.
         _pad_elided_dim(in_buf)
+        gap_padded.add(in_buf.get_name())
     else:
         assert device_dim is not None  # set in the size>1 gate above
         assert padded_dim_size is not None  # computed alongside it
@@ -1991,6 +2133,10 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     is first split into a restickify into a fresh buffer, padded here, and a
     plain copy into the slice (``_split_sliced_restickify``).
     """
+    gap_padded: set[str] = set()
+    # Padding adds clones and splits of restickify inputs, never an index
+    # reader, so the readers found up front stay current.
+    index_reads = index_readers(all_ops(graph.operations))
     for op in list(all_ops(graph.operations)):
         # A zero-element op is scheduled as a NopKernelSchedulerNode and emits
         # no kernel, so there is no restickify to pad (#4929).
@@ -1998,9 +2144,10 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
             continue
 
         _split_sliced_restickify(op, graph)
-        if is_restickify_op(op, graph):
-            _pad_restickify_output(op, graph)
-            _pad_restickify_input(op, graph)
+        restick = _split_overlapping_restickify(op, graph) or op
+        if is_restickify_op(restick, graph):
+            _pad_restickify_output(restick, graph)
+            _pad_restickify_input(restick, graph, gap_padded, index_reads)
 
 
 class InvalidDomain(Exception):

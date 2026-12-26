@@ -2012,8 +2012,7 @@ def gather_by_body_packed_index_tiled_fn(
     ``[T, K, 32]`` operand, whose reduction already spaces each entry its own
     stick apart before the cast. The cast here keeps the packed layout, so the
     gather reads ``K`` entries sharing a stick: the case
-    ``_spread_small_gather_index`` has to relayout before the entry dim can
-    split.
+    ``index_core_spread`` has to move before the entry dim can split.
     """
 
     def body(_, ops):
@@ -2036,7 +2035,7 @@ def gather_by_loop_invariant_index_tiled_fn(
 ) -> torch.Tensor:
     """Map mode: each trip adds a tile of ``x`` to the same rows of ``pool``,
     gathered through ``idx``, which is loop-invariant -- not computed inside the
-    loop and not sliced per trip. ``_spread_small_gather_index`` must leave this
+    loop and not sliced per trip. ``index_core_spread`` must leave this
     index alone (its ``shared_loop_depth`` with the gather is 0, not the gather's
     loop depth), rather than try to spread it: the restickify-padding clone in
     front of the copy does not join the loop today, independent of that check

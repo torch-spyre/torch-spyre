@@ -1449,18 +1449,15 @@ def _collect_index_tensor_layouts(
     logger: object,
     mb_sym: Symbol | None = None,
     index_stick_syms: dict[int, Symbol] | None = None,
-) -> tuple[dict, dict]:
+) -> dict[int, tuple[list, object]]:
     """First pass: compute (dim_order, stick_dim) for each index tensor.
 
     For P=1 gathers (mb_sym present, dim_order empty), override to ([mb_sym], mb_sym).
     For absent stick coordinate, append the pre-registered placeholder symbol.
 
-    Returns:
-        index_tensor_layouts: dict mapping tensor_idx -> (dim_order, stick_dim)
-        index_active_dims: dict mapping tensor_idx -> set of active (non-stick) dims
+    Returns a dict mapping tensor_idx -> (dim_order, stick_dim).
     """
     index_tensor_layouts: dict[int, tuple[list, object]] = {}
-    index_active_dims: dict[int, set] = {}
     index_stick_syms = index_stick_syms or {}
 
     for i in index_tensor_indices:
@@ -1475,14 +1472,9 @@ def _collect_index_tensor_layouts(
             stick_dim = index_stick_syms[i]
             dim_order = dim_order + [stick_dim]
         index_tensor_layouts[i] = (dim_order, stick_dim)
-        active_dims = {d for d in dim_order if d != stick_dim}
-        index_active_dims[i] = active_dims
-        logger.debug(
-            f"Index tensor {i}: dim_order={dim_order}, stick_dim={stick_dim}, "
-            f"active_dims={sorted(map(str, active_dims))}"
-        )
+        logger.debug(f"Index tensor {i}: dim_order={dim_order}, stick_dim={stick_dim}")
 
-    return index_tensor_layouts, index_active_dims
+    return index_tensor_layouts
 
 
 # A QFP8WT 2D stick packs 2 K rows x 64 N columns into 128 bytes, so a K row is
@@ -1584,9 +1576,8 @@ def _create_sdsc_tensors(
     # For indirect access: pre-compute index tensor layouts (first pass).
     # mb_sym injects a dimension for P=1 gathers (all-constant coords).
     index_tensor_layouts: dict[int, tuple[list, Any]] = {}
-    index_active_dims: dict[int, set] = {}
     if has_indirect_access:
-        index_tensor_layouts, index_active_dims = _collect_index_tensor_layouts(
+        index_tensor_layouts = _collect_index_tensor_layouts(
             op_spec,
             symbol_mapping,
             index_tensor_indices,
@@ -1968,12 +1959,8 @@ def _create_sdsc_tensors(
                     dim,
                     stick_dim,
                     stride_idx,
-                    dev_dim_size,
                     op_spec,
                     symbol_mapping,
-                    index_tensor_indices,
-                    index_active_dims,
-                    logger,
                 )
             else:
                 max_dim_sizes[dim] = -1
