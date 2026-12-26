@@ -15,6 +15,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import sympy
 import torch
 from torch._inductor.exc import InductorError
@@ -45,11 +46,13 @@ from torch_spyre._inductor.codegen.superdsc import (
 )
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
 from torch_spyre._inductor.op_spec import OpSpec, TensorArg
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec_validation import (
     OpSpecValidationError,
     check_staggered_stick_reduction,
 )
-from utils_inductor import mock_backend_compiler, total_core_split
+from torch_spyre._inductor.pass_utils import coeff_through_floor
+from utils_inductor import expects_raise, mock_backend_compiler, total_core_split
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 
 
@@ -629,6 +632,136 @@ class TestTiledAwayPhysicalAxis(InductorTestCase):
             {"y": 192, "x": 24},
         )
         self.assertEqual(int(source.strides[sympy.Symbol("x")]), 524_288)
+
+
+class TestQfp8wtLoopAdvance(InductorTestCase):
+    """Loop step of a QFP8WT [2, 64]-stick operand (#6741)."""
+
+    k, n, step = sympy.symbols("c0 c1 tile_step")
+
+    def _spec(self, device_size, advance, stride_map=None, coordinates=None):
+        """An identity copy between two QFP8WT tensors, advanced 4 times."""
+        k, n = self.k, self.n
+        iteration_space = {
+            k: (sympy.Integer(128), 1),
+            n: (sympy.Integer(device_size[-3] * 128), 1),
+        }
+        if coordinates is None:
+            coordinates = [sympy.floor(n / 128), k, sympy.Mod(n, 128)]
+
+        def arg(is_input, index):
+            return TensorArg(
+                is_input=is_input,
+                arg_index=index,
+                device_dtype=DataFormats.SEN143_FP8,
+                device_size=list(device_size),
+                device_coordinates=list(coordinates),
+                allocation={"hbm": 0},
+                element_arrangement=ElementArrangement.QFP8WT,
+                device_tile_advance_expr=advance,
+                stride_map=stride_map,
+            )
+
+        return OpSpec(
+            op="identity",
+            is_reduction=False,
+            iteration_space=iteration_space,
+            core_id_to_work_slice=derive_operation_mapping(iteration_space),
+            args=[arg(True, 0), arg(False, 1)],
+            op_info={},
+            tiled_symbols=[[self.step]],
+            tiled_symbol_trip_counts={self.step: 4},
+        )
+
+    def test_k_step_is_halved(self):
+        """128 K rows are 64 sticks (8192 elements), also for a p.t() weight and
+        from row 512 (the last trip starts at row 896 of 1024)."""
+        k, n = self.k, self.n
+        from_512 = [sympy.floor(n / 128), k + 512, sympy.Mod(n, 128)]
+        for stride_map, coordinates in (
+            (None, None),
+            ([131072, 1, 1024], None),
+            (None, from_512),
+        ):
+            with self.subTest(stride_map=stride_map, coordinates=coordinates):
+                spec = self._spec(
+                    [4, 1024, 128], 16384 * self.step, stride_map, coordinates
+                )
+                sdsc_spec, _ = parse_op_spec(spec)
+                advances = [
+                    int(coeff_through_floor(arg.device_tile_advance_expr, self.step))
+                    for arg in sdsc_spec.args
+                ]
+                self.assertEqual(advances, [8192, 8192])
+
+    def _assert_rejected(self, spec, match):
+        with pytest.raises(Unsupported, match=match):
+            parse_op_spec(spec)
+
+    @expects_raise
+    def test_step_inside_a_column_group_is_rejected(self):
+        spec = self._spec([4, 1024, 128], 64 * self.step)
+        self._assert_rejected(spec, "64 columns inside a 128-column group")
+
+    @expects_raise
+    def test_odd_k_step_is_rejected(self):
+        spec = self._spec([4, 1024, 128], 384 * self.step)
+        self._assert_rejected(spec, "3 rows into a QFP8WT weight")
+
+    @expects_raise
+    def test_step_past_the_last_group_is_rejected(self):
+        spec = self._spec([4, 1024, 128], 4 * 131072 * self.step)
+        self._assert_rejected(spec, "4 128-column groups over a QFP8WT weight of 4")
+
+    @expects_raise
+    def test_loop_past_the_last_group_is_rejected(self):
+        """The 4th trip starts at group 6 (steps of 2) or 5 (from group 2) of 4."""
+        k, n = self.k, self.n
+        from_2 = [sympy.floor(n / 128) + 2, k, sympy.Mod(n, 128)]
+        for groups, coordinates, last in ((2, None, 6), (1, from_2, 5)):
+            with self.subTest(last=last):
+                spec = self._spec(
+                    [4, 1024, 128], groups * 131072 * self.step, None, coordinates
+                )
+                self._assert_rejected(spec, f"group {last} runs past the 4 groups")
+
+    @expects_raise
+    def test_loop_past_the_k_rows_is_rejected(self):
+        """The 4th trip starts at row 1536 (steps of 512) or 1024 (128 from 640)."""
+        k, n = self.k, self.n
+        from_640 = [sympy.floor(n / 128), k + 640, sympy.Mod(n, 128)]
+        for rows, coordinates, last in ((512, None, 1536), (128, from_640, 1024)):
+            with self.subTest(last=last):
+                spec = self._spec(
+                    [4, 1024, 128], rows * 128 * self.step, None, coordinates
+                )
+                self._assert_rejected(spec, f"row {last} runs past the 1024 rows")
+
+    @expects_raise
+    def test_group_and_k_step_at_once_is_rejected(self):
+        spec = self._spec([4, 1024, 128], (131072 + 16384) * self.step)
+        self._assert_rejected(spec, "128-column groups and 128 rows at once")
+
+    @expects_raise
+    def test_unmodelled_layout_is_rejected(self):
+        """A dim outside [N/128, K, 128], or a dim between K and the stick."""
+        k, n = self.k, self.n
+        cases = [
+            (
+                [4, 4, 512, 128],
+                [sympy.S.Zero, sympy.floor(n / 128), k, sympy.Mod(n, 128)],
+                "batched QFP8WT weight",
+            ),
+            (
+                [4, 512, 1, 128],
+                [sympy.floor(n / 128), k, sympy.S.Zero, sympy.Mod(n, 128)],
+                "K dim is not the device dim",
+            ),
+        ]
+        for device_size, coordinates, match in cases:
+            with self.subTest(device_size=device_size):
+                spec = self._spec(device_size, 16384 * self.step, None, coordinates)
+                self._assert_rejected(spec, match)
 
 
 def _equal_but_distinct(symbol):
