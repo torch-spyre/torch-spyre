@@ -762,6 +762,12 @@ PYBIND11_MODULE(_C, m) {
       });
 
   m.def("get_spyre_tensor_layout", &spyre::get_spyre_tensor_layout);
+  m.def("get_layout_in_current_strides", &spyre::get_layout_in_current_strides,
+        py::arg("tensor"),
+        "The tensor's device layout with its stride_map in the tensor's "
+        "current strides. Differs from get_spyre_tensor_layout only for a "
+        "tensor.to(\"spyre\", dynamic=...) reservation of a dim other than 0, "
+        "below its max.");
   m.def("get_device_size_in_bytes",
         py::overload_cast<const spyre::SpyreTensorLayout&>(
             &spyre::get_device_size_in_bytes),
@@ -801,6 +807,10 @@ PYBIND11_MODULE(_C, m) {
       "Return {dim: {'min', 'max', 'granularity'}} for a tensor.to("
       "\"spyre\", dynamic=...) reservation, or None. Never raises, even "
       "for a non-Spyre tensor.");
+  m.def("carries_reservation", &spyre::carries_reservation, py::arg("tensor"),
+        "Whether the tensor carries a tensor.to(\"spyre\", dynamic=...) "
+        "reservation, intact or not (a detach() or view of a declared tensor "
+        "does). Never raises, even for a non-Spyre tensor.");
   m.def("get_downcast_warning", &spyre::get_downcast_warn_enabled,
         "Return whether downcast warnings are enabled.");
   m.def("set_downcast_warning", &spyre::set_downcast_warn_enabled,

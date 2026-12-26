@@ -52,10 +52,10 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     the current (warmup) shape, so a later in-place resize up to `max`
     (via aten::resize_ / spyre_resize_) never reallocates and never
     changes the SpyreTensorLayout the recompile guard compares against.
-    Scope for now: exactly one dim, and it must be dim 0 (the native
-    allocator rejects any other) -- reserving other or several dims is a
-    later layer. `granularity` is optional; omitting it means "no step
-    restriction" (equivalent to granularity=1).
+    Scope for now: exactly one dim, and not the innermost (stick) one; with
+    device_layout= only dim 0. The native allocator rejects the rest.
+    Reserving several dims is a later layer. `granularity` is optional;
+    omitting it means "no step restriction" (equivalent to granularity=1).
 
     A pure function of its arguments -- no device, no real tensor beyond
     its size -- so it can be unit-tested without hardware.
@@ -1778,12 +1778,18 @@ def _reserved_dims_key(tensor):
     the layout the cache and the guards already compare reflects only ``max``
     and the fake input carries only a symbol. Anything that decides whether a
     compiled result can be reused for this tensor has to compare this too.
+
+    A view that still carries a reservation but no longer matches its
+    allocation (``carries_reservation`` true, ``get_reserved_dims`` None) gets
+    its own marker rather than None. Otherwise it would reuse a graph compiled
+    for an undeclared tensor of the same layout, and skip the compile-time
+    refusal in propagate_layouts of a relayout of a reserved input.
     """
-    from torch_spyre._C import get_reserved_dims
+    from torch_spyre._C import carries_reservation, get_reserved_dims
 
     reserved = get_reserved_dims(tensor)
     if not reserved:
-        return None
+        return "non-intact reservation" if carries_reservation(tensor) else None
     return tuple(
         (dim, spec["min"], spec["max"], spec["granularity"])
         for dim, spec in sorted(reserved.items())

@@ -385,10 +385,12 @@ def _layout_serves_own_view(x) -> bool:
     cached on them: a view seen before costs one dict lookup, not a coordinate
     computation.
     """
-    from torch_spyre._C import get_spyre_tensor_layout
+    from torch_spyre._C import get_layout_in_current_strides
 
+    # x.stride() is in current strides; the stored layout of a tensor declared
+    # with .to("spyre", dynamic=...) on a dim other than 0 is not.
     return _layout_serves_view(
-        get_spyre_tensor_layout(x),
+        get_layout_in_current_strides(x),
         tuple(x.shape),
         tuple(x.stride()),
     )

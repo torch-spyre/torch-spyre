@@ -64,9 +64,11 @@ at::Tensor spyre_empty_with_layout(
 /**
  * Allocate a Spyre tensor whose logical size/stride are `size`/`stride`
  * (i.e. what PyTorch sees) but whose physical layout and storage are sized
- * as if dimension `dim` were `max_size`. Only `dim == 0` is supported (and
- * never the innermost/stick dimension): padding any other dimension changes
- * the host stride of the dimensions outside it. This lets a single allocation
+ * as if dimension `dim` were `max_size`. `dim` is any dimension but the
+ * innermost (stick) one. If it is not dim 0, the strides of the dimensions
+ * outside it change with its size, so the layout's stride_map matches the
+ * tensor's strides only at `max_size` (see get_layout_in_current_strides), and
+ * the tensor is contiguous whatever `stride` is. This lets a single allocation
  * absorb any later in-place resize of `dim` up to `max_size` (see
  * spyre_resize_) without reallocating or changing the SpyreTensorLayout
  * that recompile guards compare against. `min_size`/`granularity` are
@@ -91,14 +93,32 @@ at::Tensor spyre_empty_reserved(c10::IntArrayRef size, c10::IntArrayRef stride,
  * stick-elements dimension) whose extent is `max_size`: that is the dimension
  * the transfer and resize_ move along, and a dimension folded into another or
  * split across the stick could not be resized in place. The same reservation
- * rules as spyre_empty_reserved apply (dim 0 only, min/max/granularity
- * checked), the layout is stored as given, and the contract is stamped on the
+ * rules as spyre_empty_reserved apply (min/max/granularity checked), and `dim`
+ * must be 0. The layout is stored as given, and the contract is stamped on the
  * tensor. Backs `tensor.to("spyre", dynamic={dim: {...}}, device_layout=...)`.
  */
 at::Tensor spyre_empty_reserved_with_layout(
     c10::IntArrayRef size, c10::IntArrayRef stride, c10::ScalarType dtype,
     SpyreTensorLayout device_layout, int64_t dim, int64_t min_size,
     int64_t max_size, int64_t granularity);
+
+/**
+ * The tensor's device layout with its stride_map in the strides the tensor has
+ * now.
+ *
+ * The stored layout of a tensor reserved with to("spyre", dynamic=...) is
+ * built at the declared max and never changes, because guards and cache keys
+ * compare it. For [B, L, H] with L reserved, its stride_map entry for B is
+ * Lmax * H, while B's stride is L * H. Whoever reads the tensor at its current
+ * size (a host copy, a kernel compiled for one size) has to use this layout:
+ * matching L * H against the stored map picks rows of another batch, with no
+ * error. device_size, and so every device address, is the stored one.
+ *
+ * A compile over the declared dimension itself builds its indices at the max
+ * and uses the stored layout. For any other tensor, dim 0 reservations
+ * included, this is the stored layout.
+ */
+SpyreTensorLayout get_layout_in_current_strides(const at::Tensor& tensor);
 
 at::Tensor empty_with_layout(
     c10::IntArrayRef size, SpyreTensorLayout device_layout,
