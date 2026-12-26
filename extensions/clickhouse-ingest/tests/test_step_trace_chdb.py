@@ -23,7 +23,7 @@ import pytest
 from spyre_clickhouse_ingest import bundle, step_trace, trace_bundle
 from spyre_clickhouse_ingest.apply_schema import SCHEMA_DIR, SchemaApplier
 from spyre_clickhouse_ingest.writer import BenchmarkWriter, DryRunClient
-from test_step_trace import CASE, line, serve_log
+from test_step_trace import CASE, MEASURED, line, serve_log
 
 session = pytest.importorskip("chdb.session")
 
@@ -43,6 +43,7 @@ FILES = (
 RUN = "bbbbbbbb-0000-5000-8000-000000000001"
 TP4 = "bbbbbbbb-0000-5000-8000-000000000002"
 DUMMY = "bbbbbbbb-0000-5000-8000-000000000003"
+LINKED = "bbbbbbbb-0000-5000-8000-000000000004"
 KEY = f"run_id = '{RUN}'"
 
 # What serve_log() logs: two prefills, each followed by five decodes.
@@ -85,10 +86,12 @@ class Db:
         return c
 
 
-def ingest(db, text, run=RUN, case=CASE, world_size=1):
+def ingest(db, text, run=RUN, case=CASE, world_size=1, measured_run_id=""):
     """A server log all the way to rows, through the two real producers."""
     records, _ = step_trace.parse_lines(text)
-    db.load(step_trace.emit(records, case, world_size, backend="spyre"), run)
+    trace = step_trace.emit(records, case, world_size, backend="spyre",
+                            measured_run_id=measured_run_id)  # fmt: skip
+    db.load(trace, run)
     return db
 
 
@@ -213,6 +216,31 @@ def test_the_step_rows_stay_out_of_the_trend_views(served):
         assert (
             served.rows(f"SELECT count() AS n FROM {view} WHERE {ids}")[0]["n"] == 0
         ), view
+
+
+def test_the_measured_run_is_resolvable_from_the_props_the_views_do_not_expose(served):
+    """Schema 87 names no such column, so the reader joins on `benchmark_runs` itself."""
+    ingest(served, serve_log(decodes=2), LINKED, measured_run_id=MEASURED)
+    rows = served.rows(
+        "SELECT props['run.measured_run_id'] AS measured, count() AS n "
+        f"FROM benchmark_runs WHERE {only(LINKED)} GROUP BY measured"
+    )
+    assert [(r["measured"], r["n"]) for r in rows] == [(MEASURED, 1)]
+    # The resolution the dashboard performs: measured run -> its step run.
+    found = served.rows(
+        "SELECT DISTINCT run_id FROM benchmark_runs "
+        f"WHERE props['run.measured_run_id'] = '{MEASURED}'"
+    )
+    assert [r["run_id"] for r in found] == [LINKED]
+    # A step run recorded without one reads as absent, not as some other run.
+    (plain,) = served.rows(
+        f"SELECT DISTINCT props['run.measured_run_id'] AS m FROM benchmark_runs WHERE {KEY}"
+    )
+    assert plain["m"] == ""
+    (n,) = served.rows(
+        f"SELECT count() AS n FROM v_bench_step_records WHERE {only(LINKED)}"
+    )
+    assert n["n"] == 6
 
 
 def test_every_prefill_step_shares_one_step_label(served):

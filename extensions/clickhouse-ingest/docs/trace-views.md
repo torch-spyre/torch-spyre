@@ -31,7 +31,8 @@ A serve run's step axis needs no profiler. `vllm serve --enable-logging-iteratio
 the case's `<case>_server.log`, and `step_trace` turns those lines into a description for the command above -- three commands end to end:
 
 ```
-python -m spyre_clickhouse_ingest.step_trace CASE_server.log --out DIR --case CASE --world-size N
+python -m spyre_clickhouse_ingest.step_trace CASE_server.log --out DIR --case CASE --world-size N \
+    --measured-run-id MEASURED_RUN_UUID
 python -m spyre_clickhouse_ingest.trace_bundle DIR/trace.json --out BUNDLE --artifact-id UUID --arch ARCH
 python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
 ```
@@ -53,6 +54,28 @@ and vLLM's timing half is conditional, so an iteration can be logged with no ela
 counter runs across both kinds, so each kind is re-indexed from zero -- schema 87 wants `(kind, step_index)` unique within a rank.
 Note that `v_bench_step_records.step` numbers only `itl`: every prefill step is labelled `ttft`, so select a particular one by
 `step_index`.
+
+### Linking a step trace to the run it measured
+
+The step rows land under a **run of their own** and carry the measured run as a pointer:
+`benchmark_runs.props['run.measured_run_id']`, written by `--measured-run-id` (`measured_run_id` in the trace description) on
+every step *and* span row of the bundle. Omitted entirely when not passed, so a trace without it is byte-for-byte what it was.
+
+**Sharing the measured run's `run_id` is impossible, not merely discouraged.** `bundle.existing_run` reads
+`props['bundle_sha256']` from every `artifact_results` row of a run, and the measured run's own verdict is always one of them, so a
+second bundle against that `run_id` raises `run ... is already recorded by another run or bundle` and exits 2. `--append-to-run`
+fails on the kind mismatch, and an xml-route run is refused the same way (an empty digest is still a digest). Hence the pointer.
+
+**The join is the reader's job.** Nothing in schema 87 or 90 exposes the prop -- the views select the `run.*` props they name, and
+this is not one of them -- so a dashboard reads it straight off the base table:
+
+```sql
+SELECT DISTINCT run_id FROM benchmark_runs WHERE props['run.measured_run_id'] = {measured:String}
+```
+
+`run_id` is stored canonical (lowercase, hyphenated) however the flag was spelled, so the comparison above needs no normalising.
+A measured run with no step trace yields nothing, which is the honest answer; a step run never resolves to more than one measured
+run, because one trace is one serve case.
 
 ## The optional span table (90)
 

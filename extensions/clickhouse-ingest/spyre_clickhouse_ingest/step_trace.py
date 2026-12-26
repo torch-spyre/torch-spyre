@@ -20,10 +20,16 @@ context (prefill) and generation (decode) requests and tokens it carried. This
 reads those lines back and writes the trace description `trace_bundle` ingests.
 
     python -m spyre_clickhouse_ingest.step_trace SERVER_LOG --out DIR \
-        --case serve_granite33-8b_tp1_cics --world-size 1
+        --case serve_granite33-8b_tp1_cics --world-size 1 --measured-run-id UUID
     python -m spyre_clickhouse_ingest.trace_bundle DIR/trace.json \
         --out BUNDLE --artifact-id UUID --arch ARCH
     python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
+
+LINKED to the measured run, never sharing its id. The bundle lands under a run
+of its own -- the measured run already carries a verdict, so `bundle` refuses a
+second bundle against it -- and `--measured-run-id` records which run that was
+as `benchmark_runs.props['run.measured_run_id']` on every row. Resolving the
+one to the other is the reader's job; see docs/trace-views.md.
 
 Why the engine loop and not a profiler: it needs no profiling build, costs a
 log line per step, and is not subject to the AIUPTI trace-buffer ceiling that
@@ -74,7 +80,7 @@ from pathlib import Path
 
 import regex as re
 
-from .trace_bundle import TraceError, validate
+from .trace_bundle import TraceError, run_id, validate
 
 COMPONENT = "spyre-inference"
 OUT_NAME = "trace.json"
@@ -261,13 +267,16 @@ def steps(records):
     return out
 
 
-def emit(records, case, world_size, backend="", trace_uri=""):
+def emit(records, case, world_size, backend="", trace_uri="", measured_run_id=""):
     """The `trace.json` description for one serve case, as one rank.
 
     One rank because one engine process logs these, whatever the tensor
     parallelism: `world_size` is recorded so a reader can see how many cards ran,
     and `v_bench_rank_coverage` will correctly report the run as incomplete
     against it. That is the honest state, not a gap to paper over.
+
+    `measured_run_id` names the run whose verdict measured this serve case, and
+    is omitted when the caller passes none, so a trace without it is unchanged.
 
     Refused here rather than one step later, so a description that `trace_bundle`
     would reject never reaches a bundle that looks ingestable.
@@ -277,6 +286,10 @@ def emit(records, case, world_size, backend="", trace_uri=""):
     world_size = int(world_size)
     if not 1 <= world_size <= 65535:
         raise StepTraceError(f"world_size must be in 1..65535, got {world_size}")
+    if measured_run_id and not run_id(measured_run_id):
+        raise StepTraceError(
+            f"--measured-run-id must be a UUID, got {measured_run_id!r}"
+        )
     got = steps(records)
     if not got:
         raise StepTraceError(
@@ -294,6 +307,7 @@ def emit(records, case, world_size, backend="", trace_uri=""):
         "reporter_version": REPORTER_VERSION,
         "reporter_version_source": REPORTER_VERSION_SOURCE,
         **({"trace_uri": trace_uri} if trace_uri else {}),
+        **({"measured_run_id": run_id(measured_run_id)} if measured_run_id else {}),
         "ranks": [{"rank": 0, "prompt": "", "repeat": 0, "steps": got}],
     }
     try:
@@ -325,12 +339,14 @@ def main(argv=None) -> int:
     )
     ap.add_argument("--backend", default="", help="backend label for the rows")
     ap.add_argument("--trace-uri", default="", help="where the raw log is kept")
+    ap.add_argument("--measured-run-id", default="", help="run_id of the run this serve case was measured by")  # fmt: skip
     ap.add_argument("--force", action="store_true", help=f"overwrite an existing {OUT_NAME}")  # fmt: skip
     args = ap.parse_args(argv)
     try:
         records, counts = read_log(args.log, args.case)
         records = one_engine(records, args.engine)
-        trace = emit(records, args.case, args.world_size, args.backend, args.trace_uri)
+        trace = emit(records, args.case, args.world_size, args.backend,
+                     args.trace_uri, args.measured_run_id)  # fmt: skip
         target = write(trace, args.out, args.force)
     except (StepTraceError, OSError) as err:
         print(f"step_trace: {err}", file=sys.stderr)

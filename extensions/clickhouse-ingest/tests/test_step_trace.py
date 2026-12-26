@@ -20,6 +20,8 @@ import pytest
 from spyre_clickhouse_ingest import step_trace, trace_bundle
 
 CASE = "serve_granite33-8b_tp1_cics"
+# The run whose verdict measured the serve case; the step rows only point at it.
+MEASURED = "0a3c6f1e-7b2d-5c4a-9e8f-1d2c3b4a5968"
 
 
 def line(index, ctx_requests=0, ctx_tokens=0, gen_requests=1, gen_tokens=1,
@@ -311,6 +313,63 @@ def test_the_trace_becomes_a_bundle_whose_rows_hold_the_step_arrays(tmp_path):
     assert row["measurements"]["step_kind"][:2] == [0.0, 1.0]
     assert row["measurements"]["cold"][:3] == [1.0, 1.0, 0.0]
     assert row["iterations"] == 12
+
+
+def test_the_measured_run_is_pointed_at_by_every_row_of_the_bundle():
+    """Linked, not shared: the step rows land under their own run and name that one."""
+    records, _ = step_trace.parse_lines(serve_log())
+    trace = step_trace.emit(records, CASE, 1, measured_run_id=MEASURED)
+    assert trace["measured_run_id"] == MEASURED
+    trace_bundle.validate(trace)
+    rows = trace_bundle.emit(trace)["rank0-rep0.json"]["benchmarks"]
+    assert [r["run_props"]["run.measured_run_id"] for r in rows] == [MEASURED]
+    # Not part of the identity: hashing it would split one case per measured run.
+    assert all("measured_run_id" not in r["props"] for r in rows)
+
+
+def test_a_trace_names_no_measured_run_unless_one_is_asked_for():
+    records, _ = step_trace.parse_lines(serve_log())
+    trace = step_trace.emit(records, CASE, 1)
+    assert "measured_run_id" not in trace
+    row = trace_bundle.emit(trace)["rank0-rep0.json"]["benchmarks"][0]
+    assert "run.measured_run_id" not in row["run_props"]
+
+
+def test_a_measured_run_id_spelled_any_other_way_is_stored_canonical():
+    """The prop is compared against a `run_id` column, which reads back canonical."""
+    records, _ = step_trace.parse_lines(serve_log(decodes=1))
+    for spelled in (
+        MEASURED.upper(),
+        MEASURED.replace("-", ""),
+        f"urn:uuid:{MEASURED}",
+    ):
+        trace = step_trace.emit(records, CASE, 1, measured_run_id=spelled)
+        row = trace_bundle.emit(trace)["rank0-rep0.json"]["benchmarks"][0]
+        assert row["run_props"]["run.measured_run_id"] == MEASURED
+
+
+@pytest.mark.parametrize(
+    "value", ["run-42", "0a3c6f1e-7b2d-5c4a-9e8f", f"{MEASURED} ", "nil"]
+)
+def test_a_measured_run_id_that_is_not_a_uuid_is_refused(value):
+    records, _ = step_trace.parse_lines(serve_log(decodes=1))
+    with pytest.raises(step_trace.StepTraceError, match="--measured-run-id"):
+        step_trace.emit(records, CASE, 1, measured_run_id=value)
+
+
+def test_main_records_the_measured_run_and_refuses_one_that_is_not_a_uuid(
+    tmp_path, capsys
+):
+    written(tmp_path, serve_log())
+    out = str(tmp_path / "out")
+    assert step_trace.main([str(tmp_path), "--out", out, "--case", CASE,
+                            "--measured-run-id", "nope"]) == 2  # fmt: skip
+    assert "--measured-run-id must be a UUID" in capsys.readouterr().err
+    assert step_trace.main([str(tmp_path), "--out", out, "--case", CASE,
+                            "--measured-run-id", MEASURED]) == 0  # fmt: skip
+    trace = json.loads((tmp_path / "out" / "trace.json").read_text())
+    assert trace["measured_run_id"] == MEASURED
+    trace_bundle.validate(trace)
 
 
 def test_a_directory_is_searched_for_the_cases_own_server_log(tmp_path):
