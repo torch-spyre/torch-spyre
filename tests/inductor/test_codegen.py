@@ -422,9 +422,7 @@ class TestOverlappingWindowCoreOffsets(InductorTestCase):
                         # One physical row spans eight batches of 64 elements.
                         expected = (2 * pos + part * (4 // window_splits)) * 8 * 64
                         self.assertEqual(
-                            core_idx_to_slice_offset(
-                                sdsc.args[0], slices, sdsc.work_slices
-                            ),
+                            core_idx_to_slice_offset(sdsc.args[0], slices, sdsc),
                             expected,
                         )
                 if window_splits > 1:
@@ -440,7 +438,7 @@ class TestOverlappingWindowCoreOffsets(InductorTestCase):
                     slices = {str(dim): 0 for dim in sliced_sdsc.work_slices}
                     self.assertEqual(
                         core_idx_to_slice_offset(
-                            sliced_sdsc.args[0], slices, sliced_sdsc.work_slices
+                            sliced_sdsc.args[0], slices, sliced_sdsc
                         ),
                         8 * 64,
                     )

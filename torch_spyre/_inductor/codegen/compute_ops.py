@@ -186,16 +186,69 @@ class SymbolKind:
         return self.kind == "loop_dimension"
 
 
-def core_idx_to_slice_offset(
-    arg,
-    wk_slice: dict,
-    work_slices: dict,
-) -> int:
+def core_idx_to_slice_offset(arg, wk_slice: dict, sdsc_spec) -> int:
+    """Device element offset of a core's first element of ``arg``.
+
+    A split dim contributes ``slice * span // slices``, its device span divided
+    evenly, which is the slice's start while every core owns whole sticks. A
+    stick dim that a core owns less than one stick of (an indirect index split
+    by entries) is addressed from its first entry instead; see
+    ``_sub_stick_slice_start``.
+    """
     offset = sum(arg.offsets.values())
     for dim, stride in arg.strides.items():
         if str(dim) in wk_slice and arg.scales[dim] > 0:
-            offset += wk_slice[str(dim)] * stride // work_slices[dim]
+            slices = sdsc_spec.work_slices[dim]
+            start = _sub_stick_slice_start(
+                arg, dim, stride, wk_slice[str(dim)], slices, sdsc_spec
+            )
+            if start is None:
+                start = wk_slice[str(dim)] * stride // slices
+            offset += start
     return offset
+
+
+def _sub_stick_slice_start(
+    arg, dim, span, slice_idx, num_slices, sdsc_spec
+) -> int | None:
+    """Start of a slice of an index's stick dim split below one stick, or None.
+
+    Only an indirect-access index is split by entries; every other split owns
+    whole sticks. The dim's entries sit in ``ceil(size / stick)`` sticks,
+    ``span // n_sticks`` elements apart (other dims, such as an index's heads,
+    interleave between them), and the last stick may be partial. Entry ``e`` is
+    at ``(e // stick) * stick_pitch + e % stick``.
+    """
+    if dim not in sdsc_spec.iteration_space:
+        return None
+    layout = sdsc_spec.layouts.get(arg.layout)
+    if layout is None or list(layout["stick_dim_order"]) != [dim]:
+        return None
+    (stick,) = layout["stick_size"]
+    size = int(sdsc_spec.iteration_space[dim])
+    per_core, uneven = divmod(size, num_slices)
+    sub_stick = per_core % stick != 0
+    if not arg.is_index_tensor:
+        if sub_stick and not uneven:
+            # TODO: only an indirect index is split below one stick today; check
+            # that the backend reads such a slice of another tensor the same way.
+            raise NotImplementedError(f"sub-stick split of non-index dim {dim}")
+        return None
+    if uneven:
+        # TODO: address uneven slices; work division splits into equal ones.
+        raise NotImplementedError(
+            f"index dim {dim} of {size} entries in {num_slices} uneven slices"
+        )
+    if not sub_stick:
+        return None
+    n_sticks = -(-size // stick)
+    if span % n_sticks:
+        # TODO: address a sub-stick split whose sticks are not evenly spaced.
+        raise NotImplementedError(
+            f"sub-stick split of dim {dim}: span {span} over {n_sticks} sticks"
+        )
+    entry = slice_idx * per_core
+    return (entry // stick) * (span // n_sticks) + entry % stick
 
 
 def num_bytes(df: DataFormats) -> int:
@@ -852,6 +905,12 @@ def generate_sdsc(
             local_symbol_kind.append(kind)
         return local_symbols[key]
 
+    def core_start_address(tensor, core: int) -> int:
+        """Compile-time address of ``tensor``'s first element on ``core``."""
+        wk_slice = core_id_to_wk_slice[str(core)]
+        offset = core_idx_to_slice_offset(tensor, wk_slice, sdsc_spec)
+        return tensor.start_address + offset * num_bytes(tensor.data_format)
+
     def _register_per_core_derived(
         tensor,
         c: int,
@@ -954,13 +1013,7 @@ def generate_sdsc(
         slice_offset_bytes = sum(tensor.offsets.values()) * nb
         # core0_addr: compile-time address for core 0 including the tensor's
         # slice offset (device_coordinate constant terms, e.g. z0+3 → 3 rows).
-        core0_addr = (
-            tensor.start_address
-            + core_idx_to_slice_offset(
-                tensor, core_id_to_wk_slice["0"], sdsc_spec.work_slices
-            )
-            * nb
-        )
+        core0_addr = core_start_address(tensor, 0)
         if tensor.arg_index >= 0:
             # Kernel tensors: register the raw base address first so bundle.py
             # can emit the input_arg function parameter.
@@ -1035,13 +1088,7 @@ def generate_sdsc(
         if not any_tiled:
             # Non-tiled HBM: register per-core addresses.
             for c in range(sdsc_spec.num_cores):
-                addr = (
-                    tensor.start_address
-                    + core_idx_to_slice_offset(
-                        tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
-                    )
-                    * nb
-                )
+                addr = core_start_address(tensor, c)
                 if c == 0:
                     if tensor.arg_index < 0:
                         offset_as_symbol(addr, SymbolKind.pool())
@@ -1067,13 +1114,7 @@ def generate_sdsc(
             # Tiled HBM: symbol value = per-core iter-0 base address.
             # The affine map adds loop_var * tile_stride on top at runtime.
             for c in range(sdsc_spec.num_cores):
-                addr = (
-                    tensor.start_address
-                    + core_idx_to_slice_offset(
-                        tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
-                    )
-                    * nb
-                )
+                addr = core_start_address(tensor, c)
                 if c == 0:
                     if tensor.arg_index < 0:
                         offset_as_symbol(addr, SymbolKind.pool())
@@ -1124,22 +1165,10 @@ def generate_sdsc(
                 if total_slice_offset > 0
                 else ("kernel", tensor.arg_index)
             )
-            core0_addr_lookup = (
-                tensor.start_address
-                + core_idx_to_slice_offset(
-                    tensor, core_id_to_wk_slice["0"], sdsc_spec.work_slices
-                )
-                * nb
-            )
+            core0_addr_lookup = core_start_address(tensor, 0)
         result = {}
         for c in range(sdsc_spec.num_cores):
-            addr = (
-                tensor.start_address
-                + core_idx_to_slice_offset(
-                    tensor, core_id_to_wk_slice[str(c)], sdsc_spec.work_slices
-                )
-                * nb
-            )
+            addr = core_start_address(tensor, c)
             if is_pool_tensor:
                 key: tuple = ("pool", addr)
             elif c == 0:
