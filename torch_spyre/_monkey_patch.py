@@ -336,6 +336,10 @@ def _sharding_key(tensor) -> tuple | None:
 
 
 def _patch_tensor_for_spyre():
+    # AOTAutogradCache finds a graph's call targets by import path, so the two
+    # wrappers below are module globals (see
+    # torch_spyre._inductor._allow_tensor_wrapper_caching).
+    global spyre_to, spyre_empty
     import torch
 
     if getattr(torch.Tensor, "_spyre_tensor_patched", False):
@@ -611,12 +615,6 @@ def _patch_tensor_for_spyre():
     # its builtin table, so scripting any function that calls it fails once patched.
     # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
     torch.jit._builtins._register_builtin(spyre_empty, "aten::empty")
-    # AOTAutogradCache finds a graph's call targets by import path; publish both
-    # wrappers at module level so graphs that call them can be cached (see
-    # torch_spyre._inductor._allow_tensor_wrapper_caching).
-    for wrapper in (spyre_to, spyre_empty):
-        wrapper.__qualname__ = wrapper.__name__
-        globals()[wrapper.__name__] = wrapper
 
     orig_full = torch.full
     # The torch.full kwargs that torch.empty also takes.
