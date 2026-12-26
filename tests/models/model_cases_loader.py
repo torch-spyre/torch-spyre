@@ -71,6 +71,7 @@ def case_key(
                     t.get("device", "cpu"),
                     t.get("init", "rand"),
                     freeze(t.get("init_args", {})),
+                    freeze(t.get("device_options")),
                 )
             )
         elif "tensor_list" in inp:
@@ -85,6 +86,7 @@ def case_key(
                         t.get("device", "cpu"),
                         t.get("init", "rand"),
                         freeze(t.get("init_args", {})),
+                        freeze(t.get("device_options")),
                     )
                 )
             inputs_sig.append(("tensor_list", tuple(lst)))
