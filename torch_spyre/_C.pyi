@@ -52,6 +52,8 @@ __all__: list[str] = [
     "get_downcast_warning",
     "get_elem_in_stick",
     "get_reserved_dims",
+    "carries_reservation",
+    "get_layout_in_current_strides",
     "get_spyre_tensor_layout",
     "get_device_size_in_bytes",
     "kernel_provenance_registry_stats",
@@ -487,6 +489,13 @@ def get_reserved_dims(
     for a non-Spyre tensor.
     """
 
+def carries_reservation(tensor: torch.Tensor) -> bool:
+    """
+    Whether the tensor carries a tensor.to("spyre", dynamic=...)
+    reservation, intact or not (a detach() or view of a declared tensor
+    does). Never raises, even for a non-Spyre tensor.
+    """
+
 @typing.overload
 def get_device_size_in_bytes(layout: SpyreTensorLayout) -> int: ...
 @typing.overload
@@ -494,6 +503,12 @@ def get_device_size_in_bytes(
     device_size: typing.Sequence[int], device_dtype: DataFormats
 ) -> int: ...
 def get_spyre_tensor_layout(arg0: torch.Tensor) -> SpyreTensorLayout: ...
+def get_layout_in_current_strides(tensor: torch.Tensor) -> SpyreTensorLayout:
+    """
+    The tensor's device layout with its stride_map in the tensor's current
+    strides. Differs from get_spyre_tensor_layout only for a tensor.to(
+    "spyre", dynamic=...) reservation of a dim other than 0, below its max.
+    """
 
 class SymbolicArgKind:
     """
