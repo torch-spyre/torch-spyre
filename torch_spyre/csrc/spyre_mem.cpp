@@ -1094,21 +1094,6 @@ std::optional<std::string> direct_copy_mismatch(c10::IntArrayRef sizes,
   }
   return std::nullopt;
 }
-
-// Whether the allocation's strides are the contiguous strides of its sizes
-// (dims of size 1 aside). The D2H staging path reads the staged allocation
-// back with the view's strides from a contiguous CPU buffer, which is only
-// right then.
-bool allocation_is_contiguous(c10::IntArrayRef dma_sizes,
-                              c10::IntArrayRef dma_strides) {
-  int64_t expect = 1;
-  for (int i = static_cast<int>(dma_sizes.size()) - 1; i >= 0; i--) {
-    if (dma_sizes[i] == 1) continue;
-    if (dma_strides[i] != expect) return false;
-    expect *= dma_sizes[i];
-  }
-  return true;
-}
 }  // namespace
 
 /*
@@ -1375,9 +1360,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // the same way. A view that is not such a run (a step, or a slice of a
     // reshaped dim), or a host tensor whose strides do not follow it, would
     // move a block from the view's start instead of the view's elements,
-    // without an error (#7355). spyre_copy_from stages such D2H copies of a
-    // contiguous allocation, so this rejects H2D copies and the rest. A QFP8WT
-    // copy builds its strides from the view below.
+    // without an error (#7355). spyre_copy_from stages such D2H copies, so
+    // this rejects H2D copies. A QFP8WT copy builds its strides from the view
+    // below.
     if (stl.element_arrangement != ElementArrangement::QFP8WT) {
       const auto mismatch =
           direct_copy_mismatch(dev_sizes, dev_strides, piece_cpu_strides,
@@ -2671,16 +2656,14 @@ namespace {
 // Whether a direct D2H copy of a view into a host tensor with strides
 // `host_strides` would return a block from the view's start instead of the
 // view's elements (see direct_copy_mismatch), so it should be staged instead.
-// Only for a contiguous allocation, which the staging path reads back right;
-// generate_dci raises for the others. A copy of the whole allocation, or of a
-// QFP8WT tensor, is never staged for this.
+// A copy of the whole allocation, or of a QFP8WT tensor, is never staged for
+// this.
 bool d2h_direct_copy_mismatch(c10::IntArrayRef sizes, c10::IntArrayRef strides,
                               c10::IntArrayRef host_strides,
                               int64_t storage_offset,
                               const SpyreTensorImpl& impl) {
   if (impl.spyre_layout.element_arrangement == ElementArrangement::QFP8WT ||
-      c10::multiply_integers(impl.dma_sizes) <= c10::multiply_integers(sizes) ||
-      !allocation_is_contiguous(impl.dma_sizes, impl.dma_strides)) {
+      c10::multiply_integers(impl.dma_sizes) <= c10::multiply_integers(sizes)) {
     return false;
   }
   RowPieces pieces;
@@ -2751,6 +2734,25 @@ bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
   const int dma_rank = impl.dma_strides.size();
   std::vector<bool> is_view(dma_rank, false);
   std::vector<int64_t> view_sizes(dma_rank, 1);
+  // The view's offset inside each DMA dim: split storage_offset over the dims
+  // by stride, largest first. For a dense allocation this is
+  // storage_offset % (dma_size * dma_stride); for a padded one (a row stride
+  // larger than the row) it is not (#7378).
+  std::vector<int64_t> dim_offsets(dma_rank, 0);
+  {
+    std::vector<int> order;
+    for (int j = 0; j < dma_rank; j++) {
+      if (impl.dma_sizes[j] > 1 && impl.dma_strides[j] > 0) order.push_back(j);
+    }
+    std::ranges::stable_sort(order, [&](int a, int b) {
+      return impl.dma_strides[a] > impl.dma_strides[b];
+    });
+    int64_t rem = storage_offset;
+    for (const int j : order) {
+      dim_offsets[j] = rem;
+      rem %= impl.dma_strides[j];
+    }
+  }
   for (int i = 0; i < self_rank; i++) {
     const int64_t stride = strides[i];
     const int64_t size = sizes[i];
@@ -2777,7 +2779,7 @@ bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
                   ? stl.stride_map[tile_map[j][index + 1]]
                   : next_stride;
           const int64_t tile_size = next_tile_stride / stride;
-          const int64_t offset = storage_offset % next_stride;
+          const int64_t offset = dim_offsets[j];
           const int64_t dim_offset = offset / stride;
           const int64_t tile_offset = dim_offset % tile_size;
           if (tile_offset != 0 && tile_offset + size > tile_size) {
@@ -3190,7 +3192,15 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       c10::IntArrayRef alloc_strides(self_impl->dma_strides);
       alloc_view = at::as_strided(self, alloc_sizes, alloc_strides,
                                   /*storage_offset=*/0);
-      cpu_alloc = at::empty(alloc_sizes, dst.options());
+      // With the allocation's strides, so the view's strides and offset index
+      // it below even when the allocation has gaps (a padded allocation,
+      // #7378). An expanded allocation (a stride below 1) keeps a contiguous
+      // buffer: the DMA fills its whole volume.
+      cpu_alloc =
+          std::ranges::all_of(alloc_strides,
+                              [](int64_t stride) { return stride >= 1; })
+              ? at::empty_strided(alloc_sizes, alloc_strides, dst.options())
+              : at::empty(alloc_sizes, dst.options());
       copy_from = &alloc_view;
       copy_to = &cpu_alloc;
     }
