@@ -30,6 +30,16 @@ from .pass_utils import copy_fx_custom_meta
 
 aten = torch.ops.aten
 
+_REDUCTION_OPS = (
+    aten.sum.default,
+    aten.sum.dim_IntList,
+    aten.mean.default,
+    aten.mean.dim,
+    aten.amax.default,
+    aten.amin.default,
+    aten.prod.dim_int,
+)
+
 logger = get_inductor_logger("work_division")
 
 _RESHAPE_OPS = (
@@ -475,5 +485,199 @@ def strided_stick_slice_to_index_select(graph: torch.fx.Graph) -> None:
             gather = view(permute(picked), list(out_val.shape))
         node.replace_all_uses_with(gather)
         graph.erase_node(node)
+
+    graph.lint()
+
+
+def _reduced_dims(node: torch.fx.Node, ndim: int) -> tuple[int, ...]:
+    """Axes (wrapped to non-negative) that the reduction ``node`` reduces.
+
+    ``sum.default`` / ``mean.default`` / ``amax.default`` / ``amin.default``
+    without a ``dim`` argument, or an empty ``dim`` list: every axis.
+    Otherwise ``dim`` is an int or a list of ints, negative values wrapped.
+    """
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
+        return tuple(range(ndim))
+    if not ndim:
+        return ()
+    if isinstance(dim, int):
+        return (dim % ndim,)
+    return tuple(d % ndim for d in dim)
+
+
+def _keepdim(node: torch.fx.Node) -> bool:
+    if node.target in (aten.sum.default, aten.mean.default):
+        return False
+    return bool(node.args[2] if len(node.args) > 2 else node.kwargs.get("keepdim"))
+
+
+def _emit(graph: torch.fx.Graph, like: torch.fx.Node, target, *args, **kwargs):
+    """Add ``target(*args, **kwargs)`` with ``meta["val"]`` and ``like``'s hints."""
+    new = graph.call_function(target, args=args, kwargs=kwargs)
+    vals = torch.fx.node.map_arg((args, kwargs), lambda n: n.meta["val"])
+    new.meta["val"] = target(*vals[0], **vals[1])
+    copy_fx_custom_meta(like, new)
+    return new
+
+
+def _rewrite_broadcast_reduction(
+    graph: torch.fx.Graph,
+    node: torch.fx.Node,
+    src: torch.fx.Node,
+    src_val: torch.Tensor,
+    broadcast: tuple[int, ...],
+) -> bool:
+    """Reduce over the source of a broadcast instead of over its expansion.
+
+    Along a stride-0 axis every element is the same value, so, with ``N`` the
+    product of the sizes of the reduced stride-0 axes ``broadcast``:
+
+    * ``sum``  = ``N`` * the sum over the remaining reduced axes;
+    * ``mean``, ``amax``, ``amin`` = the same op over the remaining axes.
+
+    The stride-0 axes are dropped with ``select`` (a view), the reduction runs
+    over what is left, and a ``mul.Scalar`` by ``N`` is added for ``sum``.  No
+    input-sized buffer is written or read again.  Returns False, leaving the
+    graph unchanged, for anything it does not handle exactly; the caller then
+    materializes the input instead.
+    """
+    if node.target not in (
+        aten.sum.default,
+        aten.sum.dim_IntList,
+        aten.mean.default,
+        aten.mean.dim,
+        aten.amax.default,
+        aten.amin.default,
+    ):
+        return False
+    # A reduction that promotes or casts (integer sum, dtype=) is left alone.
+    if not src_val.dtype.is_floating_point or node.kwargs.get("dtype") is not None:
+        return False
+    if any(not isinstance(src_val.shape[d], int) for d in broadcast):
+        return False
+
+    is_sum = node.target in (aten.sum.default, aten.sum.dim_IntList)
+    reduced = _reduced_dims(node, src_val.dim())
+    remaining = [d for d in reduced if d not in broadcast]
+    scale = 1
+    for d in broadcast:
+        scale *= src_val.shape[d]
+    # With nothing left to reduce, only a ``sum`` scaled by ``N > 1`` produces a
+    # new value (the multiply); otherwise the result would be a view of the input.
+    if not remaining and not (is_sum and scale != 1):
+        return False
+    keepdim = _keepdim(node)
+    expected = node.meta.get("val")
+
+    created: list[torch.fx.Node] = []
+    try:
+        with graph.inserting_before(node):
+            x = src
+            for d in sorted(broadcast, reverse=True):
+                x = _emit(graph, node, aten.select.int, x, d, 0)
+                created.append(x)
+            if remaining:
+                if node.target in (aten.sum.default, aten.mean.default):
+                    y = _emit(graph, node, node.target, x)
+                else:
+                    dims = [d - sum(b < d for b in broadcast) for d in remaining]
+                    y = _emit(graph, node, node.target, x, dims, keepdim)
+                created.append(y)
+            else:
+                y = x
+            if is_sum and scale != 1:
+                y = _emit(graph, node, aten.mul.Scalar, y, scale)
+                created.append(y)
+            if keepdim:
+                for d in sorted(broadcast):
+                    y = _emit(graph, node, aten.unsqueeze.default, y, d)
+                    created.append(y)
+        ok = expected is None or (
+            y.meta["val"].shape == expected.shape
+            and y.meta["val"].dtype == expected.dtype
+        )
+    except Exception:
+        ok = False
+    if not ok:
+        for n in reversed(created):
+            graph.erase_node(n)
+        return False
+
+    node.replace_all_uses_with(y)
+    graph.erase_node(node)
+    return True
+
+
+def materialize_expanded_reduction_inputs(graph: torch.fx.Graph) -> None:
+    """Handle reductions whose *reduced* axis is a zero-stride broadcast.
+
+    When a tensor has zero strides (from ``aten.expand`` or eager broadcast),
+    Inductor fuses the virtual stride-0 view directly into the reduction loop
+    without materializing it.  If a *reduced* axis is one of the stretched
+    ones, the Spyre backend's reduction kernels fail with "None of the
+    dimensions is mapped" (or, for some shapes, silently return the sum of the
+    unstretched data), because the reduction needs a physical input buffer
+    along that axis.  A zero stride on an axis that is *not* reduced is left
+    alone: that axis is just an outer loop and compiles correctly.
+
+    Every element along a stride-0 axis is the same value, so for ``sum``,
+    ``mean``, ``amax`` and ``amin`` the reduction is rewritten to run over the
+    source of the broadcast (see ``_rewrite_broadcast_reduction``), at the cost
+    of one output-sized multiply for ``sum``.  Other reductions, and the
+    cases that rewrite does not handle exactly, get a
+    ``clone(memory_format=contiguous_format)`` in front of the reduction
+    instead, which materializes the expanded tensor.  Two cases are handled:
+
+    1. ``aten.expand -> reduction``: the expand node is the direct predecessor.
+    2. Eager broadcast: ``expand`` was applied before graph capture so the
+       graph sees a placeholder (or other node) with stride-0 strides.
+
+    Temporary: remove once the backend can consume zero-stride reduced axes
+    directly.
+
+    This deliberately does not change ``iteration_space()`` / ``index_vars``
+    (the fix suggested in #5219): with the rewrite or the clone in place that
+    path never fires, and it only changes the error for ``var``/``std`` on
+    expanded inputs.
+    """
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target not in _REDUCTION_OPS:
+            continue
+
+        if not node.args:
+            continue
+        src = node.args[0]
+        if not isinstance(src, torch.fx.Node):
+            continue
+
+        src_val = src.meta.get("val")
+        if src_val is None or not isinstance(src_val, torch.Tensor):
+            continue
+
+        # Only a zero-stride (broadcast) *reduced* axis needs handling.
+        strides = src_val.stride()
+        reduced = _reduced_dims(node, src_val.dim())
+        if not any(strides[d] == 0 for d in reduced):
+            continue
+
+        broadcast = tuple(d for d in reduced if strides[d] == 0)
+        if _rewrite_broadcast_reduction(graph, node, src, src_val, broadcast):
+            continue
+
+        # Fallback: clone(contiguous_format) materializes the broadcast tensor.
+        # copy_fx_custom_meta propagates Spyre hints from the node being cloned
+        # (src), not from the reduction (node) which is not being replaced here.
+        with graph.inserting_before(node):
+            clone_node = graph.call_function(
+                aten.clone.default,
+                args=(src,),
+                kwargs={"memory_format": torch.contiguous_format},
+            )
+            clone_node.meta["val"] = src_val.contiguous()
+            copy_fx_custom_meta(src, clone_node)
+
+        # Redirect the reduction's first argument to the cloned tensor.
+        node.args = (clone_node,) + node.args[1:]
 
     graph.lint()
