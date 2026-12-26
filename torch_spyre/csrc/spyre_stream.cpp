@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <flex/flex.hpp>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -537,6 +538,67 @@ flex::HostComputeBuffer* SpyreStream::launchHostCompute(
   return resolveRuntimeHandle()->launchOperation(params);
 }
 
+namespace {
+
+using CorrectionKey = std::pair<uint64_t, uint64_t>;
+
+// Launches that share a correction destination write the same device storage,
+// so they must not interleave their upload and consumer admission. One mutex
+// per destination (region id, offset). Entries live for the process.
+std::shared_ptr<std::mutex> correctionDestinationMutex(
+    const CorrectionKey& key) {
+  static std::mutex registry_mutex;
+  static std::map<CorrectionKey, std::shared_ptr<std::mutex>> registry;
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  auto& entry = registry[key];
+  if (!entry) {
+    entry = std::make_shared<std::mutex>();
+  }
+  return entry;
+}
+
+// Holds the destination mutexes of one run of HostCompute steps until the
+// consuming compute has been admitted. Mutexes are taken in key order, so two
+// launches with overlapping destinations cannot deadlock.
+// Lifetime: the caller calls release() explicitly right after the Compute step
+// that consumes the corrections has been admitted. If anything throws before
+// that point, the destructor releases the mutexes, so they are never leaked.
+class CorrectionDestinationLock {
+ public:
+  void acquire(const JobPlan& plan, size_t begin, size_t end) {
+    release();
+    std::map<CorrectionKey, std::shared_ptr<std::mutex>> mutexes;
+    for (size_t i = begin; i < end; ++i) {
+      const auto key =
+          static_cast<const JobPlanStepHostCompute&>(*plan.steps[i])
+              .destinationKey();
+      mutexes.emplace(key, correctionDestinationMutex(key));
+    }
+    // Recording a successfully acquired mutex must not allocate and throw.
+    held_.reserve(mutexes.size());
+    for (auto& [key, mutex] : mutexes) {
+      mutex->lock();
+      held_.push_back(mutex);
+    }
+  }
+
+  void release() {
+    for (auto it = held_.rbegin(); it != held_.rend(); ++it) {
+      (*it)->unlock();
+    }
+    held_.clear();
+  }
+
+  ~CorrectionDestinationLock() {
+    release();
+  }
+
+ private:
+  std::vector<std::shared_ptr<std::mutex>> held_;
+};
+
+}  // namespace
+
 void SpyreStream::launch(const JobPlan& plan,
                          const std::vector<at::Tensor>& args,
                          std::vector<SymbolicArg> symbolic_args) const {
@@ -548,8 +610,11 @@ void SpyreStream::launch(const JobPlan& plan,
 
   // Two-stream overlap topology:
   //   S_dev  = this stream (the default) — Compute (+ D2H).
-  //   S_prep = the persistent host-compute stream — HostCompute + separate H2D.
-  // Batched correction uploads instead travel with their compute on S_dev.
+  //   S_prep = the persistent host-compute stream — correction
+  //   storage/production.
+  // Prepared corrections upload on S_dev, either in a compound submission or
+  // as separate uploads ordered before their compute. Non-folded Prep steps
+  // retain their original routing.
   // HostCompute runs inline on the caller; only uploads and compute are queued.
   // S_dev compute can overlap preparation for subsequent launches. Every op
   // keeps pipeline_barrier=true (per-stream FIFO). S_prep must be the same
@@ -564,8 +629,6 @@ void SpyreStream::launch(const JobPlan& plan,
   // JobPlanStepHostCompute::construct can capture it by value without an extra
   // copy.
   LaunchContext ctx{args, std::move(symbolic_args)};
-  const size_t max_corrections =
-      s_dev.resolveRuntimeHandle()->maxProgramCorrections();
 
   // Allocate the job's dynamic region for this execution only. Unlike
   // plan.job_allocation (allocated during PrepareKernel, alive for the
@@ -589,7 +652,16 @@ void SpyreStream::launch(const JobPlan& plan,
   // single-stream floor). Routing keys on role(), so all-Dev plans never split.
   // This switch controls stream splitting only: eligible correction batching is
   // enabled in both topologies, including the single-stream path.
+  struct CorrectionOwners {
+    std::vector<at::Tensor> tensors;
+    std::vector<std::shared_ptr<HostBuffer>> inputs;
+    std::shared_ptr<std::vector<flex::CompositeAddress>> allocations;
+    std::shared_ptr<c10::DataPtr> dynamic;
+  };
+  ctx.correction_owners = std::make_shared<CorrectionOwners>(CorrectionOwners{
+      args, plan.pinned_buffers, plan.allocation_owner, ctx.dynamic_alloc});
   const bool should_split = get_hazard_tracker_enabled();
+  CorrectionDestinationLock destination_lock;
   for (size_t i = 0; i < plan.steps.size(); ++i) {
     const auto& step = plan.steps[i];
     const auto kind = classifyStep(*step);
@@ -600,24 +672,33 @@ void SpyreStream::launch(const JobPlan& plan,
                                      step->role() == StreamRole::Prep);
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(kind != StepKind::Compute ||
                                      step->role() == StreamRole::Dev);
-    if (max_corrections > 0 && kind == StepKind::HostCompute &&
+    const SpyreStream& target =
+        (should_split && step->role() == StreamRole::Prep) ? s_prep : s_dev;
+    if (kind == StepKind::HostCompute &&
         (i == 0 || classifyStep(*plan.steps[i - 1]) != StepKind::HostCompute)) {
       size_t end = i + 1;
       while (end < plan.steps.size() &&
              classifyStep(*plan.steps[end]) == StepKind::HostCompute) {
         ++end;
       }
-      // Flex reports the supported correction count for the consuming stream.
-      // Keep the whole group on separate uploads when it cannot be batched.
-      ctx.batch_program_corrections =
-          end - i <= max_corrections && end < plan.steps.size() &&
-          classifyStep(*plan.steps[end]) == StepKind::Compute;
+      // Only adjacent producers followed immediately by their consumer are
+      // folded. Keep the legacy admission lock for non-folded paths too; Flex
+      // supplies the completion dependencies for prepared groups, independently
+      // of this lock.
+      destination_lock.acquire(plan, i, end);
+      if (end < plan.steps.size() &&
+          classifyStep(*plan.steps[end]) == StepKind::Compute) {
+        ctx.correction_preparation.emplace();
+        ctx.correction_preparation->producer_stream =
+            target.resolveRuntimeHandle();
+      }
     }
-    const SpyreStream& target =
-        (should_split && step->role() == StreamRole::Prep) ? s_prep : s_dev;
     step->construct(ctx, target);
+    if (kind == StepKind::Compute) {
+      destination_lock.release();
+    }
   }
-  TORCH_CHECK(ctx.program_corrections.empty(),
+  TORCH_CHECK(!ctx.correction_preparation,
               "Program correction has no consuming compute step");
 }
 

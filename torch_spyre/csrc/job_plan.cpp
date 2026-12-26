@@ -176,7 +176,8 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                  &program_address_, std::move(tensor_allocs), name_,
                  bootstrap_offset_, {}, /*op_name=*/"", dynamic_address),
              flex::destroyComputeParams);
-  params->program_corrections = std::move(ctx.program_corrections);
+  params->correction_preparation = std::move(ctx.correction_preparation);
+  ctx.correction_preparation.reset();
   params->pipeline_barrier = pipeline_barrier_;
   if (ctx.dynamic_alloc) {
     // Keeps the allocation alive until flex runs the completion callback for
@@ -185,6 +186,16 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                            void*, const flex::FlexCallbackMetadata*) {};
   }
   stream.launchCompute(params.get());
+  if (params->correction_preparation) {
+    auto& counters = correction_upload_counters();
+    for (const auto& producer : params->correction_preparation->producers) {
+      ++counters.launches;
+      counters.bytes_full += producer.correction_size;
+      counters.bytes_sent += producer.uploaded_size;
+      if (producer.uploaded_size < producer.correction_size)
+        ++counters.prefixed;
+    }
+  }
 }
 
 void JobPlanStepCompute::write(std::ostream& os) const {
@@ -263,10 +274,24 @@ std::vector<flex::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArgs(
   return resolved;
 }
 
+std::pair<uint64_t, uint64_t> JobPlanStepHostCompute::destinationKey() const {
+  TORCH_CHECK(!device_address_.chunks().empty(),
+              "HostCompute destination allocation has no chunks");
+  const auto& chunk = device_address_.chunks().front();
+  return {chunk.addr.region_id, chunk.addr.offset};
+}
+
+void JobPlanStepHostCompute::validateDestination() const {
+  TORCH_CHECK(correction_size_ == device_address_.total_size(),
+              "HostCompute correction size ", correction_size_,
+              " does not match its destination allocation size ",
+              device_address_.total_size());
+}
+
 bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
                                                   size_t* bytes) const {
-  // TODO(#3629): move the correction upload to the per-stream correction
-  // arena once it lands, re-measure this cut there, and most likely drop it.
+  // TODO(#3629): re-measure this cut against arena-backed full uploads;
+  // the prefix path still copies into a separate pinned staging buffer.
   if (!prefix_candidate_) {
     return false;
   }
@@ -416,8 +441,9 @@ bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
   return true;
 }
 
-void JobPlanStepHostCompute::construct(LaunchContext& ctx,
-                                       const SpyreStream& stream) const {
+flex::CorrectionProducer JobPlanStepHostCompute::describeCorrection(
+    const LaunchContext& ctx) const {
+  validateDestination();
   std::vector<flex::HostComputeArg> args;
   bool symbolic = false;
 
@@ -436,29 +462,46 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     }
   }
 
-  auto* params = flex::createHostComputeParams(handle_.get(), correction_size_,
-                                               input_buffer_, std::move(args));
+  flex::CorrectionProducer producer;
+  producer.handle = handle_;
+  producer.args = std::move(args);
+  producer.input_buffer = input_buffer_;
+  producer.correction_size = correction_size_;
+  producer.device_address = std::make_shared<flex::CompositeAddress>(
+      device_address_.clone_non_owning());
+  producer.owners.push_back(ctx.correction_owners);
+  size_t prefix = correction_size_;
+  if (symbolic && loopCorrectionPrefix(ctx, &prefix) &&
+      prefix < correction_size_) {
+    producer.prefix_upload_size = prefix;
+  }
+  return producer;
+}
 
-  struct Guard {
-    flex::HostComputeParams* p;
-    ~Guard() {
-      flex::destroyHostComputeParams(p);
-    }
-  } guard{params};
+void JobPlanStepHostCompute::construct(LaunchContext& ctx,
+                                       const SpyreStream& stream) const {
+  if (ctx.correction_preparation) {
+    ctx.correction_preparation->producers.push_back(describeCorrection(ctx));
+    return;
+  }
+  auto producer = describeCorrection(ctx);
+
+  std::unique_ptr<flex::HostComputeParams,
+                  decltype(&flex::destroyHostComputeParams)>
+      params(flex::createHostComputeParams(handle_.get(), correction_size_,
+                                           input_buffer_,
+                                           std::move(producer.args)),
+             flex::destroyHostComputeParams);
 
   // Flex RuntimeStream::launchOperation(const HostComputeParams*) resolves
   // arguments and calls deeptools::processComputeOnHostCommand[Fast] inline
-  // before returning this fully written buffer (Flex #1990,
-  // src/runtime_stream/runtime_stream.cpp). This is not queued work on S_prep:
-  // caller ordering makes the bytes ready before S_dev receives the consuming
-  // ComputeParams, regardless of whether hazard tracking is enabled.
-  // Shared ownership then keeps the bytes alive through upload completion.
+  // before returning this fully written buffer. This is not queued work on
+  // S_prep: caller ordering makes the bytes ready before S_dev receives the
+  // consuming ComputeParams, regardless of whether hazard tracking is enabled.
+  // The buffer owns its lease, so the storage stays valid until the upload or
+  // compute that reads it has finished.
   std::shared_ptr<flex::HostComputeBuffer> host_buffer(
-      stream.launchHostCompute(params), flex::destroyHostComputeBuffer);
-
-  // Enforce that the host buffer correction size matches the expected device
-  // allocation size.
-  TORCH_DCHECK_EQ(host_buffer->size(), device_address_.total_size());
+      stream.launchHostCompute(params.get()), flex::destroyHostComputeBuffer);
 
   // A symbolic loop's correction holds one slot per candidate iteration and
   // the device reads slot k at iteration k only, so the upload stops after the
@@ -471,9 +514,8 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // the cut was measured against a separate upload only, and a batched
   // correction keeps the path it has.
   size_t upload_bytes = host_buffer->size();
-  bool cut = symbolic && !ctx.batch_program_corrections &&
-             loopCorrectionPrefix(ctx, &upload_bytes) &&
-             upload_bytes < host_buffer->size();
+  bool cut = producer.prefix_upload_size.has_value();
+  if (cut) upload_bytes = *producer.prefix_upload_size;
   if (cut) {
     cut = uploadPrefix(stream, *host_buffer, upload_bytes);
   }
@@ -489,35 +531,16 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     return;
   }
 
-  if (ctx.batch_program_corrections) {
-    ctx.program_corrections.push_back(
-        {std::move(host_buffer), std::make_shared<flex::CompositeAddress>(
-                                     device_address_.clone_non_owning())});
-    return;
-  }
-
-  // Create DmaParams to transfer the host buffer.
-  auto* dma_params =
-      flex::createDmaParams(host_buffer->data(), host_buffer->size(),
-                            /*to_device=*/true, &device_address_);
-  dma_params->pipeline_barrier = pipeline_barrier_;
-  // The managed buffer is freed when the callback is destroyed, which happens
-  // after the DMA completes or is cancelled.
-  dma_params->callback = [host_buffer](void*,
-                                       const flex::FlexCallbackMetadata*) {};
-
-  try {
-    stream.launchH2D(dma_params);
-  }
-  catch (...) {
-    flex::destroyDmaParams(dma_params);
-    throw;
-  }
-  flex::destroyDmaParams(dma_params);
-
-  // managed goes out of scope here, leaving the callback with the only
-  // remaining reference to the host buffer. The buffer will be freed when the
-  // callback is destroyed.
+  // The upload is separate from the HostCompute. It carries the buffer as its
+  // owner and transfers exactly correction_size_ bytes.
+  std::unique_ptr<flex::DmaParams, decltype(&flex::destroyDmaParams)>
+      dma_params(flex::createDmaParams(host_buffer->data(), host_buffer->size(),
+                                       true, &device_address_, nullptr, nullptr,
+                                       /*use_compute_pipeline=*/false,
+                                       pipeline_barrier_, false, std::nullopt,
+                                       host_buffer),
+                 flex::destroyDmaParams);
+  stream.launchH2D(dma_params.get());
 }
 
 void JobPlanStepHostCompute::write(std::ostream& os) const {

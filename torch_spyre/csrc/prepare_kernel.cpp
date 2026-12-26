@@ -800,15 +800,25 @@ std::unique_ptr<JobPlan> JobPlanBuilder::translateJobExecPlan() {
     pinned_buffers.push_back(std::move(tensor));
   }
 
+  // Keep device allocations independently owned by in-flight correction
+  // preparations.
+  auto allocation_owner = std::make_shared<std::vector<flex::CompositeAddress>>(
+      std::move(job_allocation_));
+  std::vector<flex::CompositeAddress> allocation_views;
+  for (const auto& address : *allocation_owner) {
+    allocation_views.push_back(address.clone_non_owning());
+  }
+
   // Create and return the JobPlan
   // Use brace initialization to construct JobPlan with moved members
   return std::make_unique<JobPlan>(
-      JobPlan{std::move(steps),            // steps
-              std::move(job_allocation_),  // job_allocation
-              {},                          // expected_input_shapes
-              std::move(pinned_buffers),   // pinned_buffers
+      JobPlan{std::move(steps),             // steps
+              std::move(allocation_views),  // job_allocation
+              {},                           // expected_input_shapes
+              std::move(pinned_buffers),    // pinned_buffers
               std::move(inits_),
-              dynamic_size_});
+              dynamic_size_,
+              std::move(allocation_owner)});
 }
 
 JobPlanBuilder::ValidationResult JobPlanBuilder::validate(
