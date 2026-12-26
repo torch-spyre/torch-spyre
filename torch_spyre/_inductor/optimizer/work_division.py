@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import math
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import sympy
 
@@ -118,12 +122,41 @@ class TileSpec:
         )
 
 
-@dataclass
-class CoreDivisionAndTiling:
-    """One permissible core-division of a buffer's producing op.
+@dataclass(frozen=True)
+class CoreDivision:
+    """How work divides across cores (parallelism only), keyed by iteration
+    symbol: one factor per entry.
 
-    ``splits`` is keyed by the producer's iteration symbols -- one entry per
-    axis with a split factor.
+    The entries are kept as given and in the order given, a factor of 1
+    included; a symbol with no entry is not split. The solver's candidate
+    (:class:`CoreDivisionAndTiling`) and a committed ownership
+    (``op_spec.AssignedCoreDivision``) both hold one. Two divisions are equal when
+    their entries are equal, in order.
+
+    ``work_division.OpCoreDivision`` is the division of one op over that op's
+    axes: only the split axes, in the op's axis order, each with its extent and
+    role. ``CoreDivision.create(op_division.by_symbol())`` is that division in
+    this form."""
+
+    factors: tuple[tuple[sympy.Symbol, int], ...] = ()
+
+    @classmethod
+    def create(cls, splits: Mapping[sympy.Symbol, int]) -> CoreDivision:
+        """The division that symbol-keyed ``splits`` describe."""
+        return cls(tuple(splits.items()))
+
+    def by_symbol(self) -> dict[sympy.Symbol, int]:
+        """The factor of each entry, keyed by its iteration symbol."""
+        return dict(self.factors)
+
+
+@dataclass(frozen=True)
+class CoreDivisionAndTiling:
+    """One permissible core division of a buffer's producing op, with a tiling.
+
+    ``core_division`` is the split across cores, keyed by the producer's
+    iteration symbols; ``splits`` reads it as a dict, one entry per axis with a
+    split factor.
     ``reduction_syms`` names the subset of those keys that split a reduction
     axis rather than an output axis.
     ``tiling`` pairs a coarse tiling onto this division as one candidate. The
@@ -134,10 +167,34 @@ class CoreDivisionAndTiling:
     carry both and be matched the same way. Empty when untiled.
     """
 
-    splits: dict[sympy.Symbol, int] = field(default_factory=dict)
+    core_division: CoreDivision = field(default_factory=CoreDivision)
     reduction_syms: frozenset[sympy.Symbol] = field(default_factory=frozenset)
     tiling: TileSpec = field(default_factory=TileSpec)
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+
+    @classmethod
+    def create(
+        cls,
+        splits: Mapping[sympy.Symbol, int] | None = None,
+        reduction_syms: Collection[sympy.Symbol] = frozenset(),
+        tiling: TileSpec | None = None,
+        tile_splits: tuple[tuple[sympy.Symbol, int], ...] = (),
+    ) -> "CoreDivisionAndTiling":
+        """The candidate that symbol-keyed ``splits`` describe. Every entry of
+        ``splits`` becomes a factor of the core division, as given and in its
+        order."""
+        return cls(
+            core_division=CoreDivision.create({} if splits is None else splits),
+            reduction_syms=frozenset(reduction_syms),
+            tiling=TileSpec() if tiling is None else tiling,
+            tile_splits=tile_splits,
+        )
+
+    @cached_property
+    def splits(self) -> dict[sympy.Symbol, int]:
+        """The factor of each split axis, keyed by its iteration symbol. Every
+        read returns the same dict, so it must not be changed."""
+        return self.core_division.by_symbol()
 
     @property
     def cores_used(self) -> int:

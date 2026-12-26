@@ -77,7 +77,7 @@ from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
     OpSpec,
     TensorArg,
-    TensorWorkDivision,
+    AssignedCoreDivision,
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
@@ -1029,7 +1029,7 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
 def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
     kv, batch = Symbol("kv"), Symbol("batch")
     producer = SimpleNamespace(
-        iteration_space_ownership=TensorWorkDivision(
+        iteration_space_ownership=AssignedCoreDivision.create(
             {kv: 8, batch: 4},
             {kv: floor(_CORE_ID / 4), batch: Mod(_CORE_ID, 4)},
             num_cores=32,
@@ -1558,7 +1558,7 @@ def test_q_rope_ownership_keeps_the_whole_pair_in_its_slice(pair_extent, offset)
 def test_diagonal_access_cannot_become_a_complete_relayout_source():
     loop = Symbol("loop")
     owner = Mod(_CORE_ID, 2)
-    division = TensorWorkDivision({loop: 2}, {loop: owner}, num_cores=2)
+    division = AssignedCoreDivision.create({loop: 2}, {loop: owner}, num_cores=2)
     diagonal = PerCoreView(((0, 2), (1, 2)), ((0, owner), (1, owner)), num_cores=2)
 
     # Projection may describe a diagonal read. It does not authorize treating
@@ -2158,7 +2158,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
     old, inner, outer = Symbol("old"), Symbol("inner"), Symbol("outer")
     remapped = replace(
         base,
-        work_division=TensorWorkDivision({old: 16}, {old: Mod(_CORE_ID, 16)}),
+        work_division=AssignedCoreDivision.create({old: 16}, {old: Mod(_CORE_ID, 16)}),
     )
     assert remapped.work_division is not None
     remapped.work_division = remap_work_division(
@@ -4108,12 +4108,12 @@ def test_relayout_codegen_wraps_only_a_contracted_operation_frame(
     correction with explicit domains end-to-end in torch-spyre#5716.
     """
     row, feature = Symbol("row"), Symbol("feature")
-    source = TensorWorkDivision(
+    source = AssignedCoreDivision.create(
         {row: source_cores // 2, feature: 2},
         {row: floor(_CORE_ID / 2), feature: Mod(_CORE_ID, 2)},
         num_cores=source_cores,
     )
-    destination = TensorWorkDivision(
+    destination = AssignedCoreDivision.create(
         {row: destination_cores, feature: 1},
         {row: _CORE_ID, feature: Integer(0)},
         num_cores=destination_cores,
