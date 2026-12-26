@@ -69,6 +69,7 @@ from .loop_facts import (
     in_built_node,
     is_looped,
     loop_depth,
+    loop_variables,
     pending_levels,
     runs_once_outside_loops,
     strict_loop_vars,
@@ -83,22 +84,18 @@ def _advancing_level(op: Operation, dep: MemoryDep) -> int | None:
 
     Liveness only needs to know whether the write depends on a level's variable,
     not its affine step, so this never raises: a non-affine use is still a per-trip
-    dependence. The variables are the ``dim_hints`` entries that carry a
-    ``loop_var_range``, outermost first, paired with the op's ``loop_depth`` levels
-    as in ``loop_facts._index_advance``. When their count differs from the depth the
-    pairing of variable to level is unknown, and so is a strict op that lists none
-    (a compiler bug that codegen reports with its own message): both widen to the
-    outermost loop, the safe direction. A non-strict op with no variable has none in
-    its index and does not widen.
+    dependence. The variables are ``loop_facts.loop_variables``, outermost first,
+    paired with the op's ``loop_depth`` levels as in ``loop_facts._index_advance``.
+    When their count differs from the depth the pairing of variable to level is
+    unknown, and so is a strict op that lists none (a compiler bug that codegen
+    reports with its own message): both widen to the outermost loop, the safe
+    direction. A non-strict op with no variable has none in its index and does not
+    widen.
     """
     if not is_looped(op):
         return None
     depth = loop_depth(op)
-    variables = [
-        h.loop_var
-        for h in getattr(op, "dim_hints", None) or ()
-        if h.loop_var is not None and h.loop_var_range is not None
-    ]
+    variables = loop_variables(op)
     if not variables:
         return 0 if strict_loop_vars(op) else None
     if len(variables) != depth:

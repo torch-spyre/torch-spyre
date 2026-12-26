@@ -386,9 +386,11 @@ def test_a_for_each_tile_op_that_lists_no_loop_variable_has_no_advance():
 
 
 def test_a_shim_op_with_no_index_advance_is_loud():
+    """A shim op that lists no loop variable raises in ``_index_tile_advance``
+    (``loop_facts``); what still reaches here is an access with no dependency."""
     kernel = _kernel_for(_shim(), reads=[_dep("arg0_1", 512 * u0)])
     kernel._index_tile_advance = lambda tensor, is_input, name: None
-    with _patched_v(), pytest.raises(RuntimeError, match="loop variable"):
+    with _patched_v(), pytest.raises(RuntimeError, match="no dependency"):
         kernel._tile_advance(None, True, "arg0_1")
 
 
