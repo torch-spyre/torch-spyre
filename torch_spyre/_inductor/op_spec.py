@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import Mapping
 import dataclasses
 import functools
 import math
@@ -29,6 +31,7 @@ import torch
 from torch_spyre import _C
 
 from .constants import IDENTITY_OP
+from .optimizer.work_division import CoreDivision
 
 
 LX_RELAYOUT_INFO_KEY = "lx_relayout_certified"
@@ -175,19 +178,122 @@ class DebugHandle:
         }
 
 
+class CoreAssignment(ABC):
+    """How physical cores take the slices of a ``CoreDivision``: the
+    strategy an :class:`AssignedCoreDivision` derives its owner expressions
+    with."""
+
+    @abstractmethod
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
+        """The slice of each entry of ``division`` that core ``core_id`` owns,
+        over ``num_cores`` physical cores."""
+
+
 @dataclasses.dataclass(frozen=True)
-class TensorWorkDivision:
-    """Tensor ownership expressed in operation-loop symbols.
+class RadixAssignment(CoreAssignment):
+    """Cores count through the slices of ``order``, its first loop fastest
+    (``core_mapping.core_to_slice_mapping``). ``contiguous`` names one loop of
+    ``order`` to count first instead, so that its slices land on adjacent
+    cores."""
 
-    Both mappings have the same symbol keys. ``work_slices`` gives each loop's
-    split count and ``core_id_to_work_slice`` maps the free symbol ``core_id``
-    to that loop's owned slice. ``num_cores`` is the physical domain of that
-    mapping; it can exceed the logical slice count for replicated ownership.
-    """
+    order: tuple[Symbol, ...]
+    contiguous: Symbol | None = None
 
-    work_slices: dict[Symbol, int]
-    core_id_to_work_slice: dict[Symbol, Expr]
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
+        # core_mapping imports this module.
+        from .core_mapping import core_to_slice_mapping
+
+        splits = division.by_symbol()
+        return core_to_slice_mapping(
+            self.order,
+            tuple(int(splits.get(symbol, 1)) for symbol in self.order),
+            num_cores,
+            contiguous_dim=(
+                None if self.contiguous is None else self.order.index(self.contiguous)
+            ),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class PartitionAssignment(CoreAssignment):
+    """Each slice of the loops in ``order`` is owned by one contiguous group of
+    ``num_cores // slices`` cores, the first loop of ``order`` varying fastest
+    (``core_mapping.derive_partition_mapping``). A loop that is not in
+    ``order`` has one slice, which every core owns."""
+
+    order: tuple[Symbol, ...]
+
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
+        # core_mapping imports this module.
+        from .core_mapping import derive_partition_mapping
+
+        splits = division.by_symbol()
+        mapping = derive_partition_mapping(
+            self.order,
+            tuple(int(splits[symbol]) for symbol in self.order),
+            num_cores,
+        )
+        return {symbol: mapping.get(symbol, Integer(0)) for symbol in splits}
+
+
+@dataclasses.dataclass(frozen=True)
+class ExplicitAssignment(CoreAssignment):
+    """The owner expression of each loop, as given. For an ownership that no
+    other assignment derives: one read back from a physical view, composed with
+    another (a fused or realigned loop), or restricted to some of its loops."""
+
+    slots: tuple[tuple[Symbol, Expr], ...]
+
+    def owners(self, division: CoreDivision, num_cores: int) -> dict[Symbol, Expr]:
+        return dict(self.slots)
+
+
+@dataclasses.dataclass(frozen=True)
+class AssignedCoreDivision:
+    """A core division committed to cores: a tensor's ownership, expressed in
+    operation-loop symbols.
+
+    ``division`` gives each loop its split count; ``work_slices`` reads it by
+    loop symbol. An ownership committed on an op has a count for every loop of
+    the op, 1 included. One read from a physical view has only the loops that
+    divide the tensor. ``assignment`` is how the cores take those slices, and
+    ``core_id_to_work_slice`` is what it derives: for each loop, the slice that
+    core ``core_id`` owns. Both mappings have the same symbol keys.
+    ``num_cores`` is the physical domain of that mapping; ``None`` means the
+    product of the split counts, and it can exceed that product when several
+    cores own the same slice."""
+
+    division: CoreDivision
+    assignment: CoreAssignment
     num_cores: int | None = None
+
+    @classmethod
+    def create(
+        cls,
+        work_slices: Mapping[Symbol, int],
+        core_id_to_work_slice: Mapping[Symbol, Expr],
+        num_cores: int | None = None,
+    ) -> AssignedCoreDivision:
+        """The ownership that symbol-keyed split counts and owner expressions
+        describe, with an :class:`ExplicitAssignment`."""
+        return cls(
+            CoreDivision.create(work_slices),
+            ExplicitAssignment(tuple(core_id_to_work_slice.items())),
+            num_cores,
+        )
+
+    @functools.cached_property
+    def work_slices(self) -> dict[Symbol, int]:
+        """Each loop's split count, keyed by its symbol. Every read returns the
+        same dict, so it must not be changed."""
+        return self.division.by_symbol()
+
+    @functools.cached_property
+    def core_id_to_work_slice(self) -> dict[Symbol, Expr]:
+        """The slice of each loop that core ``core_id`` owns, as the assignment
+        derives it, once. Every read returns the same dict, so it must not be
+        changed."""
+        return self.assignment.owners(self.division, self.physical_core_count)
 
     @property
     def physical_core_count(self) -> int:
@@ -208,29 +314,27 @@ class TensorWorkDivision:
         ownership and are ignored.
         """
 
-        if not isinstance(other, TensorWorkDivision):
+        if not isinstance(other, AssignedCoreDivision):
             return False
         key = self.ownership_key
         return key is not None and key == other.ownership_key
 
     @functools.cached_property
-    def ownership_key(self) -> "tuple | None":
-        """This division's :func:`~.core_mapping.ownership_key`, computed once.
-
-        Cached on the instance, so ``work_slices`` and ``core_id_to_work_slice``
-        must not be changed after the first ownership comparison.
-        """
-        # core_mapping imports this module's TensorWorkDivision.
+    def ownership_key(self) -> tuple | None:
+        """This division's :func:`~.core_mapping.ownership_key`, computed once."""
+        # core_mapping imports this module.
         from .core_mapping import ownership_key
 
         return ownership_key(
             self.work_slices, self.core_id_to_work_slice, self.physical_core_count
         )
 
-    def remap_symbols(self, symbol_mapping: dict[Symbol, Symbol]) -> TensorWorkDivision:
+    def remap_symbols(
+        self, symbol_mapping: dict[Symbol, Symbol]
+    ) -> AssignedCoreDivision:
         """Return this ownership expressed in remapped loop symbols."""
 
-        return TensorWorkDivision(
+        return AssignedCoreDivision.create(
             {
                 symbol_mapping.get(dim, dim): split
                 for dim, split in self.work_slices.items()
@@ -353,7 +457,7 @@ class TensorArg:
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
-    work_division: TensorWorkDivision | None = None
+    work_division: AssignedCoreDivision | None = None
     kernel_local: bool = False
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0

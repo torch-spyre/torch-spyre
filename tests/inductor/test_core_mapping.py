@@ -56,9 +56,10 @@ from torch_spyre._inductor.core_mapping import (
 from torch_spyre._inductor.op_spec import (
     OpSpec,
     TensorArg,
-    TensorWorkDivision,
+    AssignedCoreDivision,
     LX_RELAYOUT_INFO_KEY,
 )
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.pass_utils import PerCoreView, per_core_views_equal
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 from torch_spyre._inductor.views import (
@@ -153,7 +154,7 @@ def test_default_mapping_preserves_existing_core_order():
 @pytest.mark.parametrize("slot", [sympy.Rational(1, 2), sympy.Symbol("unresolved")])
 def test_owner_slots_must_be_concrete_integers(slot):
     dim = sympy.Symbol("dim")
-    division = TensorWorkDivision({dim: 2}, {dim: slot}, num_cores=2)
+    division = AssignedCoreDivision.create({dim: 2}, {dim: slot}, num_cores=2)
     with pytest.raises(ValueError, match="non-integral"):
         division.to_core_slices(2)
     assert not core_mappings_equal({dim: slot}, {dim: slot}, 2)
@@ -403,7 +404,9 @@ def test_aligned_split_segment_count(split, bases, segments):
 def test_fused_decomposition_is_exact_and_bounded(
     extent, split, device_size, accepted, owner
 ):
-    division = TensorWorkDivision({_FUSED: split}, {_FUSED: _CORE_ID}, num_cores=split)
+    division = AssignedCoreDivision.create(
+        {_FUSED: split}, {_FUSED: _CORE_ID}, num_cores=split
+    )
     reasons = []
     result = core_mapping_module.decompose_fused_split_view(
         _FUSED,
@@ -510,15 +513,15 @@ def test_owner_maps_compare_physical_owners_not_sympy_spelling():
     head, local = sympy.symbols("head local")
     same = _CORE_ID - 4 * sympy.floor(_CORE_ID / 4)
     reordered = sympy.floor(_CORE_ID / 2)
-    left = TensorWorkDivision(
+    left = AssignedCoreDivision.create(
         {head: 4, local: 1}, {head: sympy.Mod(_CORE_ID, 4), local: sympy.S.Zero}
     )
-    equivalent = TensorWorkDivision({head: 4}, {head: same}, num_cores=4)
+    equivalent = AssignedCoreDivision.create({head: 4}, {head: same}, num_cores=4)
 
     assert left.physical_core_count == 4
     assert left != equivalent and left.same_ownership(equivalent)
     assert not left.same_ownership(
-        TensorWorkDivision({head: 4}, {head: reordered}, num_cores=4)
+        AssignedCoreDivision.create({head: 4}, {head: reordered}, num_cores=4)
     )
 
     view = PerCoreView(((0, 4),), ((0, sympy.Mod(_CORE_ID, 4)),), num_cores=8)
@@ -558,7 +561,7 @@ def test_shared_lx_buffer_keeps_owners_across_different_operation_dims():
     producer_division = finalize_tensor_work_divisions(
         {producer_extra: (8, 2), producer_shared: (8, 2)},
         [
-            TensorWorkDivision(
+            AssignedCoreDivision.create(
                 {producer_shared: 2},
                 {producer_shared: owners},
                 num_cores=4,
@@ -568,7 +571,7 @@ def test_shared_lx_buffer_keeps_owners_across_different_operation_dims():
     consumer_division = finalize_tensor_work_divisions(
         {consumer_shared: (8, 2), consumer_extra: (8, 2)},
         [
-            TensorWorkDivision(
+            AssignedCoreDivision.create(
                 {consumer_shared: 2},
                 {consumer_shared: owners},
                 num_cores=4,
@@ -599,7 +602,7 @@ def test_operation_mapping_preserves_a_satisfying_default_map():
     core_id = sympy.Symbol("core_id")
     iteration_space = {batch: (8, 2), head: (16, 4)}
     default = derive_core_mapping((batch, head), (2, 4), 8)
-    division = TensorWorkDivision(
+    division = AssignedCoreDivision.create(
         {head: 4},
         {head: sympy.Mod(sympy.floor(core_id / 2), 4)},
         num_cores=8,
@@ -612,12 +615,12 @@ def test_operation_mapping_rejects_conflicting_lx_tensor_owners():
     shared, extra = sympy.symbols("shared extra")
     core_id = sympy.Symbol("core_id")
     divisions = [
-        TensorWorkDivision(
+        AssignedCoreDivision.create(
             {shared: 2},
             {shared: sympy.Mod(core_id, 2)},
             num_cores=4,
         ),
-        TensorWorkDivision(
+        AssignedCoreDivision.create(
             {shared: 2},
             {shared: sympy.floor(core_id / 2)},
             num_cores=4,
@@ -701,7 +704,9 @@ def test_relayouts_are_finished_on_the_operation_split_space():
     tensor = {"size": [2, 64], "coordinates": [head, sympy.S.Zero]}
 
     def division(split, slot, num_cores):
-        return TensorWorkDivision({head: split}, {head: slot}, num_cores=num_cores)
+        return AssignedCoreDivision.create(
+            {head: split}, {head: slot}, num_cores=num_cores
+        )
 
     source = division(2, sympy.Mod(_CORE_ID, 2), 2)
     wide = division(2, sympy.floor(_CORE_ID / 16), 32)
@@ -763,9 +768,11 @@ def test_relayout_schedule_keeps_the_physical_destination_domain(
         "size": [4, 64],
         "coordinates": [sympy.floor(dim / 64), sympy.Mod(dim, 64)],
     }
-    source = TensorWorkDivision({dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8)
+    source = AssignedCoreDivision.create(
+        {dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8
+    )
     destination_slot = sympy.floor(_CORE_ID / (destination_cores // destination_slices))
-    destination = TensorWorkDivision(
+    destination = AssignedCoreDivision.create(
         {dim: destination_slices},
         {dim: destination_slot},
         num_cores=destination_cores,
@@ -882,7 +889,7 @@ def test_planner_and_sdsc_use_the_same_mapping(monkeypatch, op, dim_splits):
     writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
     monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
     ownership = pass_utils_module.make_iteration_space_ownership(
-        FakeComputedBuffer(op), splits
+        FakeComputedBuffer(op), CoreDivision.create(splits)
     )
     assert ownership.num_cores == math.prod(dim_splits)
     assert dataclasses.replace(
@@ -998,7 +1005,7 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
         monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
         splits = {batch: 2, stick: 2, reduction: 8}
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), splits
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
         planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, 32)
         assert planned == codegen
@@ -1058,7 +1065,7 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     with pass_utils_module.config.patch(k_fast_plain_reductions=True):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), splits
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     dims = tuple(sizes)
     num_cores = math.prod(splits.values())
@@ -1109,7 +1116,7 @@ def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
     with pass_utils_module.config.patch(k_fast_conv2d=k_fast):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), splits
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (i, channel), 8)
     planned = _mapping_coordinates(ownership.core_id_to_work_slice, (i, channel), 8)
@@ -1172,7 +1179,7 @@ def test_split_k_gets_one_core_order_in_planner_and_codegen(monkeypatch, op, k_f
     with pass_utils_module.config.patch(k_fast_topk=k_fast):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(), splits
+            FakeComputedBuffer(), CoreDivision.create(splits)
         )
     rows, ks = splits[row], splits[k]
     codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (row, k), rows * ks)
@@ -1361,7 +1368,9 @@ def test_stride_selected_compound_view_matches_actual_owned_values(reverse, capt
     view, partial, representable = pass_utils_module._per_core_view_from_prep(
         prep,
         {flat: split},
-        ownership=TensorWorkDivision({flat: split}, {flat: owner}, num_cores=split),
+        ownership=AssignedCoreDivision.create(
+            {flat: split}, {flat: owner}, num_cores=split
+        ),
     )
     assert not partial
     if not representable:
@@ -1479,7 +1488,7 @@ def test_fused_split_view_checks_complete_owned_tuple(feature_owned):
         k_fast_indexed=index.free_symbols,
         **kwargs,
     )
-    ownership = TensorWorkDivision(splits, slots, num_cores=32)
+    ownership = AssignedCoreDivision.create(splits, slots, num_cores=32)
     view, partial, representable = pass_utils_module._per_core_view_from_prep(
         prep,
         splits,
@@ -1554,7 +1563,7 @@ def test_fused_view_keeps_sticks_whole(flat_split):
     head, flat = sympy.symbols("head flat", integer=True, nonnegative=True)
     prep, _ = _prepare_compound_axis_view({head: 16, flat: 512}, 512 * head + flat)
     splits = {head: 1, flat: flat_split}
-    ownership = TensorWorkDivision(
+    ownership = AssignedCoreDivision.create(
         splits,
         {head: sympy.Integer(0), flat: sympy.Mod(_CORE_ID, flat_split)},
         flat_split,

@@ -541,7 +541,7 @@ from torch_spyre._inductor.op_spec import (
     ProvenanceTransform,
     SourceLoc,
     TensorArg,
-    TensorWorkDivision,
+    AssignedCoreDivision,
     UnimplementedOp,
     spyre_constant_tensor,
 )

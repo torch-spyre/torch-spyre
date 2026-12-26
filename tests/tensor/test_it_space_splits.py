@@ -27,7 +27,7 @@ import torch
 from torch._inductor.dependencies import MemoryDep
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.op_spec import AssignedCoreDivision
 from torch_spyre._inductor.pass_utils import (
     apply_splits_from_index_coeff,
     finalize_work_division_for_scheduler,
@@ -274,7 +274,7 @@ class TestItSpaceSplits(TestCase):
                 self.read_writes = type(
                     "ReadWrites", (), {"writes": [write], "reads": []}
                 )()
-                self.iteration_space_ownership = TensorWorkDivision(
+                self.iteration_space_ownership = AssignedCoreDivision.create(
                     {i0: 2, i1: 4}, {i0: sympy.Integer(0), i1: sympy.Integer(0)}
                 )
 
@@ -311,7 +311,7 @@ class TestItSpaceSplits(TestCase):
                 self.read_writes = type(
                     "ReadWrites", (), {"writes": [write], "reads": []}
                 )()
-                self.iteration_space_ownership = TensorWorkDivision(
+                self.iteration_space_ownership = AssignedCoreDivision.create(
                     {i0: 2, i1: 4}, {i0: sympy.Integer(0), i1: sympy.Integer(0)}
                 )
 

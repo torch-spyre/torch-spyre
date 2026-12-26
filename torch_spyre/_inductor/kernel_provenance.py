@@ -47,7 +47,7 @@ from torch_spyre._inductor.op_spec import (
     LoopSpec,
     OpSpec,
     TensorArg,
-    TensorWorkDivision,
+    AssignedCoreDivision,
 )
 
 
@@ -84,7 +84,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "name": "str | None",
     "device_tile_advance_expr": "Expr | None",
     "element_arrangement": "ElementArrangement",
-    "work_division": "TensorWorkDivision | None",
+    "work_division": "AssignedCoreDivision | None",
     "kernel_local": "bool",
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
@@ -93,9 +93,11 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "stride_map": "list[int] | None",
     "mask_value": "float | None",
 }
-_EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
-    "work_slices": "dict[Symbol, int]",
-    "core_id_to_work_slice": "dict[Symbol, Expr]",
+# A tensor's work division. Its canonical form is the ``work_slices``,
+# ``core_id_to_work_slice`` and ``num_cores`` it reads from these fields.
+_EXPECTED_ASSIGNED_CORE_DIVISION_SCHEMA = {
+    "division": "CoreDivision",
+    "assignment": "CoreAssignment",
     "num_cores": "int | None",
 }
 _EXPECTED_LOOP_SPEC_SCHEMA = {
@@ -230,7 +232,7 @@ def _validate_finalized_schema() -> None:
     schemas = (
         (OpSpec, _EXPECTED_OP_SPEC_SCHEMA),
         (TensorArg, _EXPECTED_TENSOR_ARG_SCHEMA),
-        (TensorWorkDivision, _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA),
+        (AssignedCoreDivision, _EXPECTED_ASSIGNED_CORE_DIVISION_SCHEMA),
         (LoopSpec, _EXPECTED_LOOP_SPEC_SCHEMA),
     )
     for schema, expected_schema in schemas:

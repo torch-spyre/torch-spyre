@@ -46,6 +46,7 @@ from .loop_facts import (
     read_advance,
     strict_loop_vars,
 )
+from .optimizer.work_division import CoreDivision
 from .pass_utils import copy_op_metadata
 from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
 from .views import tile_advance_refusal
@@ -589,7 +590,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
             # `candidates` comes from the solver menu, filtered by
             # WorkDivisionContext.is_legal including transport representability.
             candidate = copy.copy(consumer)
-            commit_iteration_space_ownership(candidate, splits)
+            commit_iteration_space_ownership(candidate, CoreDivision.create(splits))
             direct_op, _ = _prove_matmul_direct_read(candidate, copy_op, record)
             if direct_op is None:
                 break
