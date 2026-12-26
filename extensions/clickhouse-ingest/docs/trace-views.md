@@ -25,6 +25,35 @@ Signals are named by run props (`role.total|wait|compute|busy`, `agg.<signal>`);
 into a `benchmarks` bundle, one results file per (rank, prompt, repeat) (the writer folds rows of one benchmark within a file), then
 `results --from-bundle DIR`. The description format is in the module docstring; `tests/trace_fixture.py` is a worked example.
 
+## The serve-step producer (`step_trace`)
+
+A serve run's step axis needs no profiler. `vllm serve --enable-logging-iteration-details` logs one line per engine iteration into
+the case's `<case>_server.log`, and `step_trace` turns those lines into a description for the command above -- three commands end to end:
+
+```
+python -m spyre_clickhouse_ingest.step_trace CASE_server.log --out DIR --case CASE --world-size N
+python -m spyre_clickhouse_ingest.trace_bundle DIR/trace.json --out BUNDLE --artifact-id UUID --arch ARCH
+python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
+```
+
+| it writes | holds |
+|---|---|
+| `step_ms` (role `total`, rule `max`) | the engine iteration, host and device together -- *not* `torch_spyre_ms`, which is the region inside a step |
+| `ctx_requests`, `ctx_tokens`, `gen_requests`, `gen_tokens` | unitless counts of what the iteration was asked to do; no role, they are what tells a slow prefill from a slow decode |
+| `kind` | `ttft` when the iteration admitted any context request (continuous batching lets one carry both), else `itl` |
+| `cold` | the first step of each kind: the first token pays the prefill, the first decode step pays the expansion |
+
+**One rank, whatever the tensor parallelism.** One engine process logs these, so the trace is rank 0 alone and
+`v_bench_rank_coverage` reports a `tp4` case as 1 of 4 present. That is the honest state; the per-rank, per-kernel half needs real
+traces. **One engine, too:** two engines logging into one file are two step series, and a mixed log is refused unless `--engine` names
+one. A log holding two server runs (the iteration counter restarts) is refused outright.
+
+Dropped and counted, never silently: an iteration marked `(dummy)` is a step the scheduler synthesised rather than work the model did,
+and vLLM's timing half is conditional, so an iteration can be logged with no elapsed time at all. Neither is a step. The engine's own
+counter runs across both kinds, so each kind is re-indexed from zero -- schema 87 wants `(kind, step_index)` unique within a rank.
+Note that `v_bench_step_records.step` numbers only `itl`: every prefill step is labelled `ttft`, so select a particular one by
+`step_index`.
+
 ## The optional span table (90)
 
 A sandbox seeded from prod fills the table by itself: seeding is an INSERT SELECT into `benchmark_runs`, which fires the MV. `mv_bench_span_values` copies the unnested spans of every `benchmark_runs` row inserted after it exists. Create it before the first span
