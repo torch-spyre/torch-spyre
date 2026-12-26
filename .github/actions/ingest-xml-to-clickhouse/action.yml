@@ -53,6 +53,13 @@ inputs:
       run passes lab); it cannot tell which code produced the results. Setting it without bench-dir is an error.
     required: false
     default: ''
+  bench-env-only:
+    description: >
+      With bench-dir, write the environment alone: fingerprint, cleanliness and placement, no
+      benchmarks, no benchmark_runs and no verdict. For a leg whose measurements land as XML because
+      a bundle carries no per-kernel rows, so the two ingests sit side by side without duplicating a run.
+    required: false
+    default: ''
   perf:
     description: vLLM run context, one k=v per line (model, tensor_parallel, head_sha, ...).
     required: false
@@ -385,6 +392,7 @@ runs:
         BENCH_DIR_IN: ${{ inputs.benchmarks-dir }}
         TABLES_DIR_IN: ${{ inputs.tables-dir }}
         BENCH_RESULTS_IN: ${{ inputs.bench-dir }}
+        BENCH_ENV_ONLY_IN: ${{ inputs.bench-env-only }}
         CHANNEL_TRUST_IN: ${{ inputs.channel-trust }}
         PERF_IN: ${{ inputs.perf }}
         WORKFLOW_IN: ${{ inputs.workflow }}
@@ -439,6 +447,7 @@ runs:
         else ARGS+=(--xml-dir "${XML_DIR_IN}")
         fi
         [ -n "${BENCH_RESULTS_IN}" ] && [ -n "${CHANNEL_TRUST_IN}" ] && ARGS+=(--channel-trust "${CHANNEL_TRUST_IN}")
+        [ -n "${BENCH_RESULTS_IN}" ] && [ "${BENCH_ENV_ONLY_IN}" = true ] && ARGS+=(--bench-env-only)
         [ -n "${VLLM_DIR_IN}${SENDNN_IN}${BENCH_DIR_IN}${TABLES_DIR_IN}${BENCH_RESULTS_IN}" ] && \
           ARGS+=(--run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
         while IFS= read -r kv; do

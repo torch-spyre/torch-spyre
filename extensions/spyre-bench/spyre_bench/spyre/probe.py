@@ -28,6 +28,22 @@ from spyre_bench import pinning_plan
 
 KHZ_PER_GHZ = 1_000_000
 CPU_MODEL_KEYS = ("model name", "cpu", "Model")  # x86_64/aarch64, ppc64le, device-tree arm
+# DMI's stand-ins for a field the board never had flashed; a placeholder is not a fact.
+DMI_PLACEHOLDERS = frozenset(
+    (
+        "to be filled by o.e.m.",
+        "default string",
+        "system product name",
+        "system manufacturer",
+        "not specified",
+        "not applicable",
+        "unknown",
+        "none",
+        "n/a",
+        "o.e.m.",
+        "oem",
+    )
+)
 
 
 def _text(path):
@@ -64,6 +80,49 @@ def host_facts(sys_root="/sys"):
     if len(per_socket) == 1:
         out["env.fp.host.cores_per_socket"] = str(per_socket.pop())
     return out
+
+
+def _named(value):
+    """A DMI/device-tree string, or None when it is blank, NUL-padded empty or a known placeholder."""
+    got = (value or "").replace("\x00", "").strip()
+    return got if got and got.lower() not in DMI_PLACEHOLDERS else None
+
+
+def _dmi(sys_root):
+    """(vendor, product) from SMBIOS, which x86_64 and aarch64 hosts expose."""
+    root = Path(sys_root) / "class/dmi/id"
+    return _named(_text(root / "sys_vendor")), _named(_text(root / "product_name"))
+
+
+def _device_tree(proc_root):
+    """(vendor, product) from the device tree, which is where ppc64le names the machine."""
+    root = Path(proc_root) / "device-tree"
+    return _named(_text(root / "vendor")), _named(_text(root / "model"))
+
+
+def _sysinfo(proc_root):
+    """(vendor, product) from /proc/sysinfo, which is where s390x names the machine."""
+    fields = {}
+    for line in (_text(Path(proc_root) / "sysinfo") or "").splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields.setdefault(key.strip(), value.strip())
+    model = " ".join(x for x in (fields.get("Type"), fields.get("Model")) if x)
+    return _named(fields.get("Manufacturer")), _named(model)
+
+
+def chassis_facts(sys_root="/sys", proc_root="/proc"):
+    """env.fp.host.vendor and env.fp.host.product: who built the machine, and which model it is.
+
+    Two hosts can agree on CPU model, kernel, OS and topology and still be different machines --
+    a Supermicro and a Foxconn chassis cool and clock differently -- so without these the fingerprint
+    cannot tell them apart. Each architecture names itself somewhere else, so the first source that
+    answers wins; a host where none does leaves both keys absent rather than guessing.
+    """
+    for vendor, product in (_dmi(sys_root), _device_tree(proc_root), _sysinfo(proc_root)):
+        if vendor or product:
+            return {k: v for k, v in (("env.fp.host.vendor", vendor), ("env.fp.host.product", product)) if v}
+    return {}
 
 
 def os_facts(sys_root="/sys", proc_root="/proc", etc_root="/etc"):
@@ -138,7 +197,11 @@ def main(argv=None):
     # No env.fp.device.* keys: nothing here reads card firmware, driver or PCIe.
     # A failed probe must not cost the leg its measurements: exit 0 regardless.
     try:
-        fingerprint = {**host_facts(ns.sys_root), **os_facts(ns.sys_root, ns.proc_root, ns.etc_root)}
+        fingerprint = {
+            **host_facts(ns.sys_root),
+            **chassis_facts(ns.sys_root, ns.proc_root),
+            **os_facts(ns.sys_root, ns.proc_root, ns.etc_root),
+        }
     except (OSError, ValueError):
         fingerprint = {}
     print(json.dumps({"fingerprint": fingerprint, "observations": {}}, sort_keys=True))

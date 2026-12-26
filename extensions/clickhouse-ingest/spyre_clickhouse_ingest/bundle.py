@@ -517,7 +517,16 @@ def _ingest_bench(
              "bundle_url": args.bundle_url}  # fmt: skip
     try:
         out = bench_bundle.ingest(
-            client, db, root, meta, aid, rid, props, report, args.dry_run
+            client,
+            db,
+            root,
+            meta,
+            aid,
+            rid,
+            props,
+            report,
+            args.dry_run,
+            env_only=getattr(args, "bench_env_only", False),
         )
     except BundleError:
         raise

@@ -65,6 +65,10 @@ spec:
     - {key: env.fp.host.smt, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.host.llc_domains, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.host.sub_numa, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2, description: "sub-NUMA clustering on or off; free-form"}
+    # Hashed from v1: two vendors' chassis cool and clock differently, so they are two environments,
+    # not one. A host reporting these forks its env_id and rebuilds its baseline, which is the point.
+    - {key: env.fp.host.vendor, class: environment, role: root, type: string, fingerprint: true, description: "who built the machine (DMI sys_vendor, device-tree vendor, sysinfo Manufacturer)"}
+    - {key: env.fp.host.product, class: environment, role: root, type: string, fingerprint: true, description: "the machine model (DMI product_name, device-tree model, sysinfo Type and Model)"}
     - {key: env.fp.device.numa_node, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2, description: "NUMA node local to the device; free-form string"}
     - {key: env.fp.device.pcie_width, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.device.pcie_gen, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
