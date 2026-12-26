@@ -3294,6 +3294,13 @@ def _const_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
     group and steps one stick of the stick's host dim.  A zero elsewhere (a leading
     ``x[0]`` dim) is not the count dim, so it does not stop that search.
 
+    The same holds for a read that fits inside one stick other than the first:
+    ``[8, 130][:, 97:]`` reads 33 elements of the row's second stick, so the stick
+    variable is absent and the count dim's coordinate is the constant 1.  Both
+    callers, ``compute_restickify_target_layout`` and
+    ``compute_size1_restickify_layout``, take it, so it also serves a size-1
+    restickify of such a read (``x[:, 97:].unsqueeze(-1) * 2.0``).
+
     Only when neither is found does it fall back to the first zero-coordinate dim.
     """
     zeros = [j for j in range(len(idc) - 1) if idc[j] == sympy.S.Zero]
