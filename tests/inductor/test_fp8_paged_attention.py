@@ -1992,13 +1992,11 @@ class TestFp8KvCacheWriteQFP8WT:
     computing the reference matmul, confirming scale correctness end-to-end.
 
     **Cache shape**: ``[NUM_BLOCKS, KV, D, BLOCK_SIZE]`` with the last two dims
-    as the QFP8WT ``[K=D, N=BLOCK_SIZE]`` matrix.  This requires the spyre_mem
-    QFP8WT DCI to support batch outer dimensions (``cpu_sizes[2..]`` beyond the
-    ``[K, N]`` innermost pair) — added in the accompanying ``spyre_mem.cpp``
-    enhancement.
+    as the QFP8WT ``[K=D, N=BLOCK_SIZE]`` matrix.  The cache is allocated with
+    ``zeros_qfp8wt``, and the QFP8WT host transfer in ``spyre_mem.cpp`` handles
+    the outer batch dimensions (the dims before the ``[K, N]`` pair).
 
-    Requires ``torch.ops.spyre.scaled_bmm`` and the QFP8WT batch-DCI
-    enhancement in ``spyre_mem.cpp``.
+    Requires ``torch.ops.spyre.scaled_bmm``.
     """
 
     @pytest.mark.parametrize("block", [0, 1, NUM_BLOCKS - 1])
@@ -2527,14 +2525,7 @@ class TestFp8Qfp8wtBatchTransfer:
         host = ((torch.arange(n) % 251).to(torch.float16).reshape(shape)).to(
             torch.float8_e4m3fn
         )
-        stl = SpyreTensorLayout(
-            list(host.shape),
-            list(host.stride()),
-            torch.float8_e4m3fn,
-            list(range(host.dim())),
-            ElementArrangement.QFP8WT,
-        )
-        dev = spyre_empty_with_layout(host.size(), host.stride(), host.dtype, stl)
+        dev = zeros_qfp8wt(shape)
         copy_tensor(host, dev, non_blocking=False)
         return host, dev
 
@@ -2621,6 +2612,33 @@ class TestFp8Qfp8wtBatchTransfer:
         # permutes the batch or N-strip order is off by ~10.
         torch.testing.assert_close(result.cpu(), expected, atol=3e-1, rtol=0.0)
 
+    @pytest.mark.parametrize("shape", [(2, 128, 128), (3, 2, 128, 64), (128, 128, 128)])
+    def test_batch_dims_not_outermost_is_rejected(self, shape):
+        """A layout without the batch dims first on the device is refused.
+
+        ``(128, 128, 128)`` has a batch extent equal to K, so only the strides
+        tell the layouts apart.
+        """
+        host = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+        layout = SpyreTensorLayout(
+            list(shape),
+            list(host.stride()),
+            torch.float8_e4m3fn,
+            list(range(len(shape))),
+            ElementArrangement.QFP8WT,
+        )
+        dev = spyre_empty_with_layout(
+            host.size(),
+            host.stride(),
+            torch.float8_e4m3fn,
+            layout,
+            device=zeros_qfp8wt((128, 128)).device,
+        )
+        with pytest.raises(RuntimeError, match="batch dimensions outermost"):
+            copy_tensor(host, dev, non_blocking=False)
+        with pytest.raises(RuntimeError, match="batch dimensions outermost"):
+            dev.cpu()
+
     @pytest.mark.parametrize("shape", [(128, 128), (2, 128, 128), (3, 2, 128, 64)])
     def test_non_contiguous_host_is_read_in_logical_order(self, shape):
         """A transposed host view lands on the device as its logical contents."""
@@ -2634,15 +2652,6 @@ class TestFp8Qfp8wtBatchTransfer:
         view = raw.transpose(-1, -2).contiguous().transpose(-1, -2)
         assert not view.is_contiguous()
         expected = view.contiguous()
-        stl = SpyreTensorLayout(
-            list(expected.shape),
-            list(expected.stride()),
-            torch.float8_e4m3fn,
-            list(range(expected.dim())),
-            ElementArrangement.QFP8WT,
-        )
-        dev = spyre_empty_with_layout(
-            expected.size(), expected.stride(), expected.dtype, stl
-        )
+        dev = zeros_qfp8wt(shape)
         copy_tensor(view, dev, non_blocking=False)
         assert torch.equal(dev.cpu().view(torch.uint8), expected.view(torch.uint8))
