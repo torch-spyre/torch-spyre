@@ -2783,6 +2783,129 @@ class TestForEachTileSubStickAdvanceE2E(_DynamoResetTestCase):
             compiled(pool, ids, init)
 
 
+class TestForEachTileTripStartsMidStickE2E(_DynamoResetTestCase):
+    """Tiles whose width along the stick is not a whole number of sticks (#6898).
+
+    A tile of 96 fp16 elements advances one and a half sticks a trip, so every
+    odd trip starts mid-stick. The backend starts such an access at the stick
+    boundary below it, so each odd tile was written over the tail of the one
+    before and its own last elements were never written, with no error. Every
+    access whose trips start mid-stick now gets a layout on which they do not:
+    the stick moved to a dim the trip leaves alone, or the sparse layout when
+    the tensor has no other dim.
+
+    Row ``r`` of each input holds the value ``r``, so a tile written at the wrong
+    place reads as the wrong index. The values, and the sums the sum test takes,
+    are exact in fp16 and fp32.
+    """
+
+    COLS = 6
+
+    def _rows(self, rows, dtype, period=None):
+        values = torch.arange(rows, dtype=torch.float32)
+        if period is not None:
+            values = values % period
+        return values.unsqueeze(1).expand(rows, self.COLS).to(dtype).contiguous()
+
+    def _check_row_reduction(self, reduce, tile, trips, dtype, period=None):
+        rows = tile * trips
+
+        def fn(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, reduce(tiles[0])),
+                (x,),
+                dims=(0,),
+                tile_size=tile,
+                out_dim=0,
+            )
+            return out
+
+        x = self._rows(rows, dtype, period)
+        got = torch.compile(fn, fullgraph=True, dynamic=False)(x.to(DEVICE_NAME))
+        torch.testing.assert_close(got.cpu().float(), reduce(x.float()), atol=0, rtol=0)
+
+    def test_amax_fp16_tile_of_one_and_a_half_sticks(self):
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 96, 6, torch.float16)
+
+    def test_amax_fp16_two_trips_of_six_and_a_quarter_sticks(self):
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 400, 2, torch.float16)
+
+    def test_amax_fp32_tile_of_two_and_a_half_sticks(self):
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 80, 6, torch.float32)
+
+    def test_sum_fp16_tile_of_one_and_a_half_sticks(self):
+        # Row r holds r % 256, so its sum and every partial sum is at most
+        # 6 * 255 = 1530: integers exact in fp16 (above 2048 fp16 skips odd
+        # values). A tile written 32 or 64 rows off still reads wrong.
+        self._check_row_reduction(
+            lambda t: t.sum(dim=1), 96, 6, torch.float16, period=256
+        )
+
+    def test_amax_fp16_whole_stick_tile_stays_dense(self):
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 128, 6, torch.float16)
+
+    def test_amax_fp16_tile_inside_one_stick(self):
+        # 32 fp16 elements tile a 64-element stick evenly: no trip crosses a
+        # stick boundary, and the write was already right without relocating.
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 32, 6, torch.float16)
+
+    def test_amax_fp16_quarter_stick_tile(self):
+        # The input tile's layout has a size-1 split of its row dim; that split
+        # must not count as a step of its own.
+        self._check_row_reduction(lambda t: torch.amax(t, dim=1), 16, 8, torch.float16)
+
+    def test_1d_pointwise_tile_of_one_and_a_half_sticks(self):
+        # The read of the 1-D input starts mid-stick on odd trips too.
+        def fn(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, tiles[0] * 2),
+                (x,),
+                dims=(0,),
+                tile_size=96,
+                out_dim=0,
+            )
+            return out
+
+        x = torch.arange(576, dtype=torch.float16)
+        got = torch.compile(fn, fullgraph=True, dynamic=False)(x.to(DEVICE_NAME))
+        torch.testing.assert_close(got.cpu(), x * 2, atol=0, rtol=0)
+
+    def test_2d_tile_along_the_stick_axis(self):
+        # Tiled along dim 1, the stick dim: the stick moves to dim 0 instead.
+        def fn(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, tiles[0] * 2),
+                (x,),
+                dims=(1,),
+                tile_size=96,
+                out_dim=1,
+            )
+            return out
+
+        x = self._rows(576, torch.float16).t().contiguous()
+        got = torch.compile(fn, fullgraph=True, dynamic=False)(x.to(DEVICE_NAME))
+        torch.testing.assert_close(got.cpu(), x * 2, atol=0, rtol=0)
+
+    def test_amax_into_out_tile_of_one_and_a_half_sticks(self):
+        def fn(x):
+            out = torch.empty(576, dtype=torch.float16, device=DEVICE_NAME)
+            return for_each_tile(
+                lambda _, tiles: (None, torch.amax(tiles[0], dim=1)),
+                (x,),
+                dims=(0,),
+                tile_size=96,
+                out_dim=0,
+                out=out,
+            )[1]
+
+        x = self._rows(576, torch.float16)
+        with torch.no_grad():
+            got = torch.compile(fn, fullgraph=True, dynamic=False)(x.to(DEVICE_NAME))
+        torch.testing.assert_close(
+            got.cpu().float(), torch.arange(576, dtype=torch.float32), atol=0, rtol=0
+        )
+
+
 # --- torch.gather along the stick dim inside a for_each_tile body (#7204) ----
 
 LASTDIM_GATHER_SHAPE = (640, 3, 4)

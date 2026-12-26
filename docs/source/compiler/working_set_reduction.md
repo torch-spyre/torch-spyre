@@ -145,6 +145,16 @@ tiles have no axis to concatenate; return a length-one tensor instead.
 As with `scan`, output leaves must not alias inputs or one another: returning
 `(y, y)` for a computed tile `y` is invalid; use `(y, y.clone())` instead.
 
+A tile whose extent along the stick dimension is neither a whole number of
+sticks nor an even divisor of one (96 fp16 elements, 1.5 sticks) starts most
+trips mid-stick. `propagate_spyre_tensor_layouts` gives each such read and
+write a layout on which every trip starts on a stick boundary: the stick moves
+to another dimension when the tensor has one, and otherwise the tensor takes
+the sparse layout, one stick per element. A 1-D stacked output of such tiles
+therefore takes 64 times its dense size in fp16. Tiles of whole sticks keep
+the dense layout. When no layout fits, the compile fails with `Unsupported`
+rather than returning wrong values (issue #6898).
+
 A functional `index_copy` into a carried output preserves its caller's initializer.
 The compiler removes a full carry clone only when its addresses, shape, strides
 and offset are unchanged, including the scatter target's view, and no other body
