@@ -26,12 +26,12 @@ step as its offset. "Stateless" as in TensorFlow's ``stateless_uniform``: the
 numbers are a pure function of what is passed, with no generator state.
 
 The generator is Threefry-4x16-8 in counter mode: each cipher instance encrypts
-a 64-bit counter of four 16-bit words with a 64-bit key, the seed. The device
-has no int16 producers (no int16 arange, fill or host copy), so every tensor the
-caller sees is int32 or float32. The cipher computes on the int16 view of
-int32 tensors: each int32 element holds two 16-bit words, its low and high
-halves, which belong to two cipher instances. The uniform ops read the four
-output words back as int32 elements and make one uniform of each 32-bit word.
+a 64-bit counter of four 16-bit words with a 64-bit key, the seed. Every tensor
+the caller sees is int32 or float32, and the device has no int16 arange; the
+cipher computes on the int16 view of int32 tensors: each int32 element holds two
+16-bit words, its low and high halves, which belong to two cipher instances. The
+uniform ops read the four output words back as int32 elements and make one
+uniform of each 32-bit word.
 
 Counter of instance ``2k + p`` of a row (element ``k``, ``p`` = low or high half):
 ``(half_p(k), half_p(swap16(k)), half_p(c2), half_p(c3))``, where ``swap16``
