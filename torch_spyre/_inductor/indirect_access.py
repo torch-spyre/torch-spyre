@@ -14,7 +14,6 @@
 
 from typing import Callable
 
-import sympy
 from sympy import Symbol
 
 from .op_spec import IndirectAccess, OpSpec, TensorArg
@@ -134,92 +133,34 @@ def _get_index_tensor_device_size_at(
     return None
 
 
-def _get_index_active_dims_for_value(
-    index_arg: "TensorArg",
-    symbol_mapping: dict,
-) -> list[Symbol]:
-    """Return the ordered list of free symbols (active dims) in index_arg's coords."""
-    seen: set[Symbol] = set()
-    active: list[Symbol] = []
-    for coord in index_arg.device_coordinates:
-        if not hasattr(coord, "free_symbols"):
-            continue
-        for sym in coord.xreplace(symbol_mapping).free_symbols:
-            if sym not in seen:
-                seen.add(sym)
-                active.append(sym)
-    return active
-
-
 def compute_indirect_max_dim_sizes(
     tensor_idx: int,
     dim: Symbol,
     stick_dim: Symbol | None,
     stride_idx: int,
-    original_dev_dim_size: int,
     op_spec: OpSpec,
     symbol_mapping: dict,
-    index_tensor_indices: set[int],
-    index_active_dims: dict,
-    logger: object,
 ) -> int:
-    """Compute max_dim_size for a tensor dimension in an indirect access operation.
+    """maxDimSizes of one dim of an indirect-access operand: 1 or -1 (unbounded).
 
-    Value tensor:
-      - stick dim → -1 (always dynamic)
-      - dimension not in index tensor → -1 (data dimension, full range)
-      - dimension on the index tensor's stick dim → 1 (one row per index,
-        however many index sticks a row spans)
-      - dimension in index tensor, multi-dim index, not the last active dim →
-        idx_size (bounded by the index tensor's size along that axis)
-      - dimension in index tensor, last (or only) active dim → 1 (indirect)
-
-    Index tensor:
-      - always -1
-
-    Output tensor:
-      - always -1
+    The backend reads a value-tensor dim bounded at P > 1 as a page: one index
+    entry per P steps of that dim, which it converts and addresses as a block.
+    An index has an entry of its own at every step of each dim it drives, so
+    those dims are bounded at 1. A larger bound converts only some of the
+    entries and scales each by the page, reading outside the table (#7395).
+    Every other dim, and every dim of the index and output tensors, is -1.
     """
     arg = op_spec.args[tensor_idx]
-
-    if is_indirect_value_tensor(arg):
-        if dim == stick_dim:
-            return -1
-        index_arg = get_index_tensor_for_value(op_spec, arg)
-        if index_arg is None:
-            return -1
-        indirect_dims = get_indirect_dim_symbols(arg, index_arg, symbol_mapping)
-        if dim not in indirect_dims:
-            return -1
-        idx_size = _get_index_tensor_device_size_at(index_arg, stride_idx)
-        if idx_size is None:
-            return -1
-        # One row per index along the index's own stick dim, however many
-        # index sticks a row spans (#6719). The index's stick coordinate is
-        # Mod(var, elems_per_stick) of a single iteration var (or a constant
-        # for a size-1 stick); if it ever combines vars, which var is the
-        # stick dim is ambiguous, so the rule is not applied and the cases
-        # below decide.
-        stick_syms = sympy.sympify(index_arg.device_coordinates[-1]).free_symbols
-        if len(stick_syms) == 1:
-            (stick_sym,) = stick_syms
-            if dim == symbol_mapping.get(stick_sym, stick_sym):
-                return 1
-        active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)
-        if len(active_dims) > 1 and dim != active_dims[-1]:
-            # A tiled index-table row can retain the full table's physical
-            # extent. A singleton role still accesses only one row per trip.
-            for symbol, (extent, _) in op_spec.iteration_space.items():
-                if symbol_mapping.get(symbol, symbol) == dim and extent == 1:
-                    return 1
-            return idx_size
-        return 1
-
-    elif tensor_idx in index_tensor_indices:
+    if not is_indirect_value_tensor(arg) or dim == stick_dim:
         return -1
-
-    # Output tensor
-    return -1
+    index_arg = get_index_tensor_for_value(op_spec, arg)
+    if index_arg is None:
+        return -1
+    if dim not in get_indirect_dim_symbols(arg, index_arg, symbol_mapping):
+        return -1
+    if _get_index_tensor_device_size_at(index_arg, stride_idx) is None:
+        return -1
+    return 1
 
 
 def get_indirect_layout_label(
