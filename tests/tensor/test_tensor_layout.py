@@ -851,10 +851,11 @@ class TestSpyreTensorLayout(TestCase):
         )
         device = host.to("spyre", device_layout=layout)
         # Offsets within one stick and aligned multi-stick slices can use DCI
-        # directly. Crossing a tile from an unaligned start uses the existing
-        # full-allocation CPU staging fallback in spyre_copy_from.
-        # A slice within one stick must transfer just that stick and preserve
-        # the source displacement within it during data conversion.
+        # directly. A slice that crosses a tile from an unaligned start is
+        # converted on the host from the sticks it spans (#7463), so it too
+        # transfers just those sticks. A slice within one stick must transfer
+        # just that stick and preserve the source displacement within it
+        # during data conversion.
         torch.spyre.synchronize()
         with torch.profiler.profile(
             activities=[
@@ -864,10 +865,7 @@ class TestSpyreTensorLayout(TestCase):
         ) as prof:
             actual = device[row, start:stop].cpu()
         torch.testing.assert_close(actual, host[row, start:stop], rtol=0, atol=0)
-        if start % eps and start % eps + stop - start > eps:
-            expected_bytes = rows * ((width + eps - 1) // eps) * 128
-        else:
-            expected_bytes = ((stop + eps - 1) // eps - start // eps) * 128
+        expected_bytes = ((stop + eps - 1) // eps - start // eps) * 128
         self._assert_d2h_bytes(prof, expected_bytes)
 
     def test_d2h_strided_batch_slice_and_destination_dtype(self):
