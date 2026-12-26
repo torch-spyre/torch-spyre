@@ -46,20 +46,15 @@ from batch_dim_module_level_common import (
 # Eager rejections with a stable error: case name -> (exceptions, issue, message regex).
 # Asserted with pytest.raises(match=...) in test_dynamic_batch_modules_rejected_eager,
 # not xfailed. TODO: when the feature lands, the case must become a positive eager test.
-# The YOLO modules that follow their fp32 conv with a batch_norm fail at the
-# batch_norm, which has no eager kernel (#1889).
-_EAGER_BATCH_NORM_REJECT = (
+_EAGER_MAX_POOL_REJECT = (
     NotImplementedError,
-    "#1889",
-    r"aten::native_batch_norm",
+    "#6790",
+    r"aten::max_pool2d_with_indices",
 )
 EAGER_REJECT = {
-    "yolo26_BatchNorm2d": _EAGER_BATCH_NORM_REJECT,
-    "yolo26_MaxPool2d": (
-        NotImplementedError,
-        "#6790",
-        r"aten::max_pool2d_with_indices",
-    ),
+    "yolo26_MaxPool2d": _EAGER_MAX_POOL_REJECT,
+    # SPPF's conv + batch_norm now run eagerly; it fails at its max-pool.
+    "yolo26_SPPF": _EAGER_MAX_POOL_REJECT,
     "yolo26_Upsample": (
         NotImplementedError,
         "#6789",
@@ -72,17 +67,6 @@ EAGER_REJECT = {
         "#1353",
         r"Unsupported modular coordinate expression Mod\(\d+\*c2, 9\)",
     ),
-    **{
-        name: _EAGER_BATCH_NORM_REJECT
-        for name in (
-            "yolo26_Conv",
-            "yolo26_Bottleneck",
-            "yolo26_C3k2",
-            "yolo26_C3k",
-            "yolo26_Sequential",
-            "yolo26_SPPF",
-        )
-    },
 }
 
 

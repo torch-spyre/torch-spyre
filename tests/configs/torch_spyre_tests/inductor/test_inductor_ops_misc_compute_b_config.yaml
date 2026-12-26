@@ -22,6 +22,8 @@ test_suite_config:
             - TestOps::test_rmsnorm.*
             - TestOps::test_rmsnorm_manual.*
             - TestOps::test_batch_norm_functional.*
+            - TestOps::test_batch_norm_module.*
+            - TestOps::test_batch_norm_unsupported_rejected
             - TestOps::test_group_norm_functional.*
             - TestOps::test_normalize_eager.*
             - TestOps::test_softmax.*

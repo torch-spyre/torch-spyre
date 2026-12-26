@@ -29,7 +29,7 @@ import dataclasses
 import math
 import operator
 import threading
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, NoReturn, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -1884,6 +1884,92 @@ def spyre_layer_norm(
     mean = torch.ops.spyre.exx2(input, 1.0 / normalized_shape[0], False)
     norm_mean = torch.ops.spyre.layernormscale(mean, eps)
     return torch.ops.spyre.layernormnorm(input, mean, norm_mean, weight, bias)
+
+
+def _spyre_batch_norm_inference(
+    input: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    # Fold the running stats and affine params into one per-channel scale/shift
+    # so the full-size tensor goes through a single batchnormfwd pass.  The fold
+    # runs in fp32: in fp16, var + eps drops eps whenever var is much larger
+    # than it, and loses precision when var is on the order of eps.  Only the
+    # C-sized scale/shift are computed in fp32, then cast back to input's dtype.
+    acc = torch.float32
+    scale = torch.rsqrt(running_var.to(acc) + eps)
+    if weight is not None:
+        scale = scale * weight.to(acc)
+    shift = -running_mean.to(acc) * scale
+    if bias is not None:
+        shift = shift + bias.to(acc)
+    return torch.ops.spyre.batchnormfwd(
+        input, scale.to(input.dtype), shift.to(input.dtype)
+    )
+
+
+@register_spyre_decompositions([torch.ops.aten.batch_norm.default])
+def spyre_batch_norm(
+    input: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    running_mean: Optional[torch.Tensor],
+    running_var: Optional[torch.Tensor],
+    training: bool,
+    momentum: float,
+    eps: float,
+    cudnn_enabled: bool,
+) -> torch.Tensor:
+    if training or running_mean is None or running_var is None:
+        _reject_batch_norm_training()
+    return _spyre_batch_norm_inference(
+        input, weight, bias, running_mean, running_var, eps
+    )
+
+
+def _reject_batch_norm_training() -> NoReturn:
+    raise Unsupported(
+        "spyre_batch_norm: only inference mode (training=False with running "
+        "stats) is supported"
+    )
+
+
+# Under torch.compile, aten.batch_norm is traced into one of the variants
+# below before Spyre decompositions run, so a training-mode call never reaches
+# spyre_batch_norm.  Without these overrides the stock decompositions would
+# lower batch statistics through a var_mean reduction, which fails later with
+# an unrelated error.  Reject them here with the same message.
+@register_spyre_decompositions(
+    [
+        torch.ops.aten._native_batch_norm_legit_functional.default,
+        torch.ops.aten._native_batch_norm_legit.default,
+        torch.ops.aten._native_batch_norm_legit.no_stats,
+    ]
+)
+def spyre_native_batch_norm_legit_training(*args: Any, **kwargs: Any) -> NoReturn:
+    _reject_batch_norm_training()
+
+
+@register_spyre_decompositions(
+    [torch.ops.aten._native_batch_norm_legit_no_training.default]
+)
+def spyre_native_batch_norm_legit_no_training(
+    input: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    momentum: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    output = _spyre_batch_norm_inference(
+        input, weight, bias, running_mean, running_var, eps
+    )
+    # save_mean/save_rstd are empty in inference, matching the upstream decomp.
+    return output, input.new_zeros((0,)), input.new_zeros((0,))
 
 
 @register_spyre_decompositions([torch.ops.aten.silu.default])
