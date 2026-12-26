@@ -191,7 +191,7 @@ import builtins
 import dataclasses
 import itertools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Sequence
 
 import regex
 import sympy
@@ -251,7 +251,7 @@ class ArgTraffic:
     has_partitioning_candidate: bool = False
     # This arg's traffic crosses the GRAPH boundary, so LX residency cannot remove it:
     # a read of a graph input, or the externally-visible write of a graph output. The
-    # scratchpad planner pins such a buffer by CLONING it (allocator._push_allocation),
+    # scratchpad planner pins such a buffer by CLONING it (apply_plan._push_allocation),
     # and the clone still performs this transfer. For a graph output it stays in the
     # producer's write even when ``is_lx``; for a graph input the reader is served
     # from LX and the clone's load is ``clone_in_elems``. A property of the (tensor,
@@ -1059,7 +1059,7 @@ class CostParams:
     # NOT a latency either: the solver's tie-break among tilings the model prices
     # equally. The model is flat in the tile count where every input follows the
     # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
-    # any count. The co-optimizing allocator adds this many ns to its objective
+    # any count. The co-optimizing solve adds this many ns to its objective
     # for every trip past the first of each tiled axis of an op on a span-overflow
     # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
     # and one idle core still outweighs one trip. Never part of ``predict_ops``;
@@ -2019,7 +2019,7 @@ def _loop_reread_bytes(ops: list) -> "int | sympy.Expr":
       ``K*N*2`` at every L (ratio 1.00), while ``matmul_a_bytes`` is exactly ``M*K*2/L``.
 
     B is NOT served from LX. The scratchpad allocator only pins a graph input by cloning
-    it, and ``_input_residency_reason``'s first gate rejects any input whose
+    it, and ``input_residency_reason``'s first gate rejects any input whose
     ``_read_count`` (which excludes the unavoidable first read) is 0. The L iterations
     live INSIDE one op, so the allocator sees a single use and declines -- confirmed on
     every record we hold: coarse-matmul input args are 0 LX (several hundred
@@ -3644,31 +3644,30 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     return "\n".join(lines)
 
 
-def group_features_by_bundle(
-    operations: Sequence, features_by_buffer: Mapping[str, OpFeatures]
-) -> list[list[OpFeatures]]:
-    """Group caller-supplied per-op features into the bundles ``operations`` will become."""
+def bundle_members(operations: Sequence, names: Container[str]) -> list[list[str]]:
+    """The bundles ``operations`` will become, each as the ``names`` of its ops
+    that are priced, in schedule order."""
     from .fusion import estimate_bundles
 
-    bundles: list[list[OpFeatures]] = []
+    bundles: list[list[str]] = []
     for group in estimate_bundles(operations):
-        feats: list[OpFeatures] = []
-        for op in group:
-            # ``getattr``: an op the caller could not model may be an extern or
-            # fallback node carrying no buffer name at all. Either way -- no name,
-            # or a name with no features -- it is skipped.
-            name = getattr(op, "name", None)
-            if name is not None and name in features_by_buffer:
-                feats.append(features_by_buffer[name])
-        if feats:  # a group with no modellable ops is not a bundle
-            bundles.append(feats)
+        # ``getattr``: an op the caller could not model may be an extern or
+        # fallback node carrying no buffer name at all. Either way -- no name,
+        # or a name that is not priced -- it is skipped.
+        members = [
+            name
+            for op in group
+            if (name := getattr(op, "name", None)) is not None and name in names
+        ]
+        if members:  # a group with no modellable ops is not a bundle
+            bundles.append(members)
     return bundles
 
 
 def charge_boundary_reads_once(bundles: list) -> list:
     """Charge each graph input's clone-in load to the FIRST bundle that reads it.
 
-    Pinning a graph input inserts ONE clone (``allocator._push_allocation``) that loads it
+    Pinning a graph input inserts ONE clone (``apply_plan._push_allocation``) that loads it
     from HBM once for the whole graph; every reader is then served from LX. Within a
     bundle ``_clone_in_bytes`` already de-duplicates, so keeping the clone-in charge in
     the first reading bundle and clearing it in the rest prices exactly that one load, for
@@ -3685,7 +3684,7 @@ def charge_boundary_reads_once(bundles: list) -> list:
     residency, because the clone is what served it, and charged in full without
     residency, because every bundle re-reads an HBM input. Which bundle is first does not
     depend on residency, so the rewrite is static and the objective stays linear in the
-    solver's ``sym_is_lx``.
+    solver's ``Sym.is_lx``.
     """
     seen: set = set()
     out = []
@@ -3713,47 +3712,17 @@ def charge_boundary_reads_once(bundles: list) -> list:
     return out
 
 
-def predict_bundles(
-    operations: Sequence,
-    features_by_buffer: Mapping[str, OpFeatures],
-    params: CostParams | None = None,
-) -> list[tuple[list[str], float]]:
-    """The terms :func:`predict_by_bundle` sums: one ``(buffer names, latency)``
-    per estimated bundle, in schedule order; the names are the buffers the
-    bundle's ops store (the ``features_by_buffer`` keys). The latency is a number for
-    concrete features and a sympy expression over the solver's residency and
-    split symbols for the co-optimizing allocator's symbolic features; the
-    cost-expression dump (``SPYRE_DUMP_COST_EXPR_FILE``) records these terms."""
-    grouped = group_features_by_bundle(operations, features_by_buffer)
-    priced = charge_boundary_reads_once(grouped)
-    # Name each op by the buffer it was looked up under (``features_by_buffer``
-    # key), falling back to its own display name.
-    #
-    # Names come from GROUPED and prices from PRICED, because
-    # ``charge_boundary_reads_once`` rebuilds any op whose boundary read an
-    # earlier bundle already paid for (``dataclasses.replace``). That gives the
-    # copy a new ``id()``, so an identity lookup against it misses and falls back
-    # to ``OpFeatures.name`` -- the op KIND ("sub"), not the buffer. The dump's
-    # whole join key is the buffer name, and the rewrite fires on exactly the
-    # shape the dump is most wanted for: several bundles reading one graph input
-    # (softmax reads its input in both ``amax`` and ``sub``). The rewrite
-    # preserves bundle and op order, so the two lists zip positionally.
-    buffer_of = {id(feat): name for name, feat in features_by_buffer.items()}
+def price_bundles(
+    bundles: Sequence[Sequence[OpFeatures]], params: CostParams | None = None
+) -> list:
+    """The latency of each of ``bundles``, in order, with each graph input's
+    clone-in load charged once (:func:`charge_boundary_reads_once`). A number
+    for concrete features, and a sympy expression over the solver's residency
+    and split symbols for the co-optimizing solve's symbolic features."""
     return [
-        ([buffer_of.get(id(o), o.name) for o in names], predict_ops(bundle, params))
-        for names, bundle in zip(grouped, priced)
+        predict_ops(bundle, params)
+        for bundle in charge_boundary_reads_once([list(b) for b in bundles])
     ]
-
-
-def predict_by_bundle(
-    operations: Sequence,
-    features_by_buffer: Mapping[str, OpFeatures],
-    params: CostParams | None = None,
-) -> float:
-    """Predicted latency (ns) for ``operations``, scored one bundle at a time."""
-    return sum(
-        term for _, term in predict_bundles(operations, features_by_buffer, params)
-    )
 
 
 def explain(ops: list, params: CostParams | None = None) -> str:

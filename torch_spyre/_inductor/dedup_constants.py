@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import dataclasses
-from collections import defaultdict
 
 import torch
 from torch._inductor.graph import GraphLowering
@@ -24,7 +23,12 @@ from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
-from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
+from .pass_utils import (
+    NameSwapHandler,
+    invalidate_op_read_writes,
+    op_read_writes,
+    set_inner_fn,
+)
 from .provenance import merge_provenance
 
 logger = get_inductor_logger("dedup_constants")
@@ -69,38 +73,21 @@ def _patch_inner_fn(consumer: ComputedBuffer, name_map: dict[str, str]) -> None:
     set_inner_fn(consumer.data, _new_inner)
     ComputedBuffer.get_default_sizes_body.clear_cache(consumer)
     # consumer's reads changed (D -> C): drop any memoized op_read_writes so
-    # later passes (e.g. work_division.work_distribution) re-trace instead of
+    # later passes (e.g. work_division.pin_work_divisions) re-trace instead of
     # reading a stale pre-redirect dependency on the now-dropped duplicate.
     invalidate_op_read_writes(consumer)
 
 
-def _build_reverse_consumer_index(
-    operations: list[Operation] | OpsView,
-    duplicate_names: set[str],
+def _consumers_by_name(
+    operations: OpsView, names: set[str]
 ) -> dict[str, list[Operation]]:
-    """Build a name -> [Operations that read this name] index for the given
-    duplicate buffer names.
-
-    Runs one ``op.get_read_writes()`` per op in ``operations`` -- the same
-    call the pristine algorithm makes inside its per-duplicate scan -- and
-    records each match once per (op, buffer name) pair. If a single op's
-    reads contain two distinct dependency objects with the same
-    ``.name``, that op still appears at most once in
-    ``consumers_by_name[name]``. This exactly preserves the pristine
-    algorithm's behavior, which patches an op at most once per duplicate.
-
-    Returns a plain ``dict`` so a lookup of an absent key does not
-    silently insert an empty list into the mapping.
-    """
-    idx: defaultdict[str, list[Operation]] = defaultdict(list)
+    """The ops that read each buffer of ``names``, each once, in program order."""
+    consumers: dict[str, list[Operation]] = {name: [] for name in names}
     for op in operations:
-        matched_names: set[str] = set()
-        for dep in op.get_read_writes().reads:
-            if dep.name in duplicate_names:
-                matched_names.add(dep.name)
-        for name in matched_names:
-            idx[name].append(op)
-    return dict(idx)
+        for name in dict.fromkeys(dep.name for dep in op_read_writes(op).reads):
+            if name in consumers:
+                consumers[name].append(op)
+    return consumers
 
 
 def _redirect_consumers(
@@ -110,29 +97,14 @@ def _redirect_consumers(
 ) -> None:
     """Rewrite every ComputedBuffer consumer of dup to read canonical instead.
 
-    Freshness precondition: ``consumers`` must be the list computed by
-    ``_build_reverse_consumer_index`` from a single sweep of
-    ``graph.operations`` taken immediately before this pass's redirect
-    loop begins. The pass mutates consumer ``inner_fn``s as it walks
-    each duplicate's entry (via ``_patch_inner_fn``), so calling
-    ``op.get_read_writes()`` on any patched consumer after the fact
-    would observe the *rewritten* reads and no longer identify the
-    duplicate names. The precomputed lists represent the reads that
-    were live before any rewrite; consuming each duplicate's list once,
-    in group iteration order, is safe because processing dup1 -> C1
-    only wraps the consumer's ``inner_fn`` in an additional
-    ``NameSwapHandler({D1: C1})`` layer -- it does not affect any
-    other buffer name a later dup2 -> C2 would translate. If a single
-    consumer reads two duplicates D1 and D2, the pass will patch it
-    twice; the two ``NameSwapHandler`` layers compose (each translates
-    only its own key) so both redirects fire at codegen time. This
-    matches the semantics of the pristine live-rescan implementation.
-
-    ``consumers`` is ``consumers_by_name[dup.get_name()]`` -- precomputed
-    from the reverse index, so this function does not call
-    ``get_read_writes`` and does not scan ``graph.operations``. All other
-    semantics (output-name skip, dup/canonical identity skip,
-    non-ComputedBuffer AssertionError) are unchanged.
+    ``consumers`` are the ops that read ``dup`` (``_consumers_by_name``),
+    looked up for every duplicate at once, before any rewrite. Consuming each
+    duplicate's list once is safe because processing dup1 -> C1 only wraps the consumer's
+    ``inner_fn`` in an additional ``NameSwapHandler({D1: C1})`` layer -- it
+    does not affect any other buffer name a later dup2 -> C2 would
+    translate. If a single consumer reads two duplicates D1 and D2, the pass
+    patches it twice; the two ``NameSwapHandler`` layers compose (each
+    translates only its own key) so both redirects fire at codegen time.
     """
     D = dup.get_name()
     C = canonical.get_name()
@@ -142,7 +114,7 @@ def _redirect_consumers(
     #
     # This guard is redundant when reached via ``dedup_and_promote_constants``
     # -- that entry point pre-filters graph-output duplicates out of
-    # ``duplicate_names`` before building the reverse index, so the
+    # ``duplicate_names`` before looking their consumers up, so the
     # consumer list arriving here is always empty for an output-name
     # duplicate. The guard is retained here for direct callers and to
     # keep the pristine behavior obvious at the redirect site.
@@ -194,27 +166,16 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
 
     Steps:
       1. Group SpyreConstantFallback ops by (value, dtype, device).
-      2. If any group has >1 instance, build a live reverse consumer index
-         once by scanning graph.operations and inspecting each op's live
-         get_read_writes. For each duplicate, rewrite its ComputedBuffer
-         consumers via the precomputed list to read from canonical, then
-         drop the duplicate using the removed_buffers convention.
+      2. If any group has >1 instance, look up the consumers of every
+         duplicate in one sweep over the ops. For each duplicate, rewrite its
+         ComputedBuffer consumers to read from canonical, then drop the
+         duplicate using the removed_buffers convention.
       3. Move all surviving SpyreConstantFallback ops to the front of
          operations, preserving relative order.
 
-    Mutates operations in place.
-
-    Complexity note. Before: each duplicate triggered an O(N) scan of
-    graph.operations, invoking op.get_read_writes() on every op. That
-    dominated the pass time on graphs where duplicate count grows with
-    graph size (near-quadratic in program size for the affected
-    workload). This implementation performs the same get_read_writes
-    calls at most once per op, in a single sweep, and consults the
-    precomputed reverse index per duplicate. The remaining
-    ``remove_op`` in ``_drop_constant`` still runs once per
-    duplicate; its measured cost is negligible relative to the
-    consumer-discovery term and is intentionally not batched in this
-    change.
+    Mutates operations in place. The sweep runs only when there is a
+    duplicate to redirect for, so a graph without one reads no op's
+    dependencies.
     """
     operations = flat_view(graph.operations)
 
@@ -228,20 +189,17 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
 
     # Whether Step 2 runs depends only on "does any duplicate exist?".
     # It must NOT be gated by ``duplicate_names`` (below): output-name
-    # duplicates are excluded from the index-construction scope but
+    # duplicates are excluded from the consumer lookup but
     # ``_drop_constant`` still has to run on them, matching pristine
     # behavior. See regression case
     # tests/inductor/test_dedup_constants.py::
     # TestDedupConstantsPassLevel::test_all_output_name_duplicates_still_dropped.
     has_duplicates = any(len(group) > 1 for group in groups.values())
 
-    # Which duplicate names need consumer indexing. Filters out
-    # duplicates whose name is a graph output: pristine
-    # ``_redirect_consumers`` skips the redirect for such duplicates
-    # (see the guard there), so indexing consumers for them would
-    # widen the reverse index for work the pass never performs.
-    # Skipping them at index-construction time is behavior-preserving
-    # for the index scope.
+    # Which duplicate names need their consumers. Filters out
+    # duplicates whose name is a graph output: ``_redirect_consumers``
+    # skips the redirect for such duplicates (see the guard there), so
+    # looking up their consumers would be work the pass never uses.
     output_names = V.graph.get_output_names()
     duplicate_names: set[str] = set()
     for group in groups.values():
@@ -254,16 +212,13 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
 
     # --- Step 2: dedup, whenever any duplicate group exists ---
     if has_duplicates:
-        # Only build the reverse index when there is a non-output
-        # duplicate to redirect for. When every duplicate is a graph
-        # output, ``duplicate_names`` is empty and the index build
-        # (which would incur one ``get_read_writes`` call per op) is
-        # skipped -- but Step 2 still iterates so ``_drop_constant``
-        # runs for those output-name duplicates.
-        consumers_by_name: dict[str, list[Operation]] = (
-            _build_reverse_consumer_index(operations, duplicate_names)
-            if duplicate_names
-            else {}
+        # Only sweep the ops when there is a non-output duplicate to
+        # redirect for. When every duplicate is a graph output,
+        # ``duplicate_names`` is empty and the sweep (which reads each op's
+        # dependencies) is skipped -- but Step 2 still iterates so
+        # ``_drop_constant`` runs for those output-name duplicates.
+        consumers_by_name = (
+            _consumers_by_name(operations, duplicate_names) if duplicate_names else {}
         )
         for key, group in groups.items():
             if len(group) <= 1:
@@ -271,7 +226,7 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
             canonical = group[0]
             for dup in group[1:]:
                 # ``consumers`` is ``[]`` for output-name duplicates
-                # (whose name was filtered out of the index scope) and
+                # (whose name was filtered out of the lookup) and
                 # for non-output duplicates that have no live readers.
                 # ``_redirect_consumers`` handles both cases: for
                 # output-name duplicates its explicit output-name
@@ -279,11 +234,8 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
                 # zero-consumer non-output duplicates the loop body
                 # simply doesn't execute. Neither case affects
                 # ``_drop_constant`` below.
-                _redirect_consumers(
-                    consumers_by_name.get(dup.get_name(), []),
-                    dup,
-                    canonical,
-                )
+                consumers = consumers_by_name.get(dup.get_name(), [])
+                _redirect_consumers(consumers, dup, canonical)
                 _drop_constant(operations, dup, canonical)
 
     # --- Step 3: front-load surviving constants ---

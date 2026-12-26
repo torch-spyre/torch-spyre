@@ -99,11 +99,16 @@ torch.compile(model)
   → Decompositions (decompositions.py)
   → Inductor LoopLevelIR lowering (lowering.py)
   → Scheduler passes (passes.py):
-      1. Stickify pass (stickify.py) — propagate SpyreTensorLayout through graph
-      2. Core division (core_division.py) — assign multi-core work splitting
-      3. Scratchpad planning (scratchpad.py) — optional LX on-chip memory reuse
-  → SpyreKernel codegen (spyre_kernel.py) — LoopLevelIR → KernelSpec
-  → SuperDSC generation (codegen/superdsc.py) — KernelSpec → JSON descriptor
+      1. Layout propagation (propagate_layouts.py) — stamp FixedTiledLayout on every buffer
+      2. The optimizer (optimizer/optimizer.py), the last pass. Its steps:
+         a. generate — build the optimization graph (one node per op) and pin
+            what the solve does not decide: span-overflow tilings, shard plans,
+            work division (work_division.py)
+         b. tiling_menus, build_options, decide, apply_plan — LX planning: build
+            the options, solve for LX addresses (and core divisions, by default),
+            write the plan
+  → SpyreKernel codegen (spyre_kernel.py) — LoopLevelIR → OpSpec
+  → SuperDSC generation (codegen/superdsc.py) — OpSpec → JSON descriptor
   → dbo-opt (backend compiler) — bundle.mlir + JSON → spyreCodeDir/
   → SpyreSDSCKernelRunner — calls _C.launch_jobplan() at runtime
 ```
@@ -118,21 +123,22 @@ torch.compile(model)
 | `lowering.py` | ATen → LoopLevelIR lowerings (mm, bmm, pointwise, reductions) |
 | `decompositions.py` | FX decompositions (layer_norm → exx2+scale+norm, gt→ge*ne, etc.) |
 | `customops.py` | `spyre::*` custom op definitions (compact, swap, slice, gelu, etc.) |
-| `stickify.py` | Layout propagation pass — assigns FixedTiledLayout to each node |
-| `core_division.py` | Multi-core work division planning (up to 32 cores) |
-| `scratchpad.py` | LX scratchpad memory planning (2MB on-chip, enabled by LX_PLANNING=1) |
-| `passes.py` | Orchestrates the three scheduler passes |
-| `spyre_kernel.py` | `SpyreKernel` — translates LoopLevelIR to `KernelSpec` |
-| `dsc.py` | `SuperDSCScheduling` — emits kernel definition code |
+| `propagate_layouts.py` | Layout propagation pass — assigns FixedTiledLayout to each node |
+| `work_division.py` | Multi-core work division planning (up to 32 cores) |
+| `optimizer/` | The `optimize` pass: `optimizer.py` (the steps), the optimization graph and its pins, the builder, the cost, the solvers (`solver/`) and `apply_plan` |
+| `scratchpad/` | What LX planning (2MB on-chip, `LX_PLANNING=1`, on by default) edits the graph with: residency rules, boundary clones, coarse tiling, relayouts, context switching |
+| `passes.py` | `CustomPreSchedulingPasses`, the ordered pre-scheduling pass list |
+| `spyre_kernel.py` | `SpyreKernel` — translates LoopLevelIR to `OpSpec` |
+| `scheduler.py` | `SuperDSCScheduling` — emits kernel definition code |
 | `wrapper.py` | `SpyrePythonWrapperCodegen` — host-side wrapper code |
 | `choices.py` | `SpyreHeuristics` — disables fusion/cooperative reductions |
 | `constants.py` | Op name constants (BATCH_MATMUL_OP, TRANSPOSE_OP, etc.) |
 | `errors.py` | Spyre-specific error classes |
-| `temp_passes.py` | `relayout_linear_weights` — ensures weight contiguity for mm |
-| `runtime/__init__.py` | `KernelSpec`, `TensorArg`, `ConstantArg` dataclasses |
-| `runtime/async_compile.py` | `SpyreAsyncCompile` — SDSC→binary compilation |
-| `runtime/kernel_runner.py` | `SpyreSDSCKernelRunner` — kernel execution via `_C.launch_jobplan` |
-| `codegen/superdsc.py` | `generate_sdsc()` — KernelSpec → SuperDSC JSON |
+| `temp_passes.py` | FX graph rewrites before lowering (`decompose_addmm`, mm/bmm unflattening) |
+| `op_spec.py` | `OpSpec`, `TensorArg` dataclasses |
+| `../execution/async_compile.py` | `SpyreAsyncCompile` — SDSC→binary compilation |
+| `../execution/kernel_runner.py` | `SpyreSDSCKernelRunner` — kernel execution via `_C.launch_jobplan` |
+| `codegen/compute_ops.py` | `generate_sdsc()` — OpSpec → SuperDSC JSON |
 | `codegen/compute_ops.py` | Pointwise/reduction/matmul SDSC generation |
 | `codegen/data_ops.py` | Transpose/clone/slice SDSC generation |
 
@@ -157,16 +163,19 @@ Example: `(5, 100, 150)` float16 →
 valid_elements={(0,): 100, (1, 3): 150, (2,): 5})`
 where 64 = elements per 128-byte stick for fp16.
 
-### KernelSpec
+### OpSpec
 
-Central compilation data structure describing a single Spyre operation:
+Central compilation data structure describing a single Spyre operation
+(`op_spec.py`):
 
 - `op: str` — operation name
-- `dimensions: list[int]` — iteration space
-- `args: list[TensorArg | ConstantArg]` — inputs/outputs with layout info
-- `scales: list[list[int]]` — dimension mapping (op dim → host tensor dim per
-  arg)
-- `op_info: dict` — op-specific metadata (constants, core_division, etc.)
+- `is_reduction: bool` — whether the operation is a reduction
+- `iteration_space: dict[Symbol, tuple[Expr, int]]` — each loop symbol's range
+  and work division
+- `args: Sequence[TensorArg]` — inputs/outputs with layout info
+- `op_info: dict` — op-specific metadata
+- `tiled_symbols`, `core_id_to_work_slice` — loop tiling and the core
+  assignment
 
 ### FixedTiledLayout
 
@@ -237,7 +246,7 @@ Key test patterns:
 |---|---|
 | `TORCH_SPYRE_DEBUG=1` | C++ debug logging + `-O0` build |
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
-| `LX_PLANNING=1` | Enable LX scratchpad planning |
+| `LX_PLANNING` | LX scratchpad planning (default `1`; `0` turns it off) |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress float32→float16 warnings |
 | `DT_DEEPRT_VERBOSE=-1` | Reduce runtime verbosity |
 

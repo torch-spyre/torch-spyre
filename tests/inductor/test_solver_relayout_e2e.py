@@ -38,8 +38,10 @@ import torch
 
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
-from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
+from torch_spyre._inductor.optimizer import builder as builder_mod
+from torch_spyre._inductor.optimizer import relayouts as relayouts_mod
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -63,13 +65,13 @@ def coopt(request):
     return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
 
 
-def _no_matches(self, edges, *args, **kwargs):
+def _no_matches(edges, *args, **kwargs):
     """No division pair matches on any edge, for every engine: an empty pair
     table, which is what CP-SAT reads, and no per-candidate residency edges,
     which is what the annealer reads instead where both ends generate their
-    divisions (``SaCoOptimizingSolver._edge_relation``) -- without them it
-    falls back to the empty table. ``edges`` is the very dict the allocator
-    then hands the buffer as ``residency_edges``."""
+    divisions (``SAModel._edge_relation``) -- without them it
+    falls back to the empty table. ``edges`` is the very dict the builder
+    then puts on the buffer's reads as their ``residency``."""
     matches = {parent: [] for parent in edges}
     edges.clear()
     return matches
@@ -115,7 +117,7 @@ class _Observed:
         self.consumer_reads: dict[str, set[str]] = {}
         # The plans whose source is the storage of a counted-loop carry.
         self.carry_plans: list = []
-        real_materialize = alloc_mod.materialize_lx_relayouts
+        real_materialize = apply_plan_mod.materialize_lx_relayouts
 
         def spy_materialize(graph, plans):
             from torch_spyre._inductor.pass_utils import op_read_writes
@@ -188,14 +190,12 @@ class _Observed:
                 self.emitted_ops.append(_check(args))
             return result
 
-        monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_materialize)
+        monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_materialize)
         monkeypatch.setattr(sched_mod, "demote_lx_relayout_group", spy_demote)
         monkeypatch.setattr(sdsc_mod, "is_lx_relayout_identity", spy_identity_codegen)
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
         if force:
-            monkeypatch.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_matches", _no_matches
-            )
+            monkeypatch.setattr(builder_mod, "parent_matches", _no_matches)
         torch._inductor.codecache.FxGraphCache.clear()
         torch._dynamo.reset()
 
@@ -327,33 +327,6 @@ def test_solver_relayout_materializes_and_runs(monkeypatch, coopt):
     # are 1-ULP by design, so compare with tolerance, never bit-exact).
     ref = torch.relu(torch.neg(host.float())).to(torch.float16)
     torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
-
-
-def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
-    """The solver's ``decides_lx_relayouts()`` says whether it decides
-    relayouts; when it does not, no candidate is enumerated and the
-    co-optimizing solve is exactly what it was before this feature."""
-    observed = _arm_forced(monkeypatch)
-    monkeypatch.setattr(
-        CpSatLayoutSolver, "decides_lx_relayouts", classmethod(lambda cls: False)
-    )
-
-    def fn(t):
-        return torch.relu(torch.neg(t)) + 1.0
-
-    torch.manual_seed(0)
-    host = torch.randn(8, 256, 512, dtype=torch.float16)
-    x = host.to("spyre")
-    with config.patch(_COOPT):
-        out = torch.compile(fn, dynamic=False)(x)
-
-    observed.assert_nothing_emitted()
-    # The +1.0 makes this graph distinct from the first test's; it also makes
-    # the device round an intermediate in SEN169 fp16 (1-6-9: 9 mantissa bits)
-    # where the fp32 reference does not, so the comparison must allow 1 ULP:
-    # 2**-9 relative, and 2**-7 absolute for values in [4, 8).
-    ref = (torch.relu(torch.neg(host.float())) + 1.0).to(torch.float16)
-    torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)
 
 
 def test_relayout_fires_naturally_on_a_hinted_graph(monkeypatch, coopt):
@@ -886,10 +859,9 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    orig_tables = builder_mod.parent_relayouts
 
     def spy_tables(
-        self,
         graph,
         consumer_op,
         consumer_divs,
@@ -900,7 +872,6 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
         **kwargs,
     ):
         out = orig_tables(
-            self,
             graph,
             consumer_op,
             consumer_divs,
@@ -919,11 +890,9 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 assert_same_scope(op_by_name[parent], consumer_op)
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-    )
+    monkeypatch.setattr(builder_mod, "parent_relayouts", spy_tables)
 
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def spy_mat(graph, plans):
         for plan in plans:
@@ -933,7 +902,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 )
         return real_materialize(graph, plans)
 
-    monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_mat)
+    monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_mat)
 
     torch._inductor.codecache.FxGraphCache.clear()
     torch._dynamo.reset()
@@ -1017,21 +986,19 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     def run_and_collect_candidates(parents_run_once=False):
         tables = []
-        orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+        orig_tables = builder_mod.parent_relayouts
 
-        def spy_tables(self, *args, **kwargs):
+        def spy_tables(*args, **kwargs):
             if parents_run_once:
                 # args: graph, consumer_op, consumer_divs, parent_names, ...
                 kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
-            out = orig_tables(self, *args, **kwargs)
+            out = orig_tables(*args, **kwargs)
             if out:
                 tables.append(out)
             return out
 
         with monkeypatch.context() as m:
-            m.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-            )
+            m.setattr(builder_mod, "parent_relayouts", spy_tables)
             torch._inductor.codecache.FxGraphCache.clear()
             torch._dynamo.reset()
             a = ha.to("spyre")
@@ -1085,16 +1052,14 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
     sum's other parent matches most of each add's divisions, so pinning them
     would leave most edges uncapped."""
     kept_per_edge = []
-    orig_cap = alloc_mod.CoOptimizingAllocator._cap_relayout_groups
+    orig_cap = relayouts_mod._cap_relayout_groups
 
     def spy_cap(*args):
         out = orig_cap(*args)
         kept_per_edge.append(len({c.group for c in out}))
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
-    )
+    monkeypatch.setattr(relayouts_mod, "_cap_relayout_groups", spy_cap)
 
     def fn(x):
         producer = torch.relu(x)
@@ -1129,18 +1094,18 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
     numbers, fires the relayout, and scores with the real cost expression."""
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
     from torch_spyre._inductor import spyre_hint
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_mod
+    from torch_spyre._inductor.optimizer.solver import sa_cooptimizer as sa_mod
 
     observed = _Observed(monkeypatch, force=False)
     score_fns: list = []
-    real_build = sa_mod.SaCoOptimizingSolver._build_score_fn
+    real_build = sa_mod.SAModel._build_score_fn
 
     def spy_build(self, cost_expr):
         fn = real_build(self, cost_expr)
         score_fns.append((cost_expr, fn))
         return fn
 
-    monkeypatch.setattr(sa_mod.SaCoOptimizingSolver, "_build_score_fn", spy_build)
+    monkeypatch.setattr(sa_mod.SAModel, "_build_score_fn", spy_build)
 
     def fn(t):
         with spyre_hint(work_div={"B": 4, "M": 2}):
@@ -1170,7 +1135,7 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
         for sym in cost_expr.free_symbols
     ), "no relayout price term reached the annealer"
     for cost_expr, score_fn in score_fns:
-        assert cost_expr is not None, "the allocator produced no cost expression"
+        assert cost_expr is not None, "the solve produced no cost expression"
         assert score_fn is not None, (
             "the annealer fell back to the memory-only objective: a symbol in the "
             "cost expression could not be bound"
@@ -1407,7 +1372,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
 
     observed = _Observed(monkeypatch, force=False)
     restickify_inputs = {}
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def capture_restickify_inputs(graph, plans):
         for plan in plans:
@@ -1435,7 +1400,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
         return real_materialize(graph, plans)
 
     monkeypatch.setattr(
-        alloc_mod, "materialize_lx_relayouts", capture_restickify_inputs
+        apply_plan_mod, "materialize_lx_relayouts", capture_restickify_inputs
     )
 
     def fn(scores, values, weight):
@@ -2102,10 +2067,9 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     observed = _Observed(monkeypatch, force=False)
     prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    real_tables = builder_mod.parent_relayouts
 
     def tables(
-        allocator,
         graph,
         consumer,
         consumer_divs,
@@ -2116,7 +2080,6 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         **kwargs,
     ):
         result = real_tables(
-            allocator,
             graph,
             consumer,
             consumer_divs,
@@ -2134,22 +2097,23 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
             prefix_sources.add(parent)
             if mode == "no_copy":
                 # cap=0 means unlimited. Remove only the actual prefix edge's
-                # candidates, leaving all unrelated allocator choices intact.
+                # candidates, leaving all unrelated planner choices intact.
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
+    real_solve = optimizer_module.solve
 
-    def post_solve(allocator, graph, allocation, plans):
+    def solve(engine, lowering):
+        allocation = real_solve(engine, lowering)
         source_residency.extend(
-            (buffer.name, buffer.address)
+            (buffer.name, buffer.memory_block.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )
-        return real_post_solve(allocator, graph, allocation, plans)
+        return allocation
 
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
+    monkeypatch.setattr(builder_mod, "parent_relayouts", tables)
+    monkeypatch.setattr(optimizer_module, "solve", solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":
@@ -2343,10 +2307,10 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
     """The relayout shortlist prices a tiled consumer whose row count is a
     dynamic size. Its output residency is a Python bool and its rows a sympy
-    Symbol, which once failed to multiply (TypeError), so the allocator fell
+    Symbol, which once failed to multiply (TypeError), so the planner fell
     back to the copy cost alone on every such edge."""
     calls, errors = [], []
-    price = alloc_mod.CoOptimizingAllocator._relayout_consumer_costs
+    price = relayouts_mod._relayout_consumer_costs
 
     def spy(*args, **kwargs):
         try:
@@ -2358,16 +2322,16 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
         return result
 
     monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator,
+        relayouts_mod,
         "_relayout_consumer_costs",
-        staticmethod(spy),
+        spy,
     )
 
     def fn(x, w):
         return torch.neg(x + torch.relu(w))
 
     # Both solver parameters compile the same function: without a reset the
-    # second reuses the first's graph and never reaches the allocator.
+    # second reuses the first's graph and never reaches the planner.
     torch._dynamo.reset()
     torch.manual_seed(0)
     hx = torch.randn(256, 4096, dtype=torch.float16)

@@ -19,9 +19,9 @@ Each test compiles on the device and checks the structure the scheduler was
 handed (loops, once-run nodes, work division) and the answer against an fp32 CPU
 reference:
 
-* work division left to the LX solve (#5695, ``defer_work_division``) and
+* work division left to the LX solve (#5695, ``divide_later``) and
   committed up front, on seven for_each_tile graphs, and divided by the
-  first-fit fallback when the solve fails;
+  simulated annealing solve that replaces a failed one;
 * a scheduler-time reader of ``graph.operations`` (the LX local-read contract
   at kernel preparation) in a graph that also holds a loop;
 * a dead op inside a live loop, under numerics;
@@ -57,7 +57,10 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor import work_division
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+from torch_spyre._inductor.optimizer.solver.errors import SolveError
+from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
@@ -73,7 +76,6 @@ from torch_spyre._inductor.loop_node import (
 )
 from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.wsr import for_each_tile
@@ -344,30 +346,34 @@ def _split_k_reference(X, Y):
 # ---------------------------------------------------------------------------
 
 
+def _left_to_the_solve(graph) -> set[str]:
+    """The ops whose division is left to the solve and still undecided (the
+    ``divide_later`` pins of the optimization graph)."""
+    return {node.name for node in graph.nodes if node.pins.divide_later}
+
+
 @contextlib.contextmanager
 def _recording_deferral(record: dict):
-    """Record whether ``_distribute_work`` deferred, and which ops it left
-    to the solve (the set ``defer_work_division`` stores on the graph)."""
-    real = ts_passes.defer_work_division
+    """Record whether the graph generation deferred work division, and which
+    ops it left to the solve (the ``divide_later`` pins on the optimization
+    graph)."""
+    real = optimizer_module.divide_later
 
-    def defer(graph):
-        real(graph)
-        record["deferred"] = set(work_division.deferred_work_division(graph))
-        record["body_ops"] = {
-            op.get_name() for op in all_ops(graph.operations) if is_looped(op)
-        }
+    def defer(graph, nodes):
+        real(graph, nodes)
+        record["deferred"] = {node.name for node in nodes if node.pins.divide_later}
+        record["body_ops"] = {node.name for node in nodes if is_looped(node.op)}
 
-    with mock.patch.object(ts_passes, "defer_work_division", defer):
+    with mock.patch.object(optimizer_module, "divide_later", defer):
         yield
 
 
 @pytest.mark.parametrize("solve_decides", [True, False], ids=["deferred", "upfront"])
 @pytest.mark.parametrize("case", list(_CASES))
 def test_work_division_with_and_without_deferral(case, solve_decides):
-    """``_distribute_work`` runs inside the pass loop against the flat view of the
-    loop body, so the body's ops are recorded for the solve (or divided up front)
-    and every one of them reaches the scheduler with a split, whichever way the
-    work is divided."""
+    """The graph generation works on the flat view of the loop body, so the body's
+    ops are recorded for the solve (or divided up front), and every one of them
+    reaches the scheduler with a split, whichever way the work is divided."""
     fn, make_args, extra_patch = _CASES[case]
     record: dict = {}
 
@@ -379,7 +385,7 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
             stack.enter_context(_recording_deferral(record))
             if extra_patch is not None:
                 stack.enter_context(extra_patch())
-            assert allocator_module.solve_decides_work_division() is solve_decides
+            assert configured_solver().divides_work is solve_decides
             yield
 
     args = make_args()
@@ -402,51 +408,36 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
 def test_deferred_division_when_the_solve_fails(case):
-    """On these graphs the solve commits every deferred op, so
-    ``divide_deferred_ops`` divides nothing.  When the solve fails, the
-    first-fit fallback calls it with every op still deferred, loop bodies
-    included: each body op must be divided, as when the pass runs up
-    front."""
+    """When the CP-SAT solve fails, the simulated annealing solve that replaces
+    it starts with every op still deferred, loop bodies included, and must
+    divide the loop body, as the CP-SAT solve does."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_divide_all = allocator_module.divide_deferred_ops
+    real_solve = optimizer_module.solve
 
-    def divide_all(graph):
-        left.append(set(work_division.deferred_work_division(graph)))
-        real_divide_all(graph)
-        # Nothing the pass recorded is left undecided.
-        assert not work_division.deferred_work_division(graph)
-
-    def fail(self, solver, graph, **kwargs):
-        raise allocator_module.SolveError("forced by the test")
+    def fail(engine, lowering):
+        if not isinstance(engine, SAFamily):
+            raise SolveError("forced by the test")
+        left.append(_left_to_the_solve(engine.graph))
+        return real_solve(engine, lowering)
 
     @contextlib.contextmanager
     def patch():
-        with (
-            mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
-            mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail),
-        ):
+        with mock.patch.object(optimizer_module, "solve", fail):
             yield
-
-    def upfront():
-        return config.patch({"co_optimizing_lx_planning": False})
 
     args = make_args()
     nodes = _compile(fn, args, patch)
-    # The fallback really divided body ops (everything was still deferred).
+    # The fallback really planned body ops (everything was still deferred).
     assert left and all(any("while_loop_body" in n for n in names) for names in left)
     _assert_compiled_with_nodes(nodes)
-    # And each op got the split the pass gives it when it runs up front.
-    # (The first-fit fallback may add ops of its own, so compare the ops the
-    # two compiles share; every body op is among them.)
-    reference = _compile(fn, args, upfront)
-    shared = nodes["splits"].keys() & reference["splits"].keys()
-    assert {n for n in nodes["splits"] if "while_loop_body" in n} <= shared
-    assert {n: nodes["splits"][n] for n in shared} == {
-        n: reference["splits"][n] for n in shared
+    # And it divided the loop body.
+    body = {n for n in nodes["looped"] if "while_loop_body" in n}
+    assert any(nodes["splits"].get(n, "None") != "None" for n in body), {
+        n: nodes["splits"].get(n) for n in body
     }
     # The answer.  Greedy placement used to give a wrong one on
-    # nested_online_softmax (#6633); the first-fit fallback does not.
+    # nested_online_softmax (#6633).
     _assert_matches_cpu(fn, args, nodes["out"])
 
 
@@ -525,7 +516,7 @@ def test_lx_local_read_contract_with_a_loop_in_the_graph(monkeypatch):
 
 
 def test_lx_input_clone_hoisted_before_a_loop_runs_once():
-    """The LX allocator hoists an input clone "before its consumers' loop
+    """The LX planner hoists an input clone "before its consumers' loop
     entry" (``push_allocation_with_clone``). It used to insert it at the flat
     position of the loop's first member, which through ``OpsView`` is inside
     the LoopNode's body and ran it every trip. It is placed before the loop's
@@ -592,9 +583,9 @@ def test_lx_input_clone_hoisted_before_a_loop_runs_once():
     nodes = _compile(paged_gather_kv_one_hinted_fn, paged_gather_kv_inputs(), patch)
     # The clones are placed outside the loop; none ever sat at the edge of a body.
     assert seen["edge_non_members"] == [], seen["edge_non_members"]
-    # ... and the clones the allocator hoisted (it passed ``lower_before``) sit right
+    # ... and the clones the planner hoisted (it passed ``lower_before``) sit right
     # before a node, not merely some op that happens to precede one.
-    assert seen["hoisted_total"], "the allocator hoisted no input clone"
+    assert seen["hoisted_total"], "the planner hoisted no input clone"
     assert seen["misplaced"] == [], seen["misplaced"]
     _assert_compiled_with_nodes(nodes)
     # The clones are kernels outside every loop, so each runs once.

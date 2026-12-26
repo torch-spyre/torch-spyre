@@ -44,7 +44,6 @@ from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
 from torch_spyre._inductor.propagate_hints import get_op_hints
-from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.pass_utils as pass_utils_module
 import torch_spyre._inductor.scratchpad.lx_relayout as lx_relayout_module
@@ -81,11 +80,10 @@ from torch_spyre._inductor.op_spec import (
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
-from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+from torch_spyre._inductor.optimizer import residency as residency_module
+from torch_spyre._inductor.optimizer.hardware import target_hardware
+from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs
 from torch_spyre._inductor.core_mapping import remap_work_division
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
@@ -868,94 +866,51 @@ def _allocation_graph(*operation_names):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_lx_anchor_pass_respects_planning_switch(enabled):
-    from torch_spyre._inductor import passes
-
+    """With LX planning off there is no plan to apply, and so no ``apply_plan`` to
+    remove the proven read copies; the optimizer does it itself."""
     graph = SimpleNamespace()
+    # What ``build_options`` reads off the optimization graph: the annealer
+    # divides the work, so the divisions are left to the solve.
+    sog = SimpleNamespace(divides_later=True)
     with (
-        config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "anchor_lx_relayout_ownership") as anchor,
-        mock_patch.object(passes, "scratchpad_planning") as allocate,
+        # The annealer needs neither ortools nor the span-overflow planner.
+        config.patch({"lx_planning": enabled, "layout_solver": "simulated_annealing"}),
+        mock_patch.object(optimizer_module, "anchor_lx_relayout_ownership") as anchor,
+        mock_patch.object(optimizer_module, "Builder") as builder,
+        mock_patch.object(optimizer_module, "generate", autospec=True),
+        mock_patch.object(optimizer_module, "decide", autospec=True) as decide,
+        mock_patch.object(optimizer_module, "apply_plan", autospec=True) as apply_plan,
+        mock_patch.object(optimizer_module, "elide_proven_read_copies") as elide,
+        # ``graph`` has no ops for these to read.
+        mock_patch.object(optimizer_module, "LoopProgram"),
+        mock_patch.object(optimizer_module, "validated_drain_plans"),
+        mock_patch.object(optimizer_module, "build_pending_loop_nodes"),
+        mock_patch.object(optimizer_module, "check_loops"),
     ):
-        passes._maybe_scratchpad_planning(graph)
+        solver = configured_solver()
+        optimizer_module.optimize_for(graph, sog, target_hardware(), solver)
     if enabled:
+        elide.assert_not_called()
         anchor.assert_called_once_with(graph)
-        allocate.assert_called_once_with(graph, lx_relayout_plans=anchor.return_value)
+        builder.assert_called_once_with(target_hardware(), solver)
+        build = builder.return_value.build
+        build.assert_called_once()
+        assert build.call_args.args == (sog, graph)
+        decide.assert_called_once()
+        apply_plan.assert_called_once_with(graph, sog)
     else:
+        elide.assert_called_once_with(graph)
         anchor.assert_not_called()
-        allocate.assert_not_called()
+        builder.assert_not_called()
+        decide.assert_not_called()
+        apply_plan.assert_not_called()
 
 
-class _PairedBufferSolver(FirstFitLayoutSolver):
-    """Stands in for the removed paired-buffer solvers in tests of the
-    committed-relayout machinery. Only asked for its capabilities; the solve
-    itself is always mocked in those tests."""
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return True
-
-
-@pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
-@pytest.mark.parametrize("prepass", [False, True])
-def test_allocator_reuses_only_unmodified_plans(plans, prepass):
-    graph = _allocation_graph()
-    allocator = ScratchpadAllocator(
-        _PairedBufferSolver,
-        256,
-        pre_optimization_passes=[SimpleNamespace(apply_pass=lambda graph: None)]
-        if prepass
-        else [],
-    )
-    with (
-        config.patch({"lx_planner_relayout": True, "ktir_emitter": False}),
-        mock_patch.object(
-            allocator_module, "collect_lx_relayout_plans", return_value=[]
-        ) as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
-        mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),
-        pytest.raises(StopIteration),
-    ):
-        allocator.plan_allocation(graph, lx_relayout_plans=plans)
-    assert collect.call_count == int(prepass)
-    assert generate.call_args.kwargs["lx_relayout_plans"] is (
-        collect.return_value if prepass else plans
-    )
-
-
-def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
-    graph = _allocation_graph()
-    allocator = ScratchpadAllocator(_PairedBufferSolver, 256)
-    with (
-        config.patch({"lx_planner_relayout": True, "ktir_emitter": False}),
-        mock_patch.object(
-            allocator_module,
-            "materialized_lx_relayouts",
-            return_value={"copy": object()},
-        ),
-        pytest.raises(RuntimeError, match="unmaterialized graph"),
-    ):
-        allocator._prepare_buffers(
-            graph,
-            program=LoopProgram(graph.operations, input_names=()),
-            lx_relayout_plans=[],
-        )
-    with (
-        mock_patch.object(
-            allocator, "plan_allocation", side_effect=allocator_module.SolveError
-        ),
-        mock_patch.object(allocator_module, "ScratchpadAllocator") as fallback,
-    ):
-        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-    fallback.return_value.plan_allocation.assert_called_once_with(graph)
-
-
-@pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
 @pytest.mark.parametrize(
     "disabled",
     [None, "lx_planner_relayout", "co_optimizing_lx_planning", "ktir_emitter"],
 )
-def test_anchor_returns_unchanged_plans(plans, disabled):
+def test_anchor_collects_only_when_enabled(disabled):
     flags = {
         "lx_planner_relayout": True,
         "co_optimizing_lx_planning": False,
@@ -966,61 +921,11 @@ def test_anchor_returns_unchanged_plans(plans, disabled):
     with (
         config.patch(flags),
         mock_patch.object(
-            lx_relayout_module, "collect_lx_relayout_plans", return_value=plans
+            lx_relayout_module, "collect_lx_relayout_plans", return_value=[]
         ) as collect,
     ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(_allocation_graph())
-    assert result is (None if disabled else plans)
+        lx_relayout_module.anchor_lx_relayout_ownership(_allocation_graph())
     assert collect.call_count == int(disabled is None)
-
-
-@pytest.mark.parametrize("mode", ["unsupported_solver", "off", "ktir"])
-def test_fixed_plan_handoff_keeps_feature_gates(mode):
-    solver = (
-        FirstFitLayoutSolver if mode == "unsupported_solver" else _PairedBufferSolver
-    )
-    allocator = ScratchpadAllocator(solver, 256)
-    graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
-    with (
-        config.patch(
-            {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
-        ),
-        mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
-    ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
-    collect.assert_not_called()
-    assert generate.call_args.kwargs == (
-        {"program": program}
-        if mode == "unsupported_solver"
-        else {"lx_relayout_plans": [], "program": program}
-    )
-
-
-def test_joint_allocation_does_not_consume_fixed_plan_handoff():
-    allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
-    graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
-    division_map = allocator_module._DivisionMap({}, set())
-    with (
-        mock_patch.object(
-            allocator, "_determine_in_place_division_invariant", return_value={}
-        ),
-        mock_patch.object(allocator, "_division_map", return_value=division_map),
-        mock_patch.object(
-            allocator, "_build_cd_bound_buffers", return_value=[]
-        ) as build,
-        mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-    ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
-    collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map, program=program)
 
 
 @pytest.mark.parametrize(
@@ -1112,8 +1017,7 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
             lx_relayout_module, "collect_lx_relayout_plans", side_effect=collect
         ),
     ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(graph)
-        assert result == ([] if mode == "unrepresentable_reader" else None)
+        lx_relayout_module.anchor_lx_relayout_ownership(graph)
 
     committed = producer.iteration_space_ownership
     if mode == "unrepresentable_reader":
@@ -1126,7 +1030,6 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
-    allocator = ScratchpadAllocator(FirstFitLayoutSolver, 256)
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
     producer = SimpleNamespace(name="source", get_name=lambda: "source")
@@ -1140,21 +1043,21 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
             return SimpleNamespace(reads=[], writes=[write])
         return SimpleNamespace(reads=[read], writes=[])
 
-    def prove(write_view, plans=(), *, enabled=True, structural_restickify=True):
+    def prove(write_view, *, enabled=True, structural_restickify=True):
         with (
             config.patch({"lx_planner_relayout": enabled}),
             mock_patch.object(
-                allocator_module,
+                residency_module,
                 "is_restickify_op",
                 return_value=structural_restickify,
             ),
-            mock_patch.object(allocator_module, "ComputedBuffer", SimpleNamespace),
-            mock_patch.object(allocator_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(residency_module, "ComputedBuffer", SimpleNamespace),
+            mock_patch.object(residency_module, "MemoryDep", SimpleNamespace),
             mock_patch.object(
-                allocator_module, "op_read_writes", side_effect=read_writes
+                residency_module, "op_read_writes", side_effect=read_writes
             ),
             mock_patch.object(
-                allocator_module,
+                residency_module,
                 "_per_core_view_on_buf",
                 side_effect=lambda op, *_args: (
                     write_view if op is producer else expected,
@@ -1163,15 +1066,12 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
                 ),
             ),
         ):
-            return allocator._restickify_barrier(
-                graph, "source", [1], lx_relayout_plans=plans
-            )
+            return residency_module._restickify_barrier(graph, "source", [1])
 
     assert prove(expected, enabled=False, structural_restickify=False) is None
     assert prove(expected, enabled=False) == "read by restickify (cross-frame barrier)"
     assert prove(expected) is None
     assert prove(wrong) == "read by restickify (local-read proof failed)"
-    assert prove(wrong, [_relayout_plan("source", "restickify")]) is None
 
 
 @config.patch(
@@ -1182,7 +1082,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         "lx_planner_relayout": True,
         "layout_solver": "firstfit",
         # co_optimizing_lx_planning defaults on; firstfit has no
-        # core-division-capable solver to co-optimize with (select_allocator).
+        # core-division-capable solver to co-optimize with (configured_solver).
         "co_optimizing_lx_planning": False,
     }
 )
@@ -1435,7 +1335,7 @@ def test_work_division_from_view_examples(
         # pin firstfit so the test doesn't also depend on ortools being
         # installed for the unrelated default cpsat layout_solver, and turn
         # the co-optimizing path off: firstfit has no core-division-capable
-        # solver to co-optimize with (select_allocator refuses the pair).
+        # solver to co-optimize with (configured_solver refuses the pair).
         "layout_solver": "firstfit",
         "co_optimizing_lx_planning": False,
     }
@@ -1987,7 +1887,7 @@ def _materialize_test_graph(*, source_lx_address=0, source_view=_SOURCE_VIEW):
     ids=["no_address", "no_movement"],
 )
 def test_materialize_lx_relayouts_rejects_an_unplaceable_plan(bad_plan, match):
-    """materialize_lx_relayouts's own guards, direct: a plan the allocator never
+    """materialize_lx_relayouts's own guards, direct: a plan the optimizer never
     finished placing, or one whose two views are the same physical partition
     (checked via a differently spelled but equal view, not identity), must
     both refuse before touching the graph."""
@@ -2178,7 +2078,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "allow_all_ops_in_lx_planning": True,
         "layout_solver": "firstfit",
         # firstfit has no core-division-capable solver to co-optimize with
-        # (select_allocator).
+        # (configured_solver).
         "co_optimizing_lx_planning": False,
     }
 )
@@ -2189,8 +2089,7 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split():
     division hint. The cost model chooses T=4, H=4 and reduction=2, and the
     down->route boundary stays in the HBM pool. The gather-on-copy variant of
     that boundary needed a paired-buffer solver, which went with the greedy
-    solver's removal (#6951); the completed-reduction copy coverage goes with
-    the paired-relayout machinery's follow-up removal.
+    solver's removal (#6951) and the paired-relayout machinery's (#7152).
     """
 
     experts, tokens, intermediate, hidden = 2, 64, 128, 256
@@ -2301,10 +2200,8 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split():
         if name.endswith(BATCH_MATMUL_OP)
     ]
     assert bmm_sdsc["numWkSlicesPerDim_"]["in"] == 2
-    # A paired-buffer solver would gather the finished pieces into LX (see the
-    # completed-reduction copy coverage, pending the paired-relayout
-    # machinery's follow-up removal, #7152); under firstfit the boundary stays
-    # in the HBM pool.
+    # The placement-only flow plans no LX relayout, so under firstfit the
+    # boundary stays in the HBM pool.
     assert not [spec for spec in specs if spec.completed_producer_cores]
     assert set(down_arg.allocation) == {"hbm_pool"}
     assert down_arg.work_division is None

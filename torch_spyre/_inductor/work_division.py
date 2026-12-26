@@ -20,12 +20,11 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
 from torch._inductor.dependencies import Dep, MemoryDep
-from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     DeviceCopy,
@@ -52,7 +51,6 @@ from .constants import (
 )
 from .core_mapping import CompletedReduction
 from .errors import Unsupported
-from .loop_node import all_ops, flat_view
 from .ir import (
     FixedTiledLayout,
     SpyreConstantFallback,
@@ -79,7 +77,6 @@ from .pass_utils import (
     invert_per_core_view,
     is_restickify_coords,
     iteration_space_from_op,
-    commit_iteration_space_ownership,
     completed_reduction_for_splits,
     completed_reduction_op_supported,
     op_out_coords,
@@ -93,21 +90,27 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
-from .work_division_constraints import (
+from .optimizer.division_frame import (
     ConstraintResult,
-    WorkDivConstraintContext,
-    collect_work_division_constraints,
+    DivisionFrame,
     has_qfp8wt_tensor,
+)
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
+from .optimizer.hardware import span_limit
+from .optimizer.nodes import MatmulNode
+from .optimizer.rules import constraints_for_op
+from .optimizer.tiling import (
+    Axis,
+    CoreDivision,
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
 )
 
 if TYPE_CHECKING:
     from .wsr.enumerate_tilings import TilingSpace
 
 logger = get_inductor_logger("work_division")
-
-# Maximum memory-access span per core: 256MB hardware limit
-MAX_SPAN_BYTES = 256 * 1024 * 1024
 
 
 @dataclasses.dataclass
@@ -176,7 +179,7 @@ def _has_span_floors(op: Operation) -> bool:
 
 def span_floors(op: Operation) -> dict[Symbol, int]:
     """The hard minimum split per axis that keeps every tensor of ``op``
-    within ``MAX_SPAN_BYTES`` per core, computed from ``op`` as it is now.
+    within the span limit per core, computed from ``op`` as it is now.
 
     Every division of ``op`` must meet these floors. Empty for an op that is
     not divided (see :func:`_has_span_floors`) or that fits on one core.
@@ -525,6 +528,19 @@ class OpIterationSpace:
     def reduction_vars(self) -> list[Symbol]:
         return [v for v in self.it_space_adjusted if v not in self.coord_vars]
 
+    def division_frame(self, committed_splits: dict[Symbol, int]) -> DivisionFrame:
+        """The frame the op's rules judge it in: these extents (padded, or a
+        tiled frame's), with ``committed_splits`` as the floors to keep."""
+        return DivisionFrame(
+            it_space=self.it_space,
+            it_space_adjusted=self.it_space_adjusted,
+            output_td=self.output_td,
+            input_tds=self.input_tds,
+            stick_vars=self.stick_vars,
+            reduction_vars=self.reduction_vars,
+            committed_splits=committed_splits,
+        )
+
 
 def make_op_iteration_space(
     op: ComputedBuffer,
@@ -663,7 +679,7 @@ def _coordinate_span(
         for v in coord.free_symbols:
             term = coord.xreplace(dict.fromkeys(coord.free_symbols - {v}, Integer(0)))
             # Per-core span is a hardware-bound quantity that must be checked
-            # against MAX_SPAN_BYTES.
+            # against the span limit.
             R = _effective_size(v, it_space_orig)
             if v in td.whole_stick_vars and coord == v:
                 R = max(R, int(device_size[d]))
@@ -683,12 +699,12 @@ def raise_if_per_core_overflow(
     splits: dict[Symbol, int],
     op_name: str,
 ) -> None:
-    """Raise Unsupported if any tensor's per-core memory span exceeds MAX_SPAN_BYTES."""
+    """Raise Unsupported if any tensor's per-core memory span exceeds the span limit."""
     for td in tensor_deps:
         if _is_indirectly_accessed(td):
             continue
         per_core_span = get_per_core_span(td, splits, it_space_orig)
-        if per_core_span > MAX_SPAN_BYTES:
+        if per_core_span > span_limit():
             dl = td.layout.device_layout
             gap_note = (
                 f", including the sweep over gap dim {td.sweep_dim}, which no split "
@@ -701,7 +717,7 @@ def raise_if_per_core_overflow(
                 f"{per_core_span / (1024 * 1024):.3f} MB "
                 f"(shape={list(td.layout.size)}, dtype={td.layout.dtype}, "
                 f"device_size={list(dl.device_size)}, splits={splits}{gap_note}) "
-                f"exceeds hardware limit of {MAX_SPAN_BYTES / (1024 * 1024):.2f} MB"
+                f"exceeds hardware limit of {span_limit() / (1024 * 1024):.2f} MB"
             )
 
 
@@ -739,13 +755,13 @@ def must_split_vars(
     blocked: set[Symbol] | None = None,
 ) -> dict[Symbol, int]:
     """Return the minimum splits per iteration variable to keep each tensor's
-    memory span within MAX_SPAN_BYTES.
+    memory span within the span limit.
 
     Processes tensors one at a time, carrying accumulated_splits forward so
     splits committed for one tensor reduce the search space for subsequent ones.
     For each violating tensor, iterates device dimensions outer to inner and
     searches for the joint split combination (Cartesian product over contributing
-    variables) that brings the span closest to (but not exceeding) MAX_SPAN_BYTES.
+    variables) that brings the span closest to (but not exceeding) the span limit.
     If no combo satisfies the limit, picks the one that minimizes the span.
     Gives up on a dimension when the committed splits still leave it evaluating
     to > 1, meaning inner dimensions cannot reduce the span further.
@@ -765,7 +781,7 @@ def must_split_vars(
     blocked = blocked or set()
 
     for td in tensor_deps:
-        if get_per_core_span(td, accumulated_splits, it_space_orig) <= MAX_SPAN_BYTES:
+        if get_per_core_span(td, accumulated_splits, it_space_orig) <= span_limit():
             continue
 
         for coord in td.device_coords[:-1]:
@@ -824,7 +840,7 @@ def must_split_vars(
 
                 span = get_per_core_span(td, trial, it_space_orig)
 
-                if span <= MAX_SPAN_BYTES:
+                if span <= span_limit():
                     if best_within is None or (math.prod(combo), -span) < (
                         math.prod(best_within[1]),
                         -best_within[0],
@@ -849,7 +865,7 @@ def must_split_vars(
             for v, s in zip(split_vars, best_combo):
                 accumulated_splits[v] = s
 
-            if best_span <= MAX_SPAN_BYTES:
+            if best_span <= span_limit():
                 break
 
             # Still above the limit. If this coord still evaluates to > 1 under
@@ -875,7 +891,7 @@ def must_split_vars(
                     f"Cannot satisfy span limit for tensor {td.dep.name}: "
                     f"coord={coord} still evaluates to {per_core_coord_size} after splits. "
                     f"Inner dimensions cannot reduce span further. "
-                    f"Best span={best_span}, limit={MAX_SPAN_BYTES}."
+                    f"Best span={best_span}, limit={span_limit()}."
                 )
                 break
 
@@ -992,53 +1008,6 @@ def _mark_restickify_sweep_dim(
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class Axis:
-    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
-    extent; padding is derived from it, the core division and the tiling."""
-
-    symbol: Symbol
-    extent: Expr
-    reduction: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class CoreDivision:
-    """How an op's work divides across cores (parallelism only): a factor above 1
-    per split axis, in the op's axis order (:func:`op_axes`). Tiling is a separate
-    choice; the solver's candidate pairs the two as ``CoreDivisionAndTiling``."""
-
-    factors: tuple[tuple[Axis, int], ...] = ()
-
-    @classmethod
-    def over(
-        cls, axes: Iterable[Axis], factors: Mapping[Symbol, int]
-    ) -> "CoreDivision":
-        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
-        A symbol with no factor, or a factor of 1, stays whole. Raises
-        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
-        1, since that split would otherwise be lost."""
-        axes = tuple(axes)
-        symbols = {axis.symbol for axis in axes}
-        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
-        if unknown:
-            raise ValueError(
-                f"core division over unknown axes: {sorted(map(str, unknown))}"
-            )
-        return cls(
-            tuple(
-                (axis, int(factors[axis.symbol]))
-                for axis in axes
-                if int(factors.get(axis.symbol, 1)) > 1
-            )
-        )
-
-    def by_symbol(self) -> dict[Symbol, int]:
-        """The factor of each split axis, keyed by its iteration symbol: the form
-        the work-division transport and the ownership commit read."""
-        return {axis.symbol: factor for axis, factor in self.factors}
-
-
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     """``op``'s iteration variables as axes, in iteration-space order.
 
@@ -1057,29 +1026,30 @@ def op_core_division(op: ComputedBuffer, splits: dict[Symbol, int]) -> CoreDivis
     return CoreDivision.over(op_axes(op), splits)
 
 
-def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
-    """Commit ``op``'s work division; scheduler transport is finalized later.
+def gated_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> dict[Symbol, int]:
+    """``splits`` as ``op``'s division keeps them (:func:`op_core_division`),
+    once checked that the scheduler's transport can carry them.
 
     The gate the default greedy distributor, the cost-model matmul
-    re-pricer, and user hints all commit a split through -- so none of
-    them can individually forget to reject a split the scheduler's
-    coefficient-keyed transport cannot carry losslessly (see
+    re-pricer, and user hints all pass a split through before it is pinned
+    -- so none of them can individually forget to reject a split the
+    scheduler's coefficient-keyed transport cannot carry losslessly (see
     ``unrepresentable_splits_by_index_coeff``). An op with no ``MemoryDep``
     write never goes through that transport, so nothing is checked for it
     here.
 
-    The LX co-optimizer (``scratchpad.allocator.commit_divisions``) does not
+    The LX co-optimizer (``optimizer.apply_plan.commit_divisions``) does not
     go through this gate: it commits its chosen division directly via
     ``commit_iteration_space_ownership``, but its candidates come from
     ``enumerate_work_division_candidates``, which already filters through
     ``WorkDivisionContext.is_legal`` -- the same representability check --
     before the solver ever sees them.
     """
-    splits = split.by_symbol()
+    splits = op_core_division(op, splits).by_symbol()
     work_division_transport_indexes(
         op, op_read_writes(op), iteration_space_from_op(op), splits
     )
-    commit_iteration_space_ownership(op, splits)
+    return splits
 
 
 @dataclasses.dataclass
@@ -1146,14 +1116,10 @@ class WorkDivisionContext:
 
         Raises ``Unsupported`` where :func:`_compute_span_floors` does.
         """
-        constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-            op, oi_space, committed_splits={}
-        )
-        constraints = collect_work_division_constraints(constraint_ctx)
+        frame = oi_space.division_frame(committed_splits={})
+        constraints = constraints_for_op(op, frame)
         span_min_splits = (
-            _compute_span_floors(constraint_ctx, constraints)
-            if _has_span_floors(op)
-            else {}
+            _compute_span_floors(op, frame, constraints) if _has_span_floors(op) else {}
         )
         indexes = work_division_transport_indexes(
             op, op_read_writes(op), oi_space.it_space
@@ -1231,7 +1197,7 @@ class WorkDivisionContext:
 
     def obeys_op_constraints(self, splits: dict[Symbol, int]) -> bool:
         """The subset of :meth:`is_legal` intrinsic to the op, dropping the
-        core budget, the ``MAX_SPAN_BYTES`` cap, the span floors and
+        core budget, the span limit, the span floors and
         the divisibility check -- so a split committed under one core budget
         stays legal under another.
 
@@ -1269,7 +1235,7 @@ class WorkDivisionContext:
 
     def _spans_within_cap(self, splits: dict[Symbol, int]) -> bool:
         return all(
-            get_per_core_span(td, splits, self.it_space) <= MAX_SPAN_BYTES
+            get_per_core_span(td, splits, self.it_space) <= span_limit()
             for td in self.tensor_deps
         )
 
@@ -1433,10 +1399,10 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
-        tiling=tiling if tiling is not None else TileSpec(),
+        tiling=tiling,
         tile_splits=tile_splits,
     )
 
@@ -1518,7 +1484,7 @@ class OpSplitSpace:
     is judged in its own per-tile frame (:func:`work_division_context_for_op`
     with that tiling), as the CP-SAT menu is. A tile level cuts its axis's
     extent, so the core splits that still divide it exactly are narrower; it
-    cuts the per-core span too, so ``MAX_SPAN_BYTES`` may admit a split map the
+    cuts the per-core span too, so the span limit may admit a split map the
     untiled op cannot take.
 
     So the per-axis domains are not nested. Each frame computes its own span
@@ -1568,7 +1534,7 @@ class OpSplitSpace:
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivisionAndTiling(
+        return CoreDivisionAndTiling.create(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes
@@ -1673,8 +1639,7 @@ def _axis_by_host_dim(
     """Output host dim -> the iteration axis it cuts, for each dim the
     lowering's ``try_resolve_tile_axis_loop_vars`` resolves to one of
     ``axes``. A level's ``count`` plays no part in that resolution."""
-    # Local import: ``scratchpad.coarse_tiling`` imports the allocator, which
-    # imports this module.
+    # Local import: ``scratchpad.coarse_tiling`` imports this module.
     from .scratchpad.coarse_tiling import try_resolve_tile_axis_loop_vars
 
     resolved: dict[int, sympy.Symbol] = {}
@@ -2266,17 +2231,15 @@ def _apply_user_hint(
     return splits
 
 
-def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, op_core_division(op, splits))
-
-
 def _compute_span_floors(
-    ctx: WorkDivConstraintContext,
+    op: ComputedBuffer,
+    frame: DivisionFrame,
     constraints: ConstraintResult,
 ) -> dict[Symbol, int]:
-    """Hard minimum splits for MAX_SPAN_BYTES in the frame ``ctx`` describes.
+    """Hard minimum splits for the span limit of ``op`` in ``frame``.
 
-    ``constraints`` is ``ctx``'s constraint result, with nothing committed.
+    ``constraints`` is ``op``'s constraint result in ``frame``, with nothing
+    committed.
     Later planning may choose any legal factor at or above each floor. The
     search runs under the full ``SENCORES`` budget, whatever budget the caller
     proposes splits under.
@@ -2292,10 +2255,10 @@ def _compute_span_floors(
     domain, or when they split more than one reduction dimension.
     """
     min_splits = must_split_vars(
-        ctx.input_tds + [ctx.output_td],
-        ctx.it_space,
-        ctx.it_space_adjusted,
-        ctx.stick_vars,
+        frame.input_tds + [frame.output_td],
+        frame.it_space,
+        frame.it_space_adjusted,
+        frame.stick_vars,
         _validate_max_cores(),
         constraints.allowed_splits,
         constraints.blocked,
@@ -2303,11 +2266,9 @@ def _compute_span_floors(
     if min_splits:
         # The constraints again, now checking the floors against them. With no
         # floors this is the call that produced ``constraints``.
-        collect_work_division_constraints(
-            dataclasses.replace(ctx, committed_splits=min_splits)
-        )
+        constraints_for_op(op, dataclasses.replace(frame, committed_splits=min_splits))
 
-    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
+    coord_vars = output_coord_vars(op, frame.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2317,16 +2278,16 @@ def _compute_span_floors(
     if len(reduction_vars_to_split) > 1:
         raise Unsupported(
             f"Cannot satisfy hardware memory span limit "
-            f"({MAX_SPAN_BYTES / (1024**2):.3f}MB) without splitting "
+            f"({span_limit() / (1024**2):.3f}MB) without splitting "
             f"{len(reduction_vars_to_split)} reduction dimension(s) "
             f"({reduction_vars_to_split}), but the backend supports at most 1."
         )
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(min_splits.values()) > 1:
         logger.debug(
-            f"span floors {ctx.op.get_name()}: cores={math.prod(min_splits.values())}, "
-            f"iteration_space={ctx.it_space}, "
-            f"it_space_adjusted={ctx.it_space_adjusted}, "
+            f"span floors {op.get_name()}: cores={math.prod(min_splits.values())}, "
+            f"iteration_space={frame.it_space}, "
+            f"it_space_adjusted={frame.it_space_adjusted}, "
             f"min_splits={min_splits}"
         )
     return min_splits
@@ -2344,7 +2305,7 @@ def _default_split(
     """Distribute max_cores by priority on top of the span floors.
 
     Returns the chosen splits and the (output, reduction) priority dims the
-    caller logs. Shared by work_distribution_pass and cost_model_matmul_division.
+    caller logs. Shared by default_division and cost_model_division.
     """
     output_dims, reduction_dims = prioritize_indirect_scatter_dimensions(
         op, output_td, it_space_adjusted
@@ -2459,33 +2420,31 @@ def _pool_batch_var(
     return first
 
 
-def work_distribution_pass(
-    op: ComputedBuffer,
-    args: list[SchedNodeArg],
-    max_cores: int,
-) -> None:
-    """Optional per-op pass: distribute remaining cores to maximize parallelism.
+def default_division(node: GraphNode, max_cores: int) -> dict[Symbol, int]:
+    """The default division of ``node``'s op: distribute the cores to maximize
+    parallelism, seeing the op's input layout overrides.
 
     Starts from the op's span floors, then fills remaining cores by priority.
     """
+    op = node.op
+    rw = op_read_writes(op)
+    args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(rw))
     oi_space = make_op_iteration_space(op, args)
 
-    constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-        op, oi_space, committed_splits={}
-    )
-    constraint_result = collect_work_division_constraints(constraint_ctx)
+    frame = oi_space.division_frame(committed_splits={})
+    constraint_result = constraints_for_op(op, frame)
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits
     # Also checks the floors against the constraints.
     committed_splits = {
         s: v
-        for s, v in _compute_span_floors(constraint_ctx, constraint_result).items()
+        for s, v in _compute_span_floors(op, frame, constraint_result).items()
         if v > 1
     }
 
     # A shard plan (sharded_hbm.plan_sharded_hbm) is a correctness constraint,
     # not a preference, so it applies even when hints are ignored.
-    shard_splits = getattr(op, "shard_pinned_splits", None)
+    shard_splits = node.pins.shard.splits if node.pins.shard else None
     if shard_splits:
         if not config.ignore_work_division_hints and has_work_div_hint(op):
             # The shard plan wins over a user work_div hint by design; say so
@@ -2511,7 +2470,7 @@ def work_distribution_pass(
                 allowed_splits,
                 min_splits=committed_splits,
             )
-            _commit_user_splits(op, user_splits)
+            pinned = gated_splits(op, user_splits)
 
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -2527,7 +2486,7 @@ def work_distribution_pass(
                 user_splits,
                 op.get_name(),
             )
-            return
+            return pinned
 
     splits, output_dims, reduction_dims = _default_split(
         op,
@@ -2549,7 +2508,7 @@ def work_distribution_pass(
         allowed_splits,
     )
 
-    apply_splits(op, op_core_division(op, splits))
+    pinned = gated_splits(op, splits)
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -2564,6 +2523,7 @@ def work_distribution_pass(
         splits,
         op.get_name(),
     )
+    return pinned
 
 
 def _minmax(sympy_fn, builtin_fn, args, kwargs):
@@ -3194,24 +3154,6 @@ def _cost_model_matmul_planner(
     return new_splits
 
 
-def divide_pointwise_op(
-    op: ComputedBuffer,
-    args: list[SchedNodeArg],
-    max_cores: int,
-    pass_fn: Callable,
-) -> None:
-    pass_fn(op, args, max_cores)
-
-
-def divide_reduction_op(
-    op: ComputedBuffer,
-    args: list[SchedNodeArg],
-    max_cores: int,
-    pass_fn: Callable,
-) -> None:
-    pass_fn(op, args, max_cores)
-
-
 def _validate_max_cores() -> int:
     max_cores = config.sencores
     if max_cores > 32 or max_cores < 1:
@@ -3219,46 +3161,41 @@ def _validate_max_cores() -> int:
     return max_cores
 
 
-def _iter_computed_buffers(operations: Iterable[Operation]):
-    """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
-    for op in operations:
-        if op.is_no_op():
-            pass  # no-op: no work to divide
-        elif isinstance(op, ComputedBuffer):
-            layout = op.maybe_get_layout()
-            if layout is None or layout.device.type != DEVICE_NAME:
-                continue
-            yield op
-        elif isinstance(op, _CollectiveKernel):
-            # Collectives run in spyre-comms; no work division.
-            pass
-        elif isinstance(op, FallbackKernel):
-            # FallbackKernel either carries a single output itself or
-            # produces trailing MultiOutputs (see
-            # torch_spyre/_inductor/propagate_layouts.py). Work division is
-            # not supported on either; the MultiOutputs are skipped in their
-            # own branch below.
-            pass
-        elif isinstance(op, MultiOutput):
-            pass  # skipped: see the FallbackKernel branch above
-        elif isinstance(op, ExternKernel):
-            if isinstance(
-                op,
-                (
-                    SpyreConstantFallback,
-                    SpyreEmptyFallback,
-                    SpyreArangeFallback,
-                    DeviceCopy,
-                ),
-            ):
-                # Work division not supported on allocation/constant kernels, nor
-                # on DeviceCopy.  A coordinate is materialized by the runtime
-                # rather than by a kernel, so it has no iteration space to divide.
-                pass
-            else:
-                logger.warning(f"unhandled node type {type(op)}")
-        else:
-            logger.warning(f"unhandled operation type {type(op)}")
+def divisible(op: Operation) -> bool:
+    """Whether ``op`` is a device kernel work division divides: a pointwise,
+    scan or reduction ``ComputedBuffer``. Warns of an op of no known kind."""
+    if op.is_no_op():
+        return False  # no-op: no work to divide
+    if isinstance(op, ComputedBuffer):
+        layout = op.maybe_get_layout()
+        return (
+            layout is not None
+            and layout.device.type == DEVICE_NAME
+            and isinstance(op.data, (Pointwise, Scan, Reduction))
+        )
+    if isinstance(op, (_CollectiveKernel, FallbackKernel, MultiOutput)):
+        # Collectives run in spyre-comms. FallbackKernel either carries a single
+        # output itself or produces trailing MultiOutputs (see
+        # torch_spyre/_inductor/propagate_layouts.py); work division is not
+        # supported on either.
+        return False
+    if isinstance(op, ExternKernel):
+        if not isinstance(
+            op,
+            (
+                SpyreConstantFallback,
+                SpyreEmptyFallback,
+                SpyreArangeFallback,
+                DeviceCopy,
+            ),
+        ):
+            logger.warning(f"unhandled node type {type(op)}")
+        # Work division not supported on allocation/constant kernels, nor on
+        # DeviceCopy.  A coordinate is materialized by the runtime rather than
+        # by a kernel, so it has no iteration space to divide.
+        return False
+    logger.warning(f"unhandled operation type {type(op)}")
+    return False
 
 
 def _apply_input_layout_overrides(
@@ -3281,55 +3218,25 @@ def _apply_input_layout_overrides(
     ]
 
 
-def work_distribution(
-    graph: GraphLowering,
-    preassigned_ops: list[Operation] | None = None,
-) -> None:
-    """Pass 2: distribute remaining cores across ops to maximize parallelism.
+def cost_model_division(node: GraphNode, max_cores: int) -> Optional[dict[Symbol, int]]:
+    """Re-price the split of ``node``, a matmul, with the analytic cost model.
 
-    Ops in `preassigned_ops` were already divided by cost_model_matmul_division;
-    they are left untouched so every op is divided by exactly one pass.
+    Starts from the op's span floors. Computes the split
+    :func:`default_division` would pick, hands it to the cost model, and
+    returns the cost model's choice when it differs; otherwise ``None``, and
+    the op takes the default division.
     """
-    operations = flat_view(graph.operations)
-    preassigned_ops = preassigned_ops or []
-    max_cores = _validate_max_cores()
-    for op in _iter_computed_buffers(operations):
-        if op in preassigned_ops:
-            continue
-        _work_distribution_op(op, max_cores)
-
-
-def _work_distribution_op(op: ComputedBuffer, max_cores: int) -> None:
-    """Pass 2 for one op: commit its default split."""
-    rw = op_read_writes(op)
-    args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(rw))
-    if isinstance(op.data, (Pointwise, Scan)):
-        divide_pointwise_op(op, args, max_cores, work_distribution_pass)
-    elif isinstance(op.data, Reduction):
-        divide_reduction_op(op, args, max_cores, work_distribution_pass)
-
-
-def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
-    """Re-price one matmul's split with the analytic cost model.
-
-    Runs before work_distribution, starting from the op's span floors.
-    Computes the split work_distribution would pick, hands it to the cost
-    model, and commits the cost model's choice when it differs — returning
-    True so the caller excludes the op from work_distribution (every op is
-    divided by exactly one pass).
-    """
-    if not isinstance(op.data, Reduction):
-        return False
-    if op.data.reduction_type not in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
-        return False
+    if not isinstance(node, MatmulNode):
+        return None
+    op = node.op
     if not config.ignore_work_division_hints and has_work_div_hint(op):
         # User hints take ownership of the split decision; do not override them.
-        return False
-    if getattr(op, "shard_pinned_splits", None):
+        return None
+    if node.pins.shard:
         # A shard plan (sharded_hbm.plan_sharded_hbm) is a correctness
         # constraint, not a preference: its pin must reach the codegen guard
         # (verify_non_unified_split) unchanged, so leave a pinned op to
-        # work_distribution's shard-plan branch, which commits the pin.
+        # default_division's shard-plan branch, which keeps the pin.
         # Re-pricing the matmul here re-divides it on the cost model's own
         # axes instead (measured twice: a row-parallel mm with a two-stick
         # output re-divided to {mb: 4, in: 2}, and a column-parallel pin of
@@ -3342,7 +3249,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         # exactly num_shards on the shard dim alone), so no valid division
         # with extra splits exists to re-price -- re-pricing can only
         # produce a rejected plan.
-        return False
+        return None
 
     rw = op_read_writes(op)
     args = get_mem_deps_from_rw(rw)
@@ -3363,9 +3270,9 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
 
     coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
-    constraint_result = collect_work_division_constraints(
-        WorkDivConstraintContext(
-            op=op,
+    constraint_result = constraints_for_op(
+        op,
+        DivisionFrame(
             it_space=it_space,
             it_space_adjusted=it_space_adjusted,
             output_td=output_td,
@@ -3373,7 +3280,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
             stick_vars=stick_vars,
             reduction_vars=reduction_vars,
             committed_splits=committed_splits,
-        )
+        ),
     )
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits
@@ -3399,9 +3306,9 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         allowed_splits,
     )
     if splits == default_splits:
-        return False
+        return None
 
-    apply_splits(op, op_core_division(op, splits))
+    pinned = gated_splits(op, splits)
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):
@@ -3411,79 +3318,28 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
             f"iteration_space={it_space}, it_space_adjusted={it_space_adjusted}, "
             f"min_splits={committed_splits}"
         )
-    return True
+    return pinned
 
 
-def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
-    """Pass 1: re-price matmul/bmm splits with the analytic hardware cost model.
-
-    Runs before work_distribution. Returns the ops it
-    re-split so passes.py can exclude them from work_distribution — every op is
-    divided by exactly one pass.
-    """
-    operations = flat_view(graph.operations)
+def division(node: GraphNode) -> Optional[dict[Symbol, int]]:
+    """The division work division gives ``node``'s op: the cost model's for a
+    matmul it re-prices, else the default one."""
     max_cores = _validate_max_cores()
-    cost_model_ops: list[Operation] = []
-    for op in _iter_computed_buffers(operations):
-        if _cost_model_divide_op(op, max_cores):
-            cost_model_ops.append(op)
-    return cost_model_ops
+    splits = cost_model_division(node, max_cores)
+    return splits if splits is not None else default_division(node, max_cores)
 
 
-# The ops ``defer_work_division`` left undivided, by name. Stored on the
-# GraphLowering, so it lives exactly as long as one compile.
-_DEFERRED_WORK_DIVISION = "_spyre_deferred_work_division"
+def pin_work_divisions(graph: SpyreOptimizationGraph) -> None:
+    """Divide each op of ``graph`` in two walks over its nodes:
+    first the matmuls the cost model re-prices, then the default
+    division of every other op. Each division is pinned on the node and
+    applied to its op as it is made."""
+    from .optimizer.pins import pin_division
 
-
-def defer_work_division(graph: GraphLowering) -> None:
-    """Leave Pass 2 and Pass 3 to the joint LX planning solve.
-
-    The co-optimizing solve re-chooses the split of every op it can enumerate,
-    so a split these passes commit up front is overwritten. Record the ops they
-    would have divided instead. The allocator divides one on demand when it pins
-    the op to that split (:func:`divide_deferred_op`), counts the solve's commit
-    as the op's division, and divides whatever the solve leaves
-    (:func:`divide_deferred_ops`), so every op ends with the split it had when
-    the passes ran up front. Span floors are unaffected: each division
-    computes them from the op (:func:`span_floors`).
-    """
-    setattr(
-        graph,
-        _DEFERRED_WORK_DIVISION,
-        {
-            op.get_name()
-            for op in _iter_computed_buffers(all_ops(graph.operations))
-            if isinstance(op.data, (Pointwise, Scan, Reduction))
-        },
-    )
-
-
-def deferred_work_division(graph: GraphLowering) -> set[str]:
-    """Names of the ops whose deferred division is still undecided.
-
-    Empty when nothing was deferred. The set is live: discarding a name marks
-    that op divided.
-    """
-    return getattr(graph, _DEFERRED_WORK_DIVISION, set())
-
-
-def divide_deferred_op(graph: GraphLowering, op: Operation) -> None:
-    """Commit the split Pass 2 or Pass 3 would have given ``op``, if its
-    division was deferred and nothing has decided it since."""
-    deferred = deferred_work_division(graph)
-    if op.get_name() not in deferred:
-        return
-    deferred.discard(op.get_name())
-    assert isinstance(op, ComputedBuffer)
     max_cores = _validate_max_cores()
-    if not _cost_model_divide_op(op, max_cores):
-        _work_distribution_op(op, max_cores)
-
-
-def divide_deferred_ops(graph: GraphLowering) -> None:
-    """Divide every op whose deferred division is still undecided, in graph
-    order: the ones the solve neither pinned nor committed."""
-    if not deferred_work_division(graph):
-        return
-    for op in flat_view(graph.operations):
-        divide_deferred_op(graph, op)
+    nodes = [node for node in graph.nodes if node.divisible]
+    for node in nodes:
+        pin_division(node, cost_model_division(node, max_cores))
+    for node in nodes:
+        if node.pins.division is None:
+            pin_division(node, default_division(node, max_cores))

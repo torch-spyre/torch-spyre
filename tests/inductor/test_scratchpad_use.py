@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -48,6 +48,8 @@ from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.utils import liveness
 from torch_spyre._inductor.loop_node import flat_view
 
+from optimizer_utils import card
+
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -55,7 +57,7 @@ try:
     _HAS_ORTOOLS = True
 except ImportError:
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamily = None  # type: ignore[assignment,misc]
 
 
 Ts = TypeVarTuple("Ts")
@@ -187,32 +189,6 @@ def test_nested_spyre_context_runs_pre_scheduling_once():
         GraphLowering._update_scheduler(graph)
 
     assert calls == [graph]
-
-
-def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
-    """Unsupported paired plans remain fail-closed under ``python -O``."""
-
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
-
-    solver = create_autospec(allocator_module.CoreDivisionLayoutSolver, instance=True)
-    solver.buffers = []
-    solver.plan_layout_and_core_divisions.return_value = [
-        SimpleNamespace(lx_relayout_plans=[object()])
-    ]
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
-        size=0,
-    )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    with (
-        patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-        unittest.TestCase().assertRaisesRegex(
-            AssertionError, "CoOptimizingAllocator does not support LX relayout"
-        ),
-    ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once()
 
 
 class CustomPreSchedulingPassesWithOurPasses(CustomPreSchedulingPasses):
@@ -699,7 +675,7 @@ class TestMeasureHBMUsageCoOptimizing(BaseTestScratchpadUsage):
 
     Co-optimization should be ≤ default on every shape, and strictly better
     where adjacent ops disagree on which iteration-space dim to split. The
-    canonical case is softmax(dim=0): work_distribution picks rows for the
+    canonical case is softmax(dim=0): work division picks rows for the
     pointwise ops and cols for the reductions, forcing 3 of 4 shared buffers to
     HBM by default — co-optimization reconciles them and pins all 4.
     """
@@ -739,15 +715,16 @@ class TestMeasureHBMUsageCoOptimizing(BaseTestScratchpadUsage):
     def test_softmax_dim0_strictly_lower_hbm(self):
         """The canonical motivating case from the design doc. softmax(dim=0)
         has every adjacent op pair disagreeing on which dim to split, so
-        ScratchpadAllocator only pins 1 of 4 shared buffers; co-optimization
+        committed divisions let only 1 of 4 shared buffers reside; co-optimization
         should flip the pointwise ops to cols and pin all 4 → strictly lower HBM."""
         f = functools.partial(torch.softmax, dim=0)
         x = self.rand_device((512, 1024))
         self.run_test(f, (x,), strict=True)
 
     def test_softmax_dim_neg1_no_regression(self):
-        """softmax(dim=-1) is the well-behaved baseline where ScratchpadAllocator
-        already pins everything pinnable. Co-optimization must match (no regression)."""
+        """softmax(dim=-1) is the well-behaved baseline where planning over
+        committed divisions already pins everything pinnable. Co-optimization must
+        match (no regression)."""
         f = functools.partial(torch.softmax, dim=-1)
         x = self.rand_device((512, 1024))
         self.run_test(f, (x,))
@@ -758,8 +735,8 @@ class TestCloneAtGraphBoundaries(
 ):
     """End-to-end tests for clone insertion at graph input/output boundaries.
 
-    The allocator now inserts clone ops on-demand inside _push_allocation rather than
-    as a separate pre-scheduling pass.  These tests verify that:
+    ``apply_plan`` inserts the clone ops on demand, inside ``_push_allocation``, not
+    in a separate pre-scheduling pass.  These tests verify that:
     - graph inputs read by multiple ops get a clone that lands in LX
     - graph outputs that are also read inside the graph get a clone (for the HBM return
       value), while the original buffer is pinned to LX
@@ -1065,22 +1042,22 @@ class TestCloneAtGraphBoundaries(
 class TestClonedOutputReinterpretViewExclusion(BaseTestScratchpadUsage):
     """Coverage for #3154: a graph output that is a ReinterpretView (e.g. a
     transpose of a computed intermediate) must be excluded from LX via
-    ScratchpadAllocator._buffer_residency_reason's "graph output is a
+    ``residency._output_residency_reason``'s "graph output is a
     ReinterpretView" reason.
     """
 
     def _compile_and_capture_reasons(self, fn, args):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer import residency
 
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = residency._output_residency_reason
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
+        def wrapper(graph, name, uses, op, **kwargs):
+            reason = orig(graph, name, uses, op, **kwargs)
             captured[name] = reason
             return reason
 
-        with patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper):
+        with patch.object(residency, "_output_residency_reason", wrapper):
             compiled = torch.compile(fn, fullgraph=True)
             raw = compiled(*args)
         result = (
@@ -1134,7 +1111,7 @@ class TestIntermediatePartialReadNotPinned(BaseTestScratchpadUsage):
     """An *intermediate* buffer read partially (sliced) must not be LX-pinned.
 
     Companion to ``TestCloneAtGraphBoundaries``, which guards graph
-    input/output clones. ``ScratchpadAllocator._residency_reasons`` applies the
+    input/output clones. ``residency.residency_reasons`` applies the
     same ``buffer_not_read_in_full`` guard to intermediate buffers: a buffer that is
     produced in full and then read over a sub-extent (an inner-dim slice that
     feeds a chained op) would be LX-pinned and mis-addressed by the single-base
@@ -1226,7 +1203,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     ``start_time``/``end_time``, inflates ``read_count``, and would let a buffer
     written and read by the same op pass as an in-place parent -- so
     ``liveness`` collapses it and
-    :class:`LifetimeBoundBuffer` asserts the result is strictly increasing.
+    :class:`GraphNode` asserts the result is strictly increasing.
 
     That assertion is exercised elsewhere over hand-built lists, which proves it
     fires but not that the producer satisfies it. Only a real lowering can show
@@ -1268,7 +1245,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
         )
         for name, uses in seen.items():
             # Distinct *and* ascending in one assertion: exactly what
-            # LifetimeBoundBuffer requires of ``uses``.
+            # GraphNode requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
         # No loops here, so each use is an accessing op's position.
         self.assertEqual({n: u for n, u in seen.items() if u}, oracle)
@@ -1314,10 +1291,10 @@ class TestCpSatAllocatorFallback(
 
     @contextmanager
     def _ortools_absent(self):
-        """Force the missing-ortools condition: CpSatLayoutSolver.__init__ raises
+        """Force the missing-ortools condition: OrToolsFamily.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1370,16 +1347,16 @@ class TestCpSatAllocatorFallback(
     _HAS_ORTOOLS, "forcing a CP-SAT timeout requires the real ortools solver"
 )
 class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
-    """CP-SAT gracefully degrades to first-fit placement when the solve times
-    out."""
+    """A CP-SAT solve that times out without a plan is solved again with the
+    simulated annealing family."""
 
     @contextmanager
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
-        ``UNKNOWN`` and ``CpSatLayoutSolver`` raises ``SolveError`` -- the timeout
-        condition that must drive ``scratchpad_planning``'s first-fit fallback.
+        ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
+        condition on which the optimizer plans again (``replan``).
         """
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         cp_model = ilp_solver_ortools.cp_model
         original_solve = cp_model.CpSolver.Solve
@@ -1391,34 +1368,17 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         with patch.object(cp_model.CpSolver, "Solve", zero_timeout_solve):
             yield
 
-    @contextmanager
-    def _count_firstfit_plan_layouts(self):
-        """Count ``FirstFitLayoutSolver.plan_layout`` invocations while still
-        running the real method.
-        """
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-
-        original_plan_layout = FirstFitLayoutSolver.plan_layout
-        calls = {"count": 0}
-
-        def counting_plan_layout(solver_self, *args, **kwargs):
-            calls["count"] += 1
-            return original_plan_layout(solver_self, *args, **kwargs)
-
-        with patch.object(FirstFitLayoutSolver, "plan_layout", counting_plan_layout):
-            yield calls
-
-    def _assert_timeout_falls_back_to_firstfit(
+    def _assert_timeout_falls_back_to_annealing(
         self,
         model: Callable[[Unpack[Ts]], torch.Tensor],
         args: tuple[Unpack[Ts]],
         **kwargs,
     ) -> None:
         """Compile ``model`` on the CP-SAT solver with the solve forced to time
-        out, and assert the first-fit fallback fires and still yields a correct,
+        out, and assert the annealing fallback fires and still yields a correct,
         HBM-reducing LX plan."""
+        from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+
         with ts_inductor_config.patch(
             layout_solver="cpsat",
             sencores=32,
@@ -1433,21 +1393,20 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             torch.compiler.reset()
             with (
                 self._zero_solver_timeout(),
-                self._count_firstfit_plan_layouts() as firstfit_calls,
+                self.assertLogs(optimizer_module.logger, level="WARNING") as logs,
                 ts_inductor_config.patch(lx_planning=True),
             ):
                 result_with_lx, hbm_with_lx = self.measure_hbm_transfers(model, args)
 
-        self.assertGreater(
-            firstfit_calls["count"],
-            0,
-            "Expected the CP-SAT timeout to trigger the first-fit fallback, "
-            "but FirstFitLayoutSolver.plan_layout was never called",
+        self.assertIn(
+            "planning with the simulated annealing solver instead",
+            "\n".join(logs.output),
+            "Expected the CP-SAT timeout to trigger the annealing fallback",
         )
         self.assertLess(
             hbm_with_lx,
             hbm_without_lx,
-            f"Expected the first-fit fallback to still reduce HBM transfers, "
+            f"Expected the annealing fallback to still reduce HBM transfers, "
             f"but it did not ({hbm_with_lx} vs {hbm_without_lx} bytes)",
         )
         # LX placement only moves buffers, so on/off should match within fp16
@@ -1459,102 +1418,216 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             "Results do not match between LX planning on and off",
         )
 
-    def test_softmax_timeout_falls_back_to_firstfit(self):
+    def test_softmax_timeout_falls_back_to_annealing(self):
         """A reduction chain (softmax(dim=0)) falls back cleanly on timeout."""
         f = functools.partial(torch.softmax, dim=0)
         x = self.rand_device((512, 1024))
-        self._assert_timeout_falls_back_to_firstfit(f, (x,))
+        self._assert_timeout_falls_back_to_annealing(f, (x,))
+
+
+def _configured_solver():
+    """The solver type LX planning uses for the current config."""
+    from torch_spyre._inductor.optimizer.solver.solver_type import configured_solver
+
+    with ts_inductor_config.patch(lx_planning=True):
+        return configured_solver()
 
 
 class TestSolveErrorFallback(unittest.TestCase):
-    """The first-fit fallback after a SolveError keeps the failed allocator's
-    post-allocation passes. Pure dispatch, no device needed."""
+    """A solve that ends without a plan: a proof of infeasibility fails the
+    compile, any other ending is solved again with the simulated annealing
+    family (``optimizer.replan``), which still switches LX context
+    where the failed solver would have. Pure dispatch, no device needed."""
+
+    def _plan_failing(self, error, *, co_optimizing):
+        """Plan a stand-in graph with the configured CP-SAT solver type, whose
+        solve raises ``error``; return that solver type, the graph, the solver
+        type of the second plan, the mock that stands in for
+        ``LxContextSwitchingPass``, and the logs.
+        """
+        from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+        from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            OrToolsFamily,
+        )
+
+        graph = SimpleNamespace(operations=[])
+        sog = SimpleNamespace(nodes=[], under_constrained=True)
+        built = []
+
+        def build_options(lowering, graph, hardware, solver, menus):
+            assert graph is sog
+            built.append((lowering, solver, menus))
+            # The second plan has nothing open, so its solve is not run.
+            graph.under_constrained = len(built) == 1
+
+        with (
+            ts_inductor_config.patch(
+                layout_solver="cpsat",
+                co_optimizing_lx_planning=co_optimizing,
+                enable_lx_context_switching=True,
+                ignore_work_division_hints=False,
+                _cpsat_warn_on_cost_expr=False,
+            ),
+            patch.object(optimizer_module, "generate", autospec=True),
+            patch.object(optimizer_module, "anchor_lx_relayout_ownership"),
+            patch.object(optimizer_module, "build_options", build_options),
+            patch.object(OrToolsFamily, "__init__", return_value=None),
+            patch.object(
+                optimizer_module, "solve", autospec=True, side_effect=error
+            ) as failed,
+            patch.object(
+                optimizer_module,
+                "apply_pinned_tilings",
+                wraps=optimizer_module.apply_pinned_tilings,
+            ) as tiled,
+            patch.object(optimizer_module, "apply_plan", autospec=True),
+            patch.object(optimizer_module, "LxContextSwitchingPass") as switching,
+            self.assertLogs(optimizer_module.logger, level="INFO") as logs,
+        ):
+            failing = _configured_solver()
+            # assertLogs needs one record; the fallback's warning is it, and
+            # an InfeasiblePlan raises before logging anything else.
+            optimizer_module.logger.info("planning")
+            optimizer_module.optimize_for(graph, sog, SPYRE_V1, failing)
+        failed.assert_called_once()
+        self.assertIsInstance(failed.call_args.args[0], OrToolsFamily)
+        first, (planned, replanned, _) = built
+        self.assertEqual(first, (graph, failing, {}))
+        self.assertIs(planned, graph)
+        # What was left to the failed solve is tiled before the second plan.
+        tiled.assert_called_with(sog, graph, solve_failed=True)
+        return failing, graph, replanned, switching, logs
 
     def test_fallback_keeps_lx_context_switching(self):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.lx_context_switching import (
-            LxContextSwitchingPass,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+        from torch_spyre._inductor.optimizer.solver.errors import SolveError
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
 
-        graph = object()
-        with ts_inductor_config.patch(
-            layout_solver="cpsat",
-            co_optimizing_lx_planning=True,
-            enable_lx_context_switching=True,
-            _cpsat_warn_on_cost_expr=False,
+        failing, graph, replanned, switching, logs = self._plan_failing(
+            SolveError("forced"), co_optimizing=True
+        )
+        self.assertTrue(failing.switches_context)
+        self.assertIs(replanned.family, SAFamily)
+        self.assertIsNone(replanned.placement)
+        self.assertTrue(replanned.divides_work)
+        self.assertTrue(replanned.switches_context)
+        switching.return_value.apply_pass.assert_called_once_with(graph)
+        self.assertEqual(
+            [record.levelname for record in logs.records], ["INFO", "WARNING"]
+        )
+        self.assertIn(
+            "planning with the simulated annealing solver instead",
+            "\n".join(logs.output),
+        )
+
+    def test_committed_division_fallback_anneals(self):
+        """A solve over committed divisions with no plan falls back to the
+        annealer, which solves the same graph: its divisions stay committed."""
+        from torch_spyre._inductor.optimizer.solver.errors import SolveError
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import SAFamily
+
+        _, _, replanned, _, _ = self._plan_failing(
+            SolveError("forced"), co_optimizing=False
+        )
+        self.assertIs(replanned.family, SAFamily)
+        self.assertIsNone(replanned.placement)
+        self.assertFalse(replanned.divides_work)
+
+    def _assert_infeasible(self, ops, expected):
+        from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+        from torch_spyre._inductor.optimizer.solver.errors import InfeasiblePlan
+
+        def hinted(op):
+            return op.get_name() in {"buf1", "buf3"}
+
+        with (
+            patch.object(optimizer_module, "all_ops", return_value=ops),
+            patch.object(optimizer_module, "has_work_div_hint", hinted),
+            self.assertRaises(InfeasiblePlan) as raised,
         ):
-            failing = allocator_module.select_allocator()
-            post_passes = failing.post_optimization_passes
-            self.assertTrue(
-                any(isinstance(p, LxContextSwitchingPass) for p in post_passes)
+            self._plan_failing(
+                InfeasiblePlan("CP-SAT returned INFEASIBLE"), co_optimizing=True
             )
-            with (
-                patch.object(
-                    failing, "plan_allocation", side_effect=SolveError("forced")
-                ) as failed,
-                patch.object(
-                    allocator_module.ScratchpadAllocator,
-                    "plan_allocation",
-                    autospec=True,
-                ) as fallback,
-                self.assertLogs(allocator_module.logger, level="INFO") as logs,
-            ):
-                allocator_module.scratchpad_planning(
-                    graph, failing, lx_relayout_plans=[]
-                )
-
-        failed.assert_called_once_with(
-            graph, lx_relayout_plans=[], span_overflow_menus={}
+        message = str(raised.exception)
+        self.assertTrue(
+            message.startswith(
+                "LX planning proved that no plan meets the constraints. "
+            ),
+            message,
         )
-        fallback.assert_called_once()
-        fallback_alloc, replanned = fallback.call_args.args
-        self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
-        self.assertIs(fallback_alloc.layout_planning, FirstFitLayoutSolver)
-        self.assertIs(fallback_alloc.post_optimization_passes, post_passes)
-        self.assertIs(replanned, graph)
-        self.assertEqual([record.levelname for record in logs.records], ["INFO"])
-        self.assertIn("falling back to first-fit", "\n".join(logs.output))
+        self.assertIn(expected, message)
+        self.assertTrue(message.endswith("CP-SAT returned INFEASIBLE"), message)
+
+    @staticmethod
+    def _ops(*names):
+        ops = []
+        for name in names:
+            op = Mock(spec=ComputedBuffer)
+            op.get_name.return_value = name
+            ops.append(op)
+        return ops
+
+    def test_infeasible_names_the_hinted_ops(self):
+        """A proof of infeasibility fails the compile instead of falling back,
+        naming the ops with user work_div hints."""
+        ops = self._ops("buf0", "buf1", "buf2", "buf3")
+        self._assert_infeasible(ops, "together: buf1, buf3.")
+
+    def test_infeasible_without_hints_is_a_compiler_bug(self):
+        self._assert_infeasible(self._ops("buf0"), "this is a compiler bug.")
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "the CP-SAT statuses need ortools")
+class TestNoPlanStatus(unittest.TestCase):
+    """Only a CP-SAT proof of infeasibility is an :class:`InfeasiblePlan`;
+    every other status without a plan is a plain :class:`SolveError`."""
+
+    def test_status_maps_to_error(self):
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            _no_plan,
+            cp_model,
+        )
+        from torch_spyre._inductor.optimizer.solver.errors import (
+            InfeasiblePlan,
+            SolveError,
+        )
+
+        solver = cp_model.CpSolver()
+        # The message reads the wall time, which needs a response.
+        solver.Solve(cp_model.CpModel())
+        infeasible = _no_plan(solver, cp_model.INFEASIBLE, " (stage)")
+        self.assertIsInstance(infeasible, InfeasiblePlan)
+        self.assertIn("CP-SAT returned INFEASIBLE without a plan", str(infeasible))
+        self.assertTrue(str(infeasible).endswith(" (stage)"))
+        for status in (cp_model.UNKNOWN, cp_model.MODEL_INVALID):
+            error = _no_plan(solver, status)
+            self.assertIs(type(error), SolveError)
 
 
 class TestSelectAllocator(unittest.TestCase):
-    """select_allocator maps config -> (allocator, solver) so the allocators
-    never inspect config themselves. Pure dispatch, no device needed."""
+    """family_for and configured_solver map config -> SolverType, so the
+    optimizer's steps never inspect layout_solver themselves. Pure dispatch,
+    no device needed."""
 
     def test_dispatch_by_config(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
-            CoOptimizingAllocator,
-            ScratchpadAllocator,
-            select_allocator,
+        from torch_spyre._inductor.optimizer.solver.greedy import best_fit, first_fit
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            OrToolsFamily,
         )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer.solver.solver_type import family_for
 
-        with ts_inductor_config.patch(
-            layout_solver="bestfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, BestFitLayoutSolver)
-
-        with ts_inductor_config.patch(
-            layout_solver="firstfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, FirstFitLayoutSolver)
+        for name, pin in (("bestfit", best_fit), ("firstfit", first_fit)):
+            with ts_inductor_config.patch(
+                layout_solver=name, co_optimizing_lx_planning=False
+            ):
+                a = _configured_solver()
+                self.assertFalse(a.divides_work)
+                self.assertIsNone(a.family)
+                self.assertIs(a.placement, pin)
 
         # bestfit/firstfit + co-optimization have no core-division-capable
         # solver to co-optimize with, so the combination is refused. Both go
-        # through the same generic dict-driven dispatch in select_allocator(),
+        # through the same generic dict-driven dispatch in configured_solver(),
         # so this exercises that shared path for each.
         for solver_method in ("bestfit", "firstfit"):
             with self.subTest(solver_method=solver_method):
@@ -1563,10 +1636,10 @@ class TestSelectAllocator(unittest.TestCase):
                     co_optimizing_lx_planning=True,
                 ):
                     with self.assertRaises(ValueError):
-                        select_allocator()
+                        _configured_solver()
 
-        # cpsat + co-optimization routes to the joint allocator when ortools
-        # is present (CpSatLayoutSolver is core-division-capable and is used
+        # cpsat + co-optimization leaves the work division to the solve when ortools
+        # is present (OrToolsFamily is core-division-capable and is used
         # directly); without ortools cpsat resolves to its firstfit fallback,
         # which is not core-division-capable, so the combination is refused.
         with ts_inductor_config.patch(
@@ -1575,58 +1648,57 @@ class TestSelectAllocator(unittest.TestCase):
             _cpsat_warn_on_cost_expr=False,
         ):
             if _HAS_ORTOOLS:
-                a = select_allocator()
-                self.assertIsInstance(a, CoOptimizingAllocator)
-                self.assertIs(a.layout_planning, CpSatLayoutSolver)
+                a = _configured_solver()
+                self.assertTrue(a.divides_work)
+                self.assertIs(a.family, OrToolsFamily)
+                self.assertIsNone(a.placement)
             else:
                 with self.assertRaises(ValueError):
-                    select_allocator()
+                    _configured_solver()
 
-        # cpsat without co-optimization is placement-only: a ScratchpadAllocator
-        # driven by CpSatLayoutSolver (FirstFitLayoutSolver when ortools is
-        # absent) on the pre-determined core divisions.
+        # cpsat without co-optimization: OrToolsFamily solves over the committed
+        # core divisions (or first_fit places every box when ortools is absent).
         with ts_inductor_config.patch(
             layout_solver="cpsat", co_optimizing_lx_planning=False
         ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertIs(
-                a.layout_planning,
-                CpSatLayoutSolver if _HAS_ORTOOLS else FirstFitLayoutSolver,
-            )
+            a = _configured_solver()
+            self.assertFalse(a.divides_work)
+            self.assertIs(a.family, OrToolsFamily if _HAS_ORTOOLS else None)
+            self.assertIs(a.placement, None if _HAS_ORTOOLS else first_fit)
 
-        # simulated_annealing + co-optimization routes to the joint allocator
-        # driven by the SA co-optimizer. This is a *different class* from the
-        # placement-only annealer below, not the same solver doing less work.
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-            SaCoOptimizingSolver,
-        )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
-            SimulatedAnnealingLayoutSolver,
+        # simulated_annealing + co-optimization leaves the work division to the
+        # SA family's solve, which switches no context even with the flag on.
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
+            SAFamily,
         )
 
         with ts_inductor_config.patch(
-            layout_solver="simulated_annealing", co_optimizing_lx_planning=True
+            layout_solver="simulated_annealing",
+            co_optimizing_lx_planning=True,
+            enable_lx_context_switching=True,
         ):
-            a = select_allocator()
-            self.assertIsInstance(a, CoOptimizingAllocator)
-            self.assertEqual(a.layout_planning, SaCoOptimizingSolver)
+            a = _configured_solver()
+            self.assertTrue(a.divides_work)
+            self.assertIs(a.family, SAFamily)
+            self.assertIsNone(a.placement)
+            self.assertFalse(a.switches_context)
+        self.assertIs(family_for("simulated_annealing"), SAFamily)
 
-        # Without co-optimization the same config value selects the layout-only
-        # annealer, placement-only.
+        # Without co-optimization the same family solves over the committed
+        # divisions.
         with ts_inductor_config.patch(
             layout_solver="simulated_annealing", co_optimizing_lx_planning=False
         ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, SimulatedAnnealingLayoutSolver)
-            self.assertNotEqual(a.layout_planning, SaCoOptimizingSolver)
+            a = _configured_solver()
+            self.assertFalse(a.divides_work)
+            self.assertIs(a.family, SAFamily)
+            self.assertIsNone(a.placement)
 
         with ts_inductor_config.patch(
             layout_solver="bogus", co_optimizing_lx_planning=False
         ):
             with self.assertRaises(ValueError) as ctx:
-                select_allocator()
+                _configured_solver()
         for option in ("cpsat", "bestfit", "firstfit", "simulated_annealing"):
             self.assertIn(option, str(ctx.exception))
 
@@ -1634,7 +1706,6 @@ class TestSelectAllocator(unittest.TestCase):
         """The ValueError raised for a non-core-division-capable solver names the
         offending solver and every documented way out, regardless of host ortools
         availability."""
-        from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
         for solver_method in ("bestfit", "firstfit"):
             with self.subTest(solver_method=solver_method):
@@ -1643,7 +1714,7 @@ class TestSelectAllocator(unittest.TestCase):
                     co_optimizing_lx_planning=True,
                 ):
                     with self.assertRaises(ValueError) as ctx:
-                        select_allocator()
+                        _configured_solver()
                 message = str(ctx.exception)
                 self.assertIn(solver_method, message)
                 self.assertIn("cpsat", message)
@@ -1656,8 +1727,7 @@ class TestSelectAllocator(unittest.TestCase):
         on the host's actual ortools install) so this assertion runs the same way
         on every machine: ``cpsat`` degrades to a firstfit factory, which is not
         core-division-capable, so co-optimization must raise."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.allocator import select_allocator
+        from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1668,25 +1738,24 @@ class TestSelectAllocator(unittest.TestCase):
                 _cpsat_warn_on_cost_expr=False,
             ):
                 with self.assertRaises(ValueError) as ctx:
-                    select_allocator()
+                    _configured_solver()
             self.assertIn("cpsat", str(ctx.exception))
             self.assertIn("co_optimizing_lx_planning", str(ctx.exception))
         finally:
             ilp_solver_ortools.cp_model = saved
 
-    def test_cpsat_without_ortools_is_firstfit_with_its_capabilities(self):
-        """Without ortools, placement-only ``cpsat`` is resolved to the firstfit
-        class at selection, so the allocator asks firstfit about its
-        capabilities."""
+    def test_cpsat_without_ortools_is_firstfit(self):
+        """Without ortools, placement-only ``cpsat`` resolves to no family at
+        selection, so first_fit places every box."""
         from torch_spyre._inductor import logging_utils
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
+        from torch_spyre._inductor.optimizer.solver import (
+            ilp_solver_ortools,
+            solver_type,
         )
+        from torch_spyre._inductor.optimizer.solver.greedy import first_fit
 
         logging_utils._warned_once.discard(
-            (allocator_module.logger.name, "cpsat_unavailable")
+            (solver_type.logger.name, "cpsat_unavailable")
         )
         saved = ilp_solver_ortools.cp_model
         ilp_solver_ortools.cp_model = None
@@ -1695,145 +1764,46 @@ class TestSelectAllocator(unittest.TestCase):
                 ts_inductor_config.patch(
                     layout_solver="cpsat", co_optimizing_lx_planning=False
                 ),
-                self.assertLogs(allocator_module.logger, level="WARNING") as logs,
+                self.assertLogs(solver_type.logger, level="WARNING") as logs,
             ):
-                a = allocator_module.select_allocator()
+                a = _configured_solver()
         finally:
             ilp_solver_ortools.cp_model = saved
-        self.assertIs(a.layout_planning, FirstFitLayoutSolver)
+        self.assertIsNone(a.family)
+        self.assertIs(a.placement, first_fit)
         self.assertIn("falling back to first-fit placement", "\n".join(logs.output))
 
 
 class TestSolverCapabilities(unittest.TestCase):
-    """The capability class methods every concrete solver answers, and the
-    definition-time checks ``MemoryPlanSolver.__init_subclass__`` makes."""
+    """The capability each family answers: whether it generates its divisions
+    (and ranks auto coarse tilings by the cost) or takes them off the menu."""
 
-    _NAMES = (
-        "chooses_core_divisions",
-        "supports_paired_buffers",
-        "decides_lx_relayouts",
-        "generates_divisions",
-        "chooses_tilings",
-        "tilings_from_menu",
-        "ranks_auto_tilings_by_cost",
-    )
-
-    def _answers(self, cls) -> dict[str, bool]:
-        return {name: getattr(cls, name)() for name in self._NAMES}
-
-    def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
-            FirstFitLayoutSolver,
+    def test_production_families(self):
+        from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
+            OrToolsFamily,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-            SaCoOptimizingSolver,
-        )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
-            SimulatedAnnealingLayoutSolver,
+        from torch_spyre._inductor.optimizer.solver.sa_cooptimizer import (
+            SAFamily,
         )
 
-        none = dict.fromkeys(self._NAMES, False)
-        joint = {**none, "chooses_core_divisions": True}
-        expected = {
-            FirstFitLayoutSolver: none,
-            BestFitLayoutSolver: none,
-            SimulatedAnnealingLayoutSolver: none,
-            SaCoOptimizingSolver: {
-                **joint,
-                "decides_lx_relayouts": True,
-                "generates_divisions": True,
-                "chooses_tilings": True,
-                "ranks_auto_tilings_by_cost": True,
-            },
-            CpSatLayoutSolver: {
-                **joint,
-                "decides_lx_relayouts": True,
-                "chooses_tilings": True,
-                "tilings_from_menu": True,
-            },
-        }
-        for cls, answers in expected.items():
-            with self.subTest(solver=cls.__name__):
-                self.assertEqual(self._answers(cls), answers)
-
-    def test_definition_time_checks(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionLayoutSolver,
-            MemoryPlanSolver,
-        )
-
-        def placement(**answers):
-            return {
-                "plan_layout": lambda self, log_lx_usage=False: [],
-                **{
-                    name: classmethod(lambda cls, v=value: v)
-                    for name, value in answers.items()
-                },
-            }
-
-        all_false = dict.fromkeys(self._NAMES[1:], False)
-        # An abstract intermediate class answers nothing and is not checked.
-        type("StillAbstract", (MemoryPlanSolver,), {})
-        type("Placement", (MemoryPlanSolver,), placement(**all_false))
-
-        missing = placement(**all_false)
-        del missing["ranks_auto_tilings_by_cost"]
-        with self.assertRaisesRegex(
-            TypeError, "must answer ranks_auto_tilings_by_cost"
-        ):
-            type("Missing", (MemoryPlanSolver,), missing)
-        for implied in ("decides_lx_relayouts", "generates_divisions"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_core_divisions"
-                ),
-            ):
-                type(
-                    "WithoutDivisions",
-                    (MemoryPlanSolver,),
-                    placement(**{**all_false, implied: True}),
-                )
-
-        joint = placement(**all_false)
-        joint["plan_layout_and_core_divisions"] = lambda self, cost_expr=None: []
-        for implied in ("tilings_from_menu", "ranks_auto_tilings_by_cost"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_tilings"
-                ),
-            ):
-                type(
-                    "WithoutTilings",
-                    (CoreDivisionLayoutSolver,),
-                    {**joint, implied: classmethod(lambda cls: True)},
-                )
-        with self.assertRaisesRegex(TypeError, "chooses_core_divisions"):
-            type(
-                "JointThatDenies",
-                (CoreDivisionLayoutSolver,),
-                {**joint, "chooses_core_divisions": classmethod(lambda cls: False)},
-            )
+        self.assertTrue(SAFamily.generates_divisions())
+        self.assertFalse(OrToolsFamily.generates_divisions())
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):
-    """Without ortools, ``_cpsat_solver_class`` falls back to first-fit
+    """Without ortools, ``family_for("cpsat")`` falls back to first-fit
     placement on every call but warns only once per process, naming what failed
     to import."""
 
     def test_two_resolutions_without_ortools_warn_once(self):
         from torch_spyre._inductor import logging_utils
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.allocator import FirstFitLayoutSolver
+        from torch_spyre._inductor.optimizer.solver import (
+            ilp_solver_ortools,
+            solver_type,
+        )
 
         logging_utils._warned_once.discard(
-            (allocator_module.logger.name, "cpsat_unavailable")
+            (solver_type.logger.name, "cpsat_unavailable")
         )
         with (
             patch.object(ilp_solver_ortools, "cp_model", None),
@@ -1842,89 +1812,73 @@ class TestCpsatFallbackWarning(unittest.TestCase):
                 "_CP_MODEL_IMPORT_ERROR",
                 "No module named 'pandas'",
             ),
-            self.assertLogs(allocator_module.logger, level="WARNING") as logs,
+            self.assertLogs(solver_type.logger, level="WARNING") as logs,
         ):
-            solvers = [allocator_module._cpsat_solver_class() for _ in range(2)]
+            solvers = [solver_type.family_for("cpsat") for _ in range(2)]
         for solver in solvers:
-            self.assertIs(solver, FirstFitLayoutSolver)
+            self.assertIsNone(solver)
         self.assertEqual(len(logs.records), 1, logs.output)
         self.assertIn("No module named 'pandas'", logs.output[0])
 
 
 class TestInplaceEdgeGate(unittest.TestCase):
-    """Unit tests for ``ScratchpadAllocator._inplace_edge_ok``, the sole predicate
-    defining a legal in-place edge (shared by the normal producer path and the
-    graph-input clone reverse-parent path, issue #3212)."""
+    """Unit tests for ``BuildPass._in_place_edge_ok``, the predicate behind every
+    in-place edge the build adds (an op output's and the graph-input clone's
+    reverse-parent edge, issue #3212)."""
 
-    def _base_kwargs(self) -> dict:
-        layout = ("device-layout-sentinel",)
-        return dict(
-            child_pointwise_inputs=["p"],
-            parent_name="p",
-            child_size_per_core=128,
-            parent_size_per_core=128,
-            child_device_layout=layout,
-            parent_device_layout=layout,
-            child_start=5,
-            parent_end=5,
-            child_core_div_mismatch=False,
-        )
+    @staticmethod
+    def _ok(
+        *,
+        reads=("p",),
+        parent_size=128,
+        parent_layout="layout",
+        mismatch=False,
+        ranges=None,
+        live_ranges=None,
+    ) -> bool:
+        """Whether child ``c`` (128 bytes per core, born at tick 5) may take
+        ``p``'s slot; ``p`` dies at tick 5 unless ``ranges`` says otherwise."""
+        from torch_spyre._inductor.optimizer.builder import BuildPass
+
+        buffers = {
+            name: SimpleNamespace(layout=SimpleNamespace(device_layout=layout))
+            for name, layout in {"c": "layout", "p": parent_layout}.items()
+        }
+        ranges = ranges or {"p": (2, 6), "c": (5, 8)}
+        build = object.__new__(BuildPass)
+        build.lowering = SimpleNamespace(get_buffer=buffers.__getitem__)
+        build.handoff_ranges = ranges
+        build.live_ranges = live_ranges or ranges
+        nodes = {
+            id(buffers["p"]): SimpleNamespace(
+                memory_block=SimpleNamespace(size=parent_size)
+            )
+        }
+        build.graph = SimpleNamespace(node=lambda op: nodes[id(op)])
+        build.mem_usage = {"c": {"core_div_mismatch": mismatch}}
+        child = SimpleNamespace(name="c", memory_block=SimpleNamespace(size=128))
+        return build._in_place_edge_ok(child, list(reads), "p")
 
     def test_all_conditions_met(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        self.assertTrue(ScratchpadAllocator._inplace_edge_ok(**self._base_kwargs()))
+        self.assertTrue(self._ok())
 
     def test_each_condition_blocks_edge(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        # Each entry flips exactly one of the five conditions to failing.
+        # Each entry flips exactly one of the three conditions to failing.
         for label, overrides in {
-            "parent not a pointwise input": {"child_pointwise_inputs": []},
-            "per-core size mismatch": {"parent_size_per_core": 127},
-            "device-layout mismatch": {"parent_device_layout": ("other",)},
-            "not single handoff tick": {"parent_end": 4},
-            "child core-division mismatch": {"child_core_div_mismatch": True},
+            "parent not a pointwise input": {"reads": ()},
+            "device-layout mismatch": {"parent_layout": "other"},
+            "not single handoff tick": {"ranges": {"p": (2, 5), "c": (5, 8)}},
         }.items():
             with self.subTest(label):
-                kwargs = self._base_kwargs()
-                kwargs.update(overrides)
                 self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(**kwargs),
-                    f"edge should be forbidden when: {label}",
+                    self._ok(**overrides), f"edge should be forbidden when: {label}"
                 )
 
-    def test_division_invariant_defers_size_and_core_div(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        # Under division_invariant (the co-optimizing path), the per-core size match
-        # and core-division check are deferred to the solver, so a mismatch there is
-        # ignored -- but the division-invariant preconditions still gate.
-        self.assertTrue(
-            ScratchpadAllocator._inplace_edge_ok(
-                **{
-                    **self._base_kwargs(),
-                    "parent_size_per_core": 999,
-                    "child_core_div_mismatch": True,
-                    "division_invariant": True,
-                }
-            )
-        )
-        for overrides in (
-            {"child_pointwise_inputs": []},
-            {"parent_device_layout": ("other",)},
-            {"parent_end": 4},
-        ):
-            with self.subTest(str(overrides)):
-                self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(
-                        **{
-                            **self._base_kwargs(),
-                            **overrides,
-                            "division_invariant": True,
-                        }
-                    )
-                )
+    def test_build_defers_size_and_core_div(self):
+        # The solve checks the per-core size match and the core-division gate
+        # against the division it chooses, and a greedy routine against the
+        # committed one, so the build ignores a mismatch there.
+        self.assertTrue(self._ok(parent_size=999, mismatch=True))
 
     def test_counted_loop_lifetimes_block_handoff(self):
         """A buffer kept live across a counted loop cannot hand off in place.
@@ -1932,25 +1886,19 @@ class TestInplaceEdgeGate(unittest.TestCase):
         The parent's last use and the child's first use abut at tick 5, but a
         loop-widened parent end or child start moves one of them off that tick.
         """
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
-
         # Parent uses [2, 5], child uses [5, 7]: (start, exclusive end) pairs.
-        for label, live_ranges, expected in (
+        for label, ranges, expected in (
             ("not widened", {"p": (2, 6), "c": (5, 8)}, True),
             ("parent live through the loop", {"p": (2, 9), "c": (5, 8)}, False),
             ("child widened to the loop start", {"p": (2, 6), "c": (0, 8)}, False),
         ):
             with self.subTest(label):
-                kwargs = {
-                    **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", live_ranges),
-                    "parent_end": _handoff_parent_end("p", live_ranges),
-                }
-                self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
+                self.assertIs(self._ok(ranges=ranges), expected)
+
+    def test_drain_extension_blocks_handoff(self):
+        """A parent whose drain keeps it live to the graph exit hands off nothing,
+        though its accesses abut the child's."""
+        self.assertFalse(self._ok(live_ranges={"p": (2, 12), "c": (5, 8)}))
 
 
 class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
@@ -1958,13 +1906,11 @@ class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
     (issue #3940).
 
     With ``co_optimizing_lx_planning=True`` and the joint simulated-annealing
-    solver, candidate enumeration calls ``_output_stride_to_device_size`` on
-    every op. An op whose buffer is mutated in place carries
-    ``MutationLayoutSHOULDREMOVE``, which has no ``device_layout`` -- the
-    helper must unwrap it via ``real_layout()``. Sliced mutations
-    (``x[:, 32:96] = ...``) never reach the helper because the
-    offset-mutation component routes them to a fixed division first, which is
-    exactly what masked this; hence the plain-mutation cases here."""
+    solver, candidate enumeration reads every op's device layout. An op whose
+    buffer is mutated in place carries ``MutationLayoutSHOULDREMOVE``, which has
+    no ``device_layout`` and must be unwrapped via ``real_layout()``. Sliced
+    mutations (``x[:, 32:96] = ...``) route to a fixed division first, which is
+    what masked this; hence the plain-mutation cases here."""
 
     def _compile_and_compare(self, fn, args, cpu_args=None):
         if cpu_args is None:
@@ -2060,7 +2006,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
     def test_attention_before_padded_ffn_keeps_division_candidates(self):
         """The #4990 pad must not pin the upstream attention's divisions."""
         from torch_spyre._inductor.pass_utils import _is_matmul_op
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.optimizer.divisions import DivisionCandidates
         from torch_spyre._inductor.scratchpad.utils import _writes_at_constant_offset
 
         def fn(q, k, v, gate_up, down):
@@ -2077,14 +2023,14 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
         )
         expected = fn(*(t.cpu() for t in args))
         captured = []
-        original = CoOptimizingAllocator._division_map
+        original = DivisionCandidates.division_map
 
-        def capture(allocator, graph, **kwargs):
-            division_map = original(allocator, graph, **kwargs)
+        def capture(candidates, lowering, **kwargs):
+            division_map = original(candidates, lowering, **kwargs)
             divisions = division_map.divisions
             offset_writes = [
                 i
-                for i, op in enumerate(flat_view(graph.operations))
+                for i, op in enumerate(flat_view(lowering.operations))
                 if _writes_at_constant_offset(op)
             ]
             if offset_writes:
@@ -2093,14 +2039,14 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                 captured.append(
                     any(
                         len(divisions[op.name]) > 1
-                        for op in flat_view(graph.operations)[: min(offset_writes)]
+                        for op in flat_view(lowering.operations)[: min(offset_writes)]
                         if _is_matmul_op(op)
                     )
                 )
             return division_map
 
         with (
-            patch.object(CoOptimizingAllocator, "_division_map", capture),
+            patch.object(DivisionCandidates, "division_map", capture),
             ts_inductor_config.patch(
                 lx_planning=True,
                 co_optimizing_lx_planning=True,
@@ -2114,7 +2060,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
 
 
 class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
-    """In-place reuse of boundary-clone buffers in the placement build path (#3212).
+    """In-place reuse of boundary-clone buffers in the build (#3212).
 
     These are assertion-style tests (they inspect the buffers the allocator builds
     and the final LX addresses), so they live in a plain non-parameterized class
@@ -2122,16 +2068,19 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
-        """``_determine_in_place_division_invariant`` routes through
-        ``_inplace_edge_ok(division_invariant=True)``, so every in-place parent it
-        returns is a pointwise-eligible read of the child's op -- the per-input
-        check the loop previously omitted (#3212 follow-up).
+        """The build's ``_in_place_parents`` gates every parent by
+        ``_in_place_edge_ok``, so each in-place parent it returns is a
+        pointwise-eligible read of the child's op -- the per-input check the
+        loop previously omitted (#3212 follow-up).
 
         Invariant guard: an input read at a different index than the output write
         must never be offered as an in-place parent pre-solver. The assertion locks
         the shared gate into this path; index-specific eligibility is covered by
         PointwiseInPlaceInputsTest."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.optimizer.builder import BuildPass
+        from torch_spyre._inductor.optimizer.residency import (
+            op_inputs_good_for_lx_inplace,
+        )
 
         x = self.rand_device((64, 1024))
 
@@ -2140,34 +2089,25 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b = a * 2.0
             return b + 3.0
 
-        # The check must run inside the spy: _op_inputs_good_for_lx_inplace needs
+        # The check must run inside the spy: op_inputs_good_for_lx_inplace needs
         # the virtualized (V) compile context, which is torn down once the
         # torch.compile block exits.
         violations: list[str] = []
         edge_count = [0]
         called = [False]
-        orig = CoOptimizingAllocator._determine_in_place_division_invariant
+        orig = BuildPass._in_place_parents
 
-        def spy(self, graph, **kwargs):
-            result = orig(self, graph, **kwargs)
+        def spy(self, box, op, op_inputs):
+            parents = orig(self, box, op, op_inputs)
             called[0] = True
-            op_by_name = {op.name: op for op in flat_view(graph.operations)}
-            for buf_name, parents in result.items():
-                op = op_by_name.get(buf_name)
-                if op is None:
-                    continue
-                eligible = self._op_inputs_good_for_lx_inplace(op)
-                for parent in parents:
-                    edge_count[0] += 1
-                    if parent not in eligible:
-                        violations.append(f"{buf_name} -> {parent}")
-            return result
+            eligible = [] if op is None else op_inputs_good_for_lx_inplace(op)
+            for parent in parents:
+                edge_count[0] += 1
+                if parent not in eligible:
+                    violations.append(f"{box.name} -> {parent}")
+            return parents
 
-        with patch.object(
-            CoOptimizingAllocator,
-            "_determine_in_place_division_invariant",
-            spy,
-        ):
+        with patch.object(BuildPass, "_in_place_parents", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2176,9 +2116,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 torch.compile(fn, fullgraph=True)(x)
 
-        self.assertTrue(
-            called[0], "_determine_in_place_division_invariant was not called"
-        )
+        self.assertTrue(called[0], "BuildPass._in_place_parents was not called")
         self.assertFalse(
             violations,
             f"in-place parents that are not pointwise-eligible reads: {violations}",
@@ -2192,7 +2130,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         The clone (buffer named after the graph input) is pinned to LX and dies at
         its last read; when that last reader is pointwise and writes a same-shape
         buffer that is itself read again (a realized candidate),
-        ``_build_bound_buffers`` marks the clone as that consumer's in-place parent.
+        the build marks the clone as that consumer's in-place parent.
         We capture the buffers the allocator builds and assert the reverse-parent
         edge is present. Values must be unchanged.
 
@@ -2201,7 +2139,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         candidate that names the input clone as parent. (A shape like
         ``torch.abs(x) + x`` would instead have x's last reader be the graph output
         itself -- single-use, never a candidate -- so no edge, correctly.)"""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2209,30 +2147,32 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-            # This test targets the base placement allocator's
-            # ``_build_bound_buffers``; with co-optimization now the default,
-            # pin the joint path off so ``select_allocator`` does not route to
-            # ``CoOptimizingAllocator`` (whose builder is ``_build_cd_bound_buffers``).
+        with patch.object(Builder, "build_pass", spy):
+            # This test targets the build over committed divisions; with
+            # co-optimization the default, turn it off so the work division is
+            # committed before planning.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         edge_found = False
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
-            input_clone_names = {b.name for b in bufs if b.first_use_is_read}
-            if any(set(b.in_place_parents) & input_clone_names for b in bufs):
+            input_clone_names = {
+                b.name for b in bufs if b.memory_block.first_use_is_read
+            }
+            if any(
+                {e.parent.name for e in b.in_place} & input_clone_names for b in bufs
+            ):
                 edge_found = True
                 break
         self.assertTrue(
@@ -2249,9 +2189,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
     def test_input_clone_reverse_parent_in_cooptimizing_path(self):
         """The co-optimizing (joint CP-SAT) path also lets an input clone's last
         consumer name it as an in-place parent, with the merge gate populated
-        (issue #3212). Mirrors the placement-path test above on the joint builder."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import BufferType
+        (issue #3212). Mirrors the test above with the divisions left to the
+        solve."""
+        from torch_spyre._inductor.optimizer.builder import Builder
+        from torch_spyre._inductor.optimizer.graph import BufferType
 
         x = self.rand_device((64, 1024))
 
@@ -2259,14 +2200,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2275,20 +2215,24 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_build_cd_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         edge_found = False
         for bufs in captured:
             input_clones = {b.name for b in bufs if b.boundary == BufferType.Input}
             for b in bufs:
-                merged = set(b.in_place_parents) & input_clones
+                merged = {e.parent.name for e in b.in_place} & input_clones
                 # The CP-SAT merge also needs the division-match gate populated.
-                if merged and any(p in b.cd_parent_matches for p in merged):
+                if any(
+                    e.division_pairs is not None
+                    for e in b.in_place
+                    if e.parent.name in merged
+                ):
                     edge_found = True
                     break
         self.assertTrue(
             edge_found,
             "expected an input clone to be an in-place parent (with a "
-            "cd_parent_matches gate) in the co-optimizing path",
+            "division_pairs gate) in the co-optimizing path",
         )
         self.assertTrue(
             torch.allclose(fn(x.to("cpu")), result, atol=1e-2, rtol=1e-3),
@@ -2378,8 +2322,11 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         self.assertEqual(input_clones, [])
         self.assertTrue(torch.allclose(expected, result, atol=1e-2, rtol=1e-3))
 
-    def test_input_whose_clone_owns_no_view_stays_in_hbm_in_placement_path(self):
-        """The fixed-division path bars the same input with a residency reason."""
+    def test_input_whose_clone_owns_no_view_stays_in_hbm_under_greedy_placement(
+        self,
+    ):
+        """A greedy placement routine bars the same input with a residency
+        reason."""
         input_clones, result, expected = self._compile_with_unownable_input_clone(
             layout_solver="bestfit", co_optimizing_lx_planning=False
         )
@@ -2388,7 +2335,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     def test_input_clone_matches_visible_to_relayout_candidate_capping(self):
         """Clone-supplied free divisions are merged into cd_parent_matches
-        BEFORE _cd_parent_relayouts runs, so its cap-and-rank sibling pinning
+        BEFORE parent_relayouts runs, so its cap-and-rank sibling pinning
         can preserve the candidate group that would let a parent join a
         division an input clone already occupies for free (#3212's reverse
         parent).
@@ -2400,7 +2347,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         solver's eventual choice."""
         import inspect
 
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.optimizer import builder
 
         x = self.rand_device((64, 1024))
 
@@ -2408,13 +2355,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[set] = []
-        orig = CoOptimizingAllocator._cd_parent_relayouts
+        orig = builder.parent_relayouts
 
-        def spy(self, *a, **k):
-            bound = inspect.signature(orig).bind(self, *a, **k)
+        def spy(*a, **k):
+            bound = inspect.signature(orig).bind(*a, **k)
             matches = bound.arguments.get("cd_parent_matches") or {}
             captured.append(set(matches))
-            return orig(self, *a, **k)
+            return orig(*a, **k)
 
         # True input-clone names: the inputs that actually produced clone
         # divisions are exactly the keys input_clone_matches ends up with.
@@ -2423,19 +2370,17 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # parent and satisfy the ordering assertion without any clone being
         # visible.
         clone_names: set[str] = set()
-        orig_cdm = CoOptimizingAllocator._clone_divisions_and_matches
+        orig_cdm = builder.clone_divisions_and_matches
 
-        def spy_cdm(self, input_name, *a, **k):
-            divs, matches = orig_cdm(self, input_name, *a, **k)
+        def spy_cdm(input_name, *a, **k):
+            divs, matches = orig_cdm(input_name, *a, **k)
             if divs:
                 clone_names.add(input_name)
             return divs, matches
 
         with (
-            patch.object(CoOptimizingAllocator, "_cd_parent_relayouts", spy),
-            patch.object(
-                CoOptimizingAllocator, "_clone_divisions_and_matches", spy_cdm
-            ),
+            patch.object(builder, "parent_relayouts", spy),
+            patch.object(builder, "clone_divisions_and_matches", spy_cdm),
         ):
             with ts_inductor_config.patch(
                 lx_planning=True,
@@ -2445,7 +2390,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_cd_parent_relayouts was not called")
+        self.assertTrue(captured, "parent_relayouts was not called")
         self.assertTrue(
             clone_names,
             "expected at least one input clone with a valid core division",
@@ -2453,7 +2398,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         self.assertTrue(
             any(clone_names & seen for seen in captured),
             "input-clone matches were not visible in cd_parent_matches at "
-            "_cd_parent_relayouts call time (merged only after the call, so "
+            "parent_relayouts call time (merged only after the call, so "
             "the cap-and-rank sibling pinning cannot preserve the group "
             "matching the clone's free division)",
         )
@@ -2468,14 +2413,14 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         metadata (unlike the input side).
 
         An LX-pinned buffer that is (or is cloned into) a graph output is a normal
-        op-backed ComputedBuffer, so ``_determine_in_place`` already gives it in-place
-        parents (as a child of its producer's input) and lets consumers name it as a
-        parent. Here ``y`` is a graph output also read internally; its pointwise
+        op-backed ComputedBuffer, so the build's in-place candidates already give
+        it in-place parents (as a child of its producer's input) and let consumers
+        name it as a parent. Here ``y`` is a graph output also read internally; its pointwise
         consumer ``p`` (whose result is itself read, so it is a realized candidate)
         reuses ``y``'s slot -- i.e. the output-feeding buffer is an in-place parent.
         This is a regression guard: if output in-place ever breaks, it fails here."""
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2487,12 +2432,11 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2504,10 +2448,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-                # Base placement path targeted (see the input-clone test above);
-                # pin the joint path off so the default co-optimization flip does
-                # not route to ``CoOptimizingAllocator``.
+            with patch.object(Builder, "build_pass", spy):
+                # Committed divisions targeted (see the input-clone test above);
+                # turn co-optimization off so the work division is committed
+                # before planning.
                 with ts_inductor_config.patch(
                     lx_planning=True, co_optimizing_lx_planning=False
                 ):
@@ -2515,14 +2459,14 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, rq = compiled(x)
                     ry, rq = ry.to("cpu"), rq.to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         merged = False
         for bufs in captured:
             for b in bufs:
                 # An output-feeding buffer is used as an in-place *parent*: some
-                # consumer names it in its in_place_parents (matches the docstring;
+                # consumer names it in its in_place (matches the docstring;
                 # the sibling aliasing test uses the same tighter check).
-                if set(b.in_place_parents) & output_feeders:
+                if {e.parent.name for e in b.in_place} & output_feeders:
                     merged = True
                     break
         self.assertTrue(
@@ -2552,7 +2496,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         reuse edge is actually offered (the hazard is exercised, not vacuous) and
         that both returned values are correct."""
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2566,12 +2510,11 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2582,10 +2525,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-                # Base placement path targeted (see the input-clone test above);
-                # pin the joint path off so the default co-optimization flip does
-                # not route to ``CoOptimizingAllocator``.
+            with patch.object(Builder, "build_pass", spy):
+                # Committed divisions targeted (see the input-clone test above);
+                # turn co-optimization off so the work division is committed
+                # before planning.
                 with ts_inductor_config.patch(
                     lx_planning=True, co_optimizing_lx_planning=False
                 ):
@@ -2596,7 +2539,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # The hazard is real only if a returned (output-feeding) buffer is actually
         # named as an in-place parent by some consumer.
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2617,8 +2562,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """Same aliasing hazard as the sibling test, exercised on the co-optimizing
         (joint CP-SAT) path: a returned buffer whose LX slot is reused in place must
         still be handed back to the caller intact (#3212)."""
+        from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
 
@@ -2632,12 +2577,11 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2648,7 +2592,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+            with patch.object(Builder, "build_pass", spy):
                 with ts_inductor_config.patch(
                     lx_planning=True,
                     layout_solver="cpsat",
@@ -2660,7 +2604,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, ru = ry.to("cpu"), ru.to("cpu")
 
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2707,8 +2653,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 }
 
         with self.pre_scheduling_iterating_pass(visit):
-            # In-place reuse of boundary-clone buffers is offered on the base
-            # placement allocator (the reverse-parent edge of #3212); firstfit
+            # In-place reuse of boundary-clone buffers is offered to the greedy
+            # placement routines (the reverse-parent edge of #3212); firstfit
             # honors in-place parents deterministically. Pin firstfit *and*
             # co-optimization off so the slot-sharing assertion holds
             # regardless of the default layout_solver and the default
@@ -2753,12 +2699,12 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         that may reside may name the clone as an in-place parent. Values must be
         unchanged.
 
-        The barred output can still list the clone in ``in_place_parents``:
-        the input-clone edge in ``_build_bound_buffers`` checks that the clone
+        The barred output can still list the clone in ``in_place``:
+        the build's input-clone edge checks that the clone
         may reside, not the consumer. That entry is inert, since a barred buffer
         is never placed and so never takes the clone's slot, hence the check on
         buffers whose ``residency_reason`` is None."""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2766,46 +2712,42 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return torch.abs(x) + x
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(self, graph, *a, **k):
+            orig(self, graph, *a, **k)
+            captured.append(list(graph.planned))
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-            # As in the positive sibling: this targets the base placement
-            # allocator's ``_build_bound_buffers``, so pin the co-optimizing
-            # path off; otherwise ``select_allocator`` routes to
-            # ``CoOptimizingAllocator`` (builder ``_build_cd_bound_buffers``)
-            # and nothing is captured.
+        with patch.object(Builder, "build_pass", spy):
+            # As in the positive sibling: this targets the build over committed
+            # divisions, so turn co-optimization off.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         bound = [b for bufs in captured for b in bufs]
         # Input clones are exactly the buffers whose first access is a read.
-        input_clones = [b for b in bound if b.first_use_is_read]
+        input_clones = [b for b in bound if b.memory_block.first_use_is_read]
         self.assertTrue(
             input_clones,
             "the input clone was never bound, so there is no candidate whose "
             "in-place edges this test could check",
         )
         self.assertTrue(
-            all(b.residency_reason is None for b in input_clones),
+            all(b.memory_block.residency_reason is None for b in input_clones),
             "the input clone may not reside, so no in-place edge could be offered "
             "and this test would check nothing; "
-            f"{[(b.name, b.residency_reason) for b in input_clones]}",
+            f"{[(b.name, b.memory_block.residency_reason) for b in input_clones]}",
         )
         input_clone_names = {b.name for b in input_clones}
         resident_children = {
             b.name
             for b in bound
-            if b.residency_reason is None
-            and set(b.in_place_parents) & input_clone_names
+            if b.memory_block.residency_reason is None
+            and {e.parent.name for e in b.in_place} & input_clone_names
         }
         self.assertEqual(
             resident_children,
@@ -2826,10 +2768,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         and in-place operations after PR4596
         """
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import optimizer as optimizer_module
 
         sencores = 32
         x = self.rand_device((64, 1024))
@@ -2857,22 +2796,18 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     "reads": [d.name for d in op.get_read_writes().reads],
                 }
 
-        # The joint solve is what this test is about, but ``scratchpad_planning``
-        # silently retries with first-fit placement on SolveError -- and firstfit
-        # also fires the merge (that is the sibling test), so without this the
-        # whole test would pass on the fallback path.
-        firstfit_calls = {"count": 0}
-        original_firstfit = FirstFitLayoutSolver.plan_layout
-
-        def counting_firstfit(solver_self, *args, **kwargs):
-            firstfit_calls["count"] += 1
-            return original_firstfit(solver_self, *args, **kwargs)
-
+        # The joint solve is what this test is about, but the optimizer
+        # solves again with the annealer on SolveError (``replan``), so without
+        # this the whole test could pass on the fallback path.
         with self.pre_scheduling_iterating_pass(visit):
-            with patch.object(alloc_mod, "_lx_planning_size", lambda: lx_budget):
+            with patch.object(
+                optimizer_module, "target_hardware", lambda: card(lx_budget)
+            ):
                 with patch.object(
-                    FirstFitLayoutSolver, "plan_layout", counting_firstfit
-                ):
+                    optimizer_module.logger,
+                    "warning",
+                    wraps=optimizer_module.logger.warning,
+                ) as warnings:
                     with ts_inductor_config.patch(
                         lx_planning=True,
                         layout_solver="cpsat",
@@ -2881,11 +2816,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ):
                         result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertEqual(
-            firstfit_calls["count"],
-            0,
-            "CP-SAT fell back to first-fit placement, so this test did not "
-            "exercise the joint co-optimizer",
+        self.assertFalse(
+            any(
+                "simulated annealing solver instead" in call.args[0]
+                for call in warnings.call_args_list
+            ),
+            "CP-SAT fell back to the simulated annealing solver, so this test did "
+            "not exercise the joint co-optimizer",
         )
 
         # Group LX-resident buffers by address; a shared address == in-place reuse.
@@ -2926,17 +2863,16 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
         The assertions run inside the spy: the split space and the residency
         edges hold live Inductor IR, which needs the virtualized compile context
         that ``torch.compile`` tears down on exit."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         checked: set[str] = set()
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
-        def spy(inner_self, *args, **kwargs):
-            buffers = orig(inner_self, *args, **kwargs)
-            self._check_buffers(buffers, checked)
-            return buffers
+        def spy(inner_self, graph, *args, **kwargs):
+            orig(inner_self, graph, *args, **kwargs)
+            self._check_buffers(graph.planned, checked)
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="simulated_annealing",
@@ -2967,13 +2903,19 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
             # The pair table is a projection of the edges, so the two agree on
             # every row -- and where both ends generate, so does the inverse
             # that replaces the row.
-            self.assertEqual(
-                set(buf.residency_edges) - set(buf.cd_parent_matches),
-                set(),
-                buf.name,
-            )
-            for parent, edge in buf.residency_edges.items():
-                pairs = buf.cd_parent_matches[parent]
+            pairs_of = {
+                read.parent.name: read.division_pairs
+                for read in buf.parents()
+                if read.division_pairs is not None
+            }
+            residency = {
+                read.parent.name: read.residency
+                for read in buf.parents()
+                if read.residency is not None
+            }
+            self.assertEqual(set(residency) - set(pairs_of), set(), buf.name)
+            for parent, edge in residency.items():
+                pairs = list(pairs_of[parent])
                 parent_divisions = by_name[parent].core_divisions
                 self.assertEqual(
                     edge.match_pairs(parent_divisions, buf.core_divisions),

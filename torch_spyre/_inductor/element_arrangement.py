@@ -67,6 +67,7 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .nonstick_dim_order import redirect_deferred_reorders
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
 from .provenance import decompose_provenance
 
 logger = get_inductor_logger("element_arrangement")
@@ -97,33 +98,35 @@ def _has_indirect_access(op, indirect_names) -> bool:
     )
 
 
-def _committed_layout(graph: GraphLowering, name: str) -> FixedTiledLayout | None:
-    buf = graph.try_get_buffer(name)
-    if buf is None:
-        buf = graph.graph_inputs.get(name)
-    if buf is None:
-        return None
-    layout = buf.get_layout()
+def _committed_layout(node: GraphNode) -> FixedTiledLayout | None:
+    """The layout ``finalize_layouts`` committed for ``node``'s output, as its
+    op (or graph input) holds it; through a mutation, its target's."""
+    layout = node.op.get_layout()
     if isinstance(layout, MutationLayoutSHOULDREMOVE):
         layout = layout.real_layout()
     return layout if isinstance(layout, FixedTiledLayout) else None
 
 
-def _committed_stl(graph: GraphLowering, name: str) -> SpyreTensorLayout | None:
-    layout = _committed_layout(graph, name)
+def _committed_stl(node: GraphNode) -> SpyreTensorLayout | None:
+    layout = _committed_layout(node)
     return None if layout is None else layout.device_layout
 
 
+def _operands(sog: SpyreOptimizationGraph, node: GraphNode) -> dict[str, GraphNode]:
+    """The node each read of ``node`` reads, by the name its op loads."""
+    return {dep.name: parent for parent, dep in sog.reads(node)}
+
+
 def _operand_stls(
-    graph: GraphLowering, op, indirect_names
+    sog: SpyreOptimizationGraph, node: GraphNode, indirect_names
 ) -> dict[str, SpyreTensorLayout]:
-    """Committed layout of each non-indirect operand of ``op``, in read order."""
+    """Committed layout of each non-indirect operand of ``node``, in read order."""
     stls: dict[str, SpyreTensorLayout] = {}
-    for dep in _memory_reads(op):
-        if dep.name not in indirect_names and dep.name not in stls:
-            stl = _committed_stl(graph, dep.name)
-            if stl is not None:
-                stls[dep.name] = stl
+    for parent, dep in sog.reads(node):
+        name = dep.name
+        if isinstance(dep, MemoryDep) and name not in indirect_names:
+            if name not in stls and (stl := _committed_stl(parent)) is not None:
+                stls[name] = stl
     return stls
 
 
@@ -143,19 +146,17 @@ def _with_ea(layout: FixedTiledLayout, ea: ElementArrangement) -> FixedTiledLayo
     )
 
 
-def _get_compact_buf_info(
-    graph: GraphLowering, name: str, stl: SpyreTensorLayout | None
-) -> str:
+def _get_compact_buf_info(node: GraphNode, stl: SpyreTensorLayout | None) -> str:
     """Returns compact string: name:shape:ea[flags] for easy grep debugging."""
-    layout = _committed_layout(graph, name)
+    layout = _committed_layout(node)
     if stl is None and layout is not None:
         stl = layout.device_layout
 
-    buf = graph.try_get_buffer(name) or graph.graph_inputs.get(name)
+    buf = node.op
     shape = (
         list(layout.size)
         if layout
-        else (list(buf.get_size()) if buf and hasattr(buf, "get_size") else "?")
+        else (list(buf.get_size()) if hasattr(buf, "get_size") else "?")
     )
     ea = stl.element_arrangement.name if stl else "NONE"
 
@@ -168,7 +169,7 @@ def _get_compact_buf_info(
         flags.append("size1")
 
     flag_str = f"[{','.join(flags)}]" if flags else ""
-    return f"{name}:{shape}:{ea}{flag_str}"
+    return f"{node.name}:{shape}:{ea}{flag_str}"
 
 
 def _log_ea_decision(
@@ -211,11 +212,11 @@ def _no_log(*args, **kwargs) -> None:
 
 def _insert_shuffle_op(
     graph: GraphLowering,
-    src_name: str,
+    source: GraphNode,
     target_ea: ElementArrangement,
     before_op,
 ) -> ComputedBuffer:
-    """Insert, just before ``before_op``, a copy of ``src_name`` in ``target_ea``.
+    """Insert, just before ``before_op``, a copy of ``source`` in ``target_ea``.
 
     The copy is an ``aten.clone`` lowered from the buffer itself (one FX node
     can lower to several buffers, so the FX node is not a reliable source). Its
@@ -227,16 +228,18 @@ def _insert_shuffle_op(
     """
     from .lowering import clone as lower_clone
 
+    src_name = source.name
+
     def _fail(why: str):
         return Unsupported(f"Cannot shuffle {src_name} to {target_ea.name}: {why}")
 
-    src_layout = _committed_layout(graph, src_name)
+    src_layout = _committed_layout(source)
     if src_layout is None:
         raise _fail("it has no device layout")
-    if src_name in graph.graph_inputs:
-        src_tb = graph.graph_inputs[src_name]
+    if isinstance(source.op, TensorBox):  # a graph input
+        src_tb = source.op
     else:
-        buf = graph.get_buffer(src_name)
+        buf = source.op
         if not isinstance(buf, ComputedBuffer):
             raise _fail(f"it is a {type(buf).__name__}, not a computed buffer")
         src_tb = TensorBox(StorageBox(buf))
@@ -454,7 +457,7 @@ def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[s
 
 
 def _copies_into_partial_stick_pair(
-    graph: GraphLowering, op, stls: dict[str, SpyreTensorLayout]
+    node: GraphNode, stls: dict[str, SpyreTensorLayout]
 ) -> bool:
     """True if ``op`` copies a DL16_TO_FP32 operand into a mutation target that
     ends inside a write group (``write_group_elems``), e.g. at an odd FP32 stick.
@@ -467,6 +470,7 @@ def _copies_into_partial_stick_pair(
     """
     from .padding import write_group_elems, write_group_shortfall
 
+    op = node.op
     if not isinstance(op.data, Pointwise) or len(stls) != 1:
         return False
     if not isinstance(op.get_layout(), MutationLayoutSHOULDREMOVE):
@@ -474,7 +478,7 @@ def _copies_into_partial_stick_pair(
     (stl,) = stls.values()
     if stl.element_arrangement != EA.DL16_TO_FP32 or _is_broadcast(stl):
         return False
-    out_layout = _committed_layout(graph, op.get_name())
+    out_layout = _committed_layout(node)
     if (
         out_layout is None
         or out_layout.device_layout.element_arrangement != EA.STANDARD
@@ -524,7 +528,7 @@ def _matmul_shuffle_targets(
 
 
 def _staggered_index_targets(
-    graph: GraphLowering, indirect_names
+    operands: dict[str, GraphNode], indirect_names
 ) -> dict[str, ElementArrangement]:
     """Staggered index operands of an indirect access, mapped to STANDARD.
 
@@ -535,7 +539,8 @@ def _staggered_index_targets(
     return {
         name: EA.STANDARD
         for name in indirect_names
-        if (stl := _committed_stl(graph, name)) is not None
+        if name in operands
+        and (stl := _committed_stl(operands[name])) is not None
         and stl.element_arrangement in STAGGERED_EAS
     }
 
@@ -577,37 +582,40 @@ def _stick_moving_pointwise_targets(
 
 
 def _without_constants(
-    graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
+    operands: dict[str, GraphNode], stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
     return {
         n: s
         for n, s in stls.items()
-        if not isinstance(graph.try_get_buffer(n), SpyreConstantFallback)
+        if not isinstance(operands[n].op, SpyreConstantFallback)
     }
 
 
 def _mark_mismatched_ea(
-    graph: GraphLowering, log: bool = True
-) -> list[tuple[ComputedBuffer, dict[str, ElementArrangement]]]:
-    """Mark ops with operands whose EA must be shuffled to the output EA.
+    sog: SpyreOptimizationGraph, graph: GraphLowering, log: bool = True
+) -> list[tuple[GraphNode, dict[str, ElementArrangement]]]:
+    """Mark the nodes with operands whose EA must be shuffled to the output EA,
+    walking the optimization graph: each operand's layout is its parent's.
 
-    Returns ``(op, {operand name: target EA})`` for each such op. ``log=False``
-    skips the decision logs, for a caller that only reads the plan (see
-    ``shuffle_plan``).
+    Returns ``(node, {operand name: target EA})`` for each such node.
+    ``log=False`` skips the decision logs, for a caller that only reads the plan
+    (see ``shuffle_plan``).
     """
     log_decision = _log_ea_decision if log else _no_log
     from .padding import is_restickify_op
 
     marked = []
-    for op in all_ops(graph.operations):
+    for node in sog.nodes:
+        op = node.op
         if not (
             isinstance(op, ComputedBuffer)
             and isinstance(op.data, (Pointwise, Scan, Reduction))
         ):
             continue
-        out_stl = _committed_stl(graph, op.get_name())
+        out_stl = _committed_stl(node)
         indirect_names = indirect_info_from_op(op).layout_side.names
-        stls = _operand_stls(graph, op, indirect_names)
+        operands = _operands(sog, node)
+        stls = _operand_stls(sog, node, indirect_names)
         if out_stl is None:
             continue
 
@@ -620,8 +628,10 @@ def _mark_mismatched_ea(
         )
         out_ea = out_stl.element_arrangement.name
 
-        in_str = ", ".join(_get_compact_buf_info(graph, n, s) for n, s in stls.items())
-        stls_no_const = _without_constants(graph, stls)
+        in_str = ", ".join(
+            _get_compact_buf_info(operands[n], s) for n, s in stls.items()
+        )
+        stls_no_const = _without_constants(operands, stls)
 
         if is_topk(op) or is_scan(op):
             # topk and scan (non_zero_pos_to_idx) only accept STANDARD inputs.
@@ -636,7 +646,7 @@ def _mark_mismatched_ea(
             )
             log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
             if targets:
-                marked.append((op, targets))
+                marked.append((node, targets))
             continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:
@@ -650,7 +660,7 @@ def _mark_mismatched_ea(
                 targets,
                 "stick_reduction_reads_padding",
             )
-            marked.append((op, targets))
+            marked.append((node, targets))
             continue
         if out_stl.element_arrangement == EA.STANDARD and is_restickify_op(op, graph):
             # ReStickifyOpHBM moves each element as if its stick were in STANDARD
@@ -670,9 +680,9 @@ def _mark_mismatched_ea(
                     targets,
                     "restickify_requires_STANDARD",
                 )
-                marked.append((op, targets))
+                marked.append((node, targets))
                 continue
-        if _copies_into_partial_stick_pair(graph, op, stls_no_const):
+        if _copies_into_partial_stick_pair(node, stls_no_const):
             targets = {name: EA.STANDARD for name in stls_no_const}
             log_decision(
                 op_name,
@@ -683,7 +693,7 @@ def _mark_mismatched_ea(
                 targets,
                 "output_holds_partial_stick_pair",
             )
-            marked.append((op, targets))
+            marked.append((node, targets))
             continue
         if isinstance(op.data, Reduction) and op.data.reduction_type == BATCH_MATMUL_OP:
             targets = _matmul_shuffle_targets(
@@ -692,9 +702,9 @@ def _mark_mismatched_ea(
             reason = "matmul_needs_STANDARD" if targets else "matmul_no_shuffle"
             log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
             if targets:
-                marked.append((op, targets))
+                marked.append((node, targets))
             continue
-        targets = _staggered_index_targets(graph, indirect_names)
+        targets = _staggered_index_targets(operands, indirect_names)
         if targets:
             _check_indirect_op(op, stls)
             log_decision(
@@ -706,7 +716,7 @@ def _mark_mismatched_ea(
                 targets,
                 "indirect_index_requires_STANDARD",
             )
-            marked.append((op, targets))
+            marked.append((node, targets))
             continue
         if len(stls) < 2:
             targets = _stick_moving_pointwise_targets(op, out_stl, stls_no_const)
@@ -720,7 +730,7 @@ def _mark_mismatched_ea(
                     targets,
                     "stick_moving_copy_requires_STANDARD",
                 )
-                marked.append((op, targets))
+                marked.append((node, targets))
             continue
         if _has_indirect_access(op, indirect_names):
             _check_indirect_op(op, stls)
@@ -735,18 +745,21 @@ def _mark_mismatched_ea(
         log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
         if not targets:
             continue
-        marked.append((op, targets))
+        marked.append((node, targets))
     return marked
 
 
-def shuffle_plan(graph: GraphLowering) -> dict[str, dict[str, ElementArrangement]]:
+def shuffle_plan(
+    sog: SpyreOptimizationGraph, graph: GraphLowering
+) -> dict[str, dict[str, ElementArrangement]]:
     """The EA each operand of each op is shuffled to by ``insert_ea_shuffle``.
 
     Maps op name -> {operand name: target EA}. For a pass that runs before the
     shuffles are inserted and needs the arrangement an op will read.
     """
     return {
-        op.get_name(): targets for op, targets in _mark_mismatched_ea(graph, log=False)
+        node.name: targets
+        for node, targets in _mark_mismatched_ea(sog, graph, log=False)
     }
 
 
@@ -775,23 +788,27 @@ def _loop_info_for_shuffle(op, src: str, shuffle_buf: ComputedBuffer):
     )
 
 
-def insert_ea_shuffle(graph: GraphLowering) -> None:
+def insert_ea_shuffle(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Insert a shuffle before every op marked by ``_mark_mismatched_ea``.
 
     A (buffer, EA) pair is shuffled once and the shuffle is shared by all the
     ops that read it. A consumer inside a loop gets its own shuffle, which joins
     the consumer's loops (see ``_loop_info_for_shuffle``).
     """
-    marked = _mark_mismatched_ea(graph)
+    marked = _mark_mismatched_ea(sog, graph)
     shuffles: dict[tuple, str] = {}
-    for op, targets in marked:
+    for node, targets in marked:
+        op = node.op
         looped = is_looped(op)
         name_map: dict[str, str] = {}
         moved_terms: dict = {}
+        # Not the operands it was marked with: a shuffle inserted for an earlier
+        # node may have rebuilt one.
+        operands = _operands(sog, node)
         for src, ea in targets.items():
             key = (src, ea, op.get_name() if looped else None)
             if key not in shuffles:
-                shuffle_buf = _insert_shuffle_op(graph, src, ea, op)
+                shuffle_buf = _insert_shuffle_op(graph, operands[src], ea, op)
                 shuffles[key] = shuffle_buf.get_name()
                 term = _loop_info_for_shuffle(op, src, shuffle_buf)
                 if term is not None:
@@ -805,6 +822,8 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
         )
+        # The rebuilt op still makes the relocated write.
+        sog.node(new_op).pins.relocated_write = node.pins.relocated_write
         redirect_deferred_reorders(
             graph,
             op,

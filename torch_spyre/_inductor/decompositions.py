@@ -72,7 +72,7 @@ from .sliding_window_plan import (
     query_blocking,
     rejection_reason,
 )
-from .work_division_constraints import legal_topk_k_splits
+from .optimizer.rules import legal_topk_k_splits
 from . import config
 from .logging_utils import get_inductor_logger
 from .propagate_hints import spyre_hint
@@ -194,7 +194,7 @@ _SDPA_DECODE_MAX_MULTI_BLOCK_EXTENT = 1024
 # Scratchpad allocation sweeps show that the restickified K is retained in LX
 # while its per-core footprint is below roughly 2 KiB per reusing query head.
 # This is deliberately a performance hint rather than an allocation guarantee;
-# the allocator remains the authority on whether the value is actually kept.
+# the optimizer remains the authority on whether the value is actually kept.
 _SDPA_RESTICK_LX_BYTES_PER_REUSING_HEAD = 2 * 1024
 
 
@@ -532,10 +532,10 @@ def _sdpa_hbm_transfer_waves(num_bytes: int, num_cores: int) -> int:
 
 def _sdpa_lx_budget_bytes() -> int:
     """Return the frontend-managed portion of each core's LX."""
-    # Import lazily to avoid pulling the scratchpad planner into eager startup.
-    from .scratchpad.allocator import _lx_planning_size
+    # Import lazily to avoid pulling the optimizer into eager startup.
+    from .optimizer.hardware import target_hardware
 
-    return _lx_planning_size()
+    return target_hardware().lx_capacity()
 
 
 def _sdpa_estimated_live_bytes_per_core(

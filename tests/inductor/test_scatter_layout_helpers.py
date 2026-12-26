@@ -45,7 +45,8 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.views import UnalignedStickSplit
-from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 
 
 class TestDimOrderCompliance(unittest.TestCase):
@@ -281,7 +282,7 @@ class TestIndirectInsideStick(unittest.TestCase):
     def test_rejects_a_table_over_the_span_limit(self):
         """One stick per entry must still fit a core's span."""
         with self.assertRaises(Unsupported):
-            self._retile(MAX_SPAN_BYTES // 128 + 1)
+            self._retile(SPYRE_V1.span_limit // 128 + 1)
 
 
 class TestDenseScatterSourceStl(unittest.TestCase):
@@ -366,7 +367,8 @@ class TestMaterializeUnalignedScatterSourceSkipsDense(unittest.TestCase):
             ),
         ):
             with self.assertRaises(UnalignedStickSplit) as raised:
-                eial._materialize_unaligned_scatter_source(graph, op, set())
+                sog = SpyreOptimizationGraph(graph)
+                eial._materialize_unaligned_scatter_source(sog, graph, op, set())
         # Nothing resolves the split, so the original error comes back.
         self.assertIs(raised.exception, error)
         return align.call_count

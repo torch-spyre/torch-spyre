@@ -103,9 +103,10 @@ Passes already treat any `_CollectiveKernel` generically. Check each; edit only 
 - `work_division.py` and `scratchpad/lx_context_switching.py`: collectives are already skipped.
 - `scratchpad/graph_editor.py` `_REWRITABLE_COLLECTIVES`: add the kernel only if it is in-place,
   reads exactly `inputs[0]`, and has a test showing a loop carry feeding it. Otherwise leave it.
-- `scratchpad/allocator.py` and `hbm_pool_planning.py` have collective-specific comments/logic
-  (HBM operands, in-place results). Grep them for `all_reduce` and confirm the new op's operand/result
-  placement is covered.
+- `optimizer/residency.py`, `optimizer/apply_plan.py` (`_stage_collective_outputs`),
+  `scratchpad/boundary_clones.py` and `hbm_pool_planning.py` have collective-specific comments/logic
+  (HBM operands, in-place results). Grep them for `collective` and confirm the new op's
+  operand/result placement is covered.
 
 ## Step 6 — Tests
 
