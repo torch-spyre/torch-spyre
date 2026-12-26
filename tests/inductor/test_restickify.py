@@ -3153,6 +3153,33 @@ def test_broadcast_new_stick_plan():
     )
 
 
+# Flattening a tensor whose rows are shorter than a stick (#4531).
+# Each short row is stored in its own stick, so the flat view has gaps
+# between rows.
+# repeat_interleave without dim flattens first.
+NARROW_ROWS = [
+    (torch.int64, (2, 2)),
+    (torch.int32, (64, 8)),
+    (torch.float16, (64, 8)),
+    (torch.float16, (16, 4)),
+]
+
+
+@pytest.mark.parametrize(
+    "dtype, shape",
+    NARROW_ROWS,
+    ids=[f"{str(d).split('.')[-1]}-{r}x{c}" for d, (r, c) in NARROW_ROWS],
+)
+@pytest.mark.parametrize(
+    "fn",
+    [lambda x: x.reshape(-1).clone(), lambda x: x.repeat_interleave(2)],
+    ids=["flatten_clone", "repeat_interleave"],
+)
+def test_narrow_rows_flatten(dtype, shape, fn):
+    x = _arange(*shape, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=True)
+
+
 # multi-dim inputs broadcast into a new last (stick) dim: the size-1 restickify
 # goes through the multi-dim branches of
 # compute_size1_restickify_layout (old stick var on an outer device dim for an

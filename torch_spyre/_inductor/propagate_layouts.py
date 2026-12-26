@@ -1439,6 +1439,11 @@ def _clone_layout(
       - Insert restickify before clone to swap stick with non-stick dimension
       - Clone op also becomes restickify op to swap dimensions back
       - The second restickify handles the tensor with offset
+
+    Case 3: The input cannot be read in the order the clone needs
+      (e.g ``x.reshape(-1).clone()`` for ``x`` of shape ``[64, 8]``)
+      - First copy the input to a sparse layout (one element per stick)
+      - Write the output sparse too.
     """
     data = op.data
 
@@ -1447,8 +1452,6 @@ def _clone_layout(
 
     in_dep = args[0].dep
     in_stl = next(iter(args[0].layouts))
-    in_device_coords = device_coordinates(in_stl, in_dep, None)
-    stick_expr = in_device_coords[-1]
 
     # Clone preserves physical format, so a bool output must match its
     # input's -- substitute the equivalent logical dtype since
@@ -1470,6 +1473,24 @@ def _clone_layout(
     out_stl = SpyreTensorLayout(
         c_size, c_stride, dtype_for_layout, list(range(len(output.size)))
     )
+
+    if try_device_coordinates(in_stl, in_dep, None) is None:
+        # Case 3: the input cannot be read in the order the clone needs. Example:
+        # [64, 8] int32 flattened to [512]. Each 8-element row sits in its own
+        # 32-element stick, so the flat view has gaps (#4531).
+        # Copy the input to a sparse layout (one element per stick), as
+        # pointwise ops already do, and write the output sparse too. A packed
+        # output would put several rows in one stick, which codegen rejects.
+        target = sparse_target_for_unservable_read(in_stl, args[0].layout, in_dep)
+        if target is None:
+            device_coordinates(in_stl, in_dep, None)  # raises Unsupported
+        sparse_out = sparse_stl_from_host(output, dtype_for_layout)
+        op.restick_cost_fn = FixedInOutNode.from_args(
+            args, sparse_out, [target], op, output_dep
+        )
+        return [sparse_out]
+    in_device_coords = device_coordinates(in_stl, in_dep, None)
+    stick_expr = in_device_coords[-1]
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
         required_in_stl = _broadcast_new_stick_input_target(
