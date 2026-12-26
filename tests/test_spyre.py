@@ -644,7 +644,9 @@ class TestSpyre(TestCase):
     # These run in same-format dtypes (int8, fp32): fp16/bf16 host and
     # device formats differ, so their DCIs are rejected at the dataformat
     # check before the offset/stride/broadcast logic is ever reached and
-    # would not exercise the layout rejection at all.
+    # would not exercise the layout rejection at all. The expanded source
+    # below is the one exception: since the issue 6543 fix it no longer
+    # keeps its conversion (see the test).
 
     @parametrize(
         "dtype",
@@ -683,7 +685,17 @@ class TestSpyre(TestCase):
             subtest(torch.float32, name="fp32"),
         ],
     )
-    def test_pinned_h2d_broadcast_strides_keeps_conversion(self, dtype):
+    def test_pinned_h2d_broadcast_strides_materialized_dense(self, dtype):
+        # Before the issue 6543 fix this view kept its conversion
+        # descriptor: the broadcast (zero) stride is a layout
+        # dci_is_identity_copy must reject. spyre_copy_from now
+        # materializes a CPU source with a stride-0 dim (size > 1) via
+        # contiguous() before the DMA, so the source arrives dense — and
+        # pageable, since .contiguous() of a pinned view is not pinned —
+        # and the identity raw-DMA path is the correct one. That also
+        # makes the stride-0 guard in dci_is_identity_copy unreachable
+        # from this test: what it protects now is the materialization
+        # itself.
         row = (torch.arange(64, dtype=torch.int64) % 31).to(dtype)
         pinned = row.pin_memory()
         view = pinned.unsqueeze(0).expand(32, 64)  # broadcast (zero) stride
@@ -885,6 +897,25 @@ class TestSpyre(TestCase):
         # DMA, fp16 the conversion path.
         src = ((torch.arange(8192) % 31) + 1).to(dtype).pin_memory()
         dev = torch.empty(8192, dtype=dtype, device="spyre")
+        _queue_matmuls()
+        dev.copy_(src, non_blocking=True)
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(dev.cpu(), src, rtol=0, atol=0)
+
+    def test_non_blocking_h2d_expanded_source(self):
+        # Issue 6543: an expanded (pinned) source is materialized into a
+        # pageable dense temporary inside spyre_copy_from before the DMA.
+        # The DMA, held back by queued matmuls, must not read that
+        # temporary after spyre_copy_from returns and it goes out of
+        # scope. Since the SPYRE_DISABLE_ASYNC_H2D gate was dropped
+        # (#7057) this really is asynchronous: fp16 keeps the conversion
+        # path, which stages the source on the calling thread; a
+        # same-format dense source would be staged into a pinned buffer.
+        # Either way the temporary is consumed before spyre_copy_from
+        # returns, and the in-flight DMA reads only the staging.
+        row = (torch.arange(8192) % 251).to(torch.float16).pin_memory()
+        src = row.unsqueeze(0).expand(4, 8192)  # broadcast (zero) stride
+        dev = torch.empty(4, 8192, dtype=torch.float16, device="spyre")
         _queue_matmuls()
         dev.copy_(src, non_blocking=True)
         torch.accelerator.synchronize()
@@ -2426,6 +2457,94 @@ class TestSpyre(TestCase):
         expected = torch.zeros(dst_sizes, dtype=torch.float16)
         expected[dst_index] = src
         torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+    @parametrize(
+        "dst_sizes, dst_index, src_fn",
+        [
+            # Issue 6543 case 1: the innermost (expanded) dim spans both the
+            # sticks and the elems device dims, so the broadcast recognition
+            # could not match it by extent; before the fix only column 0 of
+            # each row was written.
+            subtest(
+                ([8, 4096], (Ellipsis,), lambda b: b(8, 1).expand(8, 4096)),
+                name="issue1_innermost_whole",
+            ),
+            # Issue 6543 case 2: the outer dim is expanded and the
+            # destination is a slice of a larger allocation, so the
+            # expanded extent (4) no longer matches the device rows dim
+            # (8); before the fix only the slice's first row was written.
+            subtest(
+                ([8, 8192], (slice(2, 6),), lambda b: b(1, 8192).expand(4, 8192)),
+                name="issue2_outer_into_slice",
+            ),
+            # Control for case 2: the same source into a whole destination.
+            # This passed before the fix too (the expanded extent matched
+            # the device rows dim exactly) and must keep passing through
+            # the materialized dense copy.
+            subtest(
+                ([4, 8192], (Ellipsis,), lambda b: b(1, 8192).expand(4, 8192)),
+                name="control_outer_whole",
+            ),
+            # The innermost dim expanded into a device slice: before the
+            # fix this raised "Invalid device sizes and stride map for host
+            # sizes and strides" (the shape the targeted DCI patch in the
+            # issue 6543 diagnosis could not handle).
+            subtest(
+                ([8, 8192], (slice(2, 6),), lambda b: b(4, 1).expand(4, 8192)),
+                name="innermost_into_slice",
+            ),
+            # Rank 3 with the middle dim expanded.
+            subtest(
+                (
+                    [2, 4, 256],
+                    (Ellipsis,),
+                    lambda b: b(2, 1, 256).expand(2, 4, 256),
+                ),
+                name="rank3_middle_expanded",
+            ),
+        ],
+    )
+    def test_h2d_expanded_source_copy(self, dst_sizes, dst_index, src_fn):
+        """H2D of a host source with an expanded (stride-0) dim (issue 6543).
+
+        spyre_copy_from materializes such a source into a dense host tensor
+        before the DMA, so every case below must copy the full expanded
+        values, whether the destination is a whole tensor or a slice."""
+
+        def make(*sizes):
+            # Integers below 251 differ between rows and are exact in fp16.
+            n = math.prod(sizes)
+            return (torch.arange(n) % 251).to(torch.float16).reshape(sizes)
+
+        src = src_fn(make)
+        self.assertFalse(src.is_contiguous())
+        dst = torch.zeros(dst_sizes, dtype=torch.float16, device="spyre")
+        dst[dst_index] = src
+
+        expected = torch.zeros(dst_sizes, dtype=torch.float16)
+        expected[dst_index] = src
+        torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+    def test_h2d_expanded_source_into_odd_stick_dl16_destination(self):
+        # Issue 6543: a DL16_TO_FP32 destination whose valid width is an odd
+        # number of FP32 sticks (68 elements = 3 sticks, the last stick pair
+        # straddling data and padding). Before the fix the pair boundary's
+        # pre-expand descriptor assumed dense host rows and read the
+        # stride-0 source past its storage; the materialized dense copy
+        # removes the stride-0 staging path entirely.
+        from torch_spyre._C import ElementArrangement, get_spyre_tensor_layout
+
+        base = (torch.arange(4 * 68) % 251).to(torch.float16).reshape(4, 68)
+        dst = base.to("spyre").to(torch.float32)
+        self.assertEqual(
+            get_spyre_tensor_layout(dst).element_arrangement,
+            ElementArrangement.DL16_TO_FP32,
+        )
+        row = (torch.arange(68) % 251).to(torch.float32).unsqueeze(0)
+        src = row.expand(4, 68)  # broadcast (zero) stride
+
+        dst.copy_(src)
+        torch.testing.assert_close(dst.cpu(), src, rtol=0, atol=0)
 
     @staticmethod
     def _flattened_source(shape, dtype):
