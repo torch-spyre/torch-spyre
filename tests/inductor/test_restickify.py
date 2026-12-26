@@ -3308,10 +3308,10 @@ def test_broadcast_3d_dense_pointwise():
 
 
 def test_unsqueeze_broadcast_dense_pointwise():
-    """a.unsqueeze(-1) + b - unsqueeze broadcast followed by pointwise."""
+    """a.unsqueeze(-1) + b: a is restickified onto a size-1 stick, not b onto d0."""
     a = torch.randn((S,), dtype=torch.float16)
     b = torch.randn((S, S), dtype=torch.float16)
-    _compare(lambda a, b: a.unsqueeze(-1) + b, a, b, optimal_cost=S * S)
+    _compare(lambda a, b: a.unsqueeze(-1) + b, a, b, optimal_cost=S)
 
 
 def test_unsqueeze_broadcast_dense_pointwise_d0_stick():
@@ -3331,10 +3331,10 @@ def test_unsqueeze_broadcast_dense_pointwise_d0_stick():
 
 
 def test_unsqueeze_expand_broadcast_dense_pointwise():
-    """a.unsqueeze(-1).expand(S, S) + b - unsqueeze+expand broadcast followed by pointwise."""
+    """a.unsqueeze(-1).expand(S, S) + b: as above, through an expand."""
     a = torch.randn((S,), dtype=torch.float16)
     b = torch.randn((S, S), dtype=torch.float16)
-    _compare(lambda a, b: a.unsqueeze(-1).expand(S, S) + b, a, b, optimal_cost=S * S)
+    _compare(lambda a, b: a.unsqueeze(-1).expand(S, S) + b, a, b, optimal_cost=S)
 
 
 def test_unsqueeze_expand_broadcast_dense_pointwise_d0_stick():
@@ -3354,6 +3354,35 @@ def test_unsqueeze_expand_broadcast_dense_pointwise_d0_stick():
 
 
 # ------- Broadcast outer-product tests ---------
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("shape", [(64, 128), (37, 100)])
+def test_broadcast_outer_two_1d(dtype, shape):
+    """a[:, None] + b with a and b 1-D: each input is broadcast along the other's stick."""
+    rows, cols = shape
+    a = torch.randn((rows,), dtype=dtype)
+    b = torch.randn((cols,), dtype=dtype)
+    _compare(lambda a, b: a[:, None] + b, a, b)
+
+
+def test_broadcast_outer_ramp_mask():
+    """arange(K) < k[:, None]: a per-row mask from a 1-D count, as a top-k mask builds."""
+    k = torch.tensor([1, 50, 128, 64] * 16, dtype=torch.float32)
+    _compare(lambda k: (torch.arange(128, device=k.device) < k[:, None]).float(), k)
+
+
+@pytest.mark.parametrize("shape", [(8, 256), (64, 4096)])
+def test_broadcast_row_scale_of_upcast(shape):
+    """x.float() / t[:, None]: a 1-D per-row scale of a staggered fp16 -> fp32 upcast.
+
+    Distinct small-integer inputs, so an element read in staggered order lands
+    on a different value; t holds exact binary fractions.
+    """
+    rows, cols = shape
+    x = ((torch.arange(rows * cols) * 7 + 3) % 257 - 128).to(torch.float16)
+    t = 0.5 + 0.25 * torch.arange(rows, dtype=torch.float32)
+    _compare(lambda x, t: x.float() / t[:, None], x.reshape(rows, cols), t)
 
 
 def test_broadcast_outer_diff():
