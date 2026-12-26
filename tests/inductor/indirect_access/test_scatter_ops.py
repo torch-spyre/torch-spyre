@@ -186,9 +186,10 @@ _DBO_OPT_INDEX_PUT_MULTI_INDEX = rejection(
 # the same type is reported as FAILED). The dbo-opt crashes reach pytest wrapped in a
 # SubprocException; the match is the DtException that dbo-opt prints inside it.
 _DBO_OPT_SCATTER = (
-    6574,
-    "compile 4D scatter / scatter_add fails in dbo-opt with an fmod(dsDim, size) assertion.",
-    r"DtException: std::fmod\(dsDim, size\) == 0",
+    4409,
+    "compile 4D scatter / scatter_add crashes dbo-opt: the scheduler expects the index "
+    "stick dim to be innermost in the chunk loop order.",
+    r"Expect index stick dim to be innermost in chunk loop order",
 )
 _DBO_OPT_SCATTER_REDUCE = (
     4409,
@@ -1273,7 +1274,7 @@ class TestScatterHighRankCompile:
         """4D out-of-place scatter on (batch, kv_heads, seq, head_dim) attention geometry.
 
         Model shape: Gemma-4-12B (kv_heads=10, head_dim=128). The in-place 4D, 5D and
-        6D variants fail the same way and were cut. Compile crashes dbo-opt (#6574).
+        6D variants fail the same way and were cut. Compile crashes dbo-opt (#4409).
         """
         _xfail_existing(execution_mode, compiled=_DBO_OPT_SCATTER)
         self_t = torch.zeros(2, 10, 16, 128, dtype=torch.bfloat16)
@@ -1324,7 +1325,7 @@ class TestScatterAddShapesCompile:
         """4D scatter_add on (batch, kv_heads, seq, head_dim), out-of-place and in-place.
 
         Model shape: Gemma-4-12B (kv_heads=10, head_dim=128). The 5D and 6D variants
-        fail the same way and were cut. Compile crashes dbo-opt (#6574). Each form is
+        fail the same way and were cut. Compile crashes dbo-opt (#4409). Each form is
         its own test so a fix that covers only one form is visible.
         """
         _xfail_existing(execution_mode, compiled=_DBO_OPT_SCATTER)

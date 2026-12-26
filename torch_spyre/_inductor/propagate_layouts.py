@@ -134,6 +134,7 @@ from .pass_utils import (
     sparse_stl_from_host,
     sparse_stl_from_sizes_strides,
     sparse_target_for_unservable_read,
+    index_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
 from .split_multi_ops import lone_cast_target
@@ -2516,7 +2517,6 @@ def _is_supported_pointwise_layout(
     ind_sizes: dict | None,
     stick_size: int,
     op: Operation,
-    relocated_index: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Return True if dim_order is a valid output layout for all pointwise inputs.
 
@@ -2542,10 +2542,6 @@ def _is_supported_pointwise_layout(
             output_ea,
         )
         coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
-        if coord is None and arg.dep.name in relocated_index:
-            # Restickified to a layout its read can use
-            # (``compute_restickify_needed``), so it takes no part in the output's.
-            continue
         if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
             return False
         # For indirect-access value tensors, the stick dimension cannot
@@ -2574,34 +2570,22 @@ def _multi_arg_pointwise_layouts(
     ind_names, ind_sizes = side.names, side.sizes
 
     # Phase 1 — index-operand pruning.
-    # An index operand read only at lane 0 of each stick takes no part in the
-    # arrangement: a stagger keeps lane 0 in place, so a staggered index read
-    # there yields the same indices as a standard one. An index with such a
-    # candidate keeps only those candidates, as a broadcast operand below keeps
-    # its broadcast ones, so the solver picks one of them.
+    # An index takes no part in the output's layout or arrangement. One with
+    # candidates read one entry per stick (``IndexRead.per_stick``) keeps only
+    # those, as a broadcast operand below keeps its broadcast ones; one no
+    # candidate serves is moved by restickify planning.
     # TODO: lanes 1-3 and 60-63 are also fixed under the fp16 <-> fp32 stagger.
-    def _lane0_candidates(arg) -> list[SpyreTensorLayout]:
-        return [
-            stl
-            for stl in arg.layouts
-            for coords in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
-            if coords is not None and coords[-1] == 0
-        ]
-
     ea_args = []
-    # Index operands no candidate layout can serve a read of: they are
-    # restickified, so they do not constrain the output's layout.
-    relocated_index: set[str] = set()
     for arg in args:
         if arg.dep.name in ind_names:
-            lane0 = _lane0_candidates(arg)
-            if lane0:
-                arg.layouts[:] = lane0
-            elif all(
-                try_device_coordinates(stl, arg.dep, ind_sizes, op=op) is None
+            per_stick = [
+                stl
                 for stl in arg.layouts
-            ):
-                relocated_index.add(arg.dep.name)
+                for read in [index_read(stl, arg.dep, ind_sizes, op=op)]
+                if read is not None and read.per_stick
+            ]
+            if per_stick:
+                arg.layouts[:] = per_stick
         else:
             ea_args.append(arg)
 
@@ -2611,8 +2595,9 @@ def _multi_arg_pointwise_layouts(
     output_ea = _resolve_pointwise_ea(ea_args)
 
     # Phase 3 — candidate generation.
-    # Collect candidate stick expressions from inputs, validate each via
-    # _is_supported_pointwise_layout, and build one output STL per surviving dim.
+    # Collect candidate stick expressions from the value operands, validate each
+    # via _is_supported_pointwise_layout, and build one output STL per surviving
+    # dim.
     # Fast path when all inputs share identical indexing, size, and dtype.
     # Then scan all output dims (aligned first) to catch dims absent from any
     # input stick expression (e.g. an outer broadcast dim); deduplicate against
@@ -2680,7 +2665,7 @@ def _multi_arg_pointwise_layouts(
         dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
         if _is_supported_pointwise_layout(
             dim_order,
-            args,
+            value_args,
             output_ndim,
             out_dtype_for_layout,
             output_ea,
@@ -2688,7 +2673,6 @@ def _multi_arg_pointwise_layouts(
             ind_sizes,
             stick_size,
             op,
-            relocated_index,
         ):
             # Built from the host size: carry the padding the inputs share.
             return carry_input_padding(
