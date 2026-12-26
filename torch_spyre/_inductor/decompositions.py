@@ -1947,10 +1947,18 @@ def _topk_peel(
     return values, indices
 
 
-# Shortest chunk worth splitting into: below it, the extra copies and the merge cost
-# more than the scan saves.
-# TODO: measure the crossover; the shortest chunk timed is 8,192 (one row of 131,072).
-TOPK_SPLIT_MIN_CHUNK = 4096
+def _topk_split_min_dim(rows: int, chunks: int) -> int:
+    """Shortest search dim a split of ``rows`` rows into ``chunks`` pays off on.
+
+    Below it, the copies and the second stage cost more than the scan they save.
+    Measured on float32 at k from 32 to 128 with 32 cores. One row also pays for the
+    row padded on, and two chunks save the least scan, so both need a longer dim.
+    """
+    if rows == 1:
+        return 65536
+    if chunks == 2:
+        return 32768
+    return 16384
 
 
 def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
@@ -1958,8 +1966,8 @@ def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
 
     topk splits k across cores and its rows lie on the stick, so a few rows leave
     the stick mostly empty while every core scans the whole search dim. Cutting
-    the dim into ``chunks`` pieces stacked as rows fills the stick: one row of
-    131,072 fp32 at k=128 takes 4.5 ms split in 16, 12 ms whole.
+    the dim into ``chunks`` pieces stacked as rows fills the stick, or as much of
+    it as a power of two of chunks can, so each core scans a fraction of the dim.
     """
     if input.dim() != 2 or dim != 1 or k > TOPK_MAX_K:
         return 0
@@ -1971,18 +1979,17 @@ def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
     lanes = 128 // input.element_size()
     # One row runs as two (see _topk_split).
     stacked_rows = max(rows, 2)
-    # TODO(#7352): stack fewer rows than a stick holds; padding the partly filled
-    # stick of the stacked input trips on its cat, whose write has no index range.
-    if lanes % stacked_rows:
+    if stacked_rows * 2 > lanes:
         return 0
     split_k = _topk_split_k(k, lanes)
-    chunks = lanes // stacked_rows
+    # A power of two, so the chunks divide a power-of-two dim.
+    chunks = 1 << ((lanes // stacked_rows).bit_length() - 1)
     if (
         split_k > TOPK_MAX_K
         or not legal_topk_k_splits(split_k)
-        or chunks < 2
         or n % (chunks * lanes)
-        or n // chunks < max(split_k, TOPK_SPLIT_MIN_CHUNK)
+        or n // chunks < split_k
+        or n < _topk_split_min_dim(rows, chunks)
     ):
         return 0
     return chunks
@@ -2023,10 +2030,8 @@ def _topk_split(
     )
     values = torch.ops.spyre.topkvalue(stacked, k, 1)
     indices = torch.ops.spyre.topkindex(stacked, k, 1)
-    # Restickify padding cannot pad a cat output, so the candidates are copied
-    # into buffers of their own.
-    cand_values = torch.ops.spyre.copy(
-        torch.cat([values[c * rows : (c + 1) * rows] for c in range(chunks)], 1)
+    cand_values = torch.cat(
+        [values[c * rows : (c + 1) * rows] for c in range(chunks)], 1
     )
     cand_indices = torch.cat(
         [indices[c * rows : (c + 1) * rows] + c * chunk for c in range(chunks)], 1
@@ -2180,9 +2185,10 @@ def _spyre_topk(
         input = _nan_first_key(input, largest=True).to(torch.float32)
 
     # sorted=False is a no-op: our reduction always returns sorted output.
-    # TODO(#7352): split an upcast fp16/bf16 input too, stacking the slices before
-    # the upcast; upcasting first fails with "no mechanism to resolve stick
-    # incompatibility" on a reduction.
+    # TODO(#5729): split an upcast fp16/bf16 input too. Stage 1 then ranks the
+    # staggered (DL16_TO_FP32) stacked slices across the stick, and the planner
+    # has no restickify for a staggered input yet: "no mechanism to resolve stick
+    # incompatibility".
     split_chunks = (
         _topk_split_chunks(input, padded_k, dim) if input.dtype == value_dtype else 0
     )
