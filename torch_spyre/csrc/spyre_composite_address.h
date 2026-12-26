@@ -97,7 +97,7 @@ class CompositeAddressHandle {
 // on top for callers that need a well-defined chunk geometry.
 //
 // Returned as non-const because downstream flex / spyre_comms APIs
-// (SetSpyreDeviceAddressBorrowed, createDmaParams, etc.) take mutable
+// (SetSpyreDeviceAddressBorrowed, etc.) take mutable
 // CompositeAddress*. None of them mutate through it; the ctx member itself
 // is non-const on SharedOwnerCtx.
 //
