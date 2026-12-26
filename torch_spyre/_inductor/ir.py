@@ -627,6 +627,164 @@ class SpyreArangeFallback(ir.ExternKernel):
         V.graph.register_operation(self)
 
 
+class SpyreDtypeAlias(ir.NopKernel):
+    """A view of a buffer's device bytes as a dtype of another width.
+
+    ``x.view(dtype)`` between widths (int32 and int16, say) changes no byte, so
+    it runs no kernel: the output names the storage of ``inputs[0]``, and the
+    wrapper binds it with the eager ``aten.view.dtype``, a metadata-only view.
+    As a ``NopKernel`` it is hoisted ahead of a SuperDSC bundle instead of
+    ending one (see ``fusion._is_vetted_nop``).
+
+    Contract: the base is a whole contiguous buffer, and the alias's device
+    layout is the base's committed one at the new width (``dtype_alias_layout``);
+    ``finalize_layouts`` raises Unsupported where there is none. Both buffers
+    stay in plain HBM, since each kernel reaches them through its own wrapper
+    tensor.
+    """
+
+    @classmethod
+    def create(cls, base: ir.Buffer, dtype: torch.dtype) -> TensorBox:
+        size = list(base.get_size())
+        src_bytes = base.get_dtype().itemsize
+        size[-1] = size[-1] * src_bytes // dtype.itemsize
+        alias = cls(
+            name=None,
+            layout=FixedLayout(
+                base.get_device(),
+                dtype,
+                size,
+                ir.FlexibleLayout.contiguous_strides(size),
+            ),
+            inputs=[base],
+        )
+        alias.name = V.graph.register_buffer(alias)
+        V.graph.register_operation(alias)
+        # Either name's storage is the other's, so neither may be handed on.
+        V.graph.never_reuse_buffers.update((alias.name, base.get_name()))
+        _dtype_alias_names(V.graph).update((alias.name, base.get_name()))
+        return TensorBox.create(alias)
+
+    def base_name(self) -> str:
+        return self.input_name(0)
+
+    def should_allocate(self) -> bool:
+        return True
+
+    def get_inputs_that_alias_output(self) -> Sequence[str]:
+        return [self.base_name()]
+
+    def get_read_writes(self):
+        # Like a concat buffer, the alias reads nothing: its readers depend on
+        # the base's writer directly (register_dtype_alias_deps). A read here
+        # would close a cycle through any bundle holding both.
+        rw = super().get_read_writes()
+        return type(rw)(reads=OrderedSet(), writes=rw.writes, index_exprs=OrderedSet())
+
+
+def dtype_alias_layout(base_stl, src: torch.dtype, dst: torch.dtype):
+    """The device layout of a dtype alias over a base laid out as ``base_stl``.
+
+    The alias names the same bytes, so only the element width changes: the
+    stick holds as many bytes, each host stride counts ``ratio`` times as many
+    elements, and the valid count of the stick dim's group grows by ``ratio``.
+    Returns None where that is not a layout: a stick not along the last host
+    dim, an arrangement other than STANDARD, or counts that do not divide.
+    """
+    from torch_spyre._C import ElementArrangement, SpyreTensorLayout
+
+    if base_stl.element_arrangement != ElementArrangement.STANDARD:
+        return None
+    sizes, strides = list(base_stl.device_size), list(base_stl.stride_map)
+    if strides[-1] != 1:
+        return None
+    num, den = src.itemsize, dst.itemsize
+
+    def scaled(n: int) -> int:
+        if (n * num) % den:
+            raise ValueError(n)
+        return n * num // den
+
+    stick = len(sizes) - 1
+    try:
+        new_strides = [s if s in (0, 1) else scaled(s) for s in strides[:-1]] + [1]
+        new_sizes = sizes[:-1] + [scaled(sizes[-1])]
+        valid = {
+            tuple(dims): (scaled(n) if stick in dims else n)
+            for dims, n in base_stl.valid_elements.items()
+        }
+    except ValueError:
+        return None
+    fmt = SpyreTensorLayout([new_sizes[-1]], dst).device_dtype
+    return SpyreTensorLayout(new_sizes, new_strides, fmt, valid)
+
+
+def committed_dtype_alias_layout(graph, alias: SpyreDtypeAlias):
+    """The alias's device layout: its base's committed bytes at the alias's width."""
+    base = graph.get_buffer(alias.base_name())
+    base_layout = base.get_layout()
+    stl = None
+    if isinstance(base_layout, FixedTiledLayout):
+        stl = dtype_alias_layout(
+            base_layout.device_layout, base.get_dtype(), alias.get_dtype()
+        )
+    if stl is None:
+        # TODO: restickify the base to a layout an alias can name instead.
+        raise Unsupported(
+            f"view of {base.get_name()} as {alias.get_dtype()}: its device layout "
+            "has no counterpart at the new width"
+        )
+    return stl
+
+
+def _dtype_alias_names(graph) -> set[str]:
+    if not hasattr(graph, "_spyre_dtype_alias_names"):
+        graph._spyre_dtype_alias_names = set()
+    return graph._spyre_dtype_alias_names
+
+
+def dtype_alias_names(graph) -> frozenset[str]:
+    """Every SpyreDtypeAlias output and the base it views: plain HBM buffers.
+
+    Recorded at lowering, so a name dead-code elimination removed may remain.
+    """
+    return frozenset(getattr(graph, "_spyre_dtype_alias_names", ()))
+
+
+def register_dtype_alias_deps(graph) -> None:
+    """Make every reader of a SpyreDtypeAlias depend on the alias's base.
+
+    Also checks that each alias still names its base's bytes: passes after
+    ``finalize_layouts`` may relayout a buffer, and an alias left on the old
+    layout would read the base's bytes in the wrong order.
+    """
+    from .loop_node import all_ops
+
+    aliases = [
+        op for op in all_ops(graph.operations) if isinstance(op, SpyreDtypeAlias)
+    ]
+    if not aliases:
+        return
+    for alias in aliases:
+        if alias.get_layout().device_layout != committed_dtype_alias_layout(
+            graph, alias
+        ):
+            # TODO: re-derive the alias layout, or restickify for its readers,
+            # once a pass is found to relayout a viewed base.
+            raise Unsupported(
+                f"view {alias.get_name()} of {alias.base_name()}: the base's device "
+                "layout changed after finalize_layouts"
+            )
+    base_of = {alias.get_name(): alias.base_name() for alias in aliases}
+    for op in all_ops(graph.operations):
+        try:
+            reads = {dep.name for dep in op.get_read_writes().reads}
+        except NotImplementedError:
+            reads = set(op.get_read_names())
+        for name in reads & base_of.keys():
+            graph.additional_star_deps[op.get_name()].add(base_of[name])
+
+
 class SpyreEmptyFallback(ir.ExternKernel):
     """IR node for spyre.empty — emits spyre_empty_with_layout via make_buffer_allocation.
 

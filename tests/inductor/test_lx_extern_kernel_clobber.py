@@ -278,16 +278,14 @@ def test_loop_invariant_extern_kernel_in_a_for_each_tile_body():
     torch.testing.assert_close(without, expected, atol=1.6e-2, rtol=0)
 
 
-@pytest.mark.parametrize("view_marked_safe", [True, False])
-def test_buffer_stays_in_lx_across_a_dtype_view(view_marked_safe):
-    """A view between dtypes of different widths is ATen's metadata view, an extern
-    kernel that launches nothing, so a buffer live across it keeps its LX residency.
+def test_buffer_stays_in_lx_across_a_dtype_view():
+    """A buffer live across a view between dtypes of different widths keeps its
+    LX residency: the view is an alias inside the device graph, not a kernel the
+    LX pass has to bracket with dumps.
 
     The shape is a sampling score: a scaled float32 row is live across the
-    ``stateless_uniform`` cipher, whose views between int16 and int32 each end a
-    bundle, then added to the uniform. Unmarked, the view is bracketed like any
-    opaque kernel, which this checks happens, so the marked case shows the mark
-    and not the shape removes the dumps. Both give the same values.
+    ``stateless_uniform`` cipher, which views its words between int16 and int32,
+    then added to the uniform.
     """
     from torch_spyre._inductor import config
     from torch_spyre._inductor.scratchpad import lx_context_switching
@@ -303,13 +301,11 @@ def test_buffer_stays_in_lx_across_a_dtype_view(view_marked_safe):
 
     torch._dynamo.reset()
     u = torch.compile(lambda k: stateless_uniform(k, cols), dynamic=False)(keys).cpu()
-    view = torch.ops.aten.view.dtype
-    # The mark is not in the cache key, so a cache hit would skip the LX pass. A
-    # fresh cache, not force_disable_caches: CI's environment overrides that.
+    # A cache hit would skip the LX pass. A fresh cache, not
+    # force_disable_caches: CI's environment overrides that.
     with (
         fresh_cache(),
         config.patch(lx_planning=True),
-        patch.object(view, "_spyre_lx_safe", view_marked_safe),
         patch.object(
             lx_context_switching,
             "_dump_buffers",
@@ -319,5 +315,5 @@ def test_buffer_stays_in_lx_across_a_dtype_view(view_marked_safe):
         torch._dynamo.reset()
         got = torch.compile(fn, dynamic=False)(x.to(DEVICE), t.to(DEVICE), keys).cpu()
 
-    assert dump.called != view_marked_safe
+    assert not dump.called
     torch.testing.assert_close(got, x / t + u, atol=1e-5, rtol=1e-5)

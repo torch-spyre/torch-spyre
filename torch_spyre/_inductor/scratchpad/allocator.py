@@ -146,7 +146,11 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     planned_splits,
     span_overflow_tilings,
 )
-from torch_spyre._inductor.ir import FixedTiledLayout, SpyreEmptyFallback
+from torch_spyre._inductor.ir import (
+    FixedTiledLayout,
+    SpyreEmptyFallback,
+    dtype_alias_names,
+)
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
     KEEP_BY_INDEX_OP,
@@ -1163,6 +1167,11 @@ class _BufferResidencyChecks:
     @cached_property
     def _cloned_output(self) -> bool:
         return self.name in self.graph_output_names and clone_at_graph_boundaries()
+
+    def dtype_alias(self) -> Optional[str]:
+        if self.name in dtype_alias_names(self.graph):
+            return "dtype alias or its base"
+        return None
 
     def reinterpret_output(self) -> Optional[str]:
         if self._cloned_output and self.name in self.reinterpret_output_names:
