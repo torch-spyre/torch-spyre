@@ -2426,12 +2426,20 @@ def spyre_histc(
     return torch.ops.spyre.histc_count(idx, bin_ids, bins, input.dtype)
 
 
+# The runtime primitive returns non-finite values for |x| >= 2048 (#7409). Beyond
+# this bound GELU is x or 0 in fp32, bf16 and fp16, for both approximations, so the
+# primitive only sees inputs within it.
+_GELU_INPUT_BOUND = 10.0
+
+
 @register_spyre_decompositions([torch.ops.aten.gelu.default])
 def spyre_gelu(
     input: torch.Tensor,
     approximate: str = "none",
 ) -> torch.Tensor:
-    return torch.ops.spyre.gelu(input, approximate)
+    bound = _GELU_INPUT_BOUND
+    inner = torch.ops.spyre.gelu(torch.clamp(input, -bound, bound), approximate)
+    return torch.where(input > bound, input, torch.where(input < -bound, 0.0, inner))
 
 
 # Below this input log1p(e^x) replaces the runtime primitive, which is up to 1.4%
