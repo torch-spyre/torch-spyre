@@ -1924,9 +1924,11 @@ at::Tensor spyre_empty_strided(c10::IntArrayRef size, c10::IntArrayRef stride,
   auto device_layout = SpyreTensorLayout(size.vec(), stride.vec(), scalar_type,
                                          generic_stick_dim_order(size.size()));
   size_t device_size_bytes = get_device_size_in_bytes(device_layout);
-  int64_t cpu_numel = std::accumulate(size.begin(), size.end(), 1LL,
-                                      std::multiplies<int64_t>());
-  size_t cpu_size_bytes = cpu_numel * c10::elementSize(scalar_type);
+  // The span the strides address, not the element count: a padded tensor
+  // (a row stride larger than the row) reaches past numel elements, and a
+  // view of its last rows would be out of bounds of the storage (#7417).
+  size_t cpu_size_bytes = at::detail::computeStorageNbytes(
+      size, stride, c10::elementSize(scalar_type));
   size_t size_bytes = std::max(device_size_bytes, cpu_size_bytes);
 
   auto spyre_storage_impl = c10::make_intrusive<SpyreStorageImpl>(
@@ -2164,9 +2166,9 @@ at::Tensor spyre_empty_with_layout(
   const c10::DeviceGuard device_guard(device);
 
   size_t device_size_bytes = get_device_size_in_bytes(device_layout);
-  int64_t cpu_numel = std::accumulate(size.begin(), size.end(), 1LL,
-                                      std::multiplies<int64_t>());
-  size_t cpu_size_bytes = cpu_numel * c10::elementSize(dtype);
+  // The span the strides address (see spyre_empty_strided, #7417).
+  size_t cpu_size_bytes =
+      at::detail::computeStorageNbytes(size, stride, c10::elementSize(dtype));
   size_t size_bytes = std::max(device_size_bytes, cpu_size_bytes);
   auto spyre_storage_impl = c10::make_intrusive<SpyreStorageImpl>(
       c10::StorageImpl::use_byte_size_t(), size_bytes,
