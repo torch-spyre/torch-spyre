@@ -17,6 +17,7 @@ __all__: list[str] = [
     "SpyreTensorLayout",
     "SymbolicArg",
     "SymbolicArgKind",
+    "SymbolicArgPayload",
     "_SpyreStreamBase",
     "_resolve_symbolic_args",
     "_spyre_empty_sharded",
@@ -542,6 +543,16 @@ class SymbolicArg:
     ) -> None: ...
     def __repr__(self) -> str: ...
 
+class SymbolicArgPayload:
+    """
+    A SymbolicArg list bound once for repeated launches. Immutable: iteration
+    yields copies, and there is deliberately no __getitem__.
+    """
+    def __init__(self, symbolic_args: list[SymbolicArg]) -> None: ...
+    def __len__(self) -> int: ...
+    def __iter__(self) -> collections.abc.Iterator[SymbolicArg]: ...
+    def __repr__(self) -> str: ...
+
 class JobPlan:
     """
     A torch-spyre internal container for executing a unit of work.
@@ -582,6 +593,19 @@ class JobPlan:
         """
         ...
 
+@typing.overload
+def launch_jobplan(
+    job_plan: JobPlan,
+    args: collections.abc.Sequence[torch.Tensor],
+    symbolic_args: SymbolicArgPayload,
+) -> None:
+    """
+    Launch a prepared JobPlan with a payload bound once by
+    SymbolicArgPayload(...). Same semantics as the list form.
+    """
+    ...
+
+@typing.overload
 def launch_jobplan(
     job_plan: JobPlan,
     args: collections.abc.Sequence[torch.Tensor],

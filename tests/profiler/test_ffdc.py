@@ -1345,6 +1345,7 @@ class TestFfdcKernelRunner:
             "register_kernel_provenance",
             "SymbolicArg",
             "SymbolicArgKind",
+            "SymbolicArgPayload",
         )
         if _c is None or any(not hasattr(_c, name) for name in _c_needed):
             _stub_module(
@@ -1355,6 +1356,7 @@ class TestFfdcKernelRunner:
                 register_kernel_provenance=lambda *a, **k: True,
                 SymbolicArg=object,
                 SymbolicArgKind=object,
+                SymbolicArgPayload=object,
             )
         if "torch_spyre._inductor" not in sys.modules:
             inductor = _stub_module(monkeypatch, "torch_spyre._inductor")

@@ -55,6 +55,11 @@ class SpyreStream {
   void copyProgramAsync(void* prog_cpu_ptr,
                         const flex::CompositeAddress* device_address) const;
 
+  // Launch with a payload bound once (SymbolicArgPayload), borrowed for this
+  // call only.
+  void launch(const JobPlan& plan, const std::vector<at::Tensor>& args,
+              const SymbolicArgPayload& symbolic_args) const;
+  // Unbound form: binds the vector for this launch only, then forwards.
   void launch(const JobPlan& plan, const std::vector<at::Tensor>& args,
               std::vector<SymbolicArg> symbolic_args = {}) const;
 

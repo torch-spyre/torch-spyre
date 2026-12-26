@@ -1062,6 +1062,33 @@ PYBIND11_MODULE(_C, m) {
                " dim_index=" + std::to_string(a.dim_index) + ">";
       });
 
+  py::class_<spyre::SymbolicArgPayload,
+             std::shared_ptr<spyre::SymbolicArgPayload>>(m,
+                                                         "SymbolicArgPayload")
+      .def(py::init<std::vector<spyre::SymbolicArg>>(),
+           py::arg("symbolic_args"),
+           "Bind a SymbolicArg list once for repeated launches. Immutable.")
+      .def("__len__", &spyre::SymbolicArgPayload::size)
+      // Iteration yields copies, so `list(payload)` works (test seams) and no
+      // def_readwrite field of a yielded SymbolicArg can mutate the bound one.
+      // Deliberately no __getitem__: with it the object passes
+      // PySequence_Check and the list overload of launch_jobplan would accept
+      // it too, converting it element by element.
+      .def("__iter__",
+           [](const spyre::SymbolicArgPayload& p) {
+             py::list copies;
+             for (const auto& a : p.args()) {
+               copies.append(py::cast(a));
+             }
+             return copies.attr("__iter__")();
+           })
+      .def("__repr__", [](const spyre::SymbolicArgPayload& p) {
+        return "<SymbolicArgPayload slots=" + std::to_string(p.size()) +
+               (p.loop_slot() ? " loop_slot=" + std::to_string(*p.loop_slot())
+                              : std::string{}) +
+               ">";
+      });
+
   m.def("prepare_kernel", &spyre::prepareKernel, py::arg("spyrecode_dir"),
         py::arg("stream") = nullptr,
         py::arg("profiler_event_name") = std::nullopt,
@@ -1083,8 +1110,21 @@ PYBIND11_MODULE(_C, m) {
         "Empty string disables registration.\n\n"
         "Returns:\n"
         "    Prepared JobPlan ready for execution");
+  // Bound-payload overload first: the per-launch path of SpyreSDSCKernelRunner.
+  // pybind tries overloads in registration order, so a SymbolicArgPayload
+  // matches on the first attempt and is never converted to a vector.
+  m.def(
+      "launch_jobplan",
+      [](const spyre::JobPlan& job_plan, const std::vector<at::Tensor>& args,
+         const spyre::SymbolicArgPayload& symbolic_args) {
+        spyre::launchJobPlan(job_plan, args, symbolic_args);
+      },
+      py::arg("job_plan"), py::arg("args"), py::arg("symbolic_args"),
+      "Launch a prepared JobPlan with a payload bound once by "
+      "SymbolicArgPayload(...). Same semantics as the list form.");
   // Bind the current-stream overload (resolves the current stream internally).
   // Without symbolic_args (back-compat, empty payload → legacy address loop).
+  // Registered second: list callers pay one failed payload-overload attempt.
   m.def(
       "launch_jobplan",
       static_cast<void (*)(  // NOLINT(whitespace/parens)
@@ -1099,7 +1139,8 @@ PYBIND11_MODULE(_C, m) {
       "    symbolic_args: Optional typed per-symbol payload. When non-empty,\n"
       "        JobPlanStepHostCompute resolves each correction slot by kind\n"
       "        rather than blindly iterating tensors. Empty (default)\n"
-      "        preserves today's legacy behavior.");
+      "        preserves today's legacy behavior. A SymbolicArgPayload is\n"
+      "        accepted by the overload above.");
 
   // Test-only seam: runs a single HostCompute on the current stream and returns
   // the produced correction bytes. A HostCompute-only plan cannot go through
