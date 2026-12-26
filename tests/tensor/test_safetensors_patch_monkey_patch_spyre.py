@@ -29,6 +29,8 @@ test_safetensors_patch.py. This file covers what only Spyre hardware can verify:
   - load_model with tied weights: both aliases land on Spyre, tie preserved,
     inference produces finite output
   - Integer buffer not coerced to float by target_dtype
+  - FP8 checkpoint: weight kept FP8 (default layout, or QFP8WT [K, N] with
+    fp8_weight_layout='kernel'), scale still coerced
 
 Run with:
     pytest tests/tensor/test_safetensors_patch_spyre.py -v
@@ -290,6 +292,70 @@ class TestRoundTripValues(TestCase):
             self.assertEqual(result["weight"].dtype, torch.float16)
         finally:
             os.unlink(path)
+
+
+# ── pre-quantized FP8 checkpoints ────────────────────────────────────────────
+
+
+class TestFp8Checkpoint(TestCase):
+    """An FP8 checkpoint (float8_e4m3fn weights, fp32 scales) loads on Spyre.
+
+    The default target_dtype (fp16) used to cast the FP8 weight on the way in,
+    which DCI rejects: "Unsupported DCI data format conversion: src=3 dst=0".
+    FP8 codes must arrive unchanged, so the checks compare bytes.
+    """
+
+    KEY = "model.layers.0.self_attn.q_proj.weight"
+    SCALE_KEY = "model.layers.0.self_attn.q_proj.weight_scale"
+
+    def setUp(self):
+        torch.manual_seed(8)
+        # [N, K] = [out, in]: N divisible by 64 and K by 2, as QFP8WT needs.
+        self.weight = (torch.randn(128, 256) * 50).clamp(-448.0, 448.0)
+        self.weight = self.weight.to(torch.float8_e4m3fn)
+        self.scale = torch.rand(128, 1) + 0.5
+        self.path = _write_safetensors(
+            {self.KEY: self.weight, self.SCALE_KEY: self.scale}
+        )
+
+    def tearDown(self):
+        os.unlink(self.path)
+
+    def test_fp8_weight_kept_fp8_by_default(self):
+        """Default fp8_weight_layout: same shape, FP8 kept, same codes."""
+        result = _st_torch.load_file(self.path, device="spyre")
+        weight = result[self.KEY]
+        self.assertEqual(weight.device.type, "spyre")
+        self.assertEqual(weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(list(weight.shape), [128, 256])
+        self.assertTrue(
+            torch.equal(weight.cpu().view(torch.uint8), self.weight.view(torch.uint8))
+        )
+        # The scale is an ordinary float and still follows target_dtype.
+        self.assertEqual(result[self.SCALE_KEY].dtype, torch.float16)
+
+    def test_fp8_weight_kernel_layout(self):
+        """fp8_weight_layout='kernel': [K, N] in QFP8WT, as
+        _dma_to_spyre_fp8_kernel(weight.t()) gives."""
+        from torch_spyre._C import ElementArrangement, get_spyre_tensor_layout
+
+        result = _st_torch.load_file(
+            self.path, device="spyre", fp8_weight_layout="kernel"
+        )
+        weight = result[self.KEY]
+        self.assertEqual(weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(list(weight.shape), [256, 128])
+        self.assertEqual(
+            get_spyre_tensor_layout(weight).element_arrangement,
+            ElementArrangement.QFP8WT,
+        )
+        self.assertTrue(
+            torch.equal(
+                weight.cpu().view(torch.uint8),
+                self.weight.t().contiguous().view(torch.uint8),
+            )
+        )
+        self.assertEqual(result[self.SCALE_KEY].dtype, torch.float16)
 
 
 # ── load_model meta-device population ────────────────────────────────────────

@@ -76,6 +76,16 @@ this path is on by default, a stock `transformers` or hf-adapters loader that
 opens a safetensors checkpoint with `device="spyre"` gets these layouts with
 no further configuration.
 
+FP8 tensors from a pre-quantized checkpoint (`torch.float8_e4m3fn`) are not
+cast to `target_dtype`. They load as FP8 in the default Spyre layout, with
+their checkpoint shape. Their scales are ordinary float tensors and follow
+`target_dtype`. To read FP8 Linear weights in the QFP8WT layout that the FP8
+matmul uses, pass `fp8_weight_layout="kernel"` to `safe_open` or `load_file`.
+Each such weight is then returned transposed, `[in, out]` rather than the
+checkpoint's `[out, in]`: the same tensor that `load_fp8_model_to_spyre`
+produces. The weight's `in` dimension must be divisible by 2 and its `out`
+dimension by 64.
+
 ## Install
 
 hf-adapters uses [uv](https://docs.astral.sh/uv/) for dependency management.
