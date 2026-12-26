@@ -23,7 +23,6 @@ from typing import Optional
 import pytest
 import regex as re
 import torch
-from torch._inductor.exc import InductorError
 from torch.utils import _pytree as pytree
 
 from torch._dynamo.testing import make_test_cls_with_patches
@@ -174,13 +173,6 @@ _LX_KNOWN_FAILURES = (
         "TODO(#6939): the 0-d results of unbind on a 1-D tensor have no supported "
         "output layout for the second op",
         match="no supported output layout found",
-    ),
-    _LxKnownFailure(
-        r"test_unbind_(2d_dim1|2d_dimneg1|3d_dim2|3d_dimneg1|4d_dim3)"
-        r"_lx_planning_(pointwise|reduction)",
-        "#6435: assert device_dim is not None in _pad_restickify_output for the "
-        "second op on a size-1 trailing slice",
-        raises=InductorError,
     ),
     _LxKnownFailure(
         r"test_log_log_zero_val_lx_planning_(pointwise|reduction)",
