@@ -60,11 +60,6 @@ EAGER_REJECT = {
         "#6790",
         r"aten::max_pool2d_with_indices",
     ),
-    "yolo26_Upsample": (
-        NotImplementedError,
-        "#6789",
-        r"aten::upsample_nearest2d",
-    ),
     # reshape(9, -1, C) of the row axis: only rows % 9 == 0 (576, the one such size in
     # [128, 1024]) compiles. The eager sizes 128 and 1024 raise Mod(k*c2, 9).
     "gemma4_vision_pool_proj": (

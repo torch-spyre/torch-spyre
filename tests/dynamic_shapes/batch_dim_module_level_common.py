@@ -163,9 +163,11 @@ _YOLO_MAXPOOL_FAIL = (
     "AssertionError _delinearize_index: recovered coordinate is out of bounds in for_each_tile, #6492",
     InductorError,
 )
+# TODO: open an issue and cite it here. The restickify padding pass places a full-size
+# clone of the declared loop input outside the for_each_tile loop.
 _YOLO_UPSAMPLE_REJECT = (
-    "#4471",
-    r"multiple indirect symbols",
+    "restickify padding clones the declared input outside the loop",
+    r"outside any for_each_tile loop",
 )
 _YOLO_SPPF_FAIL = (
     "RuntimeError Cannot resolve target for 'index_expr' in split_multi_ops, #4502",
