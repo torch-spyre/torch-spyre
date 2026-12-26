@@ -685,6 +685,10 @@ After upgrading, watch for:
    profiler and is what fails. Also re-check what the sanitizer in `_span_arg`
    works around: an int outside int64 raising when the span opens, and string
    args written to the exported trace without escaping.
+   `torch_spyre/execution/kernel_runner.py` (`SpyreSDSCKernelRunner.run`) also
+   reads `torch.autograd.profiler._is_profiler_enabled`, with a `True` default,
+   so a rename re-enables the per-launch `launch_jobplan:` record rather than
+   dropping it; `tests/test_kernel_runner_launch_record.py` fails on a rename.
 5d. **dbo-opt runs on exported traces** — `SPYRE_BACKEND_PASS_TIMING` in
    `torch_spyre/profiler/_dbo_opt_trace.py` uses two private names: it replaces
    `torch.profiler.profiler._KinetoProfile.export_chrome_trace` (which
