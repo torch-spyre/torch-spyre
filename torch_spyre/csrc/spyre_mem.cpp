@@ -41,12 +41,22 @@
 #include "module.h"
 #include "spyre_allocator.h"
 #include "spyre_composite_address.h"
+#include "spyre_pinned_allocator.h"
 #include "spyre_storage_impl.h"
 #include "spyre_stream.h"
 #include "spyre_tensor_impl.h"
 #include "types_mapping.h"
 
 namespace py = pybind11;
+
+namespace deeptools {
+// Exported by libdeeptools-host, which _C links; its header
+// (sendataconvert/sen_data_convert.h) is not installed. Converts with `ci`
+// from `in` into `out`, first checking that every write stays within
+// `out_capacity_bytes`.
+void ConvertData(void* out, size_t out_capacity_bytes, const void* in,
+                 const data_conversion_info& ci);
+}  // namespace deeptools
 
 namespace spyre {
 
@@ -2815,6 +2825,395 @@ bool d2h_stages_whole_allocation(const at::Tensor& self,
                                      self.storage_offset(), impl);
 }
 
+namespace {
+// A D2H copy of a view that a direct copy cannot describe (a step, a slice
+// of a reshaped dim, a diagonal) staged the whole allocation and took the
+// view on the CPU: every such copy cost a .cpu() of the whole tensor (#7463).
+// It now DMAs the sticks from the view's first element to its last, without
+// a data conversion, and converts only the view's elements on the host, with
+// a DCI whose device strides follow the view (copy_d2h_gathered).
+//
+// The device offset of a position in the allocation: each dim of the
+// allocation with more than one element is split into the dims of the device
+// layout that tile it (a dim of 192 elements into 3 sticks of 64 elements),
+// and each of those device dims takes a digit, the index along it. The
+// offset is the sum of the digits times the device dims' strides. Along a dim
+// of the view, the offset grows by a fixed amount per step as long as no
+// digit runs past its device dim (no carry), so the view is cut into pieces
+// that each stay inside every device dim (gather_pieces).
+struct DeviceDigits {
+  // Dims of the allocation with more than one element, largest stride first.
+  std::vector<int> alloc_dims;
+  // For each entry of alloc_dims, the device dims that tile it, largest
+  // place first: {place (in steps of the allocation dim), size, stride}.
+  std::vector<std::vector<std::array<int64_t, 3>>> digits;
+};
+
+std::optional<DeviceDigits> device_digits(const SpyreTensorImpl& impl) {
+  const SpyreTensorLayout& stl = impl.spyre_layout;
+  const std::vector<int64_t>& dma_sizes = impl.dma_sizes;
+  const std::vector<int64_t>& dma_strides = impl.dma_strides;
+  const int device_rank = static_cast<int>(stl.device_size.size());
+  if (static_cast<int>(stl.stride_map.size()) != device_rank ||
+      dma_sizes.size() != dma_strides.size()) {
+    return std::nullopt;
+  }
+  std::vector<int64_t> device_strides(device_rank, 1);
+  for (int64_t j = device_rank - 1, elements = 1; j >= 0; j--) {
+    device_strides[j] = elements;
+    elements *= stl.device_size[j];
+  }
+  DeviceDigits dd;
+  for (int i = 0; i < static_cast<int>(dma_sizes.size()); i++) {
+    if (dma_sizes[i] <= 1) continue;
+    if (dma_strides[i] <= 0) return std::nullopt;
+    dd.alloc_dims.push_back(i);
+  }
+  std::sort(dd.alloc_dims.begin(), dd.alloc_dims.end(),
+            [&](int a, int b) { return dma_strides[a] > dma_strides[b]; });
+  dd.digits.resize(dd.alloc_dims.size());
+  for (int j = 0; j < device_rank; j++) {
+    if (stl.device_size[j] <= 1) continue;
+    const int64_t s = stl.stride_map[j];
+    if (s <= 0) return std::nullopt;
+    size_t a = 0;
+    for (; a < dd.alloc_dims.size(); a++) {
+      const int i = dd.alloc_dims[a];
+      if (dma_strides[i] <= s && s < dma_strides[i] * dma_sizes[i] &&
+          s % dma_strides[i] == 0) {
+        break;
+      }
+    }
+    if (a == dd.alloc_dims.size()) return std::nullopt;
+    dd.digits[a].push_back({s / dma_strides[dd.alloc_dims[a]],
+                            stl.device_size[j], device_strides[j]});
+  }
+  for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+    auto& digits = dd.digits[a];
+    if (digits.empty()) return std::nullopt;
+    std::sort(digits.begin(), digits.end(),
+              [](const auto& x, const auto& y) { return x[0] > y[0]; });
+    // A mixed radix: the innermost place is 1, each place is the one below
+    // times that one's size, and the outermost covers the dim.
+    if (digits.back()[0] != 1) return std::nullopt;
+    for (size_t b = 0; b + 1 < digits.size(); b++) {
+      if (digits[b][0] != digits[b + 1][0] * digits[b + 1][1]) {
+        return std::nullopt;
+      }
+    }
+    if (digits.front()[0] * digits.front()[1] < dma_sizes[dd.alloc_dims[a]]) {
+      return std::nullopt;
+    }
+  }
+  return dd;
+}
+
+// A position (or a step) in elements of the allocation as the coordinates of
+// the allocation's dims and the digits of those. Fails for one that falls
+// into a gap between rows (a padded allocation) or past a dim's end.
+struct Digits {
+  std::vector<int64_t> coords;               // per DeviceDigits::alloc_dims
+  std::vector<std::vector<int64_t>> digits;  // per DeviceDigits::digits
+};
+
+std::optional<Digits> to_digits(int64_t position, const DeviceDigits& dd,
+                                const SpyreTensorImpl& impl) {
+  if (position < 0) return std::nullopt;
+  Digits d;
+  int64_t rem = position;
+  for (const int i : dd.alloc_dims) {
+    const int64_t coord = rem / impl.dma_strides[i];
+    if (coord >= impl.dma_sizes[i]) return std::nullopt;
+    rem -= coord * impl.dma_strides[i];
+    d.coords.push_back(coord);
+  }
+  if (rem != 0) return std::nullopt;
+  for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+    int64_t x = d.coords[a];
+    std::vector<int64_t> digits;
+    for (const auto& digit : dd.digits[a]) {
+      digits.push_back(x / digit[0]);
+      x %= digit[0];
+    }
+    d.digits.push_back(std::move(digits));
+  }
+  return d;
+}
+
+struct GatherDim {
+  int64_t size;
+  int64_t stride;       // in elements of the allocation
+  int64_t host_stride;  // in host elements
+};
+
+struct GatherPiece {
+  std::vector<GatherDim> dims;
+  int64_t offset;       // in elements of the allocation
+  int64_t host_offset;  // in host elements, from the view's first element
+};
+
+// Most pieces a gathered copy cuts a view into. Each piece is one entry of
+// the DCI, a host-side loop of its own; a view that needs more is staged.
+constexpr size_t kMaxGatherPieces = 1024;
+
+// Cuts the view into pieces along which every digit grows without a carry,
+// each as one DataConversionStrideInfo (sizes innermost first) with the
+// device strides in elements of the device layout and the host strides of
+// `host_strides`. Where a dim of the view runs past a device dim, it is first
+// split into whole periods of that device dim and the rest (d[:, ::2] steps
+// 32 times per stick, then by a stick), and then cut where the digit wraps.
+// Returns nullopt for a view that cannot be described this way, or needs
+// more than kMaxGatherPieces pieces.
+std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
+    c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t storage_offset,
+    c10::IntArrayRef host_strides, const SpyreTensorImpl& impl,
+    const DeviceDigits& dd) {
+  GatherPiece whole{{}, storage_offset, 0};
+  for (size_t k = 0; k < sizes.size(); k++) {
+    if (sizes[k] == 0) return std::vector<DataConversionStrideInfo>{};
+    if (sizes[k] == 1) continue;
+    if (strides[k] < 0 || host_strides[k] < 0) return std::nullopt;
+    whole.dims.push_back({sizes[k], strides[k], host_strides[k]});
+  }
+  std::vector<DataConversionStrideInfo> out;
+  std::vector<GatherPiece> work{std::move(whole)};
+  // Every iteration emits a piece, splits one, or shortens a dim, so this
+  // bound is never reached for a view within the piece limit.
+  for (size_t steps = 0; !work.empty(); steps++) {
+    if (steps > 64 * kMaxGatherPieces ||
+        out.size() + work.size() > kMaxGatherPieces) {
+      return std::nullopt;
+    }
+    GatherPiece piece = std::move(work.back());
+    work.pop_back();
+    const auto start = to_digits(piece.offset, dd, impl);
+    if (!start) return std::nullopt;
+    std::vector<Digits> steps_of;
+    for (const auto& dim : piece.dims) {
+      auto step = to_digits(dim.stride, dd, impl);
+      if (!step) return std::nullopt;
+      steps_of.push_back(std::move(*step));
+    }
+    // The first level, innermost first, at which the walk runs past the end:
+    // a device dim (digit b of allocation dim a) or, for a padded dim, the
+    // allocation dim itself (b == -1).
+    int level_a = -1;
+    int level_b = -1;
+    int64_t radix = 0;
+    const auto at = [&](const Digits& d) {
+      return level_b >= 0 ? d.digits[level_a][level_b] : d.coords[level_a];
+    };
+    for (int a = static_cast<int>(dd.alloc_dims.size()) - 1;
+         a >= 0 && radix == 0; a--) {
+      for (int b = static_cast<int>(dd.digits[a].size()) - 1; b >= -1; b--) {
+        level_a = a;
+        level_b = b;
+        const int64_t r =
+            b >= 0 ? dd.digits[a][b][1] : impl.dma_sizes[dd.alloc_dims[a]];
+        int64_t reach = at(*start);
+        for (size_t k = 0; k < piece.dims.size(); k++) {
+          reach += (piece.dims[k].size - 1) * at(steps_of[k]);
+        }
+        if (reach >= r) {
+          radix = r;
+          break;
+        }
+      }
+    }
+    if (radix == 0) {
+      // No carry: one strided walk.
+      const auto device_offset = [&](const Digits& d) {
+        int64_t offset = 0;
+        for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+          for (size_t b = 0; b < dd.digits[a].size(); b++) {
+            offset += d.digits[a][b] * dd.digits[a][b][2];
+          }
+        }
+        return offset;
+      };
+      DataConversionStrideInfo dcsi;
+      dcsi.offset_src_ = device_offset(*start);
+      dcsi.offset_dst_ = piece.host_offset;
+      // Innermost first; ConvertData orders the dims by device stride.
+      for (auto k = piece.dims.size(); k-- > 0;) {
+        dcsi.size_.push_back(piece.dims[k].size);
+        dcsi.stride_src_.push_back(device_offset(steps_of[k]));
+        dcsi.stride_dst_.push_back(piece.dims[k].host_stride);
+      }
+      if (dcsi.size_.empty()) {
+        dcsi.size_ = {1};
+        dcsi.stride_src_ = {1};
+        dcsi.stride_dst_ = {1};
+      }
+      out.push_back(std::move(dcsi));
+      continue;
+    }
+    // Split the dim that reaches furthest at that level.
+    size_t k = 0;
+    int64_t most = -1;
+    int64_t all = at(*start);
+    for (size_t j = 0; j < piece.dims.size(); j++) {
+      const int64_t reach = (piece.dims[j].size - 1) * at(steps_of[j]);
+      all += reach;
+      if (reach > most) {
+        most = reach;
+        k = j;
+      }
+    }
+    const GatherDim dim = piece.dims[k];
+    const int64_t step = at(steps_of[k]);
+    const int64_t before = all - (dim.size - 1) * step;  // start + the others
+    // Split the dim into whole periods of the level and the rest: after
+    // `period` steps the level is back where it started (d[:, ::3] steps 64
+    // times over 3 sticks), so the walk is the same in every period and the
+    // cuts below happen once per period instead of along the whole dim. For a
+    // step that divides the level's size, the period is one pass over it.
+    if (step > 0) {
+      const int64_t period = radix / std::gcd(radix, step);
+      if (period > 1 && period < dim.size) {
+        const int64_t periods = dim.size / period;
+        const int64_t rest_size = dim.size % period;
+        if (rest_size > 0) {
+          GatherPiece rest = piece;
+          rest.dims[k].size = rest_size;
+          rest.offset += periods * period * dim.stride;
+          rest.host_offset += periods * period * dim.host_stride;
+          if (rest_size == 1) {
+            rest.dims.erase(rest.dims.begin() + static_cast<int64_t>(k));
+          }
+          work.push_back(std::move(rest));
+        }
+        piece.dims[k] = {period, dim.stride, dim.host_stride};
+        if (periods > 1) {
+          piece.dims.insert(
+              piece.dims.begin() + static_cast<int64_t>(k),
+              {periods, dim.stride * period, dim.host_stride * period});
+        }
+        work.push_back(std::move(piece));
+        continue;
+      }
+    }
+    // Cut the dim where the level wraps (or after its first element, when
+    // the other dims alone run past the end).
+    int64_t head =
+        step > 0 && before < radix ? (radix - 1 - before) / step + 1 : 1;
+    head = std::clamp<int64_t>(head, 1, dim.size - 1);
+    GatherPiece rest = piece;
+    piece.dims[k].size = head;
+    rest.dims[k].size = dim.size - head;
+    rest.offset += head * dim.stride;
+    rest.host_offset += head * dim.host_stride;
+    for (GatherPiece* p : {&piece, &rest}) {
+      if (p->dims[k].size == 1) {
+        p->dims.erase(p->dims.begin() + static_cast<int64_t>(k));
+      }
+    }
+    work.push_back(std::move(rest));
+    work.push_back(std::move(piece));
+  }
+  return out;
+}
+}  // namespace
+
+namespace {
+// Copies the Spyre view `self` into the host tensor `dst` (same sizes) as
+// described above: a raw DMA of the sticks from the view's first element to
+// its last, then a host-side conversion of the view's elements straight into
+// `dst`. Returns false, having done nothing, for a copy it does not cover;
+// the caller stages those. Blocking, like the staging path.
+bool copy_d2h_gathered(const at::Tensor& self, const at::Tensor& dst,
+                       const SpyreTensorImpl& impl, const SpyreStream& stream) {
+  const SpyreTensorLayout& stl = impl.spyre_layout;
+  if (!dst.is_cpu() || dst.sizes() != self.sizes() ||
+      stl.element_arrangement != ElementArrangement::STANDARD ||
+      (stl.device_dtype != deeptools::DataFormats::SEN169_FP16 &&
+       stl.device_dtype != deeptools::DataFormats::IEEE_FP32 &&
+       stl.device_dtype != deeptools::DataFormats::IEEE_INT32)) {
+    return false;
+  }
+  const flex::CompositeAddress* allocation = get_composite_address(self);
+  if (allocation == nullptr || !allocation->is_single_chunk()) return false;
+
+  // The host format, with the checks generate_dci makes.
+  const deeptools::DataFormats host_format =
+      stringToDTDataFormatPair(torchScalarToString[dst.scalar_type()]).first;
+  if (host_format == deeptools::DataFormats::INVALID ||
+      !isDCIConversionSupported(stl.device_dtype, host_format)) {
+    return false;
+  }
+  const size_t host_bytes = hostFormatBytes(host_format);
+  if (host_bytes != 0 && host_bytes != dst.element_size()) return false;
+
+  const auto dd = device_digits(impl);
+  if (!dd) return false;
+  auto pieces = gather_pieces(self.sizes(), self.strides(),
+                              self.storage_offset(), dst.strides(), impl, *dd);
+  if (!pieces) return false;
+  if (pieces->empty()) return true;
+
+  // The sticks from the first element any piece reads to the last.
+  const int64_t stick_elements = stl.elems_per_stick();
+  const int64_t element_bytes = 128 / stick_elements;
+  const int64_t allocation_elements =
+      static_cast<int64_t>(allocation->total_size()) / element_bytes;
+  int64_t first = allocation_elements;
+  int64_t last = 0;
+  for (const auto& dcsi : *pieces) {
+    int64_t end = dcsi.offset_src_;
+    for (size_t d = 0; d < dcsi.size_.size(); d++) {
+      end += (dcsi.size_[d] - 1) * dcsi.stride_src_[d];
+    }
+    first = std::min(first, dcsi.offset_src_);
+    last = std::max(last, end + 1);
+  }
+  first = first / stick_elements * stick_elements;
+  last = (last + stick_elements - 1) / stick_elements * stick_elements;
+  if (first < 0 || last > allocation_elements || last <= first) return false;
+
+  auto chunk = allocation->chunks().front();
+  chunk.addr.offset += first * element_bytes;
+  chunk.size = (last - first) * element_bytes;
+  const flex::CompositeAddress range(chunk);
+  const size_t range_bytes = static_cast<size_t>(chunk.size);
+
+  c10::DataPtr raw;
+  try {
+    raw = GetSpyrePinnedAllocator()->allocate(range_bytes);
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+  stream.copyRawToHost(raw.get(), range);
+  stream.synchronize();
+
+  DataConversionInfo dci{};
+  dci.dci_dsName_ = "DCI-Gather-0";
+  dci.isHostToSen_ = false;
+  dci.dataformat_src_ = stl.device_dtype;
+  dci.dataformat_dst_ = host_format;
+  for (auto& dcsi : *pieces) dcsi.offset_src_ -= first;
+  dci.dcsi_ = std::move(*pieces);
+  dci.input_shape_ = {last - first};
+  // ConvertData first zero-fills output_shape_'s volume from `out`: one
+  // element, the view's first, which the conversion then writes. A larger
+  // shape would wipe host elements around a view of a larger host tensor.
+  dci.output_shape_ = {1};
+  char* out = static_cast<char*>(dst.data_ptr());
+  const size_t out_capacity =
+      dst.storage().nbytes() -
+      static_cast<size_t>(dst.storage_offset()) * dst.element_size();
+  if (SPYRE_LOG_ENABLED("spyre.runtime",
+                        torch_spyre::logging::LogLevel::DEBUG)) {
+    std::stringstream s;
+    dci.exportJson(s);
+    SPYRE_RUNTIME_DEBUG() << "Gathered D2H copy of " << range_bytes
+                          << " bytes, DataConversionInfo: " << s.str();
+  }
+  deeptools::ConvertData(out, out_capacity, raw.get(), dci);
+  return true;
+}
+}  // namespace
+
 // Copy between a CPU tensor and a sharded Spyre tensor one shard at a time:
 // each shard goes through the ordinary layout-aware copy into (or out of) a
 // single-chunk view of its own chunk. Whole-tensor copies use the fast path
@@ -3185,6 +3584,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
          (dst.sizes() == self.sizes() &&
           d2h_direct_copy_mismatch(self.sizes(), self.strides(), dst.strides(),
                                    self.storage_offset(), *self_impl)))) {
+      if (copy_d2h_gathered(self, dst, *self_impl, stream)) {
+        return dst;
+      }
       non_overlapping_and_dense = false;
       c10::IntArrayRef alloc_sizes(self_impl->dma_sizes);
       c10::IntArrayRef alloc_strides(self_impl->dma_strides);
