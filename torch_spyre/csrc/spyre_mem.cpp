@@ -1118,9 +1118,11 @@ bool allocation_is_contiguous(c10::IntArrayRef dma_sizes,
  * @param dev_tensor: device-side tensor (destination for H2D, source for D2H)
  * @return data conversion information
  */
-auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
-                  SpyreTensorLayout stl, bool host2device)
-    -> DataConversionInfo {
+namespace {
+// One DCI for a view that a direct copy describes; see generate_dci.
+auto generate_dci_one(const at::Tensor* cpu_tensor,
+                      const at::Tensor* dev_tensor, SpyreTensorLayout stl,
+                      bool host2device) -> DataConversionInfo {
   // Support dtype conversion: populate DCI with both source and destination
   // dtype formats
   auto cpu_str_type = torchScalarToString[cpu_tensor->scalar_type()];
@@ -1784,6 +1786,154 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     SPYRE_RUNTIME_DEBUG() << "DataConversionInfo: " << s.str();
   }
   return dci;
+}
+
+// Whether a direct copy describes this view of a sliced device tensor: the
+// checks generate_dci_one makes (split_into_rows, direct_copy_mismatch).
+bool direct_copy_fits(c10::IntArrayRef sizes, c10::IntArrayRef dev_strides,
+                      c10::IntArrayRef cpu_strides, int64_t view_offset,
+                      c10::IntArrayRef dma_sizes,
+                      c10::IntArrayRef dma_strides) {
+  RowPieces pieces;
+  if (split_into_rows(sizes, dev_strides, cpu_strides, view_offset, dma_sizes,
+                      dma_strides, pieces)) {
+    return false;
+  }
+  return !direct_copy_mismatch(pieces.sizes, pieces.dev_strides,
+                               pieces.cpu_strides, view_offset, dma_sizes,
+                               dma_strides);
+}
+
+// The pieces of a view, one per index of its outer dims, that a direct copy
+// describes: the same sizes and strides, at these offsets.
+struct OuterPieces {
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> dev_strides;
+  std::vector<int64_t> cpu_strides;
+  std::vector<int64_t> dev_offsets;
+  std::vector<int64_t> cpu_offsets;
+};
+
+// The most pieces one copy is split into.
+constexpr int64_t kMaxCopyPieces = 64;
+
+// A view that a direct copy cannot describe, such as d[::40] of a [64, 64]
+// tensor (rows 0 and 40), may still be a few whole rows of the allocation,
+// each of which it can (#7051). Peel the view's dims, largest device stride
+// first, until every piece is a direct copy of whole rows. Each piece must
+// cover the allocation's stick dim whole, so a piece never writes part of a
+// stick (#3976). Returns nullopt if the view needs no pieces or cannot be
+// split this way.
+std::optional<OuterPieces> outer_pieces(const at::Tensor& cpu,
+                                        const at::Tensor& dev,
+                                        c10::IntArrayRef dma_sizes,
+                                        c10::IntArrayRef dma_strides) {
+  const auto sizes = dev.sizes();
+  const auto dev_strides = dev.strides();
+  const auto cpu_strides = cpu.strides();
+  const int rank = dev.dim();
+  if (rank < 2 ||
+      direct_copy_fits(sizes, dev_strides, cpu_strides, dev.storage_offset(),
+                       dma_sizes, dma_strides)) {
+    return std::nullopt;
+  }
+  // The allocation's stick dim: the DMA dim with stride 1.
+  int stick = -1;
+  for (size_t i = 0; i < dma_strides.size(); i++) {
+    if (dma_strides[i] == 1 && dma_sizes[i] > 1) stick = i;
+  }
+  if (stick < 0) return std::nullopt;
+  std::vector<int> order;
+  for (int d = 0; d < rank; d++) {
+    if (sizes[d] == 1) continue;
+    if (dev_strides[d] <= 0) return std::nullopt;
+    order.push_back(d);
+  }
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    return dev_strides[a] > dev_strides[b];
+  });
+  int64_t count = 1;
+  for (size_t p = 1; p < order.size(); p++) {
+    count *= sizes[order[p - 1]];
+    if (count > kMaxCopyPieces) return std::nullopt;
+    std::vector<bool> peeled(rank, false);
+    for (size_t q = 0; q < p; q++) peeled[order[q]] = true;
+    OuterPieces out;
+    bool whole_rows = false;
+    for (int d = 0; d < rank; d++) {
+      if (peeled[d]) continue;
+      out.sizes.push_back(sizes[d]);
+      out.dev_strides.push_back(dev_strides[d]);
+      out.cpu_strides.push_back(cpu_strides[d]);
+      whole_rows |= dev_strides[d] == 1 && sizes[d] == dma_sizes[stick];
+    }
+    if (!whole_rows) continue;
+    bool fits = true;
+    for (int64_t idx = 0; idx < count && fits; idx++) {
+      int64_t rem = idx;
+      int64_t dev_offset = dev.storage_offset();
+      int64_t cpu_offset = cpu.storage_offset();
+      for (size_t q = p; q-- > 0;) {
+        const int d = order[q];
+        const int64_t i = rem % sizes[d];
+        rem /= sizes[d];
+        dev_offset += i * dev_strides[d];
+        cpu_offset += i * cpu_strides[d];
+      }
+      // A piece that covers the stick dim whole and fits starts at the
+      // row's start (direct_copy_mismatch checks the run ends inside it).
+      fits = direct_copy_fits(out.sizes, out.dev_strides, out.cpu_strides,
+                              dev_offset, dma_sizes, dma_strides);
+      out.dev_offsets.push_back(dev_offset);
+      out.cpu_offsets.push_back(cpu_offset);
+    }
+    if (fits) return out;
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
+                  SpyreTensorLayout stl, bool host2device)
+    -> DataConversionInfo {
+  // An H2D copy into whole rows that a direct copy cannot describe as one run
+  // (#7051) is one DCI with an entry per row piece.
+  const auto* impl = spyre_impl_or_reject(*dev_tensor, "a copy", kCopyAdvice);
+  if (host2device && stl.element_arrangement != ElementArrangement::QFP8WT &&
+      !is_ea_staggered(stl.element_arrangement) &&
+      c10::multiply_integers(impl->dma_sizes) > dev_tensor->numel()) {
+    if (const auto pieces = outer_pieces(*cpu_tensor, *dev_tensor,
+                                         impl->dma_sizes, impl->dma_strides)) {
+      DataConversionInfo dci{};
+      for (size_t k = 0; k < pieces->dev_offsets.size(); k++) {
+        const at::Tensor dev_piece =
+            at::as_strided(*dev_tensor, pieces->sizes, pieces->dev_strides,
+                           pieces->dev_offsets[k]);
+        const at::Tensor cpu_piece =
+            at::as_strided(*cpu_tensor, pieces->sizes, pieces->cpu_strides,
+                           pieces->cpu_offsets[k]);
+        DataConversionInfo part =
+            generate_dci_one(&cpu_piece, &dev_piece, stl, host2device);
+        TORCH_CHECK(part.pre_expand_dcsi_.empty() &&
+                        part.post_slice_dcsi_.empty() &&
+                        part.input_dimwise_ea_.empty() &&
+                        part.output_dimwise_ea_.empty(),
+                    "Internal error: a piece of a copy needs an element "
+                    "arrangement step");
+        if (k == 0) {
+          dci = std::move(part);
+          continue;
+        }
+        TORCH_CHECK(part.input_shape_ == dci.input_shape_ &&
+                        part.output_shape_ == dci.output_shape_,
+                    "Internal error: the pieces of a copy disagree on its "
+                    "shapes");
+        dci.dcsi_.insert(dci.dcsi_.end(), part.dcsi_.begin(), part.dcsi_.end());
+      }
+      return dci;
+    }
+  }
+  return generate_dci_one(cpu_tensor, dev_tensor, stl, host2device);
 }
 
 /*
