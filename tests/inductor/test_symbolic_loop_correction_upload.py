@@ -73,6 +73,7 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._C import (
     SymbolicArg,
     SymbolicArgKind,
+    _correction_layout_supported,
     _correction_reads_inputs,
     _correction_upload_stats,
 )
@@ -104,6 +105,9 @@ BELOW_MAX = sum(1 for c in TILES if c < MAX_TILES)
 TILES_FIRST_BELOW_MAX = [1, 4, 2, MAX_TILES, 3]
 ATOL = 1e-2
 RTOL = 1e-2
+# A flex VF stream carries a correction inside its compute launch, and one sent
+# that way is sent whole, so no upload is cut there (#7080).
+WHOLE_WITH_THE_LAUNCH = os.environ.get("FLEX_DEVICE") == "VF"
 
 
 def _checks(x):
@@ -729,25 +733,46 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
             torch.spyre.synchronize()
         return launches
 
-    def test_a_static_outer_loop_uploads_whole(self):
+    def _assert_cut_by_the_layout(self, launches, max_tiles):
+        """Every launch below the maximum was cut from the backend's layout."""
+        if WHOLE_WITH_THE_LAUNCH:
+            self._assert_whole(launches)
+            return
+        for count, delta in launches:
+            if count == max_tiles:
+                continue
+            self.assertGreater(delta["from_layout"], 0, f"no cut at {count} tiles")
+            self.assertEqual(delta["from_layout"], delta["prefixed"])
+            self.assertLess(delta["bytes_sent"], delta["bytes_full"])
+
+    def test_a_static_outer_loop_unrolled(self):
         # A static loop around the declared loop. Today the backend unrolls it
         # and every head has a correction of its own, but that is the backend's
-        # choice, so the compiler leaves the dimension unmarked and nothing is
-        # cut.
-        self._assert_whole(
-            self._launch_nest(tiled_heads_over_pages, ref_heads_over_pages, unroll=True)
+        # choice, so the compiler leaves the dimension unmarked. Without the
+        # backend's layout nothing is cut. With it each head's correction is
+        # cut to its own pages, and the values are those of the static kernel.
+        launches = self._launch_nest(
+            tiled_heads_over_pages, ref_heads_over_pages, unroll=True
         )
+        if _correction_layout_supported():
+            self._assert_cut_by_the_layout(launches, MAX_TILES)
+        else:
+            self._assert_whole(launches)
 
-    def test_a_static_outer_loop_kept_uploads_whole(self):
+    def test_a_static_outer_loop_kept(self):
         # With backend unrolling off the head loop stays a loop around the page
         # loop, one correction holds every head's pages with the heads
         # outermost, and its first n copies are not the ones n pages read. A cut
-        # here gives wrong values, so this is the case the mark exists for.
-        self._assert_whole(
-            self._launch_nest(
-                tiled_heads_over_pages, ref_heads_over_pages, unroll=False
-            )
+        # to the first n copies gives wrong values, so without the backend's
+        # layout this stays whole. The layout says where the last copy read is,
+        # (heads - 1) * max pages + n, and the upload stops there.
+        launches = self._launch_nest(
+            tiled_heads_over_pages, ref_heads_over_pages, unroll=False
         )
+        if _correction_layout_supported():
+            self._assert_cut_by_the_layout(launches, MAX_TILES)
+        else:
+            self._assert_whole(launches)
 
     def test_a_static_inner_loop_kept_is_still_cut(self):
         # A loop below the declared loop only makes each page's copy bigger.
@@ -759,6 +784,150 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
             ),
             MAX_TILES,
         )
+
+
+def tiled_two_dims(x, y):
+    """A loop over each of two tensors declared apart, in one kernel."""
+    _checks(x)
+    _checks(y)
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, torch.nn.functional.gelu(tile)
+
+    a = for_each_tile(body, (x,), dims=(0,), tile_size=TILE, out_dim=0)[1]
+    b = for_each_tile(body, (y,), dims=(0,), tile_size=TILE, out_dim=0)[1]
+    return a, b
+
+
+WIDE_TILE = 2 * TILE
+WIDE_SPEC = {"min": WIDE_TILE, "max": MAX_ROWS, "granularity": WIDE_TILE}
+
+
+def tiled_two_tile_sizes(x):
+    """Two loops over one declared dimension, tiles of 64 and 128 rows."""
+    rows = x.shape[0]
+    torch._check(rows >= WIDE_TILE)
+    torch._check(rows <= MAX_ROWS)
+    torch._check(rows % WIDE_TILE == 0)
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, torch.nn.functional.gelu(tile)
+
+    a = for_each_tile(body, (x,), dims=(0,), tile_size=TILE, out_dim=0)[1]
+    b = for_each_tile(body, (x,), dims=(0,), tile_size=WIDE_TILE, out_dim=0)[1]
+    return a, b
+
+
+def tiled_cross_attention(q, k, v):
+    """Query tiles of one declared tensor over key tiles of another."""
+    for t in (q, k):
+        torch._check(t.shape[0] >= TILE)
+        torch._check(t.shape[0] <= NESTED_MAX_TILES * TILE)
+        torch._check(t.shape[0] % TILE == 0)
+    torch._check(v.shape[0] == k.shape[0])
+    return _nested_attention(q, k, v)
+
+
+@unittest.skipUnless(
+    _correction_layout_supported(),
+    "this DeepTools does not record a loop correction's copy layout (issue 5016)",
+)
+class TestTheUploadFollowsTheBackendLayout(unittest.TestCase):
+    """Loop nests the compiler's own gate leaves whole, cut from the layout.
+
+    The compiler's gate cuts only one declared dimension, enclosed by no other
+    loop, with one tile size. The layout the backend records holds the levels
+    of any nest, and the upload stops at the last copy the launch's trip counts
+    reach, where the host stops filling. Every step is checked against the
+    same function compiled static at that size, exactly. Where a correction
+    goes with its compute launch nothing is cut, the host still fills only the
+    copies read, and the values are checked the same.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()
+        limit = (
+            "recompile_limit"
+            if hasattr(torch._dynamo.config, "recompile_limit")
+            else "cache_size_limit"
+        )
+        self.enterContext(torch._dynamo.config.patch({limit: 64}))
+
+    def _run(self, fn, specs, steps):
+        """Run ``fn`` on fresh declared tensors at each step's row counts."""
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        static = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=False)
+        cut = 0
+        for step, rows in enumerate(steps):
+            hosts = [
+                torch.randn(
+                    n,
+                    COLS,
+                    dtype=torch.float16,
+                    generator=torch.Generator().manual_seed(6000 + 10 * step + i),
+                )
+                for i, n in enumerate(rows)
+            ]
+            declared = [h.to(DEVICE_NAME, dynamic={0: s}) for h, s in zip(hosts, specs)]
+            outs, delta = _launch_counted(compiled, *declared)
+            expected = static(*[h.to(DEVICE_NAME) for h in hosts])
+            for out, exp in zip(
+                outs if isinstance(outs, tuple) else (outs,),
+                expected if isinstance(expected, tuple) else (expected,),
+            ):
+                self.assertTrue(
+                    torch.equal(out.cpu(), exp.cpu()),
+                    f"step {step} at {rows} rows differs from the static kernel",
+                )
+            at_max = all(n == s["max"] for n, s in zip(rows, specs))
+            if WHOLE_WITH_THE_LAUNCH:
+                self.assertEqual(delta["prefixed"], 0, f"cut at {rows} rows")
+                self.assertEqual(delta["bytes_sent"], delta["bytes_full"])
+            elif not at_max:
+                self.assertGreater(delta["from_layout"], 0, f"no cut at {rows} rows")
+                self.assertLess(delta["bytes_sent"], delta["bytes_full"])
+                cut += 1
+        torch.spyre.synchronize()
+        if not WHOLE_WITH_THE_LAUNCH:
+            self.assertGreater(cut, 0)
+
+    def test_two_declared_dimensions(self):
+        # Unequal sizes first: two equal sizes at the first trace would share
+        # one symbol.
+        steps = [
+            (4 * TILE, TILE),
+            (MAX_ROWS, MAX_ROWS),
+            (TILE, 9 * TILE),
+            (2 * TILE, 2 * TILE),
+            (MAX_ROWS, 3 * TILE),
+            (TILE, TILE),
+        ]
+        self._run(tiled_two_dims, (SPEC, SPEC), steps)
+
+    def test_two_tile_sizes_on_one_dimension(self):
+        steps = [
+            (MAX_ROWS,),
+            (2 * WIDE_TILE,),
+            (WIDE_TILE,),
+            (9 * WIDE_TILE,),
+            (MAX_ROWS,),
+            (WIDE_TILE,),
+        ]
+        self._run(tiled_two_tile_sizes, (WIDE_SPEC,), steps)
+
+    def test_nested_loops_over_two_declared_dimensions(self):
+        nested = {"min": TILE, "max": NESTED_MAX_TILES * TILE, "granularity": TILE}
+        top = NESTED_MAX_TILES * TILE
+        steps = [
+            (2 * TILE, 3 * TILE, 3 * TILE),
+            (top, top, top),
+            (TILE, TILE, TILE),
+            (top, TILE, TILE),
+            (TILE, top, top),
+        ]
+        self._run(tiled_cross_attention, (nested, nested, nested), steps)
 
 
 class TestTheGateReadsTheMetadata(unittest.TestCase):
