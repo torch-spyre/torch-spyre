@@ -200,7 +200,7 @@ def _arange(*shape, base=0, span=1000, dtype=torch.float16):
     lands on an exact fp16 integer (ULP < 1); a misplaced stick then shows up as
     a wrong value, never a rounding artifact.  ``base`` lets a second argument
     occupy a disjoint band from the first, so a swapped element is caught even
-    between two cat inputs.  For non-fp16 dtypes (fp32, int32, int64) all
+    between two cat inputs.  For non-fp16 dtypes (fp32, int32, int64, int16) all
     integers in the span are representable exactly, so the 1024 limit does not
     apply.
     """
@@ -2211,7 +2211,7 @@ SPLIT_2D = [
 
 @pytest.mark.parametrize(
     "dtype",
-    [torch.float16, torch.float32, torch.int32, torch.int64],
+    [torch.float16, torch.float32, torch.int32, torch.int64, torch.int16],
     ids=lambda d: str(d).split(".")[-1],
 )
 @pytest.mark.parametrize("shape", SPLIT_2D, ids=lambda p: f"{p[0]}x{p[1]}")
@@ -2244,7 +2244,7 @@ SPLIT_ND = [
 
 @pytest.mark.parametrize(
     "dtype",
-    [torch.float16, torch.float32, torch.int32, torch.int64],
+    [torch.float16, torch.float32, torch.int32, torch.int64, torch.int16],
     ids=lambda d: str(d).split(".")[-1],
 )
 @pytest.mark.parametrize("shape", SPLIT_ND, ids=lambda p: "x".join(map(str, p)))
@@ -2277,6 +2277,22 @@ def test_strict_senuint32_transpose_clone():
     torch._dynamo.reset_code_caches()
     y = torch.compile(lambda a: a.t().clone())(xd)
     assert torch.equal(y.cpu(), x.t())
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.t().contiguous(),
+        lambda x: x[:, 3:200].clone(),
+        lambda x: x[5:250].t().contiguous(),
+    ],
+    ids=["transpose", "slice_mid_stick", "slice_transpose"],
+)
+def test_strict_int16_every_value(fn):
+    """An int16 restickify moves every bit pattern unchanged, 0x8000 and 0xFFFF
+    included, which a DLFloat16 path would alter."""
+    x = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+    _strict(fn, x.reshape(256, 256))
 
 
 def test_restickify_int8_is_unsupported():

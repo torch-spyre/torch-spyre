@@ -122,6 +122,8 @@ from torch_spyre._C import (
     DataFormats,
     ElementArrangement,
     SpyreTensorLayout,
+    decode_constant,
+    encode_constant,
     get_elem_in_stick,
 )
 
@@ -2136,6 +2138,83 @@ def _value_set(value: Union[bool, float, int]) -> Set:
     return FiniteSet(value)
 
 
+# The device format of each dtype a same-width view can read padding through.
+# float16 is held as DLFloat16, so its bits come from the device's encoding,
+# not from a host view.
+_VIEW_FLOAT_FORMATS = {
+    torch.float32: DataFormats.IEEE_FP32,
+    torch.float16: DataFormats.SEN169_FP16,
+}
+_VIEW_INT_DTYPES = frozenset({torch.int32, torch.int16})
+
+
+def _device_bits(value, dtype: torch.dtype) -> int | None:
+    """The bits the device holds for ``value`` as ``dtype``, or None.
+
+    None for a value ``dtype`` cannot hold exactly: one it would round, wrap or
+    saturate. What the device holds then depends on the op that produced it.
+    """
+    try:
+        if dtype in _VIEW_INT_DTYPES:
+            number = int(value)
+            info = torch.iinfo(dtype)
+            if number - value != 0 or not info.min <= number <= info.max:
+                return None
+            return number & ((1 << (8 * dtype.itemsize)) - 1)
+        data_format = _VIEW_FLOAT_FORMATS[dtype]
+        real = float(value)
+        if math.isnan(real):
+            return None
+        bits = encode_constant(real, data_format)
+        if float(_read_bits(bits, dtype)) != real:
+            return None
+        return bits
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _read_bits(bits: int, dtype: torch.dtype) -> Any:
+    """The value the device reads from ``bits`` as ``dtype``; NaN is _NAN."""
+    if dtype in _VIEW_INT_DTYPES:
+        width = 8 * dtype.itemsize
+        return bits - (1 << width) if bits >> (width - 1) else bits
+    data_format = _VIEW_FLOAT_FORMATS[dtype]
+    # A mask constant the format rounds, such as the float16 minimum in
+    # DLFloat16, reads back as itself: the analysis names a mask by the
+    # constant codegen encodes.
+    if (constant := _mask_constants(data_format).get(bits)) is not None:
+        return constant
+    value = decode_constant(bits, data_format)
+    return _NAN if math.isnan(value) else value
+
+
+@functools.cache
+def _mask_constants(data_format: DataFormats) -> dict[int, float]:
+    return {
+        encode_constant(values[data_format], data_format): values[data_format]
+        for values in _PADDING_MASK_VALUES.values()
+        if data_format in values and math.isfinite(values[data_format])
+    }
+
+
+def _views_bits(src: torch.dtype, dst: torch.dtype) -> bool:
+    """Whether padding inference models a view of ``src`` data as ``dst``."""
+    known = _VIEW_INT_DTYPES | _VIEW_FLOAT_FORMATS.keys()
+    return src in known and dst in known and src.itemsize == dst.itemsize
+
+
+def _bitcast_value(value, src: torch.dtype, dst: torch.dtype) -> Any:
+    """``value`` held as ``src`` and read through ``view(dst)``, or None if unknown.
+
+    Unknown for a value ``src`` cannot hold exactly (see _device_bits) and for a
+    view _views_bits does not model.
+    """
+    if not _views_bits(src, dst) or not getattr(value, "is_number", True):
+        return None
+    bits = _device_bits(value, src)
+    return None if bits is None else _read_bits(bits, dst)
+
+
 def _without_nan(s: Any) -> tuple[Any, bool]:
     """s without _NAN, and whether s held it. Non-sets pass through."""
     if not isinstance(s, Set) or not s.has(_NAN):
@@ -2548,6 +2627,15 @@ class DomainRangeSolver(DefaultHandler):
     def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=False):
         return x
 
+    def to_dtype_bitcast(self, x, dtype, src_dtype):
+        # The same bits read as another dtype: known values map bit for bit;
+        # otherwise the bits can be any value of the new dtype.
+        if isinstance(x, FiniteSet):
+            values = [_bitcast_value(v, src_dtype, dtype) for v in x]
+            if all(v is not None for v in values):
+                return FiniteSet(*values)
+        return _user_values()
+
     # realdiv is the correct key in _PADDING_MASK_VALUES
     @_requires("extended_non_zero_reals", "realdiv", arg_index=1)
     @_propagates_nan
@@ -2608,6 +2696,8 @@ class DomainRangeTracer(DomainRangeSolver):
         self.current_reads = dict[str, Set]()
         # op name -> (arg name -> adjusted )
         self.buffer_input = dict[str, dict[str, Set]]()
+        # op name -> (arg name -> pad value, in the dtype the op reads it as)
+        self.input_pad_values = dict[str, dict[str, float | int]]()
         self.graph = graph
         # op name -> (input name -> arrangement insert_ea_shuffle gives it)
         self.shuffle_plan: dict[str, dict[str, ElementArrangement]] = {}
@@ -2716,7 +2806,10 @@ class DomainRangeTracer(DomainRangeSolver):
 
         if do_coord_mask or do_pad:
             for arg_name, pad_set in self.buffer_input[op.name].items():
-                overwrites[arg_name] = float(pick_element(pad_set))
+                value = self.input_pad_values.get(op.name, {}).get(arg_name)
+                overwrites[arg_name] = float(
+                    value if value is not None else pick_element(pad_set)
+                )
 
             if do_pad and len(set(overwrites.values())) > 1:
                 raise ValueError(
@@ -2834,12 +2927,21 @@ class DomainRangeTracer(DomainRangeSolver):
                     index2arg = inx2arg(op)
                 name = _blamed_input(op, inv_domain, index2arg, input_buffers)
                 buf = input_buffers[name]
-                do_coord_mask = can_coord_mask(inv_domain.func, buf.layout.dtype)
+                # The op sees the buffer as the dtype it reads it as, so the
+                # pad value is chosen in that dtype; the buffer holds its bits.
+                read_dtype = index2arg.read_dtypes.get(name, buf.layout.dtype)
+                do_coord_mask = can_coord_mask(inv_domain.func, read_dtype)
                 do_pad = not do_coord_mask
 
                 try:
-                    pad_value = get_or_pick_pad_value(inv_domain, buf.layout.dtype)
-                    self.buffer_input[op.name][name] = FiniteSet(pad_value)
+                    pad_value = get_or_pick_pad_value(inv_domain, read_dtype)
+                    held = pad_value
+                    if read_dtype != buf.layout.dtype:
+                        held = _bitcast_value(pad_value, read_dtype, buf.layout.dtype)
+                        if held is None:
+                            raise ValueError(pad_value)
+                    self.buffer_input[op.name][name] = FiniteSet(held)
+                    self.input_pad_values.setdefault(op.name, {})[name] = pad_value
                 except ValueError:
                     raise ValueError(
                         f"Could not find legal pad for input {name} of {op.name}:{inv_domain.func}"
@@ -2921,6 +3023,10 @@ class SetDtypeTracer(DefaultHandler):
         values = [*args, *kwargs.values()]
         if any(isinstance(v, SetDtype) and v.dtype is None for v in values):
             return None
+        if name == "to_dtype_bitcast":
+            # The view's dtype. Inductor's rule asks the current backend whether
+            # to upcast float16, which has no answer outside codegen.
+            return args[1]
         rule = getattr(self.dtype_rules, name, None)
         if rule is None:
             return None
@@ -3019,6 +3125,8 @@ class ArgNameToIndexTracer(DefaultHandler):
         self.consumers = list[str]()
         # The operand of each indirect_indexing call, in call order.
         self.indirect_operands = list[str]()
+        # The dtype an operand is read as through a same-width view, by name.
+        self.read_dtypes = dict[str, torch.dtype]()
 
     @staticmethod
     def _refuse(reason: str) -> Unsupported:
@@ -3097,6 +3205,20 @@ class ArgNameToIndexTracer(DefaultHandler):
     def load(self, name: str, index: sympy.Expr) -> ArgName:
         return ArgName(name)
 
+    def to_dtype_bitcast(self, x, dtype, src_dtype):
+        # A view of a load reads the buffer's bits as another dtype; it is
+        # still that operand, not the result of an op.
+        if not isinstance(x, ArgName):
+            return self._default("to_dtype_bitcast", (x, dtype, src_dtype), {})
+        if not _views_bits(src_dtype, dtype):
+            # TODO: model the device bits of other view dtypes in _device_bits.
+            raise Unsupported(
+                f"padding inference through a view of {x.name} from {src_dtype} "
+                f"to {dtype}"
+            )
+        self.read_dtypes[x.name] = dtype
+        return x
+
     def reduction(
         self,
         dtype: torch.dtype,
@@ -3141,6 +3263,8 @@ class OperandMap:
     operands: list[str]
     # The operand of each indirect_indexing call, by call ordinal.
     indirect_operands: list[str]
+    # The dtype an operand is read as through a same-width view, by name.
+    read_dtypes: dict[str, torch.dtype] = dataclasses.field(default_factory=dict)
 
 
 def inx2arg(op: ComputedBuffer) -> OperandMap:
@@ -3148,7 +3272,9 @@ def inx2arg(op: ComputedBuffer) -> OperandMap:
     with V.set_ops_handler(arg_pos_tracer):
         _call_inner(op)
     return OperandMap(
-        arg_pos_tracer.get_inx2arg(), list(arg_pos_tracer.indirect_operands)
+        arg_pos_tracer.get_inx2arg(),
+        list(arg_pos_tracer.indirect_operands),
+        dict(arg_pos_tracer.read_dtypes),
     )
 
 
