@@ -12,7 +12,7 @@
 *  @mudhakar @raghukiran1224 @viji560 @tehbone @svaidy @elpidatz
 
 # torch_spyre top-level files (runtime infrastructure)
-/torch_spyre/*       @JRosenkranz @thoangtrvn @ani300
+/torch_spyre/*       @JRosenkranz @pksubbarao @thoangtrvn @ani300
 
 # Inductor / compiler backend
 /torch_spyre/_inductor/  @dgrove-oss @avery-blanchard @cyang49 @marnold-ibm @tardieu
@@ -28,13 +28,13 @@
 /torch_spyre/_inductor/scratchpad/  @dgrove-oss @avery-blanchard @cyang49 @marnold-ibm @tardieu @chichun-charlie-liu
 
 # Device, execution, memory, and C++ runtime
-/torch_spyre/device/     @JRosenkranz @thoangtrvn @ani300
-/torch_spyre/execution/  @JRosenkranz @thoangtrvn @ani300
-/torch_spyre/memory/     @JRosenkranz @thoangtrvn @ani300
-/torch_spyre/csrc/       @JRosenkranz @thoangtrvn @ani300
+/torch_spyre/device/     @JRosenkranz @pksubbarao @thoangtrvn @ani300
+/torch_spyre/execution/  @JRosenkranz @pksubbarao @thoangtrvn @ani300
+/torch_spyre/memory/     @JRosenkranz @pksubbarao @thoangtrvn @ani300
+/torch_spyre/csrc/       @JRosenkranz @pksubbarao @thoangtrvn @ani300
 
 # Distributed / collective communication (spyre_ccl)
-/torch_spyre/csrc/distributed/  @jjhursey @JRosenkranz @thoangtrvn
+/torch_spyre/csrc/distributed/  @jjhursey @JRosenkranz @pksubbarao @thoangtrvn
 
 # Profiler
 /torch_spyre/profiler/   @ppnaik1890 @kaoutar55 @flop1971
@@ -44,7 +44,7 @@
 /codegen/                @ani300 @moriohara @pradghos
 
 # Tests
-/tests/                  @avery-blanchard @moriohara @ashokponkumar @JRosenkranz @dgrove-oss @tardieu @ani300 @pradghos @anubhavjana @n-marion @thoangtrvn @cyang49 @marnold-ibm
+/tests/                  @avery-blanchard @moriohara @ashokponkumar @JRosenkranz @pksubbarao @dgrove-oss @tardieu @ani300 @pradghos @anubhavjana @n-marion @thoangtrvn @cyang49 @marnold-ibm
 
 # Distributed tests (more specific than /tests/ above — must come after it so
 # the last-matching-pattern rule gives these owners precedence)
@@ -66,7 +66,7 @@
 
 /extensions/clickhouse-ingest/  @ashokponkumar @jabostian @anubhavjana @n-marion
 /extensions/spyre-bench/        @ashokponkumar @jabostian @anubhavjana @n-marion
-/extensions/spyre-cli/          @ashokponkumar @pradghos @JRosenkranz @mudhakar
+/extensions/spyre-cli/          @ashokponkumar @pradghos @JRosenkranz @pksubbarao @mudhakar
 
 # bench catalog, its make wrappers and the on-demand guide
 /benchmarks/            @ashokponkumar @jabostian @anubhavjana @n-marion

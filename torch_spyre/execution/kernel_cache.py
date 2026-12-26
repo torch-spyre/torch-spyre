@@ -344,10 +344,13 @@ def compute_specs_hash(
     """Compute a cache key from OpSpec objects without any disk I/O.
 
     The key is a SHA-256 hash covering: the JSON of every sdsc_N.json dict
-    (op structure, iteration space, tiling, shapes, dtypes), the trip count of
-    every LoopSpec, all baked symbol offsets (pool, kernel_slice, derived),
-    the total pool allocation size, the versions of torch, torch_spyre and
-    the deeptools/flex toolchain, the backend compiler in use, and the active
+    (op structure, iteration space, tiling, shapes, dtypes); the per-level
+    tile strides of every OpSpec; for every LoopSpec, its trip count, the
+    bounds and sources of the symbols in that count, whether the count is
+    read from a device buffer and from where, and where its body ends; all
+    baked symbol offsets (pool, kernel_slice, derived); the total pool
+    allocation size; the versions of torch, torch_spyre and the
+    deeptools/flex toolchain; the backend compiler in use; and the active
     compile config.
 
     Args:
@@ -447,6 +450,12 @@ def compute_specs_hash(
                     content_parts.append(f"loop_count_from_buffer:{source}".encode())
                     logger.debug("  [hash] LoopSpec  count_from_buffer=%s", source)
                 _collect(entry.body)
+                # Close the loop scope. Without an end marker the stream is
+                # flat: [Loop(N,[A]), B] and [Loop(N,[A,B])] both serialize to
+                # loop_count:N||A||B, yet bundle.py emits B outside vs inside
+                # the scf.for (bundle.py _emit_specs), so B runs once vs N
+                # times. A cache hit between them would serve the wrong binary.
+                content_parts.append(b"loop_end")
             elif isinstance(entry, OpSpec):
                 sdsc_json, local_sym_values, affine_strides, local_symbol_kinds = (
                     compile_op_spec(
@@ -467,6 +476,21 @@ def compute_specs_hash(
                 # bundle.mlir.  Two ops with identical SDSC JSON but different
                 # tile strides produce different compiled kernels and must not
                 # share a cache entry.
+                #
+                # Hash only what bundle.py consumes: per tensor (outer
+                # position), per level outermost-first (inner position, empty
+                # levels kept as []), the stride ints in .values() order --
+                # the same order _collect_affine_maps / _emit_specs flatten
+                # them in.  The dict keys are deliberately dropped.  They come
+                # from spyre_kernel._get_or_mint_level_symbol and are either
+                # the enclosing loop's own induction variable u{n} (an op
+                # inside a counted loop with loop-variable dim hints, via
+                # _induction_symbol) or a minted _tile_adv_{op_name}_lvl{n}.
+                # Neither name reaches bundle.mlir, but both would give
+                # structurally identical kernels different keys: u{n} is
+                # numbered across the whole graph by loop_tiling_lowering, so
+                # two identical loop kernels in one graph differ only by u0
+                # vs u3, and the minted form embeds the op name.
                 if any(
                     any(level_strides for level_strides in per_level)
                     for per_level in affine_strides
@@ -474,13 +498,9 @@ def compute_specs_hash(
                     content_parts.append(
                         json.dumps(
                             [
-                                [
-                                    {str(k): v for k, v in level.items()}
-                                    for level in per_level
-                                ]
+                                [list(level.values()) for level in per_level]
                                 for per_level in affine_strides
-                            ],
-                            sort_keys=True,
+                            ]
                         ).encode()
                     )
                 _debug_ops.append(entry.op)

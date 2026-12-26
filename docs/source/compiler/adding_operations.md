@@ -79,9 +79,9 @@ unsupported cases to a CPU fallback. The pattern is:
    [fallbacks.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/ops/fallbacks.py)
    using `@register_fallback`.
 
-Canonical examples are `spyre::max_dim_int64_fallback` and
-`spyre::min_dim_int64_fallback`, which fall back to CPU for int64 reductions
-while the fp16/fp32 cases run natively on Spyre via decomposition.
+The example is `spyre::histc_cpu`, which `spyre_histc` uses when it keeps the
+input off the device (a compare table over its size limit, or a symbolic
+length) while other inputs are binned natively on Spyre.
 
 ## Extending finalized kernel schemas
 
@@ -148,6 +148,16 @@ Canonical implementations: `NameSwapHandler` in
 [insert_restickify.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/insert_restickify.py),
 `_SplitOpsHandler` and `_IntermediateOpHandler` in
 [split_multi_ops.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/split_multi_ops.py).
+
+## Zero-element ops
+
+An op that produces zero elements (a write into an empty tensor, say) emits no
+kernel: it is scheduled as a `NopKernelSchedulerNode`, as upstream Inductor
+does. It has no sticks to place and no work to divide, so a pre-scheduling pass
+that walks `ComputedBuffer`s and computes layouts, sticks, or divisions must
+skip it with `op.is_no_op()`. The empty-tensor cases in `TestOps` catch a pass
+that forgets (see issue
+[#4929](https://github.com/torch-spyre/torch-spyre/issues/4929)).
 
 ## Preserving provenance in passes
 

@@ -38,11 +38,12 @@ from ..pass_utils import (
     find_reduction_var,
     host_coordinates,
     device_coordinates,
-    indirect_sizes_from_op,
+    indirect_info_from_op,
     loop_var_ranges_from_dim_hints,
     op_out_coords,
 )
 from ..ir import SpyreConstantFallback
+from ..loop_node import all_ops, flat_view
 from ..propagate_hints import get_op_hints
 from torch_spyre._C import SpyreTensorLayout
 from torch.utils.weak import WeakTensorKeyDictionary
@@ -246,7 +247,7 @@ def get_input_named_dims(inputs: list, op=None) -> dict:
     Real names win over _untracked_ placeholders when both inputs cover the same sym.
     """
     loop_var_dims: dict[sympy.Symbol, list[str]] = {}
-    ind_sizes = indirect_sizes_from_op(op)
+    ind_sizes = indirect_info_from_op(op).layout_side.sizes
     for inp in inputs:
         new = compute_input_named_dims(inp, op, ind_sizes=ind_sizes)
         for sym, names in new.items():
@@ -412,7 +413,7 @@ def _log_op(op: Operation) -> None:
 
 
 def _propagate_named_dims_impl(graph: GraphLowering) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     if graph.graph_input_names:
         for name, real_input in zip(graph.graph_input_names, V.get_real_inputs()):
             if isinstance(real_input, torch.Tensor):
@@ -486,7 +487,7 @@ def _propagate_named_dims_impl(graph: GraphLowering) -> None:
             rw = op.get_read_writes()
             inputs = [d for d in rw.reads if isinstance(d, MemoryDep)]
             if logger.isEnabledFor(logging.DEBUG):
-                ind_sizes = indirect_sizes_from_op(op)
+                ind_sizes = indirect_info_from_op(op).layout_side.sizes
                 for dep in inputs:
                     _log_dep_debug("input", dep, ind_sizes)
                 for dep in rw.writes:
@@ -524,7 +525,7 @@ def _graph_has_named_dims_hint(graph: GraphLowering) -> bool:
     """True if any op carries a spyre_hint(named_dims=[...]) annotation."""
     return any(
         "named_dims" in hint_dict
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer)
         for hint_dict in get_op_hints(op).values()
     )
@@ -576,7 +577,7 @@ def validate_named_dims(graph: GraphLowering) -> None:
     Ops where _dim_prop_info is absent (propagation was skipped or the op is a
     no-op) are also silently skipped.
     """
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         dp = getattr(op, "_dim_prop_info", None)
@@ -690,6 +691,6 @@ def assign_dim_hints(graph: GraphLowering) -> None:
     Deletes op._dim_prop_info when done; those fields are only needed here.
     """
     try:
-        _assign_dim_hints_impl(graph.operations)
+        _assign_dim_hints_impl(flat_view(graph.operations))
     finally:
         reset()

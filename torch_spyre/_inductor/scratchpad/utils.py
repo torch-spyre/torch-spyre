@@ -16,7 +16,7 @@
 import math
 from collections.abc import Collection, Mapping, Sequence
 from sympy import Expr, Symbol
-from typing import Any, Optional
+from typing import Optional
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -30,29 +30,28 @@ from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import (
+    LoopVariablePairingError,
     is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
 )
-from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.pass_counters import COUNTERS, SERVED_READS_REFUSALS
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
     concretize_expr,
     op_read_writes,
     device_coordinates,
+    estimated_access_transfers,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 
-
-def is_loop_carry_storage(op: Any) -> bool:
-    """True only for storage explicitly created as a counted-loop carry."""
-
-    record = getattr(op, "_loop_carry_record", None)
-    return isinstance(record, LoopCarryRecord) and record.storage_name == op.get_name()
+logger = get_inductor_logger("scratchpad.utils")
 
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
@@ -100,6 +99,79 @@ def liveness(program: LoopProgram) -> dict[str, list[int]]:
     for name in program.accessed_buffers():
         uses[name] = program.uses(name)
     return uses
+
+
+def served_reads_by_buffer(program: LoopProgram) -> dict[str, int]:
+    """The reads LX residency would serve for each buffer, from the program.
+
+    The keys and their order are :func:`liveness`'s. A buffer's first use is
+    not one of them: for a computed buffer it is the producing write, and for a
+    graph input the clone-in that pinning cannot avoid. Every other accessing op
+    serves as many reads as it transfers the buffer over its loop nest
+    (``loop_facts.access_transfers``, the product of the trip counts of the
+    levels at which the read does not advance): a read that stays at the same
+    addresses every trip is served once per trip, and one that walks the buffer
+    is served once, since each element is read once either way. An op with
+    several reads of the buffer counts once, at the largest; one that reaches it
+    with no ``MemoryDep`` read of that name (an alias, an in-place write) counts
+    one.
+
+    The count is the cost model's,
+    :func:`~torch_spyre._inductor.pass_utils.estimated_access_transfers`: each
+    level's trip count estimated on its own, a declared ``dynamic=`` dimension at
+    its declared maximum, a data-dependent count as one trip. An advance
+    ``loop_facts`` refuses to read counts one read (the cost model instead prices
+    every level; each errs on its own safe side), and is counted in
+    ``pass_counters.SERVED_READS_REFUSALS``. In a program with no
+    loops every op counts one, so this is the flat count of uses."""
+    ops = program.ops()
+    inputs = set(program.input_names())
+    served: dict[str, int] = {}
+    for name, uses in liveness(program).items():
+        is_input = name in inputs
+        reads = uses if is_input else uses[1:]
+        total = sum(_reads_served_by(ops[slot], name) for slot in reads)
+        served[name] = max(0, total - (1 if is_input else 0))
+    return served
+
+
+def flat_served_reads(uses_by_buffer: Mapping[str, Sequence[int]]) -> dict[str, int]:
+    """One read served per use after the first, for each buffer of
+    ``uses_by_buffer`` (:func:`liveness`): the count the planner used before
+    :func:`served_reads_by_buffer`, a read inside a loop once however many trips
+    it runs.
+
+    The co-optimizing planner still counts this way. It chooses each op's core
+    division together with residency, and its cost model under-prices the
+    cores residency can cost: on the device, a loop-invariant matmul weight
+    admitted by the loop-aware count took the matmul from 32 cores to 8 and ran
+    82% slower (#7373). Where the division is fixed first (the placement path),
+    the loop-aware count applies."""
+    return {name: max(0, len(uses) - 1) for name, uses in uses_by_buffer.items()}
+
+
+def _reads_served_by(op, name: str) -> int:
+    """How many reads of ``name`` residency would serve to ``op``: the largest
+    transfer count among ``op``'s reads of it, at least 1."""
+    best = 1
+    for dep in op_read_writes(op).reads:
+        if not isinstance(dep, MemoryDep) or dep.name != name:
+            continue
+        try:
+            transfers = estimated_access_transfers(op, dep)
+        except (Unsupported, LoopVariablePairingError) as e:
+            if COUNTERS.enabled:
+                COUNTERS.bump(SERVED_READS_REFUSALS)
+            logger.debug(
+                "%s: the advance of its read of %s cannot be read (%s); "
+                "counted as one read",
+                op.get_name(),
+                name,
+                e,
+            )
+            transfers = 1
+        best = max(best, transfers)
+    return best
 
 
 def buffer_lifetimes(program: LoopProgram) -> dict[str, tuple[int, int]]:
@@ -158,7 +230,7 @@ def mem_usage_by_buf(
     num_cores_per_op, _, _ = get_ncores_for_buffers(graph, cache)
     mem_usage: dict = {}
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         buf_name = op.name
         buf = graph.get_buffer(buf_name)
         num_cores = num_cores_per_op.get(buf_name, -1)
@@ -231,7 +303,7 @@ def storage_has_single_writer(
     dependencies.
     """
     name = producer.get_name()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if any(op is moved for moved in transferred_mutations):
             continue
         try:
@@ -291,7 +363,7 @@ def buffer_not_read_in_full(graph: GraphLowering, buf_name: str) -> bool:
         full = math.prod(int(concretize_expr(s)) for s in size)
     except (TypeError, ValueError):
         return True
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             if dep.name != buf_name:
                 continue
@@ -420,18 +492,22 @@ def ops_in_offset_mutation_component(
     Symbolic coarse-tile offsets do not seed the walk; see
     :func:`_writes_at_constant_offset`.
     """
-    seeds = [op.name for op in graph.operations if _writes_at_constant_offset(op)]
+    seeds = [
+        op.name for op in all_ops(graph.operations) if _writes_at_constant_offset(op)
+    ]
     if not seeds:
         return set()
 
     successors: dict[str, set[str]] = {}
-    op_names = {op.name for op in graph.operations}
-    for op in graph.operations:
+    op_names = {op.name for op in all_ops(graph.operations)}
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             successors.setdefault(dep.name, set()).add(op.name)
         layout = getattr(op, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
-            target = layout.target.get_name()
+            # The name MutationLayoutSHOULDREMOVE itself marks mutated: the
+            # target unwrapped to its Buffer.
+            target = layout.get_buffer().get_name()
             successors.setdefault(op.name, set()).add(target)
             successors.setdefault(target, set()).add(op.name)
 
@@ -448,7 +524,7 @@ def ops_in_offset_mutation_component(
 
 def get_buffer_users(graph: GraphLowering) -> dict[str, list[Operation]]:
     buf_users_read_and_write: dict[str, list[Operation]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:  # union of the OrderedSets
             buf = dep.name  # buffer name, i.e. a str
@@ -467,11 +543,37 @@ def _get_buffer_user_deps(
     that's a within-core data hazard, not just cross-op disagreement.
     """
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             buf_user_deps.setdefault(dep.name, []).append((op, dep))
     return buf_user_deps
+
+
+def partial_lx_read_names(graph: GraphLowering) -> frozenset[str]:
+    """The buffers some op reads in a way the post-solve ownership judge
+    (:func:`get_ncores_for_buffers`, through ``lx_relayout.is_partial_lx_read``)
+    calls partial. One pass over the graph's reads.
+
+    The residency gate's own full-read check, :func:`buffer_not_read_in_full`,
+    reads a declared ``dynamic=`` dimension at its declared maximum; the judge
+    does not, so a whole read of such a buffer passes the gate and is refused
+    after the solve, failing the compile. The graph-input gate asks this too, for
+    an input only the served count admits. (Unifying the two is #7370.)
+    """
+    from .lx_relayout import is_partial_lx_read
+
+    producers: dict[str, object] = {}
+    partial: set[str] = set()
+    for op in all_ops(graph.operations):
+        for dep in op_read_writes(op).reads:
+            if not isinstance(dep, MemoryDep) or dep.name in partial:
+                continue
+            if dep.name not in producers:
+                producers[dep.name] = graph.try_get_buffer(dep.name)
+            if is_partial_lx_read(producers[dep.name], dep):
+                partial.add(dep.name)
+    return frozenset(partial)
 
 
 def _op_num_cores(op: Operation) -> int:
@@ -689,8 +791,9 @@ def _would_produce_lx_back_gap(
     stl = buf.layout.device_layout
     device_size = stl.device_size
 
+    operations = flat_view(graph.operations)
     for use_idx in uses:
-        op = graph.operations[use_idx]
+        op = operations[use_idx]
         padded = _padded_it_space(op)
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:

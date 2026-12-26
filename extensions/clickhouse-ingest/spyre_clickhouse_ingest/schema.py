@@ -36,6 +36,8 @@ CAPABILITY_TYPE_VALUES = frozenset(
 SUITE_STAGE_VALUES = frozenset(
     {"fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic"}
 )
+# spyre-bench's legs: a timing run and a score, each its own leg beside the legacy perf one.
+BENCH_TYPE_VALUES = frozenset({"bench", "bench-quality"})
 # quality: accuracy evals (lm-eval tasks, MTEB, RAG), benchmark rows apart from perf's gates.
 TEST_TYPE_VALUES = (
     frozenset(
@@ -43,6 +45,7 @@ TEST_TYPE_VALUES = (
     )
     | SUITE_STAGE_VALUES
     | CAPABILITY_TYPE_VALUES
+    | BENCH_TYPE_VALUES
 )
 STATE_VALUES = frozenset({"passed", "failed", "error", "running"})
 # artifact_result_reasons.failure_reason, and props['failure_reason'] on a non-passing verdict:

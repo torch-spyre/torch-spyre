@@ -645,6 +645,19 @@ def _xs_leaf(operand: torch.Tensor, spec: TileSpec) -> torch.Tensor:
     return torch.unflatten(trimmed, 0, (tiles, spec.extent))
 
 
+def _same_xs_leaf(o: torch.Tensor, s: TileSpec, o2: torch.Tensor, s2: TileSpec) -> bool:
+    """Whether two operands step through the same xs leaf.
+
+    Gather operands step through their index table, whatever pool each reads.
+    Sliced operands share a leaf when they are the same tensor, tiled along the
+    same dim with the same extent. Two views of one tensor do not count: they are
+    different leaves, even on one buffer.
+    """
+    if s.kind is Kind.GATHER or s2.kind is Kind.GATHER:
+        return s.kind is s2.kind and s.index is s2.index
+    return o is o2 and s.dim == s2.dim and s.extent == s2.extent
+
+
 def _is_out_index_leaf(out_index: torch.Tensor, o: torch.Tensor, s: TileSpec) -> bool:
     """Whether an operand's xs leaf steps through `out_index`, one row per step."""
     if s.kind is Kind.GATHER:
@@ -664,6 +677,12 @@ def _tile(operand: torch.Tensor, spec: TileSpec, sliced: torch.Tensor) -> torch.
 def _step_counter(like: torch.Tensor) -> torch.Tensor:
     """The int64 scalar `scan` carry both modes use when the caller supplies none."""
     return torch.zeros((), dtype=torch.int64, device=like.device)
+
+
+# The most axes a fold copy may have. Spyre's identity op, which the copy lowers
+# to, takes at most six dimensions; a seventh fails with "Not enough dimensions"
+# (#6726).
+_MAX_FOLD_COPY_RANK = 6
 
 
 def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
@@ -706,7 +725,57 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
                 tuple(ys.shape),
                 tuple(ys.stride()),
             )
-    return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    # The merge needs ys contiguous: only then are its reshapes views. scan's
+    # stacked output always is; anything else keeps the plain spelling, since a
+    # reshape would copy it at full rank before the merge could help.
+    if ys.ndim <= _MAX_FOLD_COPY_RANK or not _provably_contiguous(ys):
+        return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    return _fold_copy_low_rank(ys, dim)
+
+
+def _provably_contiguous(t: torch.Tensor) -> bool:
+    """Whether ``t``'s strides are provably row-major, installing no guard.
+
+    An axis of extent one never advances, so its stride is not checked.
+    """
+    expected = utils.make_contiguous_strides_for(t.shape)
+    return all(
+        statically_known_true(size == 1) or statically_known_true(st == ex)
+        for size, st, ex in zip(t.shape, t.stride(), expected)
+    )
+
+
+def _fold_copy_low_rank(ys: torch.Tensor, dim: int) -> torch.Tensor:
+    """``_stacked_to_full`` for a fold copy that would have too many axes.
+
+    The fold moves only the step axis: the tile axes before ``dim`` keep their
+    order and stay adjacent, and so do the ones after it. Each group is merged
+    into one axis, the step axis moved next to ``dim`` and folded into it, and the
+    groups split again, so the copy is written over at most five axes and the
+    result is the same tensor. Codegen can split a merged group again where the
+    stacked buffer's device layout keeps its axes apart (the #6726 copy comes out
+    with six), which still fits. ``ys`` is contiguous (``_stacked_to_full``
+    checks), so the merges and the split are views and the copy is the only
+    kernel, as in the unmerged fold. The last axis (the stick axis) is never
+    merged, so the copy needs no restickify.
+    """
+    steps, tile = ys.shape[0], ys.shape[1:]
+    before, extent, after = tile[:dim], tile[dim], tile[dim + 1 :]
+    inner = after[:-1]
+    merged = [steps, _numel(before), extent]
+    if after:
+        if inner:
+            merged.append(_numel(inner))
+        merged.append(after[-1])
+    folded = ys.reshape(merged).movedim(0, 1).flatten(1, 2)
+    return folded.reshape(*before, steps * extent, *after)
+
+
+def _numel(sizes) -> "int | torch.SymInt":
+    total = 1
+    for s in sizes:
+        total = total * s
+    return total
 
 
 def _zero_tile_walk(init, out_dim, out):
@@ -981,17 +1050,29 @@ def for_each_tile(
         scan_init = (_step_counter(init_leaves[0]), init)
 
     leaf_ops = [(o, s) for o, s in zip(operands, specs) if s.kind is not Kind.INVARIANT]
-    xs = tuple(_xs_leaf(o, s) for o, s in leaf_ops)
-    # If an operand already steps through the out index one row per step, reuse its
-    # slices instead of passing the index to the loop again. The same tensor passed
-    # twice gives the loop two inputs on one buffer, and torch then copies one of
-    # them in full before the loop: wasted work, and on Spyre an error when the trip
-    # count is declared with dynamic=.
+    # The same tensor passed twice gives the loop two inputs on one buffer, and
+    # torch then copies one of them in full before the loop: wasted work, and on
+    # Spyre an error when the trip count is declared with dynamic=. So each xs leaf
+    # goes to the loop once, and `xs_of[j]` is where leaf operand j finds its slices.
+    unique_ops: list[tuple[torch.Tensor, TileSpec]] = []
+    xs_of: list[int] = []
+    for o, s in leaf_ops:
+        seen = next(
+            (k for k, (o2, s2) in enumerate(unique_ops) if _same_xs_leaf(o, s, o2, s2)),
+            None,
+        )
+        if seen is None:
+            seen = len(unique_ops)
+            unique_ops.append((o, s))
+        xs_of.append(seen)
+    xs = tuple(_xs_leaf(o, s) for o, s in unique_ops)
+    # For the same reason, if an operand already steps through the out index one
+    # row per step, reuse its slices instead of passing the index to the loop again.
     out_index_leaf = None
     if out_index is not None:
         out_index_leaf = next(
             (
-                j
+                xs_of[j]
                 for j, (o, s) in enumerate(leaf_ops)
                 if _is_out_index_leaf(out_index, o, s)
             ),
@@ -1016,13 +1097,24 @@ def for_each_tile(
                 carry, pad = carry
             step, carry = carry, None
         whole = dict(zip(lifted_idx, lifted[: len(lifted_idx)]))
-        it = iter(sliced)
-        tiles = tuple(
-            whole[i]
-            if s.kind is Kind.INVARIANT
-            else _tile(whole.get(i, o), s, next(it))
-            for i, (o, s) in enumerate(zip(operands, specs))
-        )
+        # A sliced operand passed again gets the tile already made for its leaf, so
+        # the body sees one tensor at both positions. A gathered one reads its own
+        # pool, so it gets its own tile from the shared index row.
+        made: dict[int, torch.Tensor] = {}
+        leaf = iter(xs_of)
+        tiles_list = []
+        for i, (o, s) in enumerate(zip(operands, specs)):
+            if s.kind is Kind.INVARIANT:
+                tiles_list.append(whole[i])
+                continue
+            k = next(leaf)
+            if s.kind is Kind.GATHER:
+                tiles_list.append(_tile(whole[i], s, sliced[k]))
+                continue
+            if k not in made:
+                made[k] = _tile(o, s, sliced[k])
+            tiles_list.append(made[k])
+        tiles = tuple(tiles_list)
         if active_count is not None:
             # The count is lifted last; the marker ties it to this loop.
             torch.ops.spyre.active_count_marker(lifted[-1], num_tiles)

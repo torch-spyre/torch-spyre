@@ -53,7 +53,7 @@ def test_flag_off_leaves_the_wrappers_unmarked():
         assert inductor_config.unsafe_marked_cacheable_functions == {}
 
 
-def test_flag_on_marks_both_wrappers():
+def test_flag_on_marks_the_wrappers():
     with (
         mock.patch.dict("os.environ", {"TORCH_SPYRE_CACHE_TENSOR_WRAPPERS": "1"}),
         inductor_config.patch(unsafe_marked_cacheable_functions={}),
@@ -98,3 +98,37 @@ def test_graph_with_to_is_cached_by_aot_autograd():
 
 def test_flag_off_bypasses_graph_with_to():
     assert _compile_twice("0") == (0, 2)
+
+
+def _full_with_layout(x):
+    # The graph holds the spyre::full_with_layout call with the layout as a constant.
+    from torch_spyre._C import SpyreTensorLayout
+
+    c = torch.full(
+        (4, 64),
+        0.5,
+        dtype=torch.float16,
+        device=x.device,
+        device_layout=SpyreTensorLayout([4, 64], torch.float16),
+    )
+    return c + x
+
+
+def test_graph_with_full_layout_is_cached_without_the_wrapper_flag():
+    """A graph with a pinned ``torch.full`` hits AOTAutogradCache even with the
+    wrapper flag off: the graph holds a custom op, not the ``torch.full`` wrapper."""
+    x = torch.randn(4, 64, dtype=torch.float16)
+    with (
+        mock.patch.dict("os.environ", {"TORCH_SPYRE_CACHE_TENSOR_WRAPPERS": "0"}),
+        inductor_config.patch(unsafe_marked_cacheable_functions={}),
+        fresh_cache(),
+    ):
+        _allow_tensor_wrapper_caching()
+        counters.clear()
+        for _ in range(2):
+            torch._dynamo.reset()
+            out = torch.compile(_full_with_layout, backend="inductor", fullgraph=True)(
+                x
+            )
+        assert _aot_counts() == (1, 0)
+    torch.testing.assert_close(out, x + 0.5)

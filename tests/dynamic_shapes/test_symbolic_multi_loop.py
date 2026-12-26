@@ -17,12 +17,13 @@
 test_symbolic_loop_e2e.py covers ONE symbolic loop. This file covers a graph
 or kernel that holds several.
 
-* ``TestMultiLoop``: loops over a declared dimension use
-  ``tile_size == granularity``, and one compiled graph and kernel serve every
-  legal size with correct values.
-* ``TestCompileRefusals``: loops with different tile sizes, an op over the
-  declared dimension outside a loop, a missing declaration, an undeclared
-  operand and a tile size that does not divide the granularity are refused.
+* ``TestMultiLoop``: loops over a declared dimension, with one tile size or
+  with different tile sizes (one after the other, in either order, or
+  nested), and one compiled graph serves every legal size with correct values.
+* ``TestCompileRefusals``: an op over the declared dimension outside a loop, a
+  missing
+  declaration, an undeclared operand and a tile size that does not divide the
+  granularity are refused.
 * ``TestHostRefusals``: a refused ``resize_`` leaves the tensor usable.
 """
 
@@ -55,13 +56,14 @@ BIG_SPEC = {"min": BIG_TILE, "max": MAX_ROWS, "granularity": BIG_TILE}
 # Compile size first, then the minimum, the maximum, above and below the
 # compile size.
 SIZES = [ROWS, MIN_ROWS, MAX_ROWS, 448, 192]
+# The same order for BIG_SPEC, whose sizes are multiples of BIG_TILE.
+BIG_SIZES = [ROWS, BIG_TILE, MAX_ROWS, 384]
 
 ATOL = 1e-2
 RTOL = 1e-2
 
 # Message fragments of the check that raises each refusal, so a test fails if
 # the refusal moves to a different check.
-DIFFERENT_TILES_MSG = r"two loops in one kernel disagree about"
 OUTSIDE_LOOP_MSG = r"outside any for_each_tile"
 NO_DECLARATION_MSG = (
     r"for_each_tile trip count .* depends on .* "
@@ -165,10 +167,60 @@ def carry_over_declared_dim(x):
 
 
 def tile_sizes_differ(x):
-    """Two loops over one dim with tile sizes TILE and BIG_TILE. Refused."""
+    """Two loops over one dim with tile sizes TILE, then BIG_TILE."""
     _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
     y = _map_loop(x, torch.nn.functional.gelu, tile=TILE)
     return _map_loop(y, lambda t: t * 2.0, tile=BIG_TILE)
+
+
+def tile_sizes_shrink(x):
+    """Two loops over one dim with tile sizes BIG_TILE, then TILE."""
+    _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
+    y = _map_loop(x, torch.nn.functional.gelu, tile=BIG_TILE)
+    return _map_loop(y, lambda t: t * 2.0, tile=TILE)
+
+
+def tile_sizes_shrink_then_grow(x):
+    """Three loops over one dim with tile sizes BIG_TILE, TILE, BIG_TILE."""
+    _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
+    y = _map_loop(x, torch.nn.functional.gelu, tile=BIG_TILE)
+    z = _map_loop(y, lambda t: t * 2.0, tile=TILE)
+    return _map_loop(z, lambda t: t + 1.0, tile=BIG_TILE)
+
+
+def nested_over_the_declared_dim(outer_tile, inner_tile):
+    """An outer loop around an inner loop, both over the declared dim.
+
+    The shape of a query loop around a key loop: each outer tile adds the
+    column maximum of the whole tensor, which the inner loop carries.
+    """
+
+    def fn(x):
+        _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
+
+        def outer_body(_carry, tiles):
+            x_t, x_whole = tiles
+
+            def inner_body(col_max, inner):
+                (k_t,) = inner
+                return torch.maximum(
+                    col_max, torch.amax(k_t, dim=0, keepdim=True)
+                ), None
+
+            init = torch.full(
+                (1, COLS), float("-inf"), dtype=x_t.dtype, device=x_t.device
+            )
+            col_max, _ = for_each_tile(
+                inner_body, (x_whole,), dims=(0,), tile_size=inner_tile, init=init
+            )
+            return None, x_t + col_max
+
+        _carry, out = for_each_tile(
+            outer_body, (x, x), dims=(0, None), tile_size=outer_tile, out_dim=0
+        )
+        return out
+
+    return fn
 
 
 def op_outside_loop(x):
@@ -191,6 +243,11 @@ def _gelu_ref(x, rows):
     return torch.nn.functional.gelu(x[:rows].float())
 
 
+def _plus_col_max_ref(x, rows):
+    rows_x = x[:rows].float()
+    return rows_x + rows_x.amax(dim=0, keepdim=True)
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
@@ -203,15 +260,17 @@ class _Base(unittest.TestCase):
 class TestMultiLoop(_Base):
     """One graph, one kernel, right values at every size, layout unchanged."""
 
-    def _run_every_size(self, fn, reference, *, kernels=1, cols=COLS):
+    def _run_every_size(
+        self, fn, reference, *, kernels=1, cols=COLS, spec=SPEC, sizes=SIZES
+    ):
         counters.clear()
         x = torch.randn(MAX_ROWS, cols, dtype=torch.float16)
-        y = _declare(x)
+        y = _declare(x, spec)
         layout = str(get_spyre_tensor_layout(y))
 
         with fresh_cache(), spyre_config.patch({"spyre_kernel_cache": True}):
             compiled = torch.compile(fn, backend="inductor", fullgraph=True)
-            for rows in SIZES:
+            for rows in sizes:
                 if y.size(0) != rows:
                     y.resize_((rows, cols))
                 out = compiled(y).cpu().float()
@@ -238,6 +297,62 @@ class TestMultiLoop(_Base):
     def test_sibling_loops_same_tile_size(self):
         self._run_every_size(
             sibling_loops, lambda x, rows: _gelu_ref(x, rows) * 2.0, kernels=2
+        )
+
+    def test_sibling_loops_different_tile_sizes(self):
+        """Tile sizes TILE and BIG_TILE on one dim, granularity BIG_TILE.
+
+        The dimension's parameter declares the lcm of the tile sizes, and each
+        loop keeps its own step.
+        """
+        self._run_every_size(
+            tile_sizes_differ,
+            lambda x, rows: _gelu_ref(x, rows) * 2.0,
+            kernels=2,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
+    def test_nested_loops_larger_outer_tile(self):
+        """An outer loop with tile BIG_TILE around an inner loop with tile TILE."""
+        self._run_every_size(
+            nested_over_the_declared_dim(BIG_TILE, TILE),
+            _plus_col_max_ref,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
+    def test_nested_loops_smaller_outer_tile(self):
+        """An outer loop with tile TILE around an inner loop with tile BIG_TILE."""
+        self._run_every_size(
+            nested_over_the_declared_dim(TILE, BIG_TILE),
+            _plus_col_max_ref,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
+    def test_a_smaller_tile_after_a_larger_one(self):
+        """Tile sizes BIG_TILE, then TILE, on one dim, granularity BIG_TILE.
+
+        The second loop's trip count reaches the bundle as 2 * (s // 128),
+        which is read by its value as a step of TILE.
+        """
+        self._run_every_size(
+            tile_sizes_shrink,
+            lambda x, rows: _gelu_ref(x, rows) * 2.0,
+            kernels=2,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
+    def test_tile_sizes_shrink_then_grow(self):
+        """Tile sizes BIG_TILE, TILE, then BIG_TILE again, on one dim."""
+        self._run_every_size(
+            tile_sizes_shrink_then_grow,
+            lambda x, rows: _gelu_ref(x, rows) * 2.0 + 1.0,
+            kernels=3,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
         )
 
     def test_sibling_loops_second_reads_the_original_too(self):
@@ -299,20 +414,6 @@ class TestCompileRefusals(_Base):
         y = _declare(x, spec)
         y.resize_((rows, COLS))
         return y
-
-    def test_loops_with_different_tile_sizes_are_refused(self):
-        """Tile sizes 64 and 128 on one dim, declared with granularity 128.
-
-        Both divide the granularity, yet the compile refuses because a bundle
-        has one parameter per dimension.
-
-        TODO(#7034): the refusal is stricter than needed. When it is lifted,
-        this becomes a positive test.
-        """
-        y = self._declared_at(ROWS, BIG_SPEC)
-        compiled = torch.compile(tile_sizes_differ, backend="inductor", fullgraph=True)
-        with pytest.raises(InductorError, match=DIFFERENT_TILES_MSG):
-            compiled(y)
 
     def test_an_op_over_the_declared_dim_outside_any_loop_is_refused(self):
         y = self._declared_at(ROWS)

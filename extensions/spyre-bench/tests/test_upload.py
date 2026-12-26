@@ -97,6 +97,23 @@ def test_the_sealed_bundle_drops_the_engines_trust_claim_and_the_redacted_names(
     assert "runner" not in meta and meta["trust"] == "lab" and '"run.trust"' not in body
 
 
+def test_the_tiers_offered_are_the_ingests_benchmark_tiers(real_ingest):
+    """The choices are a literal here (argparse builds them before the adapter is known), so this
+    is what stops them drifting from the tiers the receiving side would accept."""
+    assert set(upload.TEST_TYPES) == set(real_ingest.BENCHMARK_TEST_TYPES)
+
+
+@pytest.mark.parametrize("tier", ("svt", "fvt-static"))
+def test_a_measuring_suite_stage_seals_at_its_own_tier(run_dir, real_ingest, monkeypatch, capsys, tier):
+    """torch-spyre#7437: an SVT/FVT leg that measures uploads under its tier, not as perf."""
+    sent(monkeypatch)
+    assert upload.main([str(run_dir), "--json", "--test-type", tier]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    with tarfile.open(doc["bundle"]) as t:
+        meta = json.loads(t.extractfile("bundle.json").read())
+    assert (doc["status"], meta["test_type"]) == ("dry-run", tier)
+
+
 def test_apply_puts_the_bundle_in_the_inbox_and_prints_the_receipt(run_dir, real_ingest, monkeypatch, capsys):
     calls = sent(monkeypatch)
     monkeypatch.setenv("ARTIFACTORY_BASE_URL", "https://art.example.com/artifactory")

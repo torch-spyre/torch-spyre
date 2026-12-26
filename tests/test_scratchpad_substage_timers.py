@@ -213,6 +213,8 @@ class TestCpSatSolveStage(TestCase):
         solver.Solve.return_value = "OPTIMAL_SENTINEL"
         solver.StatusName.return_value = "OPTIMAL"
         solver.WallTime.return_value = 1.2345
+        # A real solver's default: no time limit.
+        solver.parameters.max_time_in_seconds = float("inf")
         # `buffers` has to be a real sequence: MemoryPlanSolver.__init__ sets it
         # to list(buffers), and a bare Mock attribute has no len().
         this = mock.Mock(spec=solver_cls)
@@ -244,6 +246,7 @@ class TestCpSatSolveStage(TestCase):
         solver = mock.Mock()
         solver.StatusName.return_value = "FEASIBLE"
         solver.WallTime.return_value = 0.5
+        solver.parameters.max_time_in_seconds = float("inf")
         this = mock.Mock(spec=solver_cls)
         this.buffers = []
 

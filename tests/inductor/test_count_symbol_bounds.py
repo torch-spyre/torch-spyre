@@ -301,6 +301,48 @@ class TestTheProducer(unittest.TestCase):
         with V.set_graph_handler(_graph_with_upper(sympy.Integer(MAX))):
             self.assertEqual(symbolic_count_bounds(_sym() * 3), {})
 
+    def test_a_chained_tiling_carries_its_own_step(self):
+        """Tile 128, then TILE: the second loop's count is 2 * (s // 128)."""
+        count = 2 * FloorDiv(_sym(), 2 * TILE)
+        graph = _graph_with_upper(sympy.Integer(MAX))
+
+        with (
+            declared_dims({SYM: (2 * TILE, MAX, 2 * TILE)}),
+            V.set_graph_handler(graph),
+        ):
+            bounds = symbolic_count_bounds(count)
+
+        self.assertEqual(bounds, {SYM: (MAX, TILE)})
+
+    @expects_raise
+    def test_a_chained_tiling_refuses_a_declared_size_it_miscounts(self):
+        """Granularity TILE declares size TILE, where 2 * (s // 128) is 0.
+
+        The device would run TILE / TILE = 1 trip there, so the count and the
+        device would disagree without a word. The message names the fix.
+        """
+        count = 2 * FloorDiv(_sym(), 2 * TILE)
+        graph = _graph_with_upper(sympy.Integer(MAX))
+
+        with declared_dims({SYM: (TILE, MAX, TILE)}), V.set_graph_handler(graph):
+            with self.assertRaises(Unsupported) as cm:
+                symbolic_count_bounds(count)
+
+        msg = str(cm.exception)
+        self.assertIn(f"declared size {TILE}", msg)
+        self.assertIn(f"multiple of {2 * TILE}", msg)
+
+    def test_a_single_tiling_skips_the_per_size_check(self):
+        """A plain s // tile keeps today's behaviour: a declared size off the
+        tile is refused when called, not at compile time (see
+        test_tile_size_not_dividing_the_granularity_pins_current_behaviour)."""
+        graph = _graph_with_upper(sympy.Integer(MAX))
+
+        with declared_dims({SYM: (TILE, MAX, TILE)}), V.set_graph_handler(graph):
+            bounds = symbolic_count_bounds(FloorDiv(_sym(), 2 * TILE))
+
+        self.assertEqual(bounds, {SYM: (MAX, 2 * TILE)})
+
     def test_no_shape_env_carries_nothing(self):
         with V.set_graph_handler(_graph_with_upper(None, shape_env=False)):
             self.assertEqual(symbolic_count_bounds(FloorDiv(_sym(), TILE)), {})

@@ -64,7 +64,7 @@ from torch.utils._ordered_set import OrderedSet
 from .errors import Unsupported
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops
-from .loop_node import move_before
+from .loop_node import all_ops, flat_view, move_before
 from .pass_utils import (
     _find_indirect_index_bufs,
     concretize_expr,
@@ -360,7 +360,7 @@ def _in_loop(op: Operation) -> bool:
 
 def fold_shared_indirect_dims(graph: GraphLowering) -> None:
     """Fold each shared index/value loop dim into the index (see module doc)."""
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         plan = _plan_fold(graph, op)
@@ -391,7 +391,7 @@ def fold_shared_indirect_dims(graph: GraphLowering) -> None:
         replace_computed_buffer_body(
             op,
             op.data,
-            graph.operations,
+            flat_view(graph.operations),
             pass_name="fold_shared_indirect_dims",
             reason=f"fold shared dim into index {plan.index_name} -> {rows_name}",
         )

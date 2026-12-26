@@ -346,6 +346,56 @@ class _GatherScenarios:
             lambda x, i: torch.index_select(x, 0, i), x, i, expect=GATHER_OP_SPEC
         )
 
+    def _index_select_by_row(self, row, Q, computed=False):
+        """index_select by one row of a [3, Q] index (M-RoPE's T/H/W positions).
+
+        Past one int64 index stick (Q > 32) the default layout puts the row dim
+        between the index sticks, so the index is laid out with its rows
+        outermost: a graph input by a relayout copy, a computed index by a
+        relabel. The computed index is i + 1, as inductor folds i + 0 away.
+        """
+        M = 4096
+        x = self.to_spyre(torch.rand(M, 64, dtype=torch.float16))
+        # Below M - 1, so that i + 1 is still a row of x.
+        i = torch.randint(0, M - 1, (3, Q), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"M": M, "N": 64})
+        self.name_dims(i, {"P": 3, "Q": Q})
+
+        def kernel(x, i):
+            return torch.index_select(x, 0, (i + 1)[row] if computed else i[row])
+
+        self._stage_and_e2e(kernel, x, i, expect=GATHER_OP_SPEC)
+
+    def test_index_select_by_row_of_2d_index(self):
+        self._index_select_by_row(1, Q=64)
+
+    def test_index_select_by_first_row_of_2d_index(self):
+        self._index_select_by_row(0, Q=64)
+
+    def test_index_select_by_last_row_of_2d_index(self):
+        self._index_select_by_row(2, Q=64)
+
+    def test_index_select_by_row_of_2d_index_non_stick_aligned(self):
+        self._index_select_by_row(1, Q=40)
+
+    def test_index_select_by_row_of_computed_2d_index(self):
+        self._index_select_by_row(1, Q=64, computed=True)
+
+    def test_index_select_by_row_of_2d_index_48_entries(self):
+        """Q=48 faulted the card on an older main while 40 and 56 passed."""
+        self._index_select_by_row(1, Q=48)
+
+    def test_index_select_by_row_of_int32_slot_table(self):
+        """torch-spyre#3851: a page's slots, row 0 of an [8, 64] int32 table,
+        gathered from a source whose rows span two sticks."""
+        src = self.to_spyre(torch.rand(512, 8, 128, dtype=torch.float16))
+        table = torch.randint(0, 512, (8, 64), dtype=torch.int32).to("spyre")
+        self.name_dims(src, {"A": 512, "B": 8, "C": 128})
+        self.name_dims(table, {"P": 8, "Q": 64})
+        self._stage_and_e2e(
+            lambda s, t: s.index_select(0, t[0]), src, table, expect=GATHER_OP_SPEC
+        )
+
     @pytest.mark.skip(
         reason=(
             "backend compiler SIGABRT: std::fmod(dsDim, size) == 0 in "
@@ -1136,7 +1186,7 @@ class _GatherMulticoreScenarios:
     # absent. An index of fewer sticks than cores is laid out one entry per stick
     # first, so c0 splits per entry; a longer one splits in whole sticks, and a
     # partial last stick stays unsplit, since the last core would read the index's
-    # padding lanes as rows (expected_gather_entry_split). c1 always stays unsplit.
+    # padding lanes as rows (expected_entry_split). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already
@@ -1307,13 +1357,11 @@ class _GatherMulticoreScenarios:
         self.assert_gather_entry_split(source_codes[0], index_size=1000, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
-    def test_work_division_partial_stick_unsplit_by_indirect_rule(self):
-        """The indirect-access rule alone keeps a partial-stick entry dim unsplit.
-
-        The planner sees a gather's only direct input, the index, whose stick dim
-        differs from the output's, so the restickify-padding rule also blocks the
-        dim. With that rule disabled the entry dim must still stay on one core. The
-        index is not spread here, which would leave no partial stick to guard.
+    def test_work_division_partial_stick_split_by_entry_rule(self):
+        """With the restickify-padding rule disabled, a partial-stick entry dim is
+        limited only by the per-core entry rule: 40 entries split 5 ways at 8 cores
+        (8 entries per core), and stay unsplit at 4 cores, where no divisor of 40
+        gives a per-core count the backend accepts. The index is not spread here.
         """
 
         def make():
@@ -1335,7 +1383,7 @@ class _GatherMulticoreScenarios:
             _, source_codes = run_and_get_code(
                 torch.compile(self._gather_fn, dynamic=False), *make()
             )
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=40, data_size=64)
 
     # -- index padding: lanes past the index length are never dereferenced --
     def _gather_with_index_padding(self, dtype, pad):

@@ -290,6 +290,22 @@ def _loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
     return step
 
 
+class LoopVariablePairingError(RuntimeError):
+    """An op's loop variables cannot be paired with the levels of its loop nest, so
+    its advances cannot be read from an index."""
+
+
+def loop_variables(op) -> list[sympy.Symbol]:
+    """``op``'s loop variables, outermost first: the ``dim_hints`` entries that carry
+    a ``loop_var_range``. An ordinary iteration-symbol hint is not one.
+    """
+    return [
+        h.loop_var
+        for h in getattr(op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    ]
+
+
 def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     """An op's advance per level: the coefficient of each loop variable in
     ``dep.index``, in host elements. The loop variables are the ``dim_hints``
@@ -304,22 +320,18 @@ def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     did before part A. Otherwise the count must equal the loop depth, else the
     pairing of variable to level is unknown and nothing here can guess it.
     """
-    variables = [
-        h.loop_var
-        for h in getattr(op, "dim_hints", None) or ()
-        if h.loop_var is not None and h.loop_var_range is not None
-    ]
+    variables = loop_variables(op)
     depth = loop_depth(op)
     if not variables:
         if strict_loop_vars(op):
-            raise RuntimeError(
+            raise LoopVariablePairingError(
                 f"{op.get_operation_name() if hasattr(op, 'get_operation_name') else op} "
                 f"is made by the loop-tiling lowering but lists none of its {depth} "
                 "loop variable(s): its advances cannot be read from the index"
             )
         return (sympy.S.Zero,) * depth
     if len(variables) != depth:
-        raise RuntimeError(
+        raise LoopVariablePairingError(
             f"{op.get_operation_name() if hasattr(op, 'get_operation_name') else op} "
             f"has {depth} loop level(s) but {len(variables)} loop variable "
             "hint(s): its advances cannot be read from the index"
@@ -350,6 +362,24 @@ def read_advance(op: Operation, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     return _index_advance(op, dep)
 
 
+def loop_term(op: Operation, dep: MemoryDep) -> sympy.Expr:
+    """The part of ``dep``'s index that moves with ``op``'s loops.
+
+    ``sum(step_l * var_l)`` over the levels, with the steps :func:`read_advance`
+    reads and ``var_l`` from :func:`loop_variables`; zero when ``op`` is in no loop
+    or ``dep`` does not advance. ``dep`` is an access of ``op``'s index space, but
+    need not be among its current reads: a pass that has already redirected the
+    load asks with the read it replaced. Raises as :func:`read_advance` does for an
+    advance that cannot be read.
+    """
+    if not is_looped(op):
+        return sympy.S.Zero
+    steps = _index_advance(op, dep)
+    return sum(
+        (step * var for step, var in zip(steps, loop_variables(op))), sympy.S.Zero
+    )
+
+
 def output_advance(op: Operation) -> tuple[sympy.Expr, ...]:
     """Host-element advance per trip of ``op``'s write, one per level.
 
@@ -362,6 +392,52 @@ def output_advance(op: Operation) -> tuple[sympy.Expr, ...]:
     if dep is None:
         return ()
     return _index_advance(op, dep)
+
+
+def access_advance(op: Operation, dep) -> tuple[sympy.Expr, ...]:
+    """Host-element advance per trip of one access of ``op``, one per level.
+
+    ``dep`` is one of ``op``'s reads or its write. ``()`` for an op in no loop.
+    :func:`read_advance` and :func:`output_advance` are this for a read matched to
+    ``op``'s reads and for its first write. Raises as they do.
+    """
+    if not is_looped(op):
+        return ()
+    return _index_advance(op, dep)
+
+
+def access_transfers(op: Operation, dep) -> sympy.Expr:
+    """How many times ``op`` transfers what ``dep`` addresses over its loop nest.
+
+    ``dep`` is one of ``op``'s reads or its write. An access is transferred again at
+    every level at which it does not advance, and walked (transferred once) at a level
+    at which it does, so the count is the product of the trip counts of the levels at
+    which its advance (:func:`access_advance`) is zero. 1 for
+    an op in no loop. Exact: a symbolic trip count stays symbolic.
+
+    The loop variable is the only thing that moves an address from trip to trip. A
+    loop's ``tiled_dims`` say which dims it tiles, but a looped op's ranges are
+    already one tile, so the tiled dim's own symbol spans that tile and does not
+    advance: a body temporary indexed by it alone is the same addresses every trip.
+
+    Raises as :func:`read_advance` does: ``Unsupported`` for a non-affine use of a
+    loop variable or a symbolic step, :class:`LoopVariablePairingError` when the
+    variables cannot be paired with the levels. A caller that prices rather than
+    compiles decides what a refusal costs.
+    """
+    levels = repeating_levels(op, access_advance(op, dep))
+    return sympy.Mul(*(level.trip_count for level in levels))
+
+
+def repeating_levels(op: Operation, advances) -> tuple[LoopLevel, ...]:
+    """The levels of ``op``'s nest at which an access whose per-level advance is
+    ``advances`` (:func:`access_advance`) does not move, outermost first. The access
+    is transferred again at each of them; :func:`access_transfers` is the product of
+    their trip counts. For a caller that also needs ``advances`` and so reads them
+    once."""
+    return tuple(
+        level for level, step in zip(enclosing_loops(op), advances) if step == 0
+    )
 
 
 def read_advances_anywhere(

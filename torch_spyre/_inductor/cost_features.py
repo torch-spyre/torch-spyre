@@ -31,18 +31,30 @@ from .cost_model import (
     _select,
     max,
 )
-from .loop_facts import enclosing_loops, in_built_node, is_looped
+from .errors import Unsupported
+from .loop_facts import (
+    LoopVariablePairingError,
+    access_advance,
+    enclosing_loops,
+    in_built_node,
+    is_looped,
+    repeating_levels,
+)
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
-from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
+from .pass_counters import (
+    ACCESS_ADVANCE_REFUSALS,
+    COUNTERS,
+    DEVICE_COORDINATES_REQUESTS,
+)
 from .pass_utils import (
-    _build_indirect_store_subs,
     apply_splits_from_index_coeff,
     device_coordinates,
+    estimated_transfers,
+    indirect_info_from_op,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
     op_read_writes,
-    trip_count_estimate,
 )
 
 logger = get_logger("cost_model")
@@ -282,76 +294,6 @@ def _loop_features(
     )
 
 
-def _tiled_symbols_per_level(op):
-    """Per NESTING LEVEL, the set of loop symbols that level tiles.
-
-    ``LoopMember`` stores the tiled dims as HOST-RANGE indices, one list per level
-    (``loop_tiled_dims`` for output dims, ``loop_tiled_reduction_dims`` for reduction
-    dims), while the index expressions are written in iteration-space symbols. The
-    iteration space SKIPS unit-size ranges, so a host index must be mapped through the
-    non-unit ranges to reach the right symbol -- the same ``host_to_it`` correction
-    ``spyre_kernel.py`` applies when it builds ``tiled_syms``.
-
-    Returns ``[(trip, {symbols}), ...]`` outermost-first, or ``[]`` when the op is not
-    coarse-tiled.
-
-    IR-verified on ``mm_nested_m_k`` (M outer, K inner)::
-
-        loop_count               = [2, 4]
-        loop_tiled_dims          = [[0], []]      # level 0 tiles output dim 0 -> i0
-        loop_tiled_reduction_dims= [[],  [0]]     # level 1 tiles reduction dim 0 -> r0_0
-    """
-    loops = enclosing_loops(op)
-    counts = [level.trip_count for level in loops]
-    out_lv = [list(level.tiled_dims) for level in loops]
-    red_lv = [list(level.tiled_reduction_dims) for level in loops]
-    n_levels = len(loops)
-    if not n_levels:
-        return []
-    try:
-        data = op.data
-        ranges = list(getattr(data, "ranges", []) or [])
-        rranges = list(getattr(data, "reduction_ranges", []) or [])
-        it_syms = list(iteration_space_from_op(op).keys())
-    except Exception:  # noqa: BLE001 - best-effort feature extraction
-        return []
-
-    # host-range index -> iteration-space position, skipping unit-size ranges.
-    def _host_to_it(rs, offset):
-        m, pos = {}, offset
-        for host_idx, r in enumerate(rs):
-            if _int(r, 1) != 1:
-                m[host_idx] = pos
-                pos += 1
-        return m, pos
-
-    out_map, n_out = _host_to_it(ranges, 0)
-    red_map, _ = _host_to_it(rranges, n_out)
-
-    levels = []
-    for lv in range(n_levels):
-        syms = set()
-        declared = 0
-        for h in out_lv[lv] if lv < len(out_lv) else []:
-            declared += 1
-            p = out_map.get(_int(h, -1))
-            if p is not None and p < len(it_syms):
-                syms.add(it_syms[p])
-        for h in red_lv[lv] if lv < len(red_lv) else []:
-            declared += 1
-            p = red_map.get(_int(h, -1))
-            if p is not None and p < len(it_syms):
-                syms.add(it_syms[p])
-        trip = trip_count_estimate(counts[lv]) if lv < len(counts) else 1
-        # ``declared`` is kept separate from ``syms`` so the two ways a level can end up
-        # with no symbols are not conflated: an op that tiles NOTHING at this level
-        # (declared == 0) is loop-invariant there and every arg repeats, whereas a level
-        # whose declared dims could not be resolved to symbols is unknown and must not
-        # be guessed. See _loop_factor_for_index.
-        levels.append((trip, syms, declared))
-    return levels
-
-
 def _dep_index(dep):
     """A dependency's index, or None for one without (``StarDep`` raises, ``WeakDep``
     has no attribute)."""
@@ -361,77 +303,68 @@ def _dep_index(dep):
         return None
 
 
-def _level_loop_vars(op, levels) -> list:
-    """The ``for_each_tile`` loop variable of each level of ``levels``, or ``None``.
+def _committed_access(op, dep) -> tuple[int, bool]:
+    """``(loop_factor, advances_with_loop_var)`` of one access of an op in a
+    committed loop nest.
 
-    The ``for_each_tile`` lowering stamps one ``LoopMember`` level per nesting
-    level, outermost first, and appends one ``DimHint(loop_var, loop_var_range=trip)``
-    per level in the same order, so the i-th hint carrying a ``loop_var_range`` (read
-    through ``loop_var_ranges_from_dim_hints``) is the loop variable of level i.  Each
-    variable is paired to its level by position and its range is checked against the
-    level's trip count; pairing by trip count alone would give two nested loops of
-    equal trip count each other's variable.  When the hint count and the level count
-    differ (the loop info also comes from another source) nothing is paired, which
-    keeps the previous price; a debug line records it.
+    The factor is :func:`pass_utils.estimated_transfers` of the levels at which
+    the access does not advance (:func:`loop_facts.repeating_levels`): the rule of
+    :func:`loop_facts.access_transfers`, each level's trip count estimated on its
+    own, the same count the LX planner's served reads use. The flag says whether
+    some level's loop variable moves the access, which is what loop delivery
+    needs.
+
+    In a committed loop the loop variable is what moves an address: only
+    ``for_each_tile_lowering`` and ``loop_tiling_lowering`` stamp a loop, the
+    first on body ops traced one tile at a time, the second (``strict_loop_vars``)
+    with one hinted variable per level, a missing one raising.
+
+    Where the advance cannot be read (``Unsupported`` for a non-affine use of a
+    loop variable or a symbolic step, ``LoopVariablePairingError`` when the
+    variables cannot be paired with the levels), the access is priced as
+    re-transferred at every level and not loop-delivered, counted in
+    ``ACCESS_ADVANCE_REFUSALS`` and warned once. This is a price, not a compile:
+    it must not fail one. Any other error propagates.
     """
-    loop_vars = list(loop_var_ranges_from_dim_hints(op).items())
-    if len(loop_vars) != len(levels):
-        if loop_vars:
-            logger.debug(
-                "%s: %d for_each_tile loop variables for %d loop levels; "
-                "loop-variable reads keep the tiled-dim price",
-                getattr(op, "get_name", lambda: "?")(),
-                len(loop_vars),
-                len(levels),
-            )
-        return [None] * len(levels)
-    return [
-        var if _int(var_range, -1) == trip else None
-        for (trip, _syms, _declared), (var, var_range) in zip(levels, loop_vars)
-    ]
+    try:
+        advances = access_advance(op, dep)
+    except (Unsupported, LoopVariablePairingError) as e:
+        if COUNTERS.enabled:
+            COUNTERS.bump(ACCESS_ADVANCE_REFUSALS)
+        warn_once(
+            logger,
+            "access_advance_refused",
+            "%s: the advance of %s cannot be read (%s); priced as re-transferred "
+            "every trip (further refusals are counted in %s)",
+            getattr(op, "get_name", lambda: "?")(),
+            getattr(dep, "index", dep),
+            e,
+            ACCESS_ADVANCE_REFUSALS,
+        )
+        levels = enclosing_loops(op)
+        advances = ()
+    else:
+        levels = repeating_levels(op, advances)
+    factor = estimated_transfers(levels)
+    return factor, any(step != 0 for step in advances)
 
 
-def _loop_var_advances(index, loop_vars) -> list[bool]:
-    """Per level: does a dependency at ``index`` advance with that level's loop?
+def _candidate_loop_factor(index, levels) -> int:
+    """How many times traffic at ``index`` is transferred under a candidate tiling.
 
-    Only a level with a paired loop variable can say yes, by the lowering's own rule:
-    the address advances iff the index has a nonzero coefficient on the loop
-    variable (the tiled dims of every level are handled by ``_loop_factor_for_index``
-    itself).  A loop variable that is merely a free symbol of the index does not
-    advance the address; the tested example is the synthetic index
-    ``4096*FloorDiv(u0, 2)`` (coefficient 0).
-    """
-    advances = []
-    for lv, var in enumerate(loop_vars):
-        if var is None:
-            advances.append(False)
-        else:
-            try:
-                advances.append(sympy.sympify(index).coeff(var) != 0)
-            except Exception:  # noqa: BLE001 - best-effort feature extraction
-                advances.append(False)
-    return advances
+    The same rule as :func:`loop_facts.access_transfers` (an access is transferred
+    again at every level at which it does not advance), read in the candidate's own
+    terms. A candidate prices an op the solver has not put in a loop yet, so there
+    is no loop variable and no ``LoopProgram`` to ask. The op is still untiled: its
+    ranges span the whole extent, and the loop the candidate would build moves the
+    access exactly when the index carries a symbol the candidate tiles. ``levels``
+    is :func:`_candidate_tiling`'s, one ``(count, {symbol}, 1)`` per tiled symbol::
 
+        factor = prod(count[L] for each level L whose symbol the index lacks)
 
-def _loop_factor_for_index(index, levels, advances=None) -> int:
-    """How many times traffic at ``index`` is transferred over the whole loop nest.
-
-    An operand is re-transferred at a level whose tiled symbols do NOT appear in its
-    index (it is re-entered at the same address each iteration of that level), and is
-    walked -- transferred once in total -- at a level whose tiled symbol it does carry.
-    So the multiplier is the PRODUCT over levels::
-
-        factor = prod( trip[L] if index has no tiled symbol of level L else 1 )
-
-    A single per-op scalar cannot express this: ``mm_nested_m_k``'s OUTPUT advances at
-    level 0 (its index has ``i0``) and repeats at level 1 (no ``r0_0``), giving 1*4 = 4,
-    while its B operand does the opposite, giving 2*1 = 2. IR-verified factors for that
-    op at t=4 are out=4, A=1, B=2 -- the extractor previously emitted 1/1/1.
-
-    ``advances`` (optional, one bool per level, from ``_loop_var_advances``) marks the
-    levels at which the arg's address advances with a ``for_each_tile`` loop variable
-    rather than a tiled dim of this op -- one expert's slice of an expert bank, one KV
-    page -- so the arg is walked there too.
+    The product does not depend on the levels' order. A committed loop does not
+    read it this way: there the op's ranges are one tile, and only the loop
+    variable moves an address.
     """
     if not levels:
         return 1
@@ -440,18 +373,7 @@ def _loop_factor_for_index(index, levels, advances=None) -> int:
     except Exception:  # noqa: BLE001
         return 1
     factor = 1
-    for lv, (trip, syms, _declared) in enumerate(levels):
-        if advances is not None and advances[lv]:
-            continue
-        # An arg REPEATS at a level whenever that level's tiled symbols are absent from
-        # its index -- for EITHER reason:
-        # * the level tiles nothing this op has (`coarse_tile_fill` / `_combine`, whose
-        # level names a dim they do not iterate), or * the level tiles a dim this
-        # arg's address does not depend on (matmul B under M-tiling). Both mean the same
-        # physical thing: the op re-enters the same address each iteration of that
-        # level. An earlier version guarded this with `if syms`, which silently dropped
-        # the first case and under-counted one K-tiled bundle 552 MB -> 216 MB, moving
-        # the control op from -6.3 % to -64.2 %.
+    for trip, syms, _declared in levels:
         if not (syms & free):
             factor *= trip
     return factor
@@ -474,8 +396,8 @@ def _candidate_tiling(op, tiling: Mapping):
     that tiles them -- the tiling sibling of ``work_slices``, and like it keyed
     on iteration symbols, with counts that may be the solver's symbols. Returns
     ``(levels, loop_trip, tiles_reduction_dim, tiles_output_dim, output_tiles)``,
-    ``levels`` in :func:`_tiled_symbols_per_level`'s form: one level per tiled
-    variable, which is enough for :func:`_loop_factor_for_index`, whose factor
+    ``levels`` is one ``(count, {symbol}, 1)`` per tiled variable, which is
+    enough for :func:`_candidate_loop_factor`, whose factor
     is a product over levels and so does not depend on their nesting order.
     ``output_tiles`` is the product of the counts on output variables.
 
@@ -866,13 +788,43 @@ def _operand_read_geometry(op, dep, work_slices, candidate_work_slices=None):
         return None, None
 
 
-def _read_run_bytes(op, read, work_slices=None):
-    """Bytes in one core's contiguous device run of ``read``, else None.
+def _batch_symbols(op, rw, it_space) -> set:
+    """Iteration symbols of a batched matmul's batch dims: written, and read by
+    both operands. A plain matmul has none (M, N and K each miss one of the
+    three), and so does a 3d-2d projection, whose weight has no batch dim."""
+    reads = list(rw.reads)
+    if len(reads) != 2 or len(rw.writes) != 1:
+        return set()
+    indices = [_dep_index(dep) for dep in reads]
+    write_index = _dep_index(next(iter(rw.writes)))
+    # Unknown dependencies cannot prove a batch axis. Do not silently drop
+    # one and classify the remaining reads as a complete pair of operands.
+    if write_index is None or any(index is None for index in indices):
+        return set()
+    indexed = [index.free_symbols for index in indices]
+    return {
+        symbol
+        for symbol, size in it_space.items()
+        if symbol in write_index.free_symbols
+        and all(symbol in symbols for symbols in indexed)
+        and sympy.sympify(size).is_Integer
+        and int(size) > 1
+    }
+
+
+def _read_runs_bytes(op, read, work_slices=None, *, include_batch=False):
+    """Plain and per-batch contiguous read runs in bytes, or None if unproven.
 
     The burst a core's DMA can issue for this operand: the run ends at the
     innermost split axis or a physical stride gap. Same geometry as
     ``_transport_read_geometry``, for any single read of any op, so the burst
     pricing reaches matmul operands and pointwise inputs too.
+
+    ``include_batch`` also measures the run inside one batch element of a batched
+    matmul (``_batch_symbols``), which the kernel loads one at a time: every
+    batch dim counts as split down to one element. A value cache stored
+    cache-position-first, ``[S, H, D]``, is one contiguous run across all
+    heads, but each head's ``[S, D]`` operand is ``S`` runs of ``D`` elements.
     """
     try:
         from torch._inductor.virtualized import V
@@ -883,15 +835,27 @@ def _read_run_bytes(op, read, work_slices=None):
         it_space = iteration_space_from_op(op)
         coords = _read_device_coordinates(src, read, op)
         slices = _work_slices(op, write.index, read.index, it_space, work_slices)
-        run = _contiguous_device_run(
-            coords, src.device_size, it_space, slices, stick_planes=True
+        itemsize = V.graph.get_buffer(read.name).get_dtype().itemsize
+
+        def run_bytes(split):
+            run = _contiguous_device_run(
+                coords, src.device_size, it_space, split, stick_planes=True
+            )
+            return None if run is None else run * itemsize
+
+        # Both estimates share the read/write trace and device coordinates.
+        # Only the contiguous-run proof differs for one batch element.
+        plain = run_bytes(slices)
+        batch = _batch_symbols(op, rw, it_space) if include_batch else set()
+        per_batch = (
+            run_bytes({**slices, **{symbol: it_space[symbol] for symbol in batch}})
+            if batch
+            else None
         )
-        if run is None:
-            return None
-        return run * V.graph.get_buffer(read.name).get_dtype().itemsize
+        return plain, per_batch
     except Exception:  # noqa: BLE001 - best-effort feature extraction
         logger.debug("read run geometry unavailable", exc_info=True)
-        return None
+        return None, None
 
 
 def _matmul_features(
@@ -1105,7 +1069,7 @@ def governing_run_split(source_view, destination_view, device_dims) -> tuple:
     equal run the higher split measured ~3.6x slower). Direction-symmetric, as
     the fitted law requires (8.721 vs 8.701 us with the pair reversed). Shared
     by the extractor here and the solver's candidate enumeration
-    (``lx_relayout.solver_relayout_pair_cost``) so the two paths cannot drift.
+    (``lx_relayout.solver_relayout_pair_price``) so the two paths cannot drift.
     """
     src = _per_core_run(source_view, device_dims)
     dst = _per_core_run(destination_view, device_dims)
@@ -1327,13 +1291,14 @@ def _indirect_write_elems(op, out_elems: int) -> int | None:
             or stick_var in (dep.index - stick_var).free_symbols
         ):
             return None
-        # A slot chosen separately for each column breaks contiguous rows.
-        # The existing helper's unresolved placeholders still contain tmpN;
-        # require actual index loads expressed in known loop variables.
-        slots, _ = _build_indirect_store_subs(op)
+        # A row chosen separately for each column breaks contiguous rows.
+        # Require actual index loads expressed in known loop variables; a
+        # computed or unpaired scatter index has no exact access.
+        symbols = indirect_info_from_op(op).store.symbols
         for symbol in dep.index.free_symbols - set(dep.ranges):
-            load = slots.get(symbol)
-            if not isinstance(load, sympy.Indexed):
+            indirect = symbols.get(symbol)
+            load = None if indirect is None else indirect.access
+            if load is None:
                 return None
             # Check all uses if the same index buffer is read more than once.
             indices = [read.index for read in rw.reads if read.name == load.base.name]
@@ -1442,7 +1407,10 @@ def extract_op_features(
         loop_trip, tiles_red_dim, tiles_out_dim = _loop_features(
             op, program, stands_in_for
         )
-        _levels = _tiled_symbols_per_level(op)
+        _levels = []
+    # In a committed loop nest each access's factor is loop_facts.access_transfers
+    # (``_committed_access``); a candidate tiling reads its levels instead.
+    committed = not sym_tiling and is_looped(op)
     # An arg ADVANCES (factor 1, walks the full tensor once across tiles) when this op
     # tiles a dim the arg traverses: an OUTPUT (pointwise) dim -> all args advance; a
     # REDUCTION dim -> only the reduced input advances. An arg is FIXED (factor L,
@@ -1473,19 +1441,19 @@ def extract_op_features(
         _mem_of_layout(op.get_layout()) == "lx",
     )
 
-    # Per-level loop structure, shared by the output's loop factor (which also scales a
-    # matmul's work) and every read's (see the PER-ARG comment below). ``_levels`` is
-    # set above, from the committed loops or the candidate tiling.
-    _loop_vars = _level_loop_vars(op, _levels) if _levels else []
+    # The output's loop factor, which also scales a matmul's work (see the PER-ARG
+    # comment below for the reads').
     _rw = None
     try:
         _rw = op_read_writes(op)
-        _write_index = next(iter(_rw.writes)).index
+        _write_dep = next(iter(_rw.writes))
+        _write_index = _write_dep.index
     except Exception:  # noqa: BLE001 - best-effort feature extraction
         _write_index = None
-    if _levels and _write_index is not None:
-        _write_advances = _loop_var_advances(_write_index, _loop_vars)
-        out_factor = _loop_factor_for_index(_write_index, _levels, _write_advances)
+    if committed and _write_index is not None:
+        out_factor, _ = _committed_access(op, _write_dep)
+    elif _levels and _write_index is not None:
+        out_factor = _candidate_loop_factor(_write_index, _levels)
     else:  # in no loop (or unreadable index) -> the pre-existing behaviour
         out_factor = _select(tiles_out_dim, 1, loop_trip)
 
@@ -1559,23 +1527,13 @@ def extract_op_features(
         split = _row_split(op, cores, work_slices) or 1
         tile_rows_per_core = _select(tiles_out_dim, rows / split, 0.0)
 
-    # PER-ARG, PER-LEVEL loop factors. An operand is re-transferred at a nesting level
-    # whose tiled symbol its index does NOT contain, and walked (transferred once) at a
-    # level whose symbol it does; the multiplier is the product over levels. See
-    # `_loop_factor_for_index`.
-    #
-    # This replaces two PER-OP scalars that could not express the nested case:
-    #     out_factor = 1 if tiles_out_dim else loop_trip
-    #     in_factor  = 1 if (tiles_out_dim or is_tiled_red) else loop_trip
-    # IR-verified consequences at 4096x2048x2048, t=4 (out / A / B):
-    #     matmul_k_tiling    4 / 1 / 1   -- old rule already correct (and it is the
-    #                                      best-scoring coarse op, 7.9 % RMS)
-    #     matmul_row_tiling  1 / 1 / 4   -- old rule gave B=1; B is invariant in M
-    #     mm_nested_m_k      4 / 1 / 2   -- old rule gave 1/1/1. The OUTPUT advances at
-    #                                      level 0 (index has i0) and repeats at level 1
-    #                                      (no r0_0) => 1*4; B does the opposite => 2*1.
-    # ``_levels``, ``_loop_vars`` and ``out_factor`` are computed above, before the
-    # matmul work, which is scaled by the same ``out_factor``.
+    # PER-ARG, PER-LEVEL loop factors. An operand is re-transferred at every nesting
+    # level at which it does not advance, and walked (transferred once) at a level at
+    # which it does; the multiplier is the product over levels. In a committed loop
+    # nest the level's loop variable is what advances an access
+    # (``loop_facts.access_transfers``); under a candidate tiling it is a tiled
+    # symbol (``_candidate_loop_factor``). The per-op scalars below price an op in no
+    # loop, or an access whose index cannot be read.
     in_factor = _select(tiles_out_dim, 1, _select(is_tiled_red, 1, loop_trip))
 
     # Traffic of an indirect mutation's store (see _indirect_write_elems). Symbolic
@@ -1650,15 +1608,17 @@ def extract_op_features(
             broadcast = n_index_vars < n_out_vars
         except Exception:  # noqa: BLE001
             broadcast = False
-        # One verdict per read and level: does this read's address advance with
-        # that level's loop variable (``_loop_var_advances``)? It sets both the
-        # read's loop factor and its loop-delivery eligibility, so the two prices
-        # cannot disagree about one read.
-        read_advances = (
-            _loop_var_advances(index, _loop_vars)
-            if (_levels and index is not None)
-            else []
-        )
+        # One verdict per read: how often it is transferred, and whether a loop
+        # variable walks it. The same advances set both the read's loop factor and
+        # its loop-delivery eligibility, so the two prices cannot disagree about one
+        # read.
+        if committed and index is not None:
+            in_loop_factor, advances_with_loop_var = _committed_access(op, dep)
+        elif _levels and index is not None:
+            in_loop_factor = _candidate_loop_factor(index, _levels)
+            advances_with_loop_var = False
+        else:
+            in_loop_factor, advances_with_loop_var = in_factor, False
         mem, dims, in_elems, in_logical = _input_traffic(name)
         operand_geometry = (
             _operand_read_geometry(op, dep, work_slices, candidate_work_slices)
@@ -1680,12 +1640,6 @@ def extract_op_features(
                 name,
                 mem == "lx",
             )
-        # Use the same advance verdict for traffic and delivery eligibility.
-        in_loop_factor = (
-            _loop_factor_for_index(index, _levels, read_advances)
-            if (_levels and index is not None)
-            else in_factor
-        )
         # Matmul consumers only: rung-G verified a pointwise broadcast operand
         # loads once per kernel, the relayout sweep measured a bmm operand loading
         # once per replicated core (cost_model.ArgTraffic).
@@ -1702,6 +1656,9 @@ def extract_op_features(
             and not (isinstance(replication, int) and replication == 1)
         ):
             broadcast = True
+        read_run, batch_run = _read_runs_bytes(
+            op, dep, work_slices, include_batch=is_matmul
+        )
         args.append(
             ArgTraffic(
                 name=name,
@@ -1715,16 +1672,9 @@ def extract_op_features(
                 logical=list(in_logical) if in_logical else [],
                 loop_factor=in_loop_factor,
                 is_boundary=(None if graph_inputs is None else name in graph_inputs),
-                # Walked by a for_each_tile variable at some level (the loop-delivery
-                # term also needs loop_factor 1 and a partitioning candidate). A
-                # read walked only by a tiled dim of the op is a coarse-loop read,
-                # which that term leaves out.
-                # Complete stamps decide traffic at coarse levels too. Delivery
-                # remains limited to levels with a paired for_each_tile variable.
-                advances_with_loop_var=any(
-                    advances and var is not None
-                    for advances, var in zip(read_advances, _loop_vars)
-                ),
+                # Walked by a loop variable at some level (the loop-delivery term
+                # also needs loop_factor 1 and a partitioning candidate).
+                advances_with_loop_var=advances_with_loop_var,
                 has_partitioning_candidate=_has_partitioning_candidate(
                     index, candidate_work_slices
                 ),
@@ -1732,11 +1682,10 @@ def extract_op_features(
                 # Proven per-trip matmul geometry takes precedence. Otherwise
                 # retain the general read-burst extraction from main.
                 read_run_bytes=(
-                    operand_geometry[0]
-                    if operand_geometry[0] is not None
-                    else _read_run_bytes(op, dep, work_slices)
+                    operand_geometry[0] if operand_geometry[0] is not None else read_run
                 ),
                 read_tile_elems=operand_geometry[1],
+                batch_run_bytes=batch_run,
             )
         )
 

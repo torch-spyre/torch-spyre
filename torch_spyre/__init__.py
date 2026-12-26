@@ -456,11 +456,19 @@ def _autoload_impl():
     # Increasing the default number of graphs from 8 to 1024
     # to have enough cache space for all eager ops
     # You'll get recursion errors if this is exceeded
-    torch._dynamo.config.cache_size_limit = 1024
+    torch._dynamo.config.recompile_limit = 1024
     # A second, independent cap that dynamo checks before the per-op limit
     # above, so at its default of 256 it caps the cache whatever
-    # cache_size_limit says.
-    torch._dynamo.config.accumulated_cache_size_limit = 1024
+    # recompile_limit says.
+    torch._dynamo.config.accumulated_recompile_limit = 1024
+
+    # torch keeps these for this thread only, so a worker thread that compiles would
+    # run without them.
+    from torch_spyre._thread_config import set_for_all_threads
+
+    set_for_all_threads(
+        torch._dynamo.config, ("recompile_limit", "accumulated_recompile_limit")
+    )
 
     # Report recompiles that break a declared range (TORCH_SPYRE_RECOMPILE_CHECK).
     from torch_spyre._inductor.recompile_check import install_recompile_check

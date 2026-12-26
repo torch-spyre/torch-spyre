@@ -140,14 +140,13 @@ class ScheduledProgram:
         self._alloc_id_of = alloc_id_of or _graph_alloc_id
         self._nodes = list(nodes)
         self._leaves: list[BaseSchedulerNode] = []  # slot order
-        self._steps: list[int] = []  # slot -> index into nodes
         self._snode_of: dict[int, BaseSchedulerNode] = {}  # id(op) -> leaf
         self._loop_of: dict[int, CountedLoopSchedulerNode] = {}  # id(shell) -> loop
         self._extra: dict[int, list[str]] = {}  # id(op) -> scheduler-only reads
         self._names = _Names()
         tree: list[Any] = []
-        for step, snode in enumerate(self._nodes):
-            tree.extend(self._entries(snode, step))
+        for snode in self._nodes:
+            tree.extend(self._entries(snode))
         self._program = LoopProgram(
             tree,
             input_names=tuple(graph_inputs),
@@ -163,12 +162,12 @@ class ScheduledProgram:
 
     # -- construction ---------------------------------------------------------
 
-    def _entries(self, snode: BaseSchedulerNode, step: int) -> list[Any]:
+    def _entries(self, snode: BaseSchedulerNode) -> list[Any]:
         if isinstance(snode, CountedLoopSchedulerNode):
             first = len(self._leaves)
             body: list[Any] = []
             for child in snode.snodes:
-                body.extend(self._entries(child, step))
+                body.extend(self._entries(child))
             shell = self._shell(snode, body)
             self._loop_of[id(shell)] = snode
             if len(self._leaves) > first:
@@ -184,7 +183,7 @@ class ScheduledProgram:
         if isinstance(snode, FusedSchedulerNode):
             out: list[Any] = []
             for child in snode.get_nodes():
-                out.extend(self._entries(child, step))
+                out.extend(self._entries(child))
             return out
         op = snode.node
         if op is None:
@@ -192,7 +191,6 @@ class ScheduledProgram:
                 f"ScheduledProgram: scheduler node {snode.get_name()} has no IR op"
             )
         self._leaves.append(snode)
-        self._steps.append(step)
         self._snode_of[id(op)] = snode
         for ir_name, sched_name in snode.mutation_renames.items():
             self._names.join(ir_name, sched_name)
@@ -289,10 +287,6 @@ class ScheduledProgram:
 
     def slot(self, snode: BaseSchedulerNode) -> int:
         return self._program.slot(snode.node)
-
-    def step_of(self, slot: int) -> int:
-        """Index into ``nodes`` of the direct child that holds ``slot``."""
-        return self._steps[slot]
 
     def loops_of(
         self, snode: BaseSchedulerNode

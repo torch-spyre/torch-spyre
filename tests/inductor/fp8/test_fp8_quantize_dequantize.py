@@ -186,6 +186,8 @@ class TestQuantizeFP8:
             ((4, 128), (slice(1, 3),)),
             ((4, 128), (1,)),
             ((2, 3, 128), (slice(None), slice(1, 2))),
+            ((2, 3, 128), (1,)),
+            ((2, 3, 128), (slice(1, 2),)),
         ],
         ids=[
             "part_of_stick",
@@ -195,14 +197,16 @@ class TestQuantizeFP8:
             "rows",
             "int_index",
             "3d_middle_dim",
+            "3d_int_index",
+            "3d_rows",
         ],
     )
     def test_activation_quantize_slice_cpu_copy(self, shape, index):
         """.cpu() of a slice of a QFP8CH tensor.
 
-        The copy packs the sticks the slice touches, and the EA shuffle is
-        applied to them as if they were the whole tensor. That gives the right
-        elements here, because the QFP8CH interleave stays inside one stick.
+        The copy stages the whole tensor and slices it on the CPU. A direct
+        copy of the slice built dimwise_ea entries that reach past their
+        extent for the 3D selects, and the data conversion failed (#6705).
         """
         x = _make_arange_fp16(shape)
         scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)
@@ -220,29 +224,24 @@ class TestQuantizeFP8:
             (True, (4, 128), (slice(None), slice(0, 64))),
             (True, (4, 256), (slice(None), slice(128, 256))),
             (True, (2, 3, 128), (1,)),
-            (False, (2, 3, 128), (1,)),
-            (False, (2, 3, 128), (slice(1, 2),)),
         ],
         ids=[
             "h2d_rows",
             "h2d_part_of_stick",
             "h2d_whole_sticks",
             "h2d_int_index",
-            "d2h_int_index",
-            "d2h_3d_rows",
         ],
     )
     def test_activation_quantize_slice_copy_raises(self, host2device, shape, index):
-        """Copies of unsupported slices of a QFP8CH tensor are rejected.
+        """H2D copies into a slice of a QFP8CH tensor are rejected.
 
         The copy reorders elements with the DCI's dimwise_ea, which describes
-        the whole device tensor rather than the slice. Every H2D copy into a
-        slice is rejected. A D2H copy is rejected when the entries built for the
-        slice reach past the coordinate space they describe, which would
-        otherwise fail in the data conversion and leave the stream in an error
-        state.
+        the whole device tensor rather than the slice, so every H2D copy into a
+        slice is rejected (it needs a read-modify-write, #3976). D2H copies of
+        slices are staged whole: see test_activation_quantize_slice_cpu_copy.
 
-        TODO: once the EA shuffle supports slices, make this a positive test.
+        TODO(#6705): make this a positive test once flex rebases dimwise_ea
+        onto the compact buffer.
         """
         x = _make_arange_fp16(shape)
         scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)

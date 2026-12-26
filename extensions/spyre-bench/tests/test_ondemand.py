@@ -145,6 +145,30 @@ class Flags(unittest.TestCase):
         with self.assertRaises(od.RequestError):
             od.parse_flags({"reuse": "never"})
 
+    def test_sendnn_additionally_measures_the_old_stack(self):
+        """Additive: the new stack is the measurement, so this only ever adds a second backend."""
+        self.assertFalse(req().sendnn)
+        self.assertNotIn("sendnn", req().to_dict())
+        self.assertNotIn("BENCH_SENDNN", od.bench_env(req(), "spyre-inference"))
+        r = req(sendnn="true")
+        self.assertTrue(r.sendnn)
+        self.assertIs(r.to_dict()["sendnn"], True)
+        self.assertEqual(od.bench_env(r, "spyre-inference")["BENCH_SENDNN"], "true")
+        # What to measure is untouched by asking for a second stack to measure it on.
+        named = od.parse_flags({"bench": "#ops-core", "sendnn": "true"})
+        self.assertEqual(od.bench_env(named, "spyre-inference")["BENCH_SELECTION"], "ops-core")
+        self.assertEqual(od.OnDemandRequest.from_dict(json.loads(json.dumps(r.to_dict()))), r)
+
+    def test_sendnn_is_refused_for_a_score_and_for_a_non_boolean(self):
+        for flags, frag in [
+            ({"sendnn": "yes please"}, "use true or false"),
+            # A quality run scores an answer; there is no second stack to score it on.
+            ({"sendnn": "true", "type": "quality"}, "only applies to a perf run"),
+        ]:
+            with self.subTest(flags), self.assertRaises(od.RequestError) as cm:
+                req(**flags)
+            self.assertIn(frag, str(cm.exception))
+
 
 class Command(unittest.TestCase):
     def test_positional_and_flags(self):

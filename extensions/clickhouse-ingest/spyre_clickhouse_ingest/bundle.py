@@ -257,6 +257,8 @@ def vllm_rows(root: Path, meta: dict) -> list:
             str(root / "results"), perf.get("head_branch", ""), perf.get("head_sha", ""),
             "", "0", meta.get("workflow") or "vLLM Benchmark", 0, arch=meta["arch"],
             model=perf.get("model", ""),
+            # `or`, not a default: an absent key and an empty one both mean the new stack.
+            device=perf.get("device") or "spyre",
         )  # fmt: skip
 
 
@@ -515,7 +517,16 @@ def _ingest_bench(
              "bundle_url": args.bundle_url}  # fmt: skip
     try:
         out = bench_bundle.ingest(
-            client, db, root, meta, aid, rid, props, report, args.dry_run
+            client,
+            db,
+            root,
+            meta,
+            aid,
+            rid,
+            props,
+            report,
+            args.dry_run,
+            env_only=getattr(args, "bench_env_only", False),
         )
     except BundleError:
         raise
@@ -583,8 +594,10 @@ def record_verdict(
 
     append = is_append(props)
     if append:
+        # The insert below writes 'performance' at every tier, so the prior
+        # round is read under that kind, not the one the tier implies.
         state, duration_s = ArtifactWriter.over_prior(
-            client, db, aid, rid, meta["test_type"], state, duration_s
+            client, db, aid, rid, meta["test_type"], state, duration_s, "performance"
         )
     insert_artifact_result(
         client, db, artifact_id=aid, run_id=rid, test_type=meta["test_type"], state=state,
@@ -628,7 +641,7 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
     """The live vLLM leg's v2 rows: benchmarks + benchmark_runs, then its performance verdict."""
     from .client import tables_present
     from .schema import ARTIFACT_RESULTS, BENCHMARK_RUNS, BENCHMARKS
-    from .writer import upload_row_props
+    from .writer import run_level_bundle_props, upload_row_props
 
     if not tables_present(
         client, db, tables=(BENCHMARKS, BENCHMARK_RUNS, ARTIFACT_RESULTS)
@@ -644,7 +657,11 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
             db,
             rows,
             rid,
-            row_props=upload_row_props(props),
+            row_props={
+                **upload_row_props(props),
+                **run_level_bundle_props(props),
+                **vllm.case_props(props),
+            },
             append=is_append(props),
         )
         record_verdict(client, db, meta, aid, rid, props, perf.get("state", "passed"),
@@ -676,12 +693,14 @@ def generic_entries(rows: list) -> list:
 
 def write_generic(client, db, root, meta, aid, rid, props) -> int:
     """Generic benchmark rows (evals, harnesses with no runner format) under the bundle's own
-    component, then its verdict: the tier is perf or quality, the result_kind performance."""
+    component, then its verdict: any benchmark tier (offline.BENCHMARK_TIERS),
+    the result_kind performance -- a measuring fvt*/svt* leg keeps its tier."""
     from .client import tables_present
     from .schema import ARTIFACT_RESULTS, BENCHMARK_RUNS, BENCHMARKS
     from .writer import (
         benchmarks_already_ingested,
         insert_benchmarks,
+        run_level_bundle_props,
         upload_row_props,
     )
 
@@ -700,7 +719,8 @@ def write_generic(client, db, root, meta, aid, rid, props) -> int:
                 continue
             n += insert_benchmarks(client, db, component, rid, generic_entries(benchmark_entries(path)),
                                    report_kind=GENERIC_KIND, source_file=path.name,
-                                   row_props=upload_row_props(props))  # fmt: skip
+                                   row_props={**upload_row_props(props),
+                                              **run_level_bundle_props(props)})  # fmt: skip
         record_verdict(client, db, meta, aid, rid, props, "passed", 0.0)
     except Exception as err:  # noqa: BLE001 -- a write error is a retry; the writes dedup
         raise BundleError(f"benchmarks write failed: {err!r}", FAILED) from None

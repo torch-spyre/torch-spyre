@@ -39,6 +39,7 @@ import torch
 from torch._inductor import config as t_inductor_config
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, Operation
+from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import get_elem_in_stick
@@ -47,6 +48,7 @@ from torch_spyre._inductor import pass_counters
 from torch_spyre._inductor import passes
 from torch_spyre._inductor.dedup_constants import dedup_and_promote_constants
 from torch_spyre._inductor.ir import SpyreConstantFallback
+from torch_spyre._inductor.op_spec import spyre_constant_tensor
 from torch_spyre._inductor.pass_counters import READ_WRITES_EXTRACTIONS
 from torch_spyre._inductor.pass_utils import NameSwapHandler
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
@@ -115,9 +117,14 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
     @override
     def __call__(self, graph: GraphLowering) -> None:
         # Import here so we don't shadow module-level names.
+        from torch_spyre._inductor.loop_node import (
+            GuardedOperations,
+            build_pending_loop_nodes,
+            flat_view,
+        )
         from torch_spyre._inductor.passes import _operations_have_spyre_device
 
-        if not _operations_have_spyre_device(graph.operations):
+        if not _operations_have_spyre_device(flat_view(graph.operations)):
             return
 
         assert self.test_callback is not None, "test_callback not installed"
@@ -134,9 +141,19 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         except StopIteration:
             raise AssertionError("dedup_and_promote_constants missing from pipeline")
 
-        # Run everything before dedup -- verbatim, no extra observers.
-        for pass_fn in pass_list[:dedup_idx]:
-            pass_fn(graph)
+        # Run everything before dedup as the pipeline does: under the guarded
+        # container (a pass names its read), each pass followed by building
+        # the loop nodes it left pending. No extra observers. The callback
+        # gets the real list back.
+        guard = GuardedOperations(graph.operations)
+        graph.operations = guard
+        try:
+            for pass_fn in pass_list[:dedup_idx]:
+                pass_fn(graph)
+                assert graph.operations is guard, "a pass rebound graph.operations"
+                build_pending_loop_nodes(graph)
+        finally:
+            graph.operations = guard.real
 
         # Hand off to the test. Access via type() so Python does not
         # bind self as the first positional arg to a function stored
@@ -234,6 +251,52 @@ class TestDedupConstants(_DedupTestBase):
                 first_non_const_idx,
                 "Some SpyreConstantFallback op appears after a non-constant op",
             )
+
+    def test_scalar_where_operands_are_read_as_constants(self) -> None:
+        """A scalar operand of where is read broadcast, not filled to full size.
+
+        Filling it to the output's shape would be a full-size op of its own that
+        reads nothing but the constant. A 0-dim fill is fine.
+        """
+        x = torch.randn(4, 128, dtype=torch.float16, device="spyre")
+        cases = {
+            "scalar_other": lambda x: torch.where(x > 0, x, 2.5),
+            "scalar_self": lambda x: torch.where(x > 0, -2.5, x),
+            "scalar_both": lambda x: torch.where(x > 0, 1.0, -1.0),
+        }
+        for name, fn in cases.items():
+            with self.subTest(name), fresh_cache():
+                ops = self._compile(fn, (x,))
+                self.assertTrue(ops, "the pre-scheduling passes did not run")
+                constants = {c.get_name() for c in self._constants(ops)}
+                fills = [
+                    op.get_name()
+                    for op in self._non_constants(ops)
+                    if op.get_read_names() <= constants and op.get_size()
+                ]
+                self.assertEqual(fills, [], f"full-size constant fills: {fills}")
+
+    def test_full_view_output_does_not_alias_cached_constant(self) -> None:
+        """A view of a 0-dim full returned from a graph owns its storage.
+
+        Every graph shares the cached constant buffer, so changing such an output
+        in place must leave the value other graphs read unchanged.
+        """
+        x = torch.randn(4, 64, device="spyre")
+
+        def reshaped(x):
+            return x * 1, torch.full([], 2.5, device=x.device).reshape(1)
+
+        def expanded(x):
+            return x * 1, torch.full([], 2.5, device=x.device).expand(4)
+
+        for fn in (reshaped, expanded):
+            with self.subTest(fn.__name__), fresh_cache():
+                torch.compiler.reset()
+                _, out = torch.compile(fn, dynamic=False)(x)
+                out[0:1].add_(1)
+                const = spyre_constant_tensor(2.5, x.device, torch.float32)
+                self.assertEqual(const.cpu().reshape(-1)[0].item(), 2.5)
 
     def test_dedup_across_same_dtype_pad_sequences(self) -> None:
         """Multiple pad sequences with the same fill_value and dtype yield one constant.
@@ -1330,7 +1393,7 @@ class TestBuildReverseConsumerIndex(unittest.TestCase):
 
 class TestDedupConstantsWithLoopNodes(_PassLevelBase):
     """The pass on a graph that holds ``LoopNode``s, reached the way production
-    reaches it: ``_flat_operations`` puts an ``OpsView`` over the nested list.
+    reaches it: under the ``GuardedOperations`` the pipeline installs.
 
     The pass used to run on the expanded list because the view could not express
     its whole-graph hoist (it would move a constant to the head of its own body).
@@ -1357,11 +1420,11 @@ class TestDedupConstantsWithLoopNodes(_PassLevelBase):
         return found
 
     def _run_pass_on_view(self, graph: GraphLowering):
-        """Run the pass under the same view ``_flat_operations`` installs."""
-        from torch_spyre._inductor.loop_node import OpsView
+        """Run the pass under the container the pipeline installs."""
+        from torch_spyre._inductor.loop_node import GuardedOperations
 
         real = graph.operations
-        graph.operations = OpsView(real)
+        graph.operations = GuardedOperations(real)
         try:
             dedup_and_promote_constants(graph)
         finally:

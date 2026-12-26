@@ -289,7 +289,10 @@ BUFFER_RESIDENCY_RULES = (
         ("untiled reuse or boundary clone",),
         (
             "Without a boundary clone, a graph output must land in HBM. Residency "
-            "also saves no reads when the producer has no LX consumer."
+            "also saves no reads when no read would be served from LX. With the "
+            "division fixed first, a read counts once per loop trip that re-reads "
+            "the same data and once if it walks the buffer (served_reads_by_buffer); "
+            "the co-optimizing planner counts one read per use (#7373)."
         ),
         (
             "TestLoopCarryLxEligibility",
@@ -407,6 +410,30 @@ TRANSFER_CERTIFICATES = (
             "test_solver_relayout_candidates.py::test_consumer_rules_are_shared_with_the_committed_collector",
         ),
         ("test_solver_relayout_e2e.py::test_k_projection_rope_complete_contraction",),
+    ),
+    TransferCertificate(
+        "Completed-reduction transfer routes",
+        "torch_spyre._inductor.scratchpad.lx_relayout.derive_completed_reduction_routes",
+        "one supported split reduction; every output group has each reduction "
+        "position once; the last-position cores alone supply finished values; "
+        "complete destination coverage and an integral core-count ratio; "
+        "the committed plan retains the candidate's finishing cores",
+        (
+            "test_work_division_hint.py::"
+            "test_completed_reduction_finisher_is_the_last_position_not_the_last_core",
+            "test_work_division_hint.py::"
+            "test_completed_reduction_serves_any_destination_that_divides_the_source",
+            "test_work_division_hint.py::"
+            "test_completed_reduction_serves_uneven_fan_in_and_fan_out",
+        ),
+        (
+            "test_work_division_hint.py::"
+            "test_split_k_result_reaches_a_consumer_on_other_cores",
+            "test_work_division_hint.py::"
+            "test_split_reduction_result_reaches_a_consumer_with_the_same_ownership",
+            "test_work_division_hint.py::"
+            "test_completed_result_serves_two_pointwise_consumers",
+        ),
     ),
     TransferCertificate(
         "Persistent external cache scatter",

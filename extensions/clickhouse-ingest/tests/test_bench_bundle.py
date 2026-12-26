@@ -185,6 +185,18 @@ def ingest(path, trust="", dry_run=False, **over):
         return bundle._ingest(root, args)
 
 
+@pytest.mark.parametrize("tier", offline.BENCHMARK_TEST_TYPES)
+def test_a_bench_bundle_seals_at_every_benchmark_tier(tmp_path, tier):
+    """Its own two tiers included: spyre-bench's timing and score legs are what `bench` is for, so
+    refusing to seal them was the last thing stopping a leg from labelling its upload honestly."""
+    out = seal(
+        tmp_path, run_dir(tmp_path, result()), f"{tier}.tgz", "--trigger-type", tier
+    )
+    with offline.opened(out) as root:
+        meta = offline.check(root)
+    assert (meta["kind"], meta["test_type"]) == ("bench", tier)
+
+
 def test_sealing_drops_the_engines_trust_claim_and_keys_the_run_by_the_engine_run(
     tmp_path, capsys
 ):
@@ -280,6 +292,26 @@ def test_ingest_writes_every_table_derives_trust_and_is_idempotent(tmp_path, db)
     )
     assert ingest(again)["status"] == "duplicate"
     assert db.rows("SELECT count() FROM benchmark_runs") == [(6,)]
+
+
+def test_a_measuring_svt_leg_is_performance_at_its_own_tier(tmp_path, db):
+    """torch-spyre#7437: an SVT suite that measures keeps test_type 'svt' on a performance
+    verdict, and v_benchmark_results_enriched reports its rows under that tier -- so a reader
+    can tell SVT performance from a vLLM perf run instead of seeing one perf class."""
+    out = seal(
+        tmp_path, run_dir(tmp_path, result()), "svt.tgz", "--trigger-type", "svt"
+    )
+    assert ingest(out)["status"] == "ingested"
+    assert db.rows("SELECT result_kind, test_type FROM artifact_results") == [
+        ("performance", "svt")
+    ]
+    assert db.rows("SELECT DISTINCT test_type FROM v_benchmark_results_enriched") == [
+        ("svt",)
+    ]
+    # The perf class is untouched: nothing of this run is recorded at the perf tier.
+    assert db.rows("SELECT count() FROM artifact_results WHERE test_type = 'perf'") == [
+        (0,)
+    ]
 
 
 def test_a_repeat_with_other_content_is_refused_and_new_repeats_are_added(tmp_path, db):
@@ -882,3 +914,53 @@ def test_a_malformed_invalidation_is_rejected_at_seal(tmp_path, event_edit, prob
             "bench-invalidation",
             {"events": [{**event()["events"][0], **event_edit}]},
         )
+
+
+def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(
+    tmp_path, db
+):
+    """A leg on the `xml` route ingests its measurements as report.xml, because a bundle carries no
+    per-kernel rows. That left it with no environment at all: fingerprint, cleanliness and placement
+    reached nothing. These tables are keyed by env_id and run_id and share no row with benchmark_runs
+    or artifact_results, so writing them beside an xml ingest adds the missing half and nothing else."""
+    out = seal(tmp_path, run_dir(tmp_path, result(), result("prefill")))
+    rep = ingest(out, bench_env_only=True)
+    assert rep["status"] == "environment"
+    # The half that was missing.
+    assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
+    assert db.rows("SELECT count() FROM run_placements") == [(3,)]
+    # The half the xml route owns: untouched, so nothing is double-counted.
+    assert db.rows("SELECT count() FROM benchmark_runs") == [(0,)]
+    assert db.rows("SELECT count() FROM benchmarks") == [(0,)]
+    assert rep["benchmark_runs"] == 0
+    assert db.rows("SELECT count() FROM artifact_results") == [(0,)], (
+        "no verdict is claimed"
+    )
+
+
+def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_path, db):
+    """Re-sending is a retry, and a bundle whose rows already landed through the xml route must not
+    read as a repeat conflict: env_only adds no repeats, so it has nothing to conflict about."""
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    first = ingest(out, bench_env_only=True)
+    again = ingest(out, bench_env_only=True)
+    assert (first["status"], again["status"]) == ("environment", "environment")
+    assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
+    assert db.rows("SELECT count() FROM benchmark_runs") == [(0,)]
+
+
+def test_env_only_dry_run_reports_what_the_environment_would_add(tmp_path, db):
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    dry = ingest(out, dry_run=True, bench_env_only=True)
+    assert dry["status"] == "would-ingest"
+    assert db.rows("SELECT count() FROM environment_fingerprints") == [(0,)]
+
+
+def test_the_full_route_still_writes_everything(tmp_path, db):
+    """env_only is opt-in: without it the bundle records exactly what it always did."""
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    rep = ingest(out)
+    assert rep["status"] == "ingested"
+    assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
+    assert db.rows("SELECT count() FROM benchmarks") == [(1,)]
+    assert db.rows("SELECT count() FROM benchmark_runs") != [(0,)]

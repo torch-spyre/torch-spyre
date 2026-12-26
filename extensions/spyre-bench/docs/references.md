@@ -89,7 +89,7 @@ value is recomputed from its component, name, tags and discriminators and must m
 - An asset and a value row may not share a case on the reference's backend.
 
 Each case block carries `disc_keys`, the ordered key list its `benchmark_id` hashes (absent means the sorted keys of
-`disc`), and optionally `id_profile` (`perf-kernel`, `vllm`, `vllm-sweep` or `generic`, informational). `create` copies
+`disc`), and optionally `id_profile` (`kernel`/`perf-kernel`, `serve`/`vllm`, `serve-sweep`/`vllm-sweep` or `generic`, informational). `create` copies
 the keys the engine used when it derived the stored id, so a profile-ordered id is reproduced exactly and `validate`
 recomputes it the same way. Discriminator values are written with `str()`, as the ingest hashes them; a value that is not a string (null, a list)
 may give a different id from the engine's own, and `validate` is the arbiter.

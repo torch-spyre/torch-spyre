@@ -33,6 +33,10 @@ from torch.utils._ordered_set import OrderedSet
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 
 import torch_spyre._inductor.pass_utils as pass_utils
+from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.op_spec import IndirectAccess
+import torch_spyre._inductor.views as views
+from torch_spyre._inductor.views import align_tensors
 from torch_spyre._inductor.propagate_layouts import PropArg
 from torch_spyre._inductor.patches import _unique_operation_names
 from torch_spyre._inductor.pass_utils import (
@@ -121,7 +125,7 @@ def test_restickify_does_not_discard_folded_cache_pages(folded_axis):
         assert list(target.stride_map) == [8192, 1, 64, 8192, 128]
 
 
-def test_scatter_index_discovery_preserves_load_order_after_wrapping():
+def test_scatter_index_discovery_follows_a_read_redirection():
     from torch._inductor.ir import Scatter
 
     def indexer(index):
@@ -150,22 +154,295 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
         name_to_op={"scatter_op": scatter},
     )
     with V.set_graph_handler(graph):
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
-            "z_rows",
-            "a_columns",
-        ]
+        names = pass_utils.indirect_info_from_op(scatter).store.names
+        assert names == {"z_rows", "a_columns"}
         scatter = pass_utils.redirect_computed_buffer_reads(
             scatter,
             {"z_rows": "new_rows", "a_columns": "new_columns"},
             [scatter],
             pass_name="test",
         )
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
-            "new_rows",
-            "new_columns",
-        ]
-        subs, _ = pass_utils._build_indirect_store_subs(scatter)
-    assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+    assert store.names == {"new_rows", "new_columns"}
+    # The symbols keep index position order through the redirection.
+    accesses = [s.access.base.name for s in symbols.values()]
+    assert accesses == ["new_rows", "new_columns"]
+    # Each symbol is sized by its own indirect_indexing() call.
+    assert [sizes[sym] for sym in symbols] == [192, 128]
+
+
+def _direct_values(index):
+    return V.ops.load("values", index[0] * 64 + index[1])
+
+
+def _synthetic_scatter(indexer, inner_fn=_direct_values):
+    """A [192, 128] fp32 Scatter over [32, 64] values with ``indexer``."""
+    scatter = ComputedBuffer(
+        name="scatter",
+        layout=FixedLayout(torch.device("cpu"), torch.float32, [192, 128], [128, 1]),
+        data=Scatter(
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            ranges=[32, 64],
+            inner_fn=inner_fn,
+            output_indexer=indexer,
+        ),
+    )
+    scatter.operation_name = "scatter_op"
+    graph = types.SimpleNamespace(
+        sizevars=SizeVarAllocator(),
+        name_to_buffer={"scatter": scatter},
+        name_to_op={"scatter_op": scatter},
+    )
+    return scatter, graph
+
+
+def test_scatter_store_subs_size_each_load_of_a_repeated_index_buffer():
+    """Two indices loaded from one buffer are two symbols, each with its size.
+
+    Dependency extraction dedupes the two identical reads of ``rows`` but
+    keeps one symbol per indirect_indexing() call, so pairing has to follow
+    the calls, not the deduped reads.
+    """
+
+    def indexer(index):
+        row, _ = index
+        first = V.ops.indirect_indexing(V.ops.load("rows", row), 192, check=False)
+        second = V.ops.indirect_indexing(V.ops.load("rows", row), 128, check=False)
+        return [first, second]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+    assert store.names == {"rows"}
+    ordered = sorted(symbols, key=lambda sym: sym.name)
+    assert [symbols[sym].access.base.name for sym in ordered] == ["rows", "rows"]
+    assert [sizes[sym] for sym in ordered] == [192, 128]
+
+
+def test_scatter_store_subs_keep_each_access_of_a_repeated_index_buffer():
+    """Two loads of one buffer at different indices keep their own accesses.
+
+    Both reads are deps of ``idx``; pairing by buffer name alone would give
+    both symbols whichever access it kept.
+    """
+
+    def indexer(index):
+        row, col = index
+        first = V.ops.indirect_indexing(V.ops.load("idx", row), 192, check=False)
+        second = V.ops.indirect_indexing(V.ops.load("idx", col + 100), 128)
+        return [first, second]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+        reads = {d.index for d in pass_utils.op_read_writes(scatter).reads}
+    ordered = sorted(symbols, key=lambda sym: sym.name)
+    accesses = [symbols[sym].access.indices[0] for sym in ordered]
+    assert [symbols[sym].access.base.name for sym in ordered] == ["idx", "idx"]
+    assert len(set(accesses)) == 2 and set(accesses) <= reads
+    assert [sizes[sym] for sym in ordered] == [192, 128]
+
+
+def test_scatter_index_converted_by_to_dtype_is_still_its_load():
+    """An index loader that casts the loaded value still names its access."""
+
+    def indexer(index):
+        row, col = index
+        rows = V.ops.to_dtype(V.ops.load("rows", row), torch.int64)
+        return [V.ops.indirect_indexing(rows, 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access.base.name == "rows"
+    assert sizes == {sym: 192}
+
+
+def test_computed_scatter_index_is_sized_but_names_no_single_access():
+    """``rows[r] + offsets[c]`` is not a load of ``rows``.
+
+    The row still gets its size from its indirect_indexing() call, it has no
+    exact access, its marker is a placeholder rather than one of the buffers,
+    and both buffers are reported as index buffers.
+    """
+
+    def indexer(index):
+        row, col = index
+        value = V.ops.add(V.ops.load("rows", row), V.ops.load("offsets", col))
+        return [V.ops.indirect_indexing(value, 192, check=False), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+        names, markers = store.names, store.markers
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access is None
+    assert sizes == {sym: 192}
+    assert names == {"rows", "offsets"}
+    assert markers == {sym: IndirectAccess(sympy.Symbol("scatter_idx_0"))}
+
+
+def test_index_expr_scatter_index_is_sized_with_a_placeholder():
+    """An index computed from the loop variables reads no buffer at all."""
+
+    def indexer(index):
+        row, col = index
+        position = V.ops.index_expr(row, torch.int64)
+        return [V.ops.indirect_indexing(position, 192, check=False), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes, names = store.symbols, store.sizes, store.names
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access is None
+    assert sizes == {sym: 192}
+    assert names == set()
+
+
+def test_unpaired_scatter_is_refused_when_sizes_are_requested(monkeypatch):
+    """Symbols that cannot be paired with the calls have no sizes.
+
+    Reading the sizes raises instead of returning None, which a planner would
+    read as "no row to size". Marker-only callers still see a scatter.
+    """
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    monkeypatch.setattr(pass_utils, "_scatter_index_calls", lambda op: [])
+    with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
+        with pytest.raises(Unsupported, match="cannot pair its index symbols"):
+            store.sizes
+        with pytest.raises(Unsupported, match="cannot pair its index symbols"):
+            pass_utils.indirect_info_from_op(scatter).layout_side.sizes
+    assert store.present
+    ((sym, indirect),) = store.symbols.items()
+    assert indirect.access is None
+    assert store.markers == {sym: IndirectAccess(sympy.Symbol("scatter_idx_0"))}
+
+
+def test_without_scatter_rows_zeroes_only_the_rows():
+    """Restickify planning compares a scatter write with its rows at 0."""
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        (write,) = pass_utils.op_read_writes(scatter).writes
+        rows = pass_utils.indirect_info_from_op(scatter).store.markers
+    (row,) = rows
+    assert row in write.index.free_symbols
+    zeroed = pass_utils._without_scatter_rows(write, rows)
+    assert zeroed.index == sympy.expand(write.index.subs(row, 0))
+    assert row not in zeroed.index.free_symbols
+    assert zeroed.name == write.name and zeroed.ranges == write.ranges
+    assert pass_utils._without_scatter_rows(write, []) is write
+
+
+def test_store_side_resolves_sizes_only_when_read(monkeypatch):
+    """Marker-only callers never resolve a size, so they cannot hit its refusal."""
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    def refuse(size):
+        raise Unsupported(f"indirect index range {size}")
+
+    scatter, graph = _synthetic_scatter(indexer)
+    monkeypatch.setattr(pass_utils, "indirect_index_range", refuse)
+    with V.set_graph_handler(graph):
+        info = pass_utils.indirect_info_from_op(scatter)
+        markers = info.store.markers
+        assert list(info.markers) == list(markers)
+        assert info.store.names == info.names == {"rows"}
+        with pytest.raises(Unsupported, match="indirect index range"):
+            info.store.sizes
+    assert len(markers) == 1
+
+
+def test_scatter_of_a_gather_keeps_each_side_apart(monkeypatch):
+    """An op with an indirect read and an indirect write has two sides.
+
+    Each side keeps its own symbol, index buffer and size; the info's names and
+    markers combine them, and neither side resolves a size until it is read.
+    """
+
+    def gather(index):
+        row, col = index
+        entry = V.ops.indirect_indexing(V.ops.load("gidx", row), 96, check=False)
+        return V.ops.load("table", entry * 64 + col)
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    def refuse(size):
+        raise Unsupported(f"indirect index range {size}")
+
+    scatter, graph = _synthetic_scatter(indexer, inner_fn=gather)
+    with V.set_graph_handler(graph):
+        info = pass_utils.indirect_info_from_op(scatter)
+        with monkeypatch.context() as m:
+            m.setattr(pass_utils, "indirect_index_range", refuse)
+            load, store = info.load, info.store
+            markers = info.markers
+            names = info.names
+        load_sizes, store_sizes = load.sizes, store.sizes
+    ((load_sym, gathered),) = load.symbols.items()
+    ((store_sym, scattered),) = store.symbols.items()
+    assert load_sym != store_sym
+    assert (gathered.access.base.name, scattered.access.base.name) == ("gidx", "rows")
+    assert (load.names, store.names, names) == ({"gidx"}, {"rows"}, {"gidx", "rows"})
+    assert load_sizes == {load_sym: 96} and store_sizes == {store_sym: 192}
+    assert markers == {
+        load_sym: IndirectAccess(sympy.Symbol("gidx")),
+        store_sym: IndirectAccess(sympy.Symbol("rows")),
+    }
+    assert info.layout_side is store
+
+
+def test_store_subs_ignore_a_non_scatter_write():
+    """A free symbol in a Pointwise write index is not a scatter row.
+
+    The symbolic stride puts ``s0`` in the write index without making it a
+    loop range, which is all the store builder's symbol test looks at.
+    """
+    stride = sympy.Symbol("s0", integer=True, positive=True)
+    op = ComputedBuffer(
+        name="pointwise",
+        layout=FixedLayout(torch.device("cpu"), torch.float32, [8], [stride]),
+        data=Pointwise(
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            inner_fn=lambda index: V.ops.load("x", index[0]),
+            ranges=[8],
+        ),
+    )
+    op.operation_name = "pointwise_op"
+    graph = types.SimpleNamespace(
+        sizevars=SizeVarAllocator(),
+        name_to_buffer={"pointwise": op},
+        name_to_op={"pointwise_op": op},
+    )
+    with V.set_graph_handler(graph):
+        (write,) = op.get_read_writes().writes
+        assert stride in write.index.free_symbols
+        store = pass_utils.indirect_info_from_op(op).store
+        assert not store.present and not store.symbols and store.sizes is None
 
 
 def _layout_state_marked_op():
@@ -852,3 +1129,271 @@ def test_compute_size1_restickify_layout_indirect_access():
     # maps to no host stride.
     assert list(result.device_size) == [512, 64]
     assert list(result.stride_map) == [1, 0]
+
+
+def test_stick_dims_is_last_dim_for_padded_2d_host_tensor():
+    # The constructor pads a [4, 64] tensor to [1, 4, 64]: stick is the last dim.
+    stl = SpyreTensorLayout([4, 64], torch.float16)
+    assert list(stl.device_size) == [1, 4, 64]
+    assert pass_utils.stick_dims(stl) == [2]
+
+
+def test_stick_dims_for_host_qfp8wt_layout_is_single_stick():
+    # The host-shape constructor does not expand QFP8WT: its device shape is a
+    # single 128-element stick. The [2, 64] split is applied in spyre_mem.cpp.
+    stl = SpyreTensorLayout(
+        [256, 128], [128, 1], torch.float8_e4m3fn, [0, 1], ElementArrangement.QFP8WT
+    )
+    assert list(stl.device_size) == [1, 256, 128]
+    assert pass_utils.stick_dims(stl) == [2]
+
+
+def test_device_coordinates_returns_stick_coord_at_stick_dim():
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    stl = SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+    dep = MemoryDep("x", d0 * 64 + d1, (d0, d1), (4, 64))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[2] == d1
+
+
+def test_device_coordinates_rejects_unsupported_stick_expr():
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    stl = SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+    dep = MemoryDep("x", d0 * 64 + d1 * 2, (d0, d1), (4, 32))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_stick_dims_ignores_size_one_dim_below_stick_size():
+    # Device [2, 1, 32] fp16: dim 1 has size 1 and stride 32, which is below the
+    # 64-element stick. Size-one dims are never sticks, so dim 1 is skipped; dims
+    # 0 and 2 hold the full stick (2 * 32 = 64).
+    stl = _stl([2, 1, 32], [32, 32, 1], {(0, 2): 64})
+    assert pass_utils.stick_dims(stl) == [0, 2]
+
+
+def _qfp8wt_layout(k, n):
+    # Hand-built 2D-stick layout of a row-major [K, N] fp8 weight: device
+    # [N/64, K/2, 64, 2]; the 64-wide dim walks N (stride 1), the 2-wide dim K
+    # (stride N). The 2D stick is the last two device dims.
+    return SpyreTensorLayout(
+        [n // 64, k // 2, 64, 2],
+        [64, 2 * n, 1, n],
+        get_device_dtype(torch.float8_e4m3fn),
+        {(0, 2): n, (1, 3): k},
+        ElementArrangement.QFP8WT,
+    )
+
+
+def test_stick_dims_returns_both_dims_of_qfp8wt_stick():
+    stl = _qfp8wt_layout(256, 128)
+    assert list(stl.device_size) == [2, 128, 64, 2]
+    assert stl.elems_per_stick() == 128
+    assert pass_utils.stick_dims(stl) == [2, 3]
+
+
+def test_device_coordinates_accepts_qfp8wt_two_dim_stick():
+    # The QFP8WT stick spans two device dims, each driven by its own variable:
+    # N -> the 64-wide dim (Mod(n, 64)), K -> the 2-wide dim (Mod(k, 2)).
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 128 + n, (k, n), (256, 128))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[2] == sympy.Mod(n, 64)
+    assert coords[3] == sympy.Mod(k, 2)
+
+
+def test_stick_dims_rejects_stride_not_dividing_eps():
+    # Stride 12 on dim 0 does not divide the 64-element stick.
+    stl = _stl([4, 3, 4], [12, 4, 1], {(0,): 4, (1,): 3, (2,): 4})
+    with pytest.raises(pass_utils.Unsupported, match="does not divide"):
+        pass_utils.stick_dims(stl)
+
+
+def test_stick_dims_rejects_stick_not_covering_eps():
+    # Device [2, 16] fp16: the stick dims hold 32 elements, not a full 64.
+    stl = _stl([2, 16], [16, 1], {(0,): 2, (1,): 16})
+    with pytest.raises(pass_utils.Unsupported, match="expected a full stick"):
+        pass_utils.stick_dims(stl)
+
+
+def test_device_coordinates_rejects_qfp8wt_wrong_modulus_on_two_wide_dim():
+    # Index k*64 + n over [256, 128] gives the 2-wide dim floor(Mod(k, 4) / 2),
+    # not Mod(k, 2), so the stick check rejects it.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 64 + n, (k, n), (256, 128))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_device_coordinates_rejects_qfp8wt_scaled_coord_on_64_wide_dim():
+    # Index k*128 + 2*n over [256, 64] gives the 64-wide dim 2*Mod(n, 32), not
+    # Mod(n, 64), so the stick check rejects it.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 128 + 2 * n, (k, n), (256, 64))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_device_coordinates_accepts_qfp8wt_non_square_stick():
+    # K=512, N=256 expands to [256, 4, 2, 64]: the stick coordinates are
+    # Mod(k, 2) and Mod(n, 64), and the outer coordinates are floor(k/2), floor(n/64).
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(512, 256)
+    assert list(stl.device_size) == [4, 256, 64, 2]
+    dep = MemoryDep("x", k * 256 + n, (k, n), (512, 256))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[0] == sympy.floor(n / 64)
+    assert coords[1] == sympy.floor(k / 2)
+    assert coords[2] == sympy.Mod(n, 64)
+    assert coords[3] == sympy.Mod(k, 2)
+
+
+def test_stick_dims_for_standard_layout_split_across_two_dims():
+    # Device [4, 2, 32] with stride [64, 32, 1]: the 2 and 32 dims hold the
+    # 64-element fp16 stick, while the outermost dim has size 4 and stride 64.
+    stl = _stl([4, 2, 32], [64, 32, 1], {(0,): 4, (1, 2): 64})
+    assert list(stl.device_size) == [4, 2, 32]
+    assert stl.elems_per_stick() == 64
+    assert pass_utils.stick_dims(stl) == [1, 2]
+
+
+def test_device_coordinates_without_stick_check_skips_qfp8wt_rejection():
+    # Same wrong-modulus index as the two-wide-dim case: with the check disabled
+    # the coordinates are returned rather than raising.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 64 + n, (k, n), (256, 128))
+    coords = pass_utils.device_coordinates(stl, dep, None, check_stick_expr=False)
+    assert len(coords) == 4
+    assert coords[3] == sympy.floor(sympy.Mod(k, 4) / 2)
+
+
+def test_stick_dims_is_empty_when_no_dim_is_below_stick_size():
+    # Device [1, 1] has no size > 1 dim, so there is no stick dimension.
+    stl = _stl([1, 1], [-1, -1], {(0, 1): 1})
+    assert pass_utils.stick_dims(stl) == []
+
+
+def test_align_tensors_keeps_qfp8wt_two_dim_stick_unsplit():
+    # QFP8WT weight [N/64, K/2, 64, 2]: the stick is the trailing dims [64, 2],
+    # carrying Mod(n, 64) and Mod(k, 2). align_tensors must keep that run
+    # unsplit and leave the device size and coordinates of the stick intact.
+    k, n = sympy.symbols("k n")
+    iteration_space = {k: (sympy.Integer(8), 1), n: (sympy.Integer(128), 1)}
+    tensor = {
+        "size": [
+            sympy.Integer(2),
+            sympy.Integer(4),
+            sympy.Integer(64),
+            sympy.Integer(2),
+        ],
+        "coordinates": [
+            sympy.floor(n / 64),
+            sympy.floor(k / 2),
+            sympy.Mod(n, 64),
+            sympy.Mod(k, 2),
+        ],
+        # fp8 stick: 128 bytes = 128 elements, i.e. [64, 2].
+        "elems_per_stick": 128,
+    }
+    _, tensors, _ = align_tensors(iteration_space, [tensor])
+    (aligned,) = tensors
+    # The stick run is the last two device dims: size 64 then 2, unsplit.
+    assert aligned["size"][-2:] == [64, 2]
+    assert aligned["coordinates"][-2:] == [sympy.Mod(n, 64), sympy.Mod(k, 2)]
+
+
+# ---------------------------------------------------------------------------
+# stick_dims_from_size
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "device_size, elems_per_stick, expected",
+    [
+        ([1, 4, 64], 64, [2]),  # standard: one stick dim
+        ([2, 128, 64, 2], 128, [2, 3]),  # QFP8WT: the [64, 2] stick
+        ([2, 1, 32], 64, [0, 2]),  # a size-1 dim is never a stick dim
+        ([64], 64, [0]),
+    ],
+)
+def test_stick_dims_from_size_valid(device_size, elems_per_stick, expected):
+    assert views.stick_dims_from_size(device_size, elems_per_stick) == expected
+
+
+@pytest.mark.parametrize(
+    "device_size",
+    [
+        [2, 16],  # 2 * 16 != 64: not a full stick
+        [4, 3, 4],  # 3 * 4 * 4 != 64 and the strides do not divide 64
+    ],
+)
+def test_validate_stick_dims_rejects_malformed(device_size):
+    # One behavior: a malformed stick is rejected, never read as a single stick.
+    with pytest.raises(pass_utils.Unsupported):
+        views.validate_stick_dims(device_size, 64)
+
+
+def test_stick_dims_from_size_all_size_one_has_no_stick_dim():
+    assert views.stick_dims_from_size([1, 1], 64) == []
+
+
+def test_stick_dims_from_size_empty():
+    assert views.stick_dims_from_size([], 64) == []
+
+
+# ---------------------------------------------------------------------------
+# stick_compatible
+# ---------------------------------------------------------------------------
+
+_m, _n, _k = sympy.symbols("m n k", integer=True, nonnegative=True)
+_ZERO = sympy.S.Zero
+
+
+def _fp16_stl():
+    # device [1, 4, 64]: one stick dim (the last)
+    return SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+
+
+def test_stick_compatible_no_rule_only_counts_stick_vars():
+    stl = _fp16_stl()
+    # Two different stick vars across single-stick tensors exceed one variable.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _n, _m]], [stl, stl]
+    )
+    assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _k, _n]], [stl, stl])
+
+
+def test_stick_compatible_no_rule_stick_var_may_not_index_other_rows():
+    # The original disjointness rule: tensor 1's stick var n
+    # indexes tensor 0's rows, so the two cannot share a stick.
+    stl = _fp16_stl()
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _n, _m], [_ZERO, _k, _n]], [stl, stl]
+    )
+    # A tensor's own stick variable never counts against it.
+    assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _m, _n]], [stl, stl])
+
+
+def test_stick_compatible_allows_one_variable_per_stick_dim():
+    # A two-dim stick [.., 64, 2] has two stick variables; together with a
+    # single-stick tensor the count stays within the largest stick-dim count.
+    fp16 = _fp16_stl()
+    w_stl = _qfp8wt_layout(256, 128)
+    assert pass_utils.stick_compatible(
+        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
+    )
+    # Three distinct stick variables exceed the two stick dims.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _m]], [fp16, w_stl]
+    )
+    # The disjointness check still applies: k may not index x's rows.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
+    )

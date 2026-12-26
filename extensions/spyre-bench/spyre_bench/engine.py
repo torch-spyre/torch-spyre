@@ -86,7 +86,12 @@ DEFAULT_GROUPINGS = [
     {"name": "tier", "ordered": True, "cardinality": "one", "values": ["sanity", "core", "extended"]},
     {"name": "suite", "ordered": False, "cardinality": "many"},
 ]
-CATEGORY_OK = {"perf": {"performance", "efficiency", "diagnostic"}, "quality": {"quality", "diagnostic"}}
+_PERF_CATEGORIES = {"performance", "efficiency", "diagnostic"}
+# A type absent here accepts any category (the .get default below), so each
+# registered type needs an entry: a measuring suite stage is a perf tier.
+CATEGORY_OK = {"perf": _PERF_CATEGORIES, "quality": {"quality", "diagnostic"}} | {
+    stage: _PERF_CATEGORIES for stage in ("fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic")
+}
 PIN_LABEL = "env.label.cpu_pinning"  # derived from host.cpu_pinning; joins series keys and reuse
 # Fingerprint attributes hashed only from the given fingerprint_version on; older versions record but ignore them.
 FP_SINCE = {
@@ -2888,20 +2893,13 @@ def reuse_lookup(rows, events, want, now=None):
     return None, why
 
 
-def plan(cat, request, leg, existing=(), invalidations=(), now=None):
-    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
-    if cat.errors:
-        raise PlanError("\n".join(cat.errors))
-    now = now or datetime.now(timezone.utc)
-    pol = cat.policy.spec if cat.policy else None
-    known = set((pol or {}).get("purposes", {})) | set(
-        (cat.quality_policy.spec["purposes"] if cat.quality_policy else {})
-    )
-    if (pol or cat.quality_policy) and request.get("purpose") and request["purpose"] not in known:
-        raise PlanError(
-            f"purpose {request['purpose']!r} is not in ValidityPolicy/{(cat.policy or cat.quality_policy).name} ({sorted(known)})"
-        )
-    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+def resolve_selection(cat, sel):
+    """A request's `selection` block -> (cases, {case name: the Selection that chose it}).
+
+    The one place a selection becomes a case list. Anything that has to agree with a plan on *which*
+    cases a name means -- `list --cases --selection`, and through it the sendnn leg, which measures
+    the same named cases on the old stack -- resolves it here rather than reimplementing the rules.
+    """
     sels = {d.name: d for d in cat.docs if d.kind == "Selection"}
     chosen, sel_of = [], {}
     # Named by the request, or by a Selection stating its own `types`: the default type must not drop these.
@@ -2946,6 +2944,24 @@ def plan(cat, request, leg, existing=(), invalidations=(), now=None):
         for c in dict((c["name"], c) for c in chosen).values()
         if c["type"] == ttype or (not explicit and c["name"] in asked_for)
     ]
+    return chosen, sel_of
+
+
+def plan(cat, request, leg, existing=(), invalidations=(), now=None):
+    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
+    if cat.errors:
+        raise PlanError("\n".join(cat.errors))
+    now = now or datetime.now(timezone.utc)
+    pol = cat.policy.spec if cat.policy else None
+    known = set((pol or {}).get("purposes", {})) | set(
+        (cat.quality_policy.spec["purposes"] if cat.quality_policy else {})
+    )
+    if (pol or cat.quality_policy) and request.get("purpose") and request["purpose"] not in known:
+        raise PlanError(
+            f"purpose {request['purpose']!r} is not in ValidityPolicy/{(cat.policy or cat.quality_policy).name} ({sorted(known)})"
+        )
+    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+    chosen, sel_of = resolve_selection(cat, sel)
     records = []
     for c in chosen:
         env_name = request.get("environment") or c["environment"]
@@ -3237,6 +3253,14 @@ def build_result(
             }
         )
     units = {m: cat.reg.metrics[m]["unit"] for r in reps for m in r["samples"] if m in cat.reg.metrics}
+    vblock = _validity_block(
+        cat,
+        validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
+        cat.policy_of(case),
+    )
+    # Merged, not appended: a Result with no validity policy carries no
+    # run_props of its own, and the subject's would be dropped with them.
+    sprops = subject_props(subject)
     return {
         "apiVersion": API,
         "kind": "Result",
@@ -3256,11 +3280,8 @@ def build_result(
             "repeats": reps,
             "aggregate": aggregate(reps, units, statistic, outliers),
             "reused_from": reused_from,
-            **_validity_block(
-                cat,
-                validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
-                cat.policy_of(case),
-            ),
+            **vblock,
+            **({"run_props": {**(vblock.get("run_props") or {}), **sprops}} if sprops else {}),
         },
     }
 
@@ -3320,6 +3341,19 @@ def throttle_requirement(policy, purpose):
     """The purpose's `requires.throttle`, or `any` when no policy judges it."""
     row = ((policy or {}).get("purposes") or {}).get(purpose) or {}
     return (row.get("requires") or {}).get("throttle", "any")
+
+
+def subject_props(subject):
+    """The subject's attrs as run props, passed through under their own keys.
+
+    A store reads the subject block for the artifact id and nothing else, so
+    attrs reach one only as props. They are written already rooted at
+    `subject.` (subject.id, subject.dep.<name>, subject.lineage), which is the
+    class's own root and the namespace the ingest keeps; anything outside it
+    would land in another class's and is dropped here.
+    """
+    root = ATTR_ROOTS["subject"]
+    return {k: dstr(v) for k, v in (subject.get("attrs") or {}).items() if v != "" and k.startswith(root)}
 
 
 def _validity_block(cat, validity, policy=None):

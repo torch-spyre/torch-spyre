@@ -120,6 +120,33 @@ class TestDecompose(unittest.TestCase):
                 f"{expr} should not be treated as a trip count",
             )
 
+    def test_a_chained_tiling_is_read_by_its_value(self):
+        """A loop over an earlier loop's output, in both spellings.
+
+        sympy folds the chain into a shape the spelling rules do not know, so
+        the step is read from the count's value instead.
+        """
+        s = _sym()
+        for count, step in (
+            (2 * FloorDiv(s, 128), 64),  # 128 then 64
+            (FloorDiv(2 * FloorDiv(s, 128), 3), 192),  # 128 then 192
+            (FloorDiv(3 * FloorDiv(s, 192), 2), 128),  # 192 then 128
+            (4 * FloorDiv(s, 256), 64),  # 256, then 128, then 64
+        ):
+            for spelled in (count, sympy.sympify(str(count))):
+                symbol, tile = decompose_tiled_count(spelled)
+                self.assertEqual((str(symbol), tile), (SYM, step), str(spelled))
+
+    def test_a_count_no_tile_size_produces_is_refused(self):
+        s = _sym()
+        for count in (
+            3 * FloorDiv(s, 128),  # 128 / 3 is no whole tile
+            FloorDiv(s, 64) + FloorDiv(s, 128),  # a sum
+            FloorDiv(s, 64) * FloorDiv(s, 128),  # a product of two counts
+        ):
+            for spelled in (count, sympy.sympify(str(count))):
+                self.assertIsNone(decompose_tiled_count(spelled), str(spelled))
+
 
 class TestLoopLevel(unittest.TestCase):
     """The emitted form, per kind of count."""

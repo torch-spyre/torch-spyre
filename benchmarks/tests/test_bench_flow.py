@@ -194,20 +194,32 @@ def _scalars(node, key=""):
 _SECRET = re.compile(r"secrets\.(CLICKHOUSE_\w+)")
 _EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 PROD_GUARD = "== 'prod' &&"
+# The v2 login has no _DEV twin: dev and prod share the account, and the host and db pick the
+# instance, so it is read unguarded by design (see #7269). Everything else with a dev twin must
+# keep its guard. Pinned to these two names so a new secret is never exempt by accident.
+SHARED_V2_LOGIN = {"CLICKHOUSE_V2_USER", "CLICKHOUSE_V2_PASSWORD"}
 
 
 def unguarded_prod_secret_expressions(text):
-    """Every `${{ }}` expression that reads a non-_DEV CLICKHOUSE secret without the explicit prod guard."""
+    """Every `${{ }}` expression that reads a prod-only CLICKHOUSE secret without the explicit prod
+    guard. The shared v2 login (SHARED_V2_LOGIN) is exempt; anything with a dev twin is not."""
     bad = []
     for key, value in _scalars(yaml.safe_load(text)):
         if key == "PROD_SET":
             continue
         for expr in _EXPR.findall(value):
             expr = " ".join(expr.split())
-            prod_refs = [n for n in _SECRET.findall(expr) if not n.endswith("_DEV")]
+            prod_refs = [n for n in _SECRET.findall(expr)
+                         if not n.endswith("_DEV") and n not in SHARED_V2_LOGIN]  # fmt: skip
             if prod_refs and PROD_GUARD not in expr:
                 bad.append(expr)
     return bad
+
+
+def test_only_the_shared_v2_login_is_exempt_from_the_prod_guard():
+    text = "${{ secrets.CLICKHOUSE_V2_USER }} ${{ secrets.CLICKHOUSE_DB_V2 }}"
+    assert unguarded_prod_secret_expressions(text) == ["secrets.CLICKHOUSE_DB_V2"]
+    assert SHARED_V2_LOGIN == {"CLICKHOUSE_V2_USER", "CLICKHOUSE_V2_PASSWORD"}
 
 
 def test_prod_credentials_are_reachable_only_through_an_explicit_prod():

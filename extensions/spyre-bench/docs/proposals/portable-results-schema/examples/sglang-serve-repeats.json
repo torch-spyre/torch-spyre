@@ -1,0 +1,100 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "BenchmarkResults",
+  "registry_version": "2026.12",
+  "producer": {
+    "tool": "sglang",
+    "tool_version": "0.4.6",
+    "command": "python -m sglang.benchmark.server_traffic --num-prompts 200 --max-concurrency 8"
+  },
+  "defaults": {
+    "backend": "spyre",
+    "run_mode": "serve",
+    "system": {
+      "model": {
+        "name": "meta-llama/Llama-3.1-8B-Instruct"
+      },
+      "parallelism": {
+        "tensor": 2
+      },
+      "max_model_len": 8192,
+      "machine_config": "spyre-2card",
+      "engine": "sglang",
+      "speculative_tokens": 3,
+      "prefill_chunk_size": 2048
+    },
+    "load": {
+      "dataset": "sharegpt",
+      "model_type": "closed_loop",
+      "token_count_source": "server",
+      "warmup_included": 0
+    },
+    "run_props": {
+      "arch": "s390x",
+      "machine": "spyre-node3"
+    },
+    "native": {
+      "sglang": {
+        "--schedule-policy": "lpm",
+        "--chunked-prefill-size": "2048"
+      }
+    }
+  },
+  "fold": "samples",
+  "cases": [
+    {
+      "load": {
+        "concurrency": 8,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.21
+        ],
+        "output_throughput": [
+          88.4
+        ],
+        "mean_ttft_ms": [
+          402.1
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 8,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.18
+        ],
+        "output_throughput": [
+          86.9
+        ],
+        "mean_ttft_ms": [
+          417.8
+        ]
+      },
+      "iterations": 200
+    },
+    {
+      "load": {
+        "concurrency": 8,
+        "num_prompts": 200
+      },
+      "measurements": {
+        "request_throughput": [
+          1.24
+        ],
+        "output_throughput": [
+          90.2
+        ],
+        "mean_ttft_ms": [
+          395.0
+        ]
+      },
+      "iterations": 200
+    }
+  ]
+}

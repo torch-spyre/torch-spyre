@@ -274,6 +274,22 @@ def test_a_finished_run_brings_its_kernel_cost_sidecars_along(
     assert copied.read_text() == '{"v": 2}\n'
 
 
+def test_a_finished_run_brings_its_compile_summaries_along(
+    suite, tmp_path, monkeypatch
+):
+    """Same as the cost sidecars: reused, or the night's compile cost is lost."""
+    suite_dir, _ = suite
+    done = tmp_path / "done"
+    (done / runner.COMPILE_DIR).mkdir(parents=True)
+    (done / "report.xml").write_text(REPORT)
+    (done / "kernels.xml").write_text(KERNELS)
+    (done / runner.COMPILE_DIR / "compile_summary.7.json").write_text('{"v": 1}\n')
+    monkeypatch.setenv("BENCH_SUITE_FROM", str(done))
+    assert run_case(suite_dir, tmp_path / "raw", "softmax", SM) == 0
+    copied = suite_dir / runner.COMPILE_DIR / "compile_summary.7.json"
+    assert copied.read_text() == '{"v": 1}\n'
+
+
 def test_the_suite_writes_its_kernel_cost_sidecars_beside_its_report(suite, tmp_path):
     suite_dir, _ = suite
     env = runner.suite_env(suite_dir)
@@ -389,9 +405,40 @@ def test_a_kernel_tag_spelled_differently_from_the_report_name_still_matches(tmp
     case = runner.Case(op="matmul", shape=MM)
     assert case.owns_tags({"op": "matmul", "input_shape": "1x512x4096x4096x1024"})
     assert not case.owns_tags({"op": "matmul", "input_shape": "4x1x4096x4096x1024"})
-    assert runner.Case(model="granite", config="c", mode="m").owns_tags(
-        {"op": "granite_x", "config": "c", "mode": "m"}
+    # a granite_<model>_ op name carries its model; the bare family is not a model
+    case = runner.Case(model="granite-4.0-1b", config="c", mode="m")
+    assert case.owns_tags(
+        {"op": "granite_granite-4.0-1b_bs1_pl512_x", "config": "c", "mode": "m"}
     )
+    assert not runner.Case(model="granite", config="c", mode="m").owns_tags(
+        {"op": "granite_granite-4.0-1b_bs1_pl512_x", "config": "c", "mode": "m"}
+    )
+    # the legacy catalog name "granite" still claims legacy granite_bs... rows without a model tag
+    assert runner.Case(model="granite", config="c", mode="m").owns_tags(
+        {"op": "granite_bs4_pl128_x", "config": "c", "mode": "m"}
+    )
+
+
+@pytest.mark.parametrize(
+    "op, tags",
+    [
+        ("granite_granite-3.3-2b-instruct_bs4_pl128_decode_only_full_model", {}),
+        ("granite_granite-4.0-1b-base_bs1_pl512_prefill_only_full_model", {}),
+        (
+            "granite_bs4_pl128_decode_only_full_model",
+            {},
+        ),  # no model in the name: legacy FMS run
+        ("granite_bs4_pl128_decode_only_full_model", {"model": "org/explicit"}),
+        ("anything", {"model": "gpt2"}),
+    ],
+)
+def test_the_runner_names_a_model_exactly_as_the_ingest_does(op, tags):
+    pytest.importorskip("clickhouse_connect")
+    sys.path.insert(0, str(ROOT / "extensions" / "clickhouse-ingest"))
+    from spyre_clickhouse_ingest import results
+
+    assert runner.is_model(tags, op) == results._is_model_record(op, tags)
+    assert runner.model_name(tags, op) == results._model_operation_name(op, tags)
 
 
 def test_strict_coverage_fails_on_a_kernel_testcase_no_case_claims(suite, tmp_path):

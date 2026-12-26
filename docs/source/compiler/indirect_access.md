@@ -85,7 +85,7 @@ built differs between pipeline stages:
 
 | Stage | Symbol name | Source |
 |---|---|---|
-| Pre-scheduler (`propagate_layouts`) | `tmp0`, `tmp1`, … (Inductor-assigned) | `indirect_sizes_from_op(op)` in `pass_utils.py` — re-executes `inner_fn` via `_IndirectIndexFinder`, which intercepts `indirect_indexing()` calls and captures the size argument |
+| Pre-scheduler (`propagate_layouts`) | `tmp0`, `tmp1`, … (Inductor-assigned) | `indirect_info_from_op(op).load.sizes` in `pass_utils.py` — re-executes `inner_fn` via `_IndirectIndexFinder`, which intercepts `indirect_indexing()` calls and captures the size argument |
 | Post-scheduler (`SpyreKernel`) | `indirect0`, `indirect1`, … (Spyre-assigned) | `SpyreKernel.indirect_sizes` — populated by `SpyreKernelOpsHandler.indirect_indexing()` during kernel body execution; passed to `compute_coordinates` from `create_tensor_arg` |
 
 If `indirect_sizes=None` is passed — as is the case for structural callers that
@@ -122,7 +122,7 @@ the pipeline stage:
 
 | Helper | When to use | How it works |
 |---|---|---|
-| `indirect_access_subs_from_op(op)` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
+| `indirect_info_from_op(op).markers` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
 | `indirect_access_subs_from_kernel(indirect_vars)` | Post-scheduler (`SpyreKernel`) | Reads `SpyreKernel.indirect_vars`, which `SpyreKernelOpsHandler.indirect_indexing()` populates live during codegen |
 
 Both return the same dict shape, so every downstream caller sees a uniform
@@ -156,8 +156,8 @@ through the following stages.
 
 ### 1. propagate_layouts (pre-scheduler)
 
-`compute_layouts` is called for the `Pointwise` node.  Both
-`indirect_sizes_from_op` and `indirect_access_subs_from_op` re-execute `inner_fn`
+`compute_layouts` is called for the `Pointwise` node.  Reading the `sizes` and
+`markers` of `indirect_info_from_op(op).load` re-executes `inner_fn`
 via `_IndirectIndexFinder` to recover the size and the source buffer name for
 `tmp0`.
 

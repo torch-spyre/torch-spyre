@@ -30,6 +30,12 @@ VOCAB_PATH = Path(__file__).resolve().parent / "core" / "metric-context.yaml"
 # Placeholder spellings that mean "not recorded". "none" is also one unless it is a legal value of the facet.
 PLACEHOLDERS = {"", "unknown", "unset", "null", "n/a", "na", "?", "-", "\u2014", "\u2013", "none"}
 
+_FACET_FIELDS = {
+    "type": {"str", "int", "float", "enum", "id"},
+    "ident": {"identity", "prop", "label", "n/a"},
+    "auto": {"engine", "probe", "declared", "derive", "ingest"},
+}
+
 
 class Vocab:
     def __init__(self, facets, classes):
@@ -91,8 +97,18 @@ class Vocab:
         return {**base, "required": keep(req), "optional": keep(opt)}
 
     def lint(self):
-        """Vocabulary self-check: every class facet exists."""
+        """Vocabulary self-check: every facet is well-formed and every class facet exists."""
         errs = []
+        for f in self.facets.values():
+            for field, legal in _FACET_FIELDS.items():
+                if f.get(field) not in legal:
+                    errs.append(f"facet {f['id']}: {field} {f.get(field)!r} is not one of {sorted(legal)}")
+            if f.get("type") == "enum" and not f.get("values"):
+                errs.append(f"facet {f['id']}: enum without values")
+            if "none_ok" in f and not isinstance(f["none_ok"], bool):
+                errs.append(f"facet {f['id']}: none_ok must be true or false")
+            if "when" in f and not (isinstance(f["when"], str) and "=" in f["when"]):
+                errs.append(f"facet {f['id']}: when must be key=value")
         for c in self.classes:
             for f in c["required"] + c.get("optional", []):
                 for alt in f.split("|"):

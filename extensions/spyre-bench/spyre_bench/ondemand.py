@@ -57,7 +57,8 @@ MEMBER_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 NAME = regex.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 DURATION = regex.compile(r"([1-9][0-9]{0,3})([smh])")
 SHA = regex.compile(r"[0-9a-f]{40}")
-_KEYS = ("bench", "purpose", "reuse", "force", "profile", "vs", "clean", "env", "max-wait", "budget", "sha", "type")
+_KEYS = ("bench", "purpose", "reuse", "force", "profile", "vs", "clean", "env", "max-wait", "budget", "sha", "type",
+         "sendnn")  # fmt: skip
 TYPES = ("perf", "quality")
 COMMANDS = ("/spyre-bench", "/bench")  # /bench is the deprecated spelling on github.com
 SHA_PREFIX = regex.compile(r"[0-9a-f]{7,40}")
@@ -158,6 +159,9 @@ class OnDemandRequest:
     max_wait_s: int = 0
     budget: float = 0.0
     type: str = "perf"  # perf | quality (TEST_TYPE)
+    # Additionally measure the same cases on the old (sendnn) stack. Additive: the new stack is
+    # the measurement either way, so this only ever adds a second backend's rows.
+    sendnn: bool = False
     sha: str = ""  # head commit (7-40 hex) the commenter reviewed; required for a fork head
     asked: dict = field(default_factory=dict)  # the flags as written, for the "asked vs planned" diff
 
@@ -176,6 +180,7 @@ class OnDemandRequest:
             "sha": self.sha,
             "asked": self.asked,
             **({"type": self.type} if self.type != "perf" else {}),
+            **({"sendnn": True} if self.sendnn else {}),
         }
 
     @staticmethod
@@ -238,6 +243,7 @@ class OnDemandRequest:
             budget=float(d.get("budget") or 0.0),
             sha=str(d.get("sha") or ""),
             type=str(d.get("type") or "perf"),
+            sendnn=bool(d.get("sendnn")),
             asked=d.get("asked") or {},
         )
 
@@ -382,6 +388,9 @@ def parse_flags(flags, default_product=DEFAULT_PRODUCT):
     clean = _truthy(got["clean"], "clean") if "clean" in got else False
     if max_wait and not clean:
         raise RequestError("max-wait only applies with clean=true")
+    sendnn = _truthy(got["sendnn"], "sendnn") if "sendnn" in got else False
+    if sendnn and ttype != "perf":
+        raise RequestError("sendnn=true only applies to a perf run: a quality score has no second stack")
     return OnDemandRequest(
         selections=parse_selection(got["bench"], default_product),
         reuse=reuse,
@@ -394,6 +403,7 @@ def parse_flags(flags, default_product=DEFAULT_PRODUCT):
         budget=budget,
         sha=sha,
         type=ttype,
+        sendnn=sendnn,
         asked={k: got[k] for k in sorted(got)},
     )
 
@@ -949,6 +959,8 @@ def bench_env(req, product, subject_id="", environment=""):
             env["BENCH_MAX_WAIT"] = f"{req.max_wait_s}s"
     if req.env or environment:
         env["BENCH_ENVIRONMENT"] = req.env or environment
+    if req.sendnn:
+        env["BENCH_SENDNN"] = "true"
     if req.profile != "off":
         env["BENCH_SET"] = f"run.profile_level={req.profile}"
     if subject_id:

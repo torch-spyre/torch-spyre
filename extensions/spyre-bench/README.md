@@ -47,6 +47,7 @@ spyre-bench validate examples/postgres-demo --pack examples/packs/postgres-examp
 spyre-bench explain serve_demoa_tp4_c5_all --catalog examples/llm-demo --central examples/central
 spyre-bench ids --catalog examples/ingest-demo --central examples/central --inputs
 spyre-bench list --cases --catalog examples/llm-demo --central examples/central   # every case the catalog expands to
+spyre-bench catalogs --models --json   # also --datasets, --environments: what the shared catalog declares
 spyre-bench dataset add ./data.jsonl --display-name "Name" --license internal   # dry run; --apply writes
 spyre-bench dataset list --benchmarks-dir examples/llm-demo --central examples/central
 spyre-bench gen-schemas --check

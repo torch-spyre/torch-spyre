@@ -154,6 +154,11 @@ class DtypeOpTable:
     _EA_MAP = _build_ea_map(_FP16_TYPES)
 
     @classmethod
+    def identity_dtypes(cls) -> frozenset[torch.dtype]:
+        """Every dtype the identity op takes or produces."""
+        return frozenset(d for pair in cls._IDENTITY_DTYPES for d in pair)
+
+    @classmethod
     def get_operator(
         cls, src_dtype: torch.dtype, dst_dtype: torch.dtype
     ) -> Optional[str]:

@@ -49,7 +49,7 @@ import pytest
 import torch
 from torch._inductor.virtualized import V
 
-from utils_inductor import expects_raise, loop_member_view
+from utils_inductor import EditRecordingList, expects_raise, loop_member_view
 
 from for_each_tile_fixtures import (
     PAGE_HS,
@@ -842,6 +842,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         before.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -878,6 +880,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         kept = mock.Mock(name="kept")
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = [mutation]
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -908,6 +912,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         after.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -979,6 +985,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         producer_op.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = [real_carry_init]
         while_op.inputs = [real_carry_init, real_xs_input]
@@ -992,12 +1000,16 @@ class TestSpliceWhileLoop(unittest.TestCase):
         while_op.body_subgraph.graph.name_to_buffer = {
             "while_loop_body_graph_0_0_buf5": produced_buf
         }
+        while_op.body_subgraph.graph.mutated_buffers = {
+            "while_loop_body_graph_0_0_buf5"
+        }
 
         graph = mock.Mock()
         graph.operations = [while_op]
         graph.name_to_op = {}
         graph.name_to_buffer = {}
         graph.buffers = []
+        graph.mutated_buffers = set()
 
         carries = bridge.carry_bindings_for(while_op)
         self.assertEqual(len(carries), 1)
@@ -1018,6 +1030,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         )
         self.assertIn(produced_buf, graph.buffers)
         self.assertEqual(graph.name_to_op.get("producer_op"), producer_op)
+        self.assertIn("while_loop_body_graph_0_0_buf5", graph.mutated_buffers)
 
     def test_mutated_carry_read_elsewhere_detected_as_extra_reader(self):
         """A read of a mutated carry's placeholder AFTER its own producer
@@ -1660,6 +1673,12 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def tearDown(self):
+        # Every graph _run_graph lowered records the raw edits splicing made: a
+        # pass edits graph.operations only through the loop_node helpers.
+        for recorded in getattr(self, "_recorded", []):
+            self.assertEqual(recorded.edits, [], "raw edits of graph.operations")
+
     def test_nested_reduction_result_survives_splicing_and_deadcode(self):
         from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
 
@@ -1765,6 +1784,8 @@ class TestSpliceWhileLoops(unittest.TestCase):
         )
         with V.set_graph_handler(graph), V.set_fake_mode(fake_mode):
             graph.run(*placeholders)
+        graph.operations = EditRecordingList(graph.operations)
+        self._recorded = [*getattr(self, "_recorded", []), graph.operations]
         return graph
 
     def _rewrite_counter_constant(self, while_op, which, mapping, carry=0):
@@ -2226,6 +2247,58 @@ class TestSpliceWhileLoops(unittest.TestCase):
                 input_names,
                 "no graph input may be used as an in-place mutation target",
             )
+
+    def test_every_sibling_loops_markers_are_found_through_the_live_list(self):
+        """Each loop's marker map is keyed by the list lookup_marker_dim reads.
+
+        splice_while_loops edits graph.operations in place, so the map of the
+        first of two sibling loops is not left under the id of a list a later
+        splice replaced.
+        """
+        from torch._inductor.virtualized import V
+
+        from torch_spyre._inductor.wsr import for_each_tile_lowering as lowering
+
+        (X, Y), _ref = matmul_inputs()
+        graph = self._run_graph(two_loops_shared_init_fn, (X, Y))
+        lowering.clear_marker_maps()
+        with V.set_graph_handler(graph):
+            lowering.splice_while_loops(graph)
+            live = lowering._MARKER_MAPS.get(id(graph.operations), {})
+            by_name = {op.get_name(): op for op in all_ops(graph.operations)}
+            groups = {
+                loop_member_view(by_name[name]).loop_group_id
+                for name, _dep in live
+                if name in by_name
+            }
+        self.assertEqual(list(lowering._MARKER_MAPS), [id(graph.operations)])
+        self.assertEqual(groups, {(0,), (1,)})
+
+    def test_every_nested_loops_markers_are_found_through_the_live_list(self):
+        """Two inner loops in one outer loop: each splice edits graph.operations in
+        place, so both inner loops' maps share the one key lookup_marker_dim reads.
+
+        A map holds only the consumers of its own loop's group, so merging them
+        cannot let one loop's marker answer for another loop's op.
+        """
+        from torch._inductor.virtualized import V
+
+        from torch_spyre._inductor.wsr import for_each_tile_lowering as lowering
+
+        (X, Y), _ref = matmul_inputs()
+        graph = self._run_graph(nested_two_inner_loops_shared_init_fn, (X, Y))
+        lowering.clear_marker_maps()
+        with V.set_graph_handler(graph):
+            lowering.splice_while_loops(graph)
+            live = lowering._MARKER_MAPS.get(id(graph.operations), {})
+            by_name = {op.get_name(): op for op in all_ops(graph.operations)}
+            groups = {
+                loop_member_view(by_name[name]).loop_group_id
+                for name, _dep in live
+                if name in by_name
+            }
+        self.assertEqual(list(lowering._MARKER_MAPS), [id(graph.operations)])
+        self.assertEqual(groups, {(0, 1), (0, 2)})
 
     def test_two_loops_sharing_init_get_independent_buffers(self):
         """Two loops sharing one in-graph init must not write the same buffer."""
@@ -3192,6 +3265,12 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
+        with self.subTest("scatter update"):
+            # A partial-write update (what elide_loop_carry_self_copies leaves)
+            # is not proven safe LX-resident, so it keeps the HBM carry.
+            self.assertIsInstance(update, ir.ComputedBuffer)
+            with mock.patch.object(update, "data", mock.Mock(spec=ir.Scatter)):
+                self.assertEqual(self._validate(graph), {})
         # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
@@ -3999,7 +4078,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         from torch._inductor.dependencies import MemoryDep
 
         from torch_spyre._inductor.pass_utils import (
-            _scatter_index_buf_names_ordered,
+            indirect_info_from_op,
             redirect_computed_buffer_reads,
         )
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
@@ -4057,7 +4136,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
                         graph.get_buffer(dep.name).get_layout(),
                         ir.MutationLayoutSHOULDREMOVE,
                     )
-            (marker_name,) = _scatter_index_buf_names_ordered(scatter)
+            (marker_name,) = indirect_info_from_op(scatter).store.names
             marker = graph.name_to_buffer[marker_name]
             self.assertEqual(marker.tile_marker_dim, 0)
             (upstream,) = [
@@ -4069,7 +4148,9 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
 
             _consume_tile_dim_markers(group, graph.operations)
             scatter = graph.name_to_buffer[scatter.get_name()]
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [upstream.name])
+            self.assertEqual(
+                indirect_info_from_op(scatter).store.names, {upstream.name}
+            )
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads
@@ -4084,7 +4165,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
             scatter = redirect_computed_buffer_reads(
                 scatter, {upstream.name: renamed}, graph.operations, pass_name="test"
             )
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [renamed])
+            self.assertEqual(indirect_info_from_op(scatter).store.names, {renamed})
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads

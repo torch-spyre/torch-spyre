@@ -14,7 +14,8 @@
 
 """spyre-bench plan: expand a request into cases, look up stored results, mark each case run | reuse | skip.
 
-  spyre-bench plan --purpose P [--catalog DIR] [--select NAME[,NAME]] [--subject-id UUID] [--reuse MODE]
+  spyre-bench plan --purpose P [--catalog DIR] [--select NAME[,NAME]] [--subject-id UUID]
+                   [--subject-attr K=V] [--reuse MODE]
                    [--store none|clickhouse] [--out plan.json] [--json]
 
 Flags, BENCH_* twins, the plan.json layout and exit codes: docs/README.md ("Planning from the command line").
@@ -31,6 +32,25 @@ from spyre_bench import cliutil, engine, ingest_adapter, pinning_plan, planfile,
 from spyre_bench.cliutil import UsageError
 
 REUSE_MODES = ("never", "if_valid", "prefer", "only")
+
+
+def subject_attrs(pairs, twins=()):
+    """K=V attrs of the subject, from --subject-attr and its BENCH_* twin.
+
+    Keys carry the class root, as a request file writes them: the registry
+    names subject.id, subject.dep.<name> and subject.lineage, and a key
+    outside that root belongs to another class and never reaches a store.
+    """
+    out = {}
+    for item in list(twins) + list(pairs or []):
+        key, sep, value = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise UsageError(f"--subject-attr takes KEY=VALUE, not {item!r}")
+        if not key.startswith(engine.ATTR_ROOTS["subject"]):
+            raise UsageError(f"--subject-attr {key}: a subject attribute key starts with subject.")
+        out[key] = value.strip()
+    return out
 
 
 class Unbounded(dict):
@@ -87,6 +107,10 @@ def build_request(a):
     subject = cliutil.pick(a.subject_id, "BENCH_SUBJECT_ID")
     if subject:
         req["subject"] = {**(req.get("subject") or {}), "artifact_id": subject}
+    attrs = subject_attrs(a.subject_attr, cliutil.csv(cliutil.env("BENCH_SUBJECT_ATTRS", "")))
+    if attrs:
+        sub = req.get("subject") or {}
+        req["subject"] = {**sub, "attrs": {**(sub.get("attrs") or {}), **attrs}}
     sel = dict(req.get("selection") or {})
     if a.select or a.cases:  # a flag beats both env twins; they are not merged
         names, cases = cliutil.csv(a.select), cliutil.csv(a.cases)
@@ -341,6 +365,9 @@ def parser():
     ap.add_argument("--suite", action="append", help="BENCH_SUITES")
     ap.add_argument("--type", help="perf (default) or quality (BENCH_TYPE)")
     ap.add_argument("--subject-id", help="the subject artifact id (BENCH_SUBJECT_ID)")
+    ap.add_argument("--subject-attr", action="append", default=[], metavar="KEY=VALUE",
+                    help="what the subject was, e.g. subject.dep.torch-spyre=main@b92d15f; stored as "
+                         "that run prop, repeatable (BENCH_SUBJECT_ATTRS, comma separated)")  # fmt: skip
     ap.add_argument("--reuse", help="never | if_valid | prefer | only; overrides the Selection's own rule")
     ap.add_argument("--force", action="append", help="case names to run despite a stored result, or all")
     ap.add_argument("--max-age", help="oldest reusable result, such as 7d")

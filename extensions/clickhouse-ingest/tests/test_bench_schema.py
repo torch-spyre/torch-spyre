@@ -473,7 +473,7 @@ def test_a_run_benchmark_scope_with_a_repeat_drops_only_that_repeat(bench):
         repeat=1,
     )
     got = bench.rows(
-        "SELECT benchmark_id, n_repeats FROM v_bench_results ORDER BY n_repeats"
+        "SELECT benchmark_id, n_repeats FROM v_bench_results ORDER BY n_repeats, benchmark_id"
     )
     assert [(r["benchmark_id"][-1], r["n_repeats"]) for r in got] == [
         ("1", 1),

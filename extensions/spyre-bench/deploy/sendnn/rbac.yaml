@@ -1,5 +1,6 @@
-# Least-privilege identity for the sendnn leg: find a Ready replica and exec
-# into it. It never creates, deletes or scales a pod.
+# Least-privilege identity for the sendnn leg: size the pool to the run, find a
+# Ready replica, claim it, and exec into it. It never creates or deletes a pod --
+# the Deployment owns those; this only moves its replica count.
 #
 #   oc apply -f rbac.yaml
 #   oc create token sendnn-bench -n torch-spyre-cicd --duration=2160h
@@ -22,10 +23,12 @@ metadata:
   labels:
     app: sendnn-bench
 rules:
-  # list, because a Deployment's pod names are generated.
+  # list, because a Deployment's pod names are generated. patch, because parallel shards
+  # claim a replica each by labelling it (sendnn_bench.py `claim`): one shard per card, or
+  # the measurements perturb one another. It labels only; it still cannot create or delete.
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, list]
+    verbs: [get, list, patch]
   # Also covers `oc cp`, which is implemented as exec + tar.
   - apiGroups: [""]
     resources: [pods/exec]
@@ -33,6 +36,18 @@ rules:
   # So a leg that found no Ready replica can say why, not just that.
   - apiGroups: [""]
     resources: [pods/log]
+    verbs: [get]
+  # `scale` sizes the pool to the shards a selection has (one replica per model), and `down` gives
+  # the cards back. Scoped to the subresource and to this one Deployment by name: it can change how
+  # many replicas sendnn-bench runs and nothing else -- not the pod template, not another workload.
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    resourceNames: [sendnn-bench]
+    verbs: [get, patch, update]
+  # `oc scale` reads the Deployment before it patches the scale subresource.
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [sendnn-bench]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

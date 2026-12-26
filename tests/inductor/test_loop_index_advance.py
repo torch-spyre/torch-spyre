@@ -73,6 +73,7 @@ from torch_spyre._inductor.spyre_kernel import SpyreKernel
 from torch_spyre._inductor.views import tiling_expr_to_device_expr
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.padding import restride_loop_step
+from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 
 from test_loop_advance import CORPUS
@@ -408,10 +409,20 @@ def _one_level_loop_info():
 
 
 class _ReadOp:
-    """A consumer with one memory read, enough for ``moved_loop_term``."""
+    """A consumer with one memory read, enough for ``moved_loop_term``: it lists
+    the loop variable ``u0`` of its one level, as a looped op does."""
 
     def __init__(self, index):
         self.loop_member = _one_level_loop_info()
+        self.dim_hints = [
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=sympy.Symbol("u0", integer=True),
+                is_reduction=False,
+                loop_var_range=sympy.Integer(2),
+            )
+        ]
         self._dep = MemoryDep("buf", index, (), ())
 
     def get_read_writes(self):
@@ -432,11 +443,11 @@ def test_a_linear_loop_term_moves_to_the_restickify_copy():
 
 
 def test_a_loop_variable_used_non_linearly_cannot_move():
-    """``coeff`` reads only the linear part. floor(u/2) would stay in the consumer's
-    index while the copy took a term of 0, so it must be refused, not moved."""
+    """floor(u/2) would stay in the consumer's index while the copy took no term,
+    so it must be refused, not moved."""
     u0 = sympy.Symbol("u0", integer=True)
     for index in (d1 + sympy.floor(u0 / 2), d1 + 64 * sympy.Mod(u0, 2)):
-        with pytest.raises(Unsupported, match="non-linearly"):
+        with pytest.raises(Unsupported, match="non-affinely"):
             _moved_term(index)
 
 
@@ -477,3 +488,43 @@ def test_drop_loop_terms_takes_the_term_from_the_named_loads_only():
     with V.set_ops_handler(_Recorder()):
         data.inner_fn()
     assert seen == [("shuffled", d0), ("other", d0 + 64 * u)]
+
+
+@pytest.mark.parametrize("case", ["paged_gather", "paged_gather_kv"])
+def test_a_looped_gather_keeps_its_index_split_in_sticks(case):
+    """Work division and alignment answer "split this index dim by entries?" with
+    one predicate (``indirect_index_entry_syms``), and a gather in a counted loop
+    is never split by entries: the per-trip index advance must stay
+    stick-aligned. ``simplify_op_spec`` must get the same empty answer, and
+    alignment must leave the planned split of every dim as work division chose it.
+    """
+    from torch_spyre._inductor import spyre_kernel
+
+    original = spyre_kernel.simplify_op_spec
+    seen = []
+
+    def spy(op_spec, indirect_sizes=None, *args, **kwargs):
+        # Only real splits: alignment may decompose a dim, which adds unsplit
+        # (split 1) entries without changing what work division planned.
+        before = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
+        result = original(op_spec, indirect_sizes, *args, **kwargs)
+        after = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
+        if indirect_sizes:
+            seen.append((op_spec.op, kwargs["entry_vars"], before, after))
+        return result
+
+    fn, args, ctx = CORPUS[case]()
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(spyre_kernel, "simplify_op_spec", spy),
+        torch._inductor.config.patch(force_disable_caches=True),
+        ctx if ctx is not None else contextlib.nullcontext(),
+    ):
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        compiled(*(a.to(DEVICE_NAME) for a in args))
+
+    assert seen, f"{case}: no indirect op reached simplify_op_spec"
+    for op, entry_vars, before, after in seen:
+        assert entry_vars == frozenset(), (op, entry_vars)
+        # Alignment keeps the split work division planned.
+        assert after == before, (op, before, after)
