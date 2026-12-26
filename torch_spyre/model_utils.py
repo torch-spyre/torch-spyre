@@ -69,14 +69,20 @@ Usage::
     from torch_spyre.model_utils import patch_module_to_for_spyre
     patch_module_to_for_spyre()
     model.to("spyre")
+
+``load_model_to_spyre`` is built from a per-tensor API that a loader uploading
+each tensor as it reads it can share: ``upload_thread_count``,
+``start_upload_thread``, ``module_overrides_apply``, ``module_tensor_layout``,
+``upload_module_tensor`` and ``install_module_tensor`` (issue #7239).
 """
 
 import functools
 import os
 import warnings
 from collections import deque
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable, NamedTuple
+from typing import Callable, Literal, NamedTuple, get_args
 
 import torch
 from torch import nn
@@ -122,6 +128,17 @@ def _validate_target_dtype(dtype: torch.dtype) -> None:
             f"formats, or torch_spyre._inductor.dtype_ops.DtypeOpTable "
             f"for the conversion pairs."
         )
+
+
+def _device_dtype_for(tensor: torch.Tensor, dtype: torch.dtype | None) -> torch.dtype:
+    """The torch dtype ``tensor`` gets on Spyre when ``dtype`` is asked for.
+
+    As in ``nn.Module.to``, ``dtype`` applies to floating-point and complex
+    tensors only; any other tensor (integer, bool) keeps its own dtype.
+    """
+    if dtype is not None and (tensor.is_floating_point() or tensor.is_complex()):
+        return dtype
+    return tensor.dtype
 
 
 def _normalize_spyre_device(
@@ -202,23 +219,26 @@ def _dma_to_spyre_dim_order_swapped(
     return dst
 
 
-def _embedding_stick_size(weight: torch.Tensor, dev_dtype: torch.dtype) -> int | None:
+def _embedding_stick_size(
+    weight: torch.Tensor, dev_dtype: torch.dtype, warn: bool = True
+) -> int | None:
     """Elements per stick, if they tile the hidden dim of the 2D ``weight``;
-    otherwise warn and return None."""
+    otherwise return None, with a warning if ``warn``."""
     d = weight.shape[1]
     # elems_per_stick is dtype-aware (64 at fp16/bf16, 32 at fp32), so query it
     # rather than hardcoding a stick size.
     eps = SpyreTensorLayout(list(weight.shape), dev_dtype).elems_per_stick()
     if d % eps == 0:
         return eps
-    warnings.warn(
-        f"Embedding hidden dim {d} is not a multiple of the Spyre stick "
-        f"size {eps} for dtype {dev_dtype}; falling back to the default "
-        "layout (no gather optimization) for this embedding table.",
-        # Point at the first caller outside torch_spyre: the walk is recursive,
-        # so a fixed stacklevel would land inside it.
-        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
-    )
+    if warn:
+        warnings.warn(
+            f"Embedding hidden dim {d} is not a multiple of the Spyre stick "
+            f"size {eps} for dtype {dev_dtype}; falling back to the default "
+            "layout (no gather optimization) for this embedding table.",
+            # Point at the first caller outside torch_spyre: the walk is
+            # recursive, so a fixed stacklevel would land inside it.
+            skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+        )
     return None
 
 
@@ -458,10 +478,253 @@ def dma_moe_per_expert_scale_to_spyre(
 # --- Model loading ---------------------------------------------------
 
 
-def _module_overrides_apply(module: nn.Module) -> bool:
-    """True if ``module`` customizes ``_apply`` and should govern its own subtree."""
-    apply = module._apply
-    return getattr(apply, "__func__", apply) is not nn.Module._apply
+# --- Per-tensor upload API -------------------------------------------
+#
+# ``load_model_to_spyre`` is built from these, and a loader that uploads each
+# tensor as it reads it (such as hf-adapters' direct-to-device loading) can use
+# them to place every tensor as ``model.to("spyre")`` would:
+#
+#     pool = ThreadPoolExecutor(upload_thread_count(),
+#                               initializer=start_upload_thread,
+#                               initargs=(torch.spyre.current_device(),))
+#     # Caller's thread. Leave a subtree that overrides _apply to its _apply.
+#     if not module_overrides_apply(model, module_path):
+#         # Optional: warns here if an embedding cannot have its layout.
+#         module_tensor_layout(module, name, host, dtype)
+#         future = pool.submit(upload_module_tensor, module, name, host, dtype)
+#         install_module_tensor(module, name, future.result())
+
+UploadLayout = Literal["fp8_kernel", "linear", "embedding", "other", "buffer"]
+
+#: The layouts ``module_tensor_layout`` chooses from. They are also the keys of
+#: the counts ``load_model_to_spyre`` logs.
+UPLOAD_LAYOUTS: tuple[UploadLayout, ...] = get_args(UploadLayout)
+
+
+def module_overrides_apply(model: nn.Module, module_path: str = "") -> bool:
+    """True if any module from ``model`` down to ``module_path``, both included,
+    overrides ``_apply``.
+
+    Such a module governs its own subtree: ``load_model_to_spyre``, like
+    ``nn.Module.to``, calls its ``_apply`` instead of moving the tensors under it
+    one by one, so a per-tensor caller must not upload them either.
+    ``module_path`` is a dotted path as in ``named_modules``; the default checks
+    ``model`` only. Both a class that defines ``_apply`` and an ``_apply`` set on
+    the instance count. Raises ``AttributeError`` if a module on the path does
+    not exist, unless one above it overrides ``_apply``.
+    """
+    module = model
+    # get_submodule("") is the module itself, so this starts at ``model``.
+    for child_name in ("", *module_path.split(".")):
+        module = module.get_submodule(child_name)
+        apply = module._apply
+        if getattr(apply, "__func__", apply) is not nn.Module._apply:
+            return True
+    return False
+
+
+def upload_thread_count(num_threads: int | None = None) -> int:
+    """Return how many upload threads to use: ``num_threads``, else min(8,
+    ``torch.get_num_threads()``), kept within 1 to 16.
+
+    torch's thread count is the share of CPUs a caller gave this process (for
+    example one TP rank's ``OMP_NUM_THREADS``). Each upload thread takes one
+    stream from the pool of 32 (see :func:`start_upload_thread`), so the count
+    stays well below that. ``load_model_to_spyre`` uses this count.
+    """
+    if num_threads is None:
+        num_threads = min(_DEFAULT_UPLOAD_THREADS, torch.get_num_threads())
+    return max(1, min(num_threads, _MAX_UPLOAD_THREADS))
+
+
+def start_upload_thread(device_index: int) -> None:
+    """Set up the calling thread to upload: same device as the caller, its own
+    stream.
+
+    Call it once on each upload thread, for example as a
+    ``ThreadPoolExecutor`` ``initializer`` with the caller's
+    ``torch.spyre.current_device()``. Device and current stream are per
+    thread, and a stream may get work from only one thread, so each thread
+    takes its own stream from the pool.
+    """
+    set_device(device_index)
+    device = torch.device(DEVICE_NAME, device_index)
+    set_current_stream(get_stream_from_pool(device, 0))
+
+
+def _tensor_slot(module: nn.Module, name: str) -> str:
+    """``"parameter"`` or ``"buffer"``: which kind of slot ``name`` is."""
+    if name in module._parameters:
+        return "parameter"
+    if name in module._buffers:
+        return "buffer"
+    raise ValueError(
+        f"{type(module).__name__} has no parameter or buffer named {name!r}"
+    )
+
+
+def _choose_layout(
+    module: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype | None,
+    use_fp8_weights: bool,
+    warn: bool,
+) -> UploadLayout:
+    """:func:`module_tensor_layout`, with the embedding warning on or off."""
+    if _tensor_slot(module, name) == "buffer":
+        return "buffer"
+    is_weight_2d = name == "weight" and tensor.ndim == 2
+    if isinstance(module, nn.Linear) and is_weight_2d:
+        if use_fp8_weights and tensor.dtype == torch.float8_e4m3fn:
+            return "fp8_kernel"
+        return "linear"
+    if isinstance(module, nn.Embedding) and is_weight_2d:
+        dev_dtype = _device_dtype_for(tensor, dtype)
+        if _embedding_stick_size(tensor, dev_dtype, warn) is not None:
+            return "embedding"
+    return "other"
+
+
+def module_tensor_layout(
+    module: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype | None = None,
+    use_fp8_weights: bool = False,
+) -> UploadLayout:
+    """Return the device layout, one of :data:`UPLOAD_LAYOUTS`, that
+    :func:`upload_module_tensor` and ``load_model_to_spyre`` give ``tensor`` as
+    ``module.<name>`` for the same arguments.
+
+    In priority order, for a parameter:
+
+    1. ``"fp8_kernel"``: with ``use_fp8_weights``, a 2D ``torch.float8_e4m3fn``
+       ``nn.Linear`` weight, uploaded transposed into the KERNEL layout with
+       ``ElementArrangement.QFP8WT``.
+    2. ``"linear"``: a 2D ``nn.Linear`` weight, ``dim_order=[1, 0]``.
+    3. ``"embedding"``: a 2D ``nn.Embedding`` weight whose hidden dim tiles into
+       sticks of its device dtype (``dtype`` for a floating-point table, else its
+       own), the indirect-access layout. One that does not tile warns here and
+       gets ``"other"``.
+    4. ``"other"``: the default layout.
+
+    A buffer always gets ``"buffer"``, the default layout.
+
+    Only ``module``'s own type and ``name`` decide; a module that overrides
+    ``_apply`` is not consulted (see :func:`module_overrides_apply`). ``tensor``
+    gives the shape and dtype, so it may be the host tensor about to be put in
+    ``module``, not the one there now. Raises ``ValueError`` if ``module`` has
+    no parameter or buffer called ``name``.
+
+    An upload does not need this call: :func:`upload_module_tensor` makes the
+    same choice itself, without the warning. Call this on the thread that walks
+    the model, as ``load_model_to_spyre`` does, to get the fallback warning there
+    or to count the layouts.
+    """
+    return _choose_layout(module, name, tensor, dtype, use_fp8_weights, warn=True)
+
+
+def upload_module_tensor(
+    module: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype | None = None,
+    use_fp8_weights: bool = False,
+    *,
+    path: str | None = None,
+) -> torch.Tensor:
+    """Upload ``tensor``, a host value for ``module.<name>``, to Spyre in the
+    layout ``load_model_to_spyre`` gives it; return the device tensor.
+
+    The layout is the one :func:`module_tensor_layout` returns for the same
+    arguments; see there for the rules. It is chosen here, so it always fits
+    ``dtype``. An embedding table that falls back to the default layout does so
+    without a warning, because this may run on an upload thread; call
+    :func:`module_tensor_layout` first to get it.
+
+    ``dtype`` (optional) is the device dtype; ``None`` keeps ``tensor.dtype``.
+    As in ``nn.Module.to``, it applies to floating-point and complex tensors
+    only: an integer or bool tensor keeps its dtype. So does an ``"fp8_kernel"``
+    weight, which stays ``torch.float8_e4m3fn``. Raises ``ValueError`` if
+    ``dtype`` has no Spyre representation. ``path`` names the tensor in the debug
+    log (default ``"<module class>.<name>"``).
+
+    The result is not put into ``module``; :func:`install_module_tensor` does
+    that. So this is safe to call on an upload thread set up by
+    :func:`start_upload_thread`, several at once, as long as ``tensor`` is not
+    written meanwhile.
+
+    This mirrors only the decision for ``module`` itself. ``load_model_to_spyre``
+    hands a submodule that overrides ``_apply`` (and everything under it) to that
+    ``_apply`` instead of uploading its tensors one by one; a caller that uploads
+    per tensor must do the same for such a subtree, which
+    :func:`module_overrides_apply` finds.
+    """
+    if dtype is not None:
+        _validate_target_dtype(dtype)
+    layout = _choose_layout(module, name, tensor, dtype, use_fp8_weights, warn=False)
+    if path is None:
+        path = f"{type(module).__name__}.{name}"
+    return _upload_as(layout, tensor.detach(), _device_dtype_for(tensor, dtype), path)
+
+
+def install_module_tensor(
+    module: nn.Module,
+    name: str,
+    device_tensor: torch.Tensor,
+    *,
+    ties: Iterable[tuple[nn.Module, str]] = (),
+    path: str | None = None,
+) -> torch.Tensor:
+    """Put ``device_tensor`` into ``module.<name>``, as ``load_model_to_spyre``
+    does; return what ``module.<name>`` now holds.
+
+    Call it on the thread that owns the model, not on an upload thread.
+
+    A buffer is replaced. A parameter keeps its Python object, as
+    ``nn.Module.to`` keeps it, so a caller holding it (an optimizer, an attention
+    impl, a weight loader) sees the device tensor, and its class, attributes and
+    ``requires_grad`` stay. ``param.data = dev`` is refused: ``set_data``
+    rejects a tensor with a different backend key set. ``swap_tensors`` refuses
+    a parameter that has a view or another strong reference; this swaps the impl
+    without that check, so a view of the old parameter keeps the host tensor.
+    Grad hooks and ``.grad`` are not carried over.
+
+    A parameter the swap still refuses (one with a C++ weakref) is replaced by a
+    new ``nn.Parameter``, with a warning naming ``path`` (default
+    ``"<module class>.<name>"``), in ``module`` and in each ``(module, name)``
+    of ``ties``: the other slots holding the same parameter (tied weights), so
+    they stay tied. When the swap works, every holder already sees the device
+    tensor and ``ties`` is not needed.
+    """
+    if _tensor_slot(module, name) == "buffer":
+        module._buffers[name] = device_tensor
+        return device_tensor
+    param = module._parameters[name]
+    if param is None:
+        raise ValueError(f"{type(module).__name__}.{name} is None; nothing to keep")
+    new = nn.Parameter(device_tensor, requires_grad=param.requires_grad)
+    try:
+        torch._C._swap_tensor_impl(param, new)
+    except RuntimeError as e:
+        logger.warning(
+            "install_module_tensor: could not keep %s as the same object (%s); "
+            "replacing it, so a holder outside the model keeps the host tensor",
+            path if path is not None else f"{type(module).__name__}.{name}",
+            e,
+        )
+        module._parameters[name] = new
+        for tied_module, tied_name in ties:
+            tied_module._parameters[tied_name] = new
+        return new
+    return param
+
+
+# Old private names, kept for one release for hf-adapters' direct-to-device
+# loading, which imports them. Use the public names.
+_upload_thread_count = upload_thread_count
+_start_upload_thread = start_upload_thread
 
 
 class _Upload(NamedTuple):
@@ -471,10 +734,10 @@ class _Upload(NamedTuple):
     name: str
     # Dotted path, as in ``named_parameters``, for logs.
     path: str
-    # None for a buffer, else the requires_grad of the parameter.
-    requires_grad: bool | None
-    # Uploads the tensor and returns (device tensor, kind for the log counts).
-    run: Callable[[], tuple[torch.Tensor, str]]
+    # The tensor's layout, for the log counts.
+    layout: UploadLayout
+    # Uploads the tensor and returns the device tensor.
+    run: Callable[[], torch.Tensor]
     # The other (module, name) slots holding the same parameter (tied weights).
     ties: list[tuple[nn.Module, str]]
 
@@ -509,10 +772,10 @@ def _transfer_module(
     if id(module) in seen:
         return
     seen.add(id(module))
-    if _module_overrides_apply(module):
+    if module_overrides_apply(module):
         module._apply(
             lambda t: (
-                _dma_to_spyre_default(t, target_dtype=dtype)
+                _dma_to_spyre_default(t, target_dtype=_device_dtype_for(t, dtype))
                 if t is not None and t.device.type != DEVICE_NAME
                 else t
             )
@@ -523,8 +786,6 @@ def _transfer_module(
         child_prefix = f"{prefix}.{child_name}" if prefix else child_name
         _transfer_module(child, dtype, uploads, child_prefix, use_fp8_weights, seen)
 
-    is_linear = isinstance(module, nn.Linear)
-    is_embedding = isinstance(module, nn.Embedding)
     for name, param in list(module._parameters.items()):
         if param is None or param.device.type == DEVICE_NAME:
             continue
@@ -542,173 +803,87 @@ def _transfer_module(
             )
             continue
         seen.add(id(param))
-        # Checked here so the fallback warning comes from the caller's thread.
-        indirect = (
-            is_embedding
-            and name == "weight"
-            and param.ndim == 2
-            and _embedding_stick_size(
-                param, dtype if dtype is not None else param.dtype
-            )
-            is not None
+        uploads.append(
+            _list_upload(module, name, param.data, dtype, use_fp8_weights, path)
         )
-        run = functools.partial(
-            _upload_parameter,
-            param.data,
-            name,
-            is_linear,
-            indirect,
-            dtype,
-            prefix,
-            use_fp8_weights,
-        )
-        uploads.append(_Upload(module, name, path, param.requires_grad, run, []))
 
     for name, buf in list(module._buffers.items()):
         if buf is None or buf.device.type == DEVICE_NAME:
             continue
-        run = functools.partial(_upload_buffer, buf, dtype)
         path = f"{prefix}.{name}" if prefix else name
-        uploads.append(_Upload(module, name, path, None, run, []))
+        uploads.append(_list_upload(module, name, buf, dtype, use_fp8_weights, path))
 
 
-def _upload_parameter(
-    p: torch.Tensor,
+def _list_upload(
+    module: nn.Module,
     name: str,
-    is_linear: bool,
-    indirect: bool,
+    t: torch.Tensor,
     dtype: torch.dtype | None,
-    prefix: str,
     use_fp8_weights: bool,
-) -> tuple[torch.Tensor, str]:
-    """Upload one parameter in its best layout; return (device tensor, kind).
+    path: str,
+) -> _Upload:
+    """An ``_Upload`` that runs ``upload_module_tensor`` on ``t``."""
+    # The upload chooses the same layout again, from the same arguments. Asked for
+    # here too, so the fallback warning comes from the caller's thread.
+    layout = module_tensor_layout(module, name, t, dtype, use_fp8_weights)
+    run = functools.partial(
+        upload_module_tensor, module, name, t, dtype, use_fp8_weights, path=path
+    )
+    return _Upload(module, name, path, layout, run, [])
 
-    Normal modules get the optimal ``dim_order=[1, 0]`` layout for 2D
-    ``nn.Linear`` weights, the gather-optimal indirect-access layout when
-    ``indirect`` (a 2D ``nn.Embedding`` table whose hidden dim tiles into
-    sticks, checked by the walk), and the default layout for everything else. When
-    ``use_fp8_weights=True``, ``torch.float8_e4m3fn`` Linear weights are loaded
-    with KERNEL layout and ``ElementArrangement.QFP8WT`` for direct use with
-    ``_scaled_mm``.
-    """
-    # Priority order:
-    #   1. FP8 pre-quantized Linear weight  -> KERNEL 2D-stick layout (QFP8WT)
-    #   2. FP16/BF16 2D Linear weight       -> dim_order=[1, 0] matmul layout
-    #   3. 2D Embedding table               -> gather indirect-access layout
-    #   4. Everything else                  -> default layout
-    if (
-        use_fp8_weights
-        and is_linear
-        and name == "weight"
-        and p.ndim == 2
-        and p.dtype == torch.float8_e4m3fn
-    ):
+
+def _upload_as(
+    layout: UploadLayout, t: torch.Tensor, dev_dtype: torch.dtype, path: str
+) -> torch.Tensor:
+    """Upload ``t`` in ``layout`` as ``dev_dtype``, except that an
+    ``"fp8_kernel"`` weight keeps its dtype. ``path`` names the tensor in the
+    debug log."""
+    if layout == "fp8_kernel":
         logger.debug(
-            "  %s.%s: shape=%s dtype=%s -> Spyre FP8 KERNEL layout (2D stick) [transposed to K,N]",
-            prefix,
-            name,
-            list(p.shape),
-            p.dtype,
+            "  %s: shape=%s dtype=%s -> Spyre FP8 KERNEL layout (2D stick) "
+            "[transposed to K,N]",
+            path,
+            list(t.shape),
+            t.dtype,
         )
         # nn.Linear stores weight as [out_features, in_features] = [N, K].
         # The fp8_linear_kernel expects [K, N] on Spyre (see _kernel_weight_splits).
-        # Pass p.t() directly — no .contiguous() needed since the QFP8WT DMA
+        # Pass t.t() directly — no .contiguous() needed since the QFP8WT DMA
         # path ignores the CPU tensor's actual strides (see _dma_to_spyre_fp8_kernel).
-        return _dma_to_spyre_fp8_kernel(p.t()), "fp8_kernel"
-    if is_linear and name == "weight" and p.ndim == 2:
+        return _dma_to_spyre_fp8_kernel(t.t())
+    if layout == "linear":
+        logger.debug("  %s: shape=%s -> Spyre dim_order=[1, 0]", path, list(t.shape))
+        return _dma_to_spyre_dim_order_swapped(t, target_dtype=dev_dtype)
+    if layout == "embedding":
+        dev = _dma_to_spyre_indirect_access(t, target_dtype=dev_dtype)
+        if dev is None:
+            raise ValueError(
+                f"{path}: hidden dim {t.shape[1]} does not tile into Spyre sticks "
+                f"of {dev_dtype}, so it cannot have the indirect-access layout"
+            )
         logger.debug(
-            "  %s.%s: shape=%s -> Spyre dim_order=[1, 0]",
-            prefix,
-            name,
-            list(p.shape),
+            "  %s: shape=%s -> Spyre indirect-access (gather) layout",
+            path,
+            list(t.shape),
         )
-        return _dma_to_spyre_dim_order_swapped(p, target_dtype=dtype), "linear"
-    if indirect:
-        dev = _dma_to_spyre_indirect_access(p, target_dtype=dtype)
-        assert dev is not None, "the walk checked that the hidden dim tiles"
-        logger.debug(
-            "  %s.%s: shape=%s -> Spyre indirect-access (gather) layout",
-            prefix,
-            name,
-            list(p.shape),
-        )
-        return dev, "embedding"
-    logger.debug(
-        "  %s.%s: shape=%s -> Spyre default layout",
-        prefix,
-        name,
-        list(p.shape),
-    )
-    return _dma_to_spyre_default(p, target_dtype=dtype), "other"
-
-
-def _upload_buffer(
-    buf: torch.Tensor, dtype: torch.dtype | None
-) -> tuple[torch.Tensor, str]:
-    return _dma_to_spyre_default(buf, target_dtype=dtype), "buffer"
-
-
-def _upload_thread_count(num_threads: int | None) -> int:
-    """``num_threads``, else min(8, torch's intra-op threads); 1 to 16.
-
-    torch's thread count is the share of CPUs a caller gave this process (for
-    example one TP rank's ``OMP_NUM_THREADS``).
-    """
-    if num_threads is None:
-        num_threads = min(_DEFAULT_UPLOAD_THREADS, torch.get_num_threads())
-    return max(1, min(num_threads, _MAX_UPLOAD_THREADS))
-
-
-def _start_upload_thread(device_index: int) -> None:
-    """Set up one upload thread: same device as the caller, its own stream.
-
-    Device and current stream are per thread. With its own stream, each stream
-    gets work from only one thread.
-    """
-    set_device(device_index)
-    device = torch.device(DEVICE_NAME, device_index)
-    set_current_stream(get_stream_from_pool(device, 0))
+        return dev
+    logger.debug("  %s: shape=%s -> Spyre default layout", path, list(t.shape))
+    return _dma_to_spyre_default(t, target_dtype=dev_dtype)
 
 
 def _put_upload(
-    upload: _Upload, result: tuple[torch.Tensor, str], counts: dict[str, int]
+    upload: _Upload, dev: torch.Tensor, counts: dict[UploadLayout, int]
 ) -> None:
-    """Put an uploaded tensor into its module.
-
-    A parameter keeps its Python object, as ``nn.Module.to`` keeps it, so a caller
-    holding it (an optimizer, an attention impl, a weight loader) sees the device
-    tensor, and its class and attributes stay. ``param.data = dev`` is refused:
-    ``set_data`` rejects a tensor with a different backend key set.
-    ``swap_tensors`` refuses a parameter that has a view or another strong
-    reference; this swaps the impl without that check, so a view of the old
-    parameter keeps the host tensor. Grad hooks and ``.grad`` are not carried
-    over. A parameter the swap still refuses (a C++ weakref) is replaced, as
-    before, with a warning, in every module that holds it.
-    """
-    dev, kind = result
-    counts[kind] += 1
-    if upload.requires_grad is None:
-        upload.module._buffers[upload.name] = dev
-        return
-    param = upload.module._parameters[upload.name]
-    assert param is not None, "the walk lists only parameters that are set"
-    new = nn.Parameter(dev, requires_grad=upload.requires_grad)
-    try:
-        torch._C._swap_tensor_impl(param, new)
-    except RuntimeError as e:
-        logger.warning(
-            "load_model_to_spyre: could not keep %s as the same object (%s); "
-            "replacing it, so a holder outside the model keeps the host tensor",
-            upload.path,
-            e,
-        )
-        upload.module._parameters[upload.name] = new
-        for module, name in upload.ties:
-            module._parameters[name] = new
+    """Put an uploaded tensor into its module with ``install_module_tensor``,
+    and count it under its layout."""
+    counts[upload.layout] += 1
+    install_module_tensor(
+        upload.module, upload.name, dev, ties=upload.ties, path=upload.path
+    )
 
 
 def _run_uploads(
-    uploads: list[_Upload], counts: dict[str, int], num_threads: int
+    uploads: list[_Upload], counts: dict[UploadLayout, int], num_threads: int
 ) -> None:
     """Run the uploads and put each result into its module as it finishes.
 
@@ -730,7 +905,7 @@ def _run_uploads(
     with ThreadPoolExecutor(
         max_workers=threads,
         thread_name_prefix="spyre-upload",
-        initializer=_start_upload_thread,
+        initializer=start_upload_thread,
         initargs=(current_device(),),
     ) as pool:
         futures = {pool.submit(upload.run): upload for upload in pending}
@@ -787,9 +962,12 @@ def load_model_to_spyre(
 
     Args:
         model: Model to transfer to Spyre device.
-        dtype: Target dtype for non-FP8 weight conversion (optional). If
-               ``None``, preserves the original dtype. Ignored for FP8 weights
-               when ``use_fp8_weights=True``.
+        dtype: Target dtype (optional). If ``None``, preserves the original
+               dtypes. As in ``nn.Module.to``, it applies to floating-point and
+               complex parameters and buffers only: an integer or bool one (such
+               as an int64 ``position_ids`` buffer) keeps its dtype, also when a
+               submodule's own ``_apply`` moves it. Ignored for FP8 weights when
+               ``use_fp8_weights=True``.
         use_fp8_weights: If ``True``, ``torch.float8_e4m3fn`` Linear weights are
                          loaded with KERNEL layout and ``QFP8WT`` arrangement.
                          Use this for pre-quantized FP8 model checkpoints.
@@ -800,10 +978,10 @@ def load_model_to_spyre(
     # Ensure Spyre runtime is initialized before using _C functions
     _ensure_spyre_runtime()
 
-    counts = {"linear": 0, "fp8_kernel": 0, "embedding": 0, "other": 0, "buffer": 0}
+    counts: dict[UploadLayout, int] = dict.fromkeys(UPLOAD_LAYOUTS, 0)
     uploads: list[_Upload] = []
     _transfer_module(model, dtype, uploads, use_fp8_weights=use_fp8_weights)
-    threads = _upload_thread_count(num_threads)
+    threads = upload_thread_count(num_threads)
     _run_uploads(uploads, counts, threads)
     logger.info(
         "load_model_to_spyre: %d Linear weights (dim_order=[1,0]), "
