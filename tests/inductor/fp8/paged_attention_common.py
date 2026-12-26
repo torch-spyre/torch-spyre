@@ -36,9 +36,9 @@ Geometries come from Granite-3.3/4.1-8B-FP8 (identical attention dims) and the t
 Gemma-4-26B-A4B attention layer types. A K page is [KV, D, BS]: the QFP8WT [K, N]
 matrix has K = head_dim and N = block size, so the token axis is N.
 
-Decode runs one query head per KV head (M = 1). Folding the GQA group into M, or
-expanding a gathered page to every query head, does not compile today (#6437);
-test_gqa_decode in the semantics file records that.
+Decode runs one query head per KV head (M = 1). test_gqa_decode in the semantics
+file covers the other two ways to score a GQA group: folded into M, or with the
+gathered page expanded to every query head.
 
 Generic helpers (_cores, _fp8_exact, _assert_within_bound) come from
 scaled_bmm_common, so both FP8 suites share one error bound.
@@ -86,20 +86,15 @@ __all__ = [
 # Known failures
 # --------------------------------------------------------------------------
 
-_OUTSIDE_BOUND = "elements outside"
 _NO_DIM_MAPPING = "Could not find any suitable dimension mapping"
 _STICK_MULTIPLE = "Expect parameter value is multiple of stick size"
 _NO_CANDIDATE = "There must be at least one valid candidate"
 _SPLATTING = "No system in place for splatting of data formats with <16b"
-# Both errors below have an empty message, so the fragment comes from the
-# traceback: the function that raises StopIteration, and the failing assert.
-_PLANNER = "_cost_model_matmul_planner"
+_PLANNER = "has no QFP8WT weight operand"
+# This assert has an empty message, so the fragment comes from the traceback:
+# the failing source line.
 _C_IN_SIZE_ASSERT = "len(c_in_size) == len(projected_dim_order)"
 
-_ISSUE_6914 = (
-    "#6914: [fp8] paged attention: scaled_bmm on a QFP8WT page gathered with "
-    "index_select returns wrong values for head_dim > 128"
-)
 _ISSUE_6917 = (
     "#6917: [fp8] paged attention: scaled_bmm on QFP8WT pages gathered with a "
     "multi-entry index, or from a one-page cache, fails in dbo-opt"
@@ -109,8 +104,7 @@ _ISSUE_6918 = (
     "and the core count is high"
 )
 _ISSUE_6437 = (
-    "#6437: [fp8] scaled_bmm: StopIteration in _cost_model_matmul_planner "
-    "(no QFP8WT input)"
+    "#6437: [fp8] scaled_bmm: _cost_model_matmul_planner finds no QFP8WT input"
 )
 _ISSUE_2831 = (
     "#2831: FP8 _scaled_mm fails for K not a multiple of 128 "
@@ -124,81 +118,8 @@ _ISSUE_2831 = (
 # matched against the pytest case id; the first matching entry wins, so narrower
 # patterns come first. When an issue is fixed, remove its entries.
 KNOWN_FAILURES = [
-    # Issue #6914: wrong scores, no error.
-    _KnownFailure(
-        "test_decode_scores",
-        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3|8)",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1, 3 and 8 cores, "
-        "only after an earlier program has run on the card)",
-        strict=False,
-    ),
-    _KnownFailure(
-        "test_decode_scores",
-        r"gemma4-(sliding_b1_ctx1024_bs(128|64)-cores32"
-        r"|global_b1_ctx2048_bs128-cores(16|32))",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
-        "test_decode_attention",
-        r"gemma4-(sliding|global)_b1_ctx512_bs128-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
-        "test_per_page_scales",
-        r"gemma4-global-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
-        "test_decode_masking",
-        r"gemma4-sliding_ctx1500_win1024-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
-        "test_multi_layer",
-        r"gemma4_sliding_and_global-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
-        "test_for_each_tile_cache",
-        r"gemma4-global_ctx2048-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    # Issue #6917: dbo-opt failure on a multi-entry gather or a one-page cache.
-    _KnownFailure(
-        "test_decode_scores",
-        r"granite-8b_b4_ctx64_bs128-cores32",
-        InductorError,
-        _STICK_MULTIPLE,
-        _ISSUE_6917,
-    ),
-    _KnownFailure(
-        "test_decode_scores",
-        r"granite-8b_b4_ctx(64|512|2048)_bs128-cores\d+",
-        InductorError,
-        _NO_DIM_MAPPING,
-        _ISSUE_6917,
-    ),
-    _KnownFailure(
-        "test_decode_attention",
-        r"granite-8b_b4_ctx512_bs128-cores\d+",
-        InductorError,
-        _NO_DIM_MAPPING,
-        _ISSUE_6917,
-    ),
+    # Issue #6917: dbo-opt failure on a concatenated multi-page gather or a
+    # one-page cache.
     _KnownFailure(
         "test_concat_pages_one_bmm",
         r"granite-8b_4_pages-cores32",
@@ -229,20 +150,6 @@ KNOWN_FAILURES = [
         _ISSUE_6918 + " (fails on gate_proj, the first Linear)",
     ),
     # Existing issues.
-    _KnownFailure(
-        "test_prefill_attention",
-        r".*",
-        InductorError,
-        _PLANNER,
-        _ISSUE_6437 + ", here for M > 1 against a gathered page",
-    ),
-    _KnownFailure(
-        "test_gqa_decode",
-        r".*",
-        InductorError,
-        _PLANNER,
-        _ISSUE_6437 + ", here for M > 1 against a gathered page",
-    ),
     _KnownFailure(
         "test_fp8_linear_module",
         r"down_proj-prefill-cores\d+",
