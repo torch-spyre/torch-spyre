@@ -3190,9 +3190,9 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
 
 
 class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
-    """padded_conv_spatial_blocked_vars keeps a padded depthwise conv's channel
-    and padded spatial dims whole, and fails closed when it cannot tell which
-    write vars those are."""
+    """padded_conv_spatial_blocked_vars keeps a padded conv's padded spatial dims
+    (and a depthwise conv's channel dim) whole, and fails closed when it cannot
+    tell which write vars those are."""
 
     _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
@@ -3206,7 +3206,9 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
             shape, name="dwconv", reduction_type=op, reduction_ranges=(3, 3)
         )
         conv.data.get_size.return_value = list(shape)
-        conv.data.op_info = {"conv_params": {"pad_i": pads[0], "pad_j": pads[1]}}
+        # Depthwise records the pads as pad_i/pad_j, the forward conv as pad_h/pad_w.
+        keys = ("pad_i", "pad_j") if op == DEPTHWISE_CONV2D_OP else ("pad_h", "pad_w")
+        conv.data.op_info = {"conv_params": dict(zip(keys, pads))}
         if writes is None:
             write = MagicMock(spec=MemoryDep)
             if write_vars is None:
@@ -3233,8 +3235,24 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
         result, _ = self._run((2, 128, 8, 8), (0, 0))
         self.assertEqual(result.blocked, set())
 
-    def test_non_depthwise_op_is_unconstrained(self):
-        result, _ = self._run((2, 128, 8, 8), (1, 1), op=CONV2D_FWD_OP)
+    def test_dense_conv2d_blocks_padded_axes_not_channel(self):
+        # A dense conv's C_out split doesn't shift the input slice (every core
+        # reads all input channels), so only the padded spatial dims are blocked.
+        result, s = self._run((2, 128, 8, 8), (1, 1), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, {s["i"], s["j"]})
+        result, s = self._run((2, 128, 8, 8), (1, 0), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, {s["i"]})
+
+    def test_dense_conv1d_blocks_width(self):
+        result, s = self._run((1, 128, 32), (0, 1), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, {s["j"]})
+
+    def test_unpadded_dense_conv_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (0, 0), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, set())
+
+    def test_other_op_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (1, 1), op=AVGPOOL2D_OP)
         self.assertEqual(result.blocked, set())
 
     def test_size_one_dims_have_nothing_to_block(self):

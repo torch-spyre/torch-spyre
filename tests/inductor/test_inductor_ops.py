@@ -12348,7 +12348,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # "2x3x32_ksize1" above (with NCHW input), so it is intentionally not
         # duplicated here (this test feeds channel-last input, which suits direct
         # lowering but not the decomposition's reshape path). Supported direct
-        # cases: fp16, groups==1, non-transposed, zero padding, dilation==1.
+        # cases: fp16, groups==1, non-transposed, dilation==1, and zero or
+        # non-zero padding (within _conv_padding_unsupported_reason's limits).
         # Params are standard NCHW (x, weight[C_out,C_in,kH,kW], bias, stride);
         # the test builds the channel-last device tensors and toggles the flag.
         ("test_conv2d_direct", "test_conv2d_direct_base"): {
@@ -12468,8 +12469,65 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     None,
                     (1, 2),
                 ),
-                # The declined corners -- ragged input width ((W_in-kW)%sW != 0)
-                # and kernel > 3 -- are covered by the pure-Python predicate test
+                # --- Non-zero padding: the input stays unpadded in HBM and the
+                # backend fills the LX pad lanes on chip.  Params gain a fifth
+                # entry, the padding.  The padded output spatial dims stay
+                # unsplit (padded_conv_spatial_blocked_vars).
+                "1x64x8x8_k3_pad1": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 1),
+                ),
+                "2x64x16x16_k3_pad1_bias": (
+                    cached_randn((2, 64, 16, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    cached_randn((64,)),
+                    (1, 1),
+                    (1, 1),
+                ),
+                # C_out = 256: output channels split across cores under padding.
+                "1x64x8x8_k3_pad1_cout256": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((256, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 1),
+                ),
+                # Non-square input; padding on one axis only, each way round.
+                "1x64x8x16_k3_pad0x1": (
+                    cached_randn((1, 64, 8, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (0, 1),
+                ),
+                "1x64x8x16_k3_pad1x0": (
+                    cached_randn((1, 64, 8, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 0),
+                ),
+                # 1xN / Nx1 kernels padded on their window axis.
+                "1x64x8x8_k1x3_pad0x1": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 1, 3)),
+                    None,
+                    (1, 1),
+                    (0, 1),
+                ),
+                "1x64x8x8_k3x1_pad1x0": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 3, 1)),
+                    None,
+                    (1, 1),
+                    (1, 0),
+                ),
+                # The declined corners -- ragged input width ((W_in-kW)%sW != 0),
+                # kernel > 3, and padding outside _conv_padding_unsupported_reason's
+                # limits -- are covered by the pure-Python predicate test
                 # (test_conv2d_direct_support_predicate), not end-to-end here:
                 # once declined they route to the im2col+matmul decomposition,
                 # whose custom-op reshape does not handle this test's
@@ -12543,6 +12601,31 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((64, 64, 3)),
                     None,
                     2,
+                ),
+                # --- Non-zero padding: the input stays unpadded in HBM and the
+                # backend fills the LX pad lanes on chip.  Params gain a fifth
+                # entry, the padding.
+                "1x64x8_k3_pad1": (
+                    cached_randn((1, 64, 8)),
+                    cached_randn((64, 64, 3)),
+                    None,
+                    1,
+                    1,
+                ),
+                "2x64x32_k3_pad1_bias": (
+                    cached_randn((2, 64, 32)),
+                    cached_randn((64, 64, 3)),
+                    cached_randn((64,)),
+                    1,
+                    1,
+                ),
+                # C_out = 256: output channels split across cores under padding.
+                "1x64x32_k3_pad1_cout256": (
+                    cached_randn((1, 64, 32)),
+                    cached_randn((256, 64, 3)),
+                    None,
+                    1,
+                    1,
                 ),
             },
         },
@@ -19589,7 +19672,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 x, weight, bias, stride, padding, output_padding, dilation, groups
             )
 
-    def test_conv2d_direct_base(self, x, weight, bias, stride):
+    def test_conv2d_direct_base(self, x, weight, bias, stride, padding=0):
         # Exercises the native conv2d SDSC (lower_convolution), not the
         # im2col+matmul decomposition. Enabled via config.conv2d_direct_lowering
         # so aten.convolution survives decomposition and reaches the lowering.
@@ -19609,7 +19692,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         def fn(xc, wc, b):
             xn = xc.permute(0, 3, 1, 2)  # NHWC -> NCHW
             wn = wc.permute(3, 0, 1, 2)  # [C_in,kH,kW,C_out] -> [C_out,C_in,kH,kW]
-            out = torch.conv2d(xn, wn, b, stride=stride, padding=0, groups=1)
+            out = torch.conv2d(xn, wn, b, stride=stride, padding=padding, groups=1)
             return out.permute(0, 2, 3, 1)  # NCHW -> NHWC
 
         with mock.patch.object(inductor_config, "conv2d_direct_lowering", True):
@@ -19623,14 +19706,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 run_eager=False,
             )
 
-    def test_conv1d_direct_base(self, x, weight, bias, stride):
+    def test_conv1d_direct_base(self, x, weight, bias, stride, padding=0):
         x_nwc = x.permute(0, 2, 1).contiguous()  # [N, W, C_in]
         w_dev = weight.permute(1, 2, 0).contiguous()  # [C_in, kW, C_out]
 
         def fn(xc, wc, b):
             xn = xc.permute(0, 2, 1)  # NWC -> NCW
             wn = wc.permute(2, 0, 1)  # [C_in,kW,C_out] -> [C_out,C_in,kW]
-            out = torch.conv1d(xn, wn, b, stride=stride, padding=0, groups=1)
+            out = torch.conv1d(xn, wn, b, stride=stride, padding=padding, groups=1)
             return out.permute(0, 2, 1)  # NCW -> NWC
 
         with mock.patch.object(inductor_config, "conv2d_direct_lowering", True):
@@ -19858,7 +19941,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         #    LX scratchpad budget);
         #  - ragged input width under stride, (W_in - kW) % sW != 0 (the fp16
         #    opfunc tiles the output width and mis-accumulates the dangling
-        #    column; a ragged height is untiled and harmless).
+        #    column; a ragged height is untiled and harmless);
+        #  - padding beyond what the on-chip pad fill supports.
         from torch_spyre._inductor.decompositions import _is_direct_conv_supported
         from torch_spyre._C import get_elem_in_stick
 
@@ -19900,6 +19984,47 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.assertFalse(
             _supported(eps, k=3, hw=8, stride=[2, 2]),  # (8-3)%2==1, ragged
             "ragged strided width must fall back",
+        )
+
+        # Non-zero padding (_conv_padding_unsupported_reason): the pad is filled
+        # on chip, so pad <= k // 2 with out * stride <= in on every padded axis
+        # direct-lowers; anything else falls back to im2col+matmul.
+        self.assertTrue(
+            _supported(eps, k=3, padding=[1, 1]), "k3 s1 p1 should direct-lower"
+        )
+        self.assertTrue(
+            _supported(eps, k=3, padding=[0, 1]), "W-only padding should direct-lower"
+        )
+        self.assertFalse(
+            _supported(eps, k=2, padding=[1, 1]),  # out 9 * 1 > in 8
+            "k2 p1 reads past the input and must fall back",
+        )
+        self.assertFalse(
+            _supported(eps, k=3, padding=[2, 2]), "pad > k // 2 must fall back"
+        )
+        self.assertFalse(
+            _supported(eps, k=3, hw=9, stride=[2, 2], padding=[1, 1]),
+            "k3 s2 p1 on 9: out 5 * 2 > in 9 must fall back",
+        )
+        self.assertFalse(
+            _supported(eps, k=3, hw=8, stride=[2, 2], padding=[1, 1]),
+            "k3 s2 p1 on 8: ragged padded width (8+2-3)%2 must fall back",
+        )
+        # conv1d: rank-3 input and weight, one padding entry.
+        self.assertTrue(
+            _is_direct_conv_supported(
+                (1, eps, 32),
+                torch.float16,
+                (eps, eps, 3),
+                **{
+                    **common,
+                    "stride": [1],
+                    "output_padding": [0],
+                    "padding": [1],
+                    "dilation": [1],
+                },
+            ),
+            "conv1d k3 p1 should direct-lower",
         )
 
     def test_dwise_conv2d_cpu(
