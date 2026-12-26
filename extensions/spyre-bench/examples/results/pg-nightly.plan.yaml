@@ -24,6 +24,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -82,6 +86,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -140,6 +148,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -198,6 +210,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -256,6 +272,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -314,6 +334,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm
@@ -372,6 +396,10 @@ cases:
   level: transaction
   workload_type: pg/pgbench
   environment: pg-oltp-host
+  placement:
+    node_class: db-metal-nvme
+    node_labels:
+      example.com/instance-type: type-a
   runner: pgbench
   repeats: 3
   cache: warm

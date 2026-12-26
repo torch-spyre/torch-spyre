@@ -60,6 +60,12 @@
    "level": "kernel",
    "workload_type": "kernel/op",
    "environment": "ref-1card",
+   "placement": {
+    "node_class": "x86-ref-pool",
+    "node_labels": {
+     "example.com/pool": "reference"
+    }
+   },
    "runner": null,
    "repeats": 3,
    "cache": "warm",
@@ -139,6 +145,12 @@
    "level": "kernel",
    "workload_type": "kernel/op",
    "environment": "ref-1card",
+   "placement": {
+    "node_class": "x86-ref-pool",
+    "node_labels": {
+     "example.com/pool": "reference"
+    }
+   },
    "runner": null,
    "repeats": 2,
    "cache": "warm",
