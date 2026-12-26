@@ -270,6 +270,12 @@
           "items": {
            "type": "string"
           }
+         },
+         "props": {
+          "type": "object",
+          "additionalProperties": {
+           "type": "string"
+          }
          }
         },
         "required": [
