@@ -108,7 +108,15 @@ from torch._inductor.virtualized import V
 from .. import timing_recorder
 from ..deadcode_elimination import deadcode_elimination
 from ..logging_utils import get_inductor_logger
-from ..loop_node import OpsView, flat_view, remove_op, storage_id, top_level, walk_ops
+from ..loop_node import (
+    OpsView,
+    flat_view,
+    remove_buffer_op,
+    remove_op,
+    storage_id,
+    top_level,
+    walk_ops,
+)
 from ..pass_utils import (
     format_operations,
     identity_load,
@@ -2034,6 +2042,8 @@ def _consume_tile_dim_markers(
             # surviving marker as an ordinary tile op instead guard on
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
+            # TODO(PR #7345 follow-up): migrate this multi-consumer INLINE_ERASED
+            # marker removal once remove_buffer_op supports multiple takeovers.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
             remove_op(operations, marker_op)
             if marker_op in group_ops:
@@ -3337,8 +3347,9 @@ def _contract_cross_scope_input_materializations(
                     None,
                 )
                 if dead_identity is not None:
-                    remove_op(operations, dead_identity)
-                    graph.removed_buffers.add(name)
+                    # The chain's work was absorbed into ``replacement`` (the
+                    # rebuilt final consumer, not ``final_consumer`` itself).
+                    remove_buffer_op(graph, dead_identity, taken_over_by=replacement)
             transformed = True
             break
 
@@ -4137,7 +4148,7 @@ def _take_active_counts(graph) -> None:
         LoopCountSource,
         LoopNode,
         all_ops,
-        remove_op,
+        remove_buffer_op,
     )
 
     def is_marker(op) -> bool:
@@ -4169,8 +4180,12 @@ def _take_active_counts(graph) -> None:
                 index=read.index,
                 max_value=int(marker.active_count_max),
             )
-            remove_op(graph.operations, marker)
-            graph.removed_buffers.add(marker.get_name())
+            # The enclosing LoopNode now reads the count via ``count_source``
+            # (reported as a StarDep read in LoopSchedulerNode), so it takes
+            # over the marker's key-role ordering deps. LoopNode.get_operation_name()
+            # matches LoopSchedulerNode.get_name(), so resolve_ordering_deps keys
+            # the entry directly on the loop.
+            remove_buffer_op(graph, marker, taken_over_by=node)
             for op in all_ops(node.body):
                 if isinstance(op, SpyreCollectiveKernel):
                     raise Unsupported(

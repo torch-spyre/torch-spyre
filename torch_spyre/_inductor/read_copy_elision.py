@@ -47,7 +47,12 @@ from .loop_facts import (
     strict_loop_vars,
 )
 from .pass_utils import copy_op_metadata
-from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
+from .loop_node import (
+    all_ops,
+    flat_view,
+    inherit_loop_membership,
+    remove_buffer_op,
+)
 from .views import tile_advance_refusal
 from .pass_utils import (
     _per_core_view_on_buf,
@@ -663,8 +668,10 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
         if hasattr(replacement, "_read_copy_elision_record"):
             del replacement._read_copy_elision_record  # type: ignore[attr-defined]
         V.graph.name_to_buffer[replacement.get_name()] = replacement
-        graph.removed_buffers.add(copy_op.get_name())
-        remove_op(operations, copy_op)
+        # The consumer (rebuilt as ``replacement``) now reads the copy's source
+        # directly, so it takes over the copy's key-role deps; value-role deps
+        # resolve through the copy's read of that source.
+        remove_buffer_op(graph, copy_op, taken_over_by=replacement)
         for orphan_name in record.orphaned_copy_names:
             orphan = next(
                 (
@@ -679,8 +686,9 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
                 and orphan_name not in graph_output_names
                 and not _copy_readers(operations, orphan_name)
             ):
-                graph.removed_buffers.add(orphan_name)
-                remove_op(operations, orphan)
+                # Unlike the elided copy, nothing takes over an orphan's work;
+                # value-role deps resolve through its reads at scheduler entry.
+                remove_buffer_op(graph, orphan)
         logger.info(
             "removed read copy %s; %s reads %s directly",
             copy_op.get_name(),
