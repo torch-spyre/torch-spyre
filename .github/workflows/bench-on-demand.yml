@@ -391,13 +391,26 @@ jobs:
           fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
+          # The probe ships with the engine; without it the empty maps stand. An empty fingerprint is
+          # not a harmless default: env_id is its hash, so every host that reports one shares a single
+          # id, and the environment page draws a machine nobody ran on.
+          PROBE_JSON="$("${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_bench.spyre.probe 2>/dev/null || echo '{}')"
+          export PROBE_JSON
           # Shared runner: cleanliness `none` is a value, not a gap.
           python3 - "${BENCH_RESULTS_DIR}/bench-env.json" <<'PY'
           import json, os, socket, sys
           node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          # The probe exits 0 on a host it cannot read, so a blank or broken answer is expected and
+          # keeps the old empty maps rather than failing a leg that measured fine.
+          try:
+              probe = json.loads(os.environ.get("PROBE_JSON") or "{}")
+          except ValueError:
+              probe = {}
           os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
           with open(sys.argv[1], "w") as f:
-              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+              json.dump({"fingerprint": probe.get("fingerprint") or {},
+                         "observations": probe.get("observations") or {},
+                         "node": node, "qualified": False,
                          "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
                         f, indent=2, sort_keys=True)
           PY
