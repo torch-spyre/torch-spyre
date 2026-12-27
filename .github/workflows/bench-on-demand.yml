@@ -137,6 +137,8 @@ env:
   CI: '1'
   # Compile spans cost every compile, so nightly only; SPYRE_* passes by prefix.
   SPYRE_PERF_COMPILE_REPORT: ${{ contains(fromJSON('["nightly"]'), inputs.purpose) && '1' || '0' }}
+  # A decode trace costs every step, as compile spans cost every compile.
+  SPYRE_PERF_DECODE_TRACE: ${{ contains(fromJSON('["nightly"]'), inputs.purpose) && '1' || '0' }}
 
 jobs:
   # What the prebaked image under test is, so the rows name their subject. Telemetry only: never fails the run.
@@ -628,6 +630,58 @@ jobs:
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
           # A property of the build, like the predictions beside it.
+          trigger-type: perf
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
+            }}
+
+      # Its own run: --decode-trace exits, displacing a cell's numbers.
+      - name: Trace a marked prefill and decode run
+        id: decode_trace_run
+        if: ${{ steps.collect.outputs.ready == 'true' && contains(fromJSON('["nightly"]'), env.BENCH_PURPOSE) }}
+        continue-on-error: true
+        # One card here (spyre_pf_x1), so the target's default stands.
+        run: make bench-decode-trace-run
+
+      # Per-step rows from the trace: advisory, record_type step_trace.
+      - name: Fold the decode trace into per-step rows
+        id: decode_trace
+        if: ${{ steps.collect.outputs.ready == 'true' && contains(fromJSON('["nightly"]'), env.BENCH_PURPOSE) }}
+        continue-on-error: true
+        run: |
+          make bench-decode-trace BENCH_INGEST=0 \
+            BENCH_DECODE_TRACE_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ "$(find "${BENCH_RESULTS_DIR}/decode-trace/bundle/results" -name '*.json' 2>/dev/null | wc -l)" -gt 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no decode-trace steps (SPYRE_PERF_DECODE_TRACE off, nothing traced, or the suite's serializer is not installed)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # results/, not the bundle: the action writes its own bundle.json.
+      - name: Ingest the decode-trace steps into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
+        if: ${{ steps.decode_trace.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ env.BENCH_RESULTS_DIR }}/decode-trace/bundle/results
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          # A timing of this selection's steps, like the rows beside it.
           trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
