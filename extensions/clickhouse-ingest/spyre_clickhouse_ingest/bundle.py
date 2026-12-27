@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 from . import bench_invalidation, sendnn, vllm
 from .identity import DerivedId, RunId
+from .junit import RunCoordinates
 from .offline import (
     ADMIN_KINDS,
     FAILED,
@@ -58,8 +59,19 @@ SOURCE = "bundle"
 TRUST_PROP = "run.trust"
 
 
-def run_id(meta: dict) -> str:
-    """The run_id the bundle's rows land under: a Jenkins key hashes as a connected run's."""
+def run_id(meta: dict, args=None) -> str:
+    """The run_id the bundle's rows land under: a Jenkins key hashes as a connected run's.
+
+    A threaded --run-id wins for --bench-env-only, as it does on the xml route (RunId.for_args):
+    that ingest IS the environment half of the threaded leg, so hashing the bundle's own key files
+    its fingerprint and placements under an id the measured rows never carry. No other kind may
+    follow it -- they each write a verdict, which under the measured leg's id reads as a second
+    run of it and is refused as "already recorded by another run or bundle".
+    """
+    if getattr(args, "bench_env_only", False):
+        threaded = RunCoordinates.threaded_run_id(args)
+        if threaded:
+            return threaded
     key = meta["run_key"]
     source = SOURCE if is_manual(key) else "jenkins"
     return RunId.derive(source, key, meta["arch"], meta["test_type"])
@@ -438,7 +450,7 @@ def _ingest(root: Path, args) -> dict:
         raise BundleError(
             f"artifact {r.artifact_id} has no arch/component to default to; set them"
         )
-    aid, rid = r.artifact_id, run_id(meta)
+    aid, rid = r.artifact_id, run_id(meta, args)
     report = {"run_key": meta["run_key"], "run_id": rid, "artifact_id": aid, "artifact_from": via,
               "test_type": meta["test_type"], "arch": meta["arch"], "bundle_sha256": sha}  # fmt: skip
     trust = effective_trust(meta.get("trust", ""), getattr(args, "channel_trust", ""))
