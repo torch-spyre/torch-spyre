@@ -274,6 +274,22 @@ def test_a_finished_run_brings_its_kernel_cost_sidecars_along(
     assert copied.read_text() == '{"v": 2}\n'
 
 
+def test_a_finished_run_brings_its_compile_summaries_along(
+    suite, tmp_path, monkeypatch
+):
+    """Same as the cost sidecars: reused, or the night's compile cost is lost."""
+    suite_dir, _ = suite
+    done = tmp_path / "done"
+    (done / runner.COMPILE_DIR).mkdir(parents=True)
+    (done / "report.xml").write_text(REPORT)
+    (done / "kernels.xml").write_text(KERNELS)
+    (done / runner.COMPILE_DIR / "compile_summary.7.json").write_text('{"v": 1}\n')
+    monkeypatch.setenv("BENCH_SUITE_FROM", str(done))
+    assert run_case(suite_dir, tmp_path / "raw", "softmax", SM) == 0
+    copied = suite_dir / runner.COMPILE_DIR / "compile_summary.7.json"
+    assert copied.read_text() == '{"v": 1}\n'
+
+
 def test_the_suite_writes_its_kernel_cost_sidecars_beside_its_report(suite, tmp_path):
     suite_dir, _ = suite
     env = runner.suite_env(suite_dir)

@@ -1740,6 +1740,12 @@ def add_offline_options(parser) -> None:
         "Results or one Result file (implies --kind bench)",
     )
     g.add_argument(
+        "--bench-env-only",
+        action="store_true",
+        help="--kind bench: write the environment alone (fingerprints and placements; no benchmarks, "
+        "no benchmark_runs, no verdict), for a leg whose measurements land as report.xml",
+    )
+    g.add_argument(
         "--records-file",
         default="",
         help="--kind bench-definitions|bench-qualification|bench-invalidation: the records JSON",

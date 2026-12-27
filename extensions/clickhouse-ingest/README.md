@@ -66,6 +66,7 @@ to change an id; if it ever does, those tests are the thing that must stop it.
 | `reference.py` | `bench-reference` bundles: file format and validation, identity, approval rules, lifecycle, and the writer that runs at approval (docs/references.md) |
 | `bundle.py` | `results --from-bundle`: record a bundle in spyre_v2 (the relay, and a connected vllm / sendnn / benchmarks run) |
 | `kernel_cost.py` | torch-spyre's `kernel_cost.<pid>.jsonl` sidecars -> a benchmarks results file, one row per `provenance_key` (`record_type` kernel_cost): what the cost model predicted for a compiled kernel, read against its measured time (docs/trace-views.md) |
+| `compile_cost.py` | the perf suite's `compile_summary.<pid>.json` summaries -> a benchmarks results file, one row per build, op and compiler pass (`record_type` compile_pass): how much of a nightly went into compiling, and which pass spent it (docs/trace-views.md) |
 | `gha_runs.py` | polls GitHub Actions runs and jobs into `pipeline_runs` (`source='gha'`); the Jenkins rows come from spyre-frameworks |
 | `gh_prs.py` | polls pull requests of the configured GitHub repos into `gh_pull_requests` and one `gh_fetch_status` row per repo and run (`python -m spyre_clickhouse_ingest gh-prs poll\|reconcile\|backfill --config prs.yaml`; example config `examples/gh_prs.example.yaml`; schema notes in `schema/README.md`) |
 | `ci_run_timings.py` | one orchestrator run's timeline into `ci_run_timings`, a row per build and test leg (`python -m spyre_clickhouse_ingest ci-run-timings write`); the batch comes from spyre-frameworks |
@@ -120,13 +121,15 @@ run's start day. `--artifact-id <id>|<base>|<installed>` is derive-gha-artifact-
 `<repo>@<sha12>` (`main`) for a push to main, that plus `nightly-<run day>` (`nightly`) for a
 scheduled run of main, `<repo>#<pr>` and `<repo>#<pr>@<sha12>` (`pr`) for a pull request.
 `ci_tags()` is the same rule for a writer that calls `ensure` itself.
-`--purpose nightly|weekly|merge|on-demand|pr-check|...` records why a perf `report.xml` run happened as the
+`--purpose nightly|weekly|merge|on-demand|pr-check|...` records why a run happened as the
 run prop `run.purpose` on `benchmark_runs` (lower-cased; it never enters the benchmark id). Only `nightly`,
 `weekly` and `merge` runs join the rolling verdict baselines (`benchmark_baseline_purposes`); a run with another
 purpose is judged but capped at `suspected`, and a run without the prop stays eligible. It is accepted for the
-`--xml-dir`/`--xml-file` path only; the other input kinds refuse it rather than drop it. On that path it exits 2
-when no row could carry it (`--schema` without v2, `CLICKHOUSE_DB_V2` unset, v2 benchmark tables absent) and
-warns per file when the file is a plain test report or was already ingested.
+perf `report.xml` path (`--xml-dir`/`--xml-file`) and for the `--vllm-results-dir` and `--benchmarks-dir` bundle
+kinds, which carry it as a bundle prop; the other input kinds refuse it rather than drop it. `bench` and
+`reference` are among those: they carry the engine's own Result, which records its purpose itself. On the perf
+path it exits 2 when no row could carry it (`--schema` without v2, `CLICKHOUSE_DB_V2` unset, v2 benchmark tables
+absent) and warns per file when the file is a plain test report or was already ingested.
 `--capability-legs-only` writes just the capability legs (other than `--trigger-type`'s), for a
 Jenkins leg whose own verdict the orchestrator records under the same run_id.
 
