@@ -23,6 +23,7 @@ import pytest
 import regex as re
 from spyre_clickhouse_ingest import bench_bundle, bundle, client as client_mod, offline
 from spyre_clickhouse_ingest.apply_schema import SCHEMA_DIR, SchemaApplier
+from spyre_clickhouse_ingest.identity import RunId
 
 session = pytest.importorskip("chdb.session")
 
@@ -947,6 +948,34 @@ def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_pa
     assert (first["status"], again["status"]) == ("environment", "environment")
     assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
     assert db.rows("SELECT count() FROM benchmark_runs") == [(0,)]
+
+
+def test_env_only_files_the_environment_under_the_threaded_run_id(tmp_path, db):
+    """The two halves have to agree on a run_id or they are not one run. The measurements land
+    through the xml route under the orchestrator's --run-id while the bundle hashes its own key, so
+    the environment arrived as a placement-only run with an env_id beside a measured run with none.
+    Threaded, the placement is the measured leg's, which is the only thing that joins them."""
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    leg = "7f1f4d2a-0f3c-5a7b-9c2e-5d6f7a8b9c01"
+    rep = ingest(out, bench_env_only=True, run_id=leg)
+    assert rep["run_id"] == leg
+    assert leg != RunId.derive("bundle", rep["run_key"], rep["arch"], rep["test_type"])
+    assert db.rows("SELECT DISTINCT toString(run_id) FROM run_placements") == [(leg,)]
+
+
+def test_env_only_without_a_threaded_run_id_derives_the_run_as_before(tmp_path, db):
+    """Only an explicitly threaded uuid moves the rows: no --run-id, or one that is not a uuid,
+    keeps the id the bundle's own key has always hashed to."""
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    first = ingest(out, bench_env_only=True)
+    derived = RunId.derive(
+        "bundle", first["run_key"], first["arch"], first["test_type"]
+    )
+    assert first["run_id"] == derived
+    assert ingest(out, bench_env_only=True, run_id="not-a-uuid")["run_id"] == derived
+    assert db.rows("SELECT DISTINCT toString(run_id) FROM run_placements") == [
+        (derived,)
+    ]
 
 
 def test_env_only_dry_run_reports_what_the_environment_would_add(tmp_path, db):

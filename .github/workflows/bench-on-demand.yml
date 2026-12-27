@@ -531,6 +531,10 @@ jobs:
           workflow: bench-on-demand
           branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
           sha: ${{ inputs.ref || github.sha }}
+          # The same uuid the xml step files the measurements under. Without it the bundle hashes
+          # its own run_key instead, and the environment lands as a placement-only run beside a
+          # measured run that has none -- the two halves of one leg, joined to nothing.
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
           trigger-type: ${{ inputs.test_type || 'perf' }}
