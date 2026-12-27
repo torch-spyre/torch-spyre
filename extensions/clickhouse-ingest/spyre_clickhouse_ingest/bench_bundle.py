@@ -366,7 +366,9 @@ def ingest(
         return {**report, "status": "duplicate"}
     # `cases` is this bundle's own; `plan.cases` is the leg's, which landings subtract from.
     declared = meta.get("plan") if isinstance(meta.get("plan"), dict) else {}
-    planned = {f"plan.{k}": str(v) for k, v in declared.items() if v != "" and v is not None}
+    planned = {
+        f"plan.{k}": str(v) for k, v in declared.items() if v != "" and v is not None
+    }
     insert_artifact_result(
         client, db, artifact_id=aid, run_id=rid, test_type=meta["test_type"], state=state, arch=meta["arch"],
         result_kind="performance", supersede=bool(prior),

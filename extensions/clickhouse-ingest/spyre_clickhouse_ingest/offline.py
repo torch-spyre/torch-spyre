@@ -1259,13 +1259,19 @@ def _plan_facts(src: Path) -> dict:
     """
     if src.is_file():
         return {}
-    found = next((p for p in (src / "run.json", *sorted(src.rglob("run.json"))) if p.is_file()), None)
+    found = next(
+        (p for p in (src / "run.json", *sorted(src.rglob("run.json"))) if p.is_file()),
+        None,
+    )
     if not found:
         return {}
     try:
         doc = json.loads(found.read_text())
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-        print(f"[warn] {found}: unreadable, so the bundle declares no plan", file=sys.stderr)
+        print(
+            f"[warn] {found}: unreadable, so the bundle declares no plan",
+            file=sys.stderr,
+        )
         return {}
     counts = doc.get("counts") if isinstance(doc.get("counts"), dict) else {}
     plan = {}
@@ -1335,7 +1341,11 @@ def bench_inputs(src: Path, stage: Path) -> tuple:
         if len(runs) == 1 and UUID_RE.match(one)
         else ""
     )
-    return paths, [], {"artifact_id": next(iter(subjects)), "run_key": key, "plan": _plan_facts(src)}
+    return (
+        paths,
+        [],
+        {"artifact_id": next(iter(subjects)), "run_key": key, "plan": _plan_facts(src)},
+    )
 
 
 def _arch(value: str) -> str:
