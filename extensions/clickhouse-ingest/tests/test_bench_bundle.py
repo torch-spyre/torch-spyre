@@ -993,3 +993,91 @@ def test_the_full_route_still_writes_everything(tmp_path, db):
     assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
     assert db.rows("SELECT count() FROM benchmarks") == [(1,)]
     assert db.rows("SELECT count() FROM benchmark_runs") != [(0,)]
+
+
+# ── the leg's planned count ──────────────────────────────────────────────────────────────────────
+# A Result says what one case measured, so the Results alone can only say what landed. The planned
+# total is the one thing that tells a case that failed or never ingested from one never selected,
+# and the engine already counts it in run.json beside them.
+
+
+def run_json(root, **counts):
+    """The engine's run manifest, as run.py writes it beside the cases."""
+    (root / "run.json").write_text(
+        json.dumps(
+            {
+                "counts": {
+                    "planned": 5,
+                    "run": 2,
+                    "ok": 2,
+                    "failed": 0,
+                    "not_selected": 3,
+                    **counts,
+                }
+            }
+        )
+    )
+    return root
+
+
+def test_the_bundle_declares_what_the_leg_was_asked_to_run(tmp_path):
+    src = run_json(run_dir(tmp_path, result(name="a"), result(name="b")))
+    with offline.opened(seal(tmp_path, src)) as root:
+        meta = json.loads((root / "bundle.json").read_text())
+    # The leg planned five; this bundle holds two. The planned total is about the leg, not the bundle.
+    assert meta["plan"] == {"cases": 5, "not_selected": 3}
+
+
+def test_the_planned_count_reaches_the_legs_own_row(tmp_path, db):
+    src = run_json(run_dir(tmp_path, result()))
+    ingest(seal(tmp_path, src), trust="ci")
+    assert db.rows(
+        "SELECT props['plan.cases'], props['plan.not_selected'], props['cases'] FROM artifact_results"
+    ) == [("5", "3", "1")]
+
+
+def test_a_run_directory_with_no_manifest_declares_no_plan(tmp_path, db):
+    """Sealing a single Result or a hand-assembled folder is a supported way in and has no run.json;
+    the bundle stays exactly as valid as it was, and simply claims nothing about a plan."""
+    src = run_dir(tmp_path, result())
+    bundle_path = seal(tmp_path, src)
+    with offline.opened(bundle_path) as root:
+        assert "plan" not in json.loads((root / "bundle.json").read_text())
+    ingest(bundle_path, trust="ci")
+    assert db.rows("SELECT props['plan.cases'] FROM artifact_results") == [("",)]
+
+
+def test_an_unreadable_manifest_omits_the_plan_rather_than_failing_the_seal(
+    tmp_path, capsys
+):
+    src = run_dir(tmp_path, result())
+    (src / "run.json").write_text("{not json")
+    with offline.opened(seal(tmp_path, src)) as root:
+        assert "plan" not in json.loads((root / "bundle.json").read_text())
+    assert "declares no plan" in capsys.readouterr().err
+
+
+def test_a_count_that_is_not_a_whole_number_is_left_out(tmp_path):
+    """Nothing is hashed from the plan and no id depends on it, so a malformed count is dropped on
+    its own rather than refused -- but it is never carried through as a number it is not."""
+    src = run_dir(tmp_path, result())
+    (src / "run.json").write_text(
+        json.dumps({"counts": {"planned": "nineteen", "not_selected": -1}})
+    )
+    with offline.opened(seal(tmp_path, src)) as root:
+        assert "plan" not in json.loads((root / "bundle.json").read_text())
+
+
+def test_the_planned_count_is_the_same_on_every_bundle_of_one_leg(tmp_path, db):
+    """A bench leg seals one bundle per case, so the leg accumulates one artifact_results row per
+    case, each saying cases: 1. The planned total is what they all agree on and what a reader can
+    subtract the cases that landed from."""
+    src = run_json(run_dir(tmp_path, result(name="a"), name="one"))
+    other = run_json(run_dir(tmp_path, result(name="b"), name="two"))
+    ingest(seal(tmp_path, src, "a.tgz"), trust="ci")
+    ingest(seal(tmp_path, other, "b.tgz"), trust="ci")
+    assert db.rows("SELECT DISTINCT props['plan.cases'] FROM artifact_results") == [
+        ("5",)
+    ]
+    # Two cases landed of the five planned; the gap is what never got ingested.
+    assert db.rows("SELECT uniqExact(benchmark_id) FROM benchmark_runs") == [(2,)]

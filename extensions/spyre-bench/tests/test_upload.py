@@ -222,3 +222,27 @@ def test_a_relay_that_does_not_answer_is_not_a_success(run_dir, real_ingest, mon
     sent(monkeypatch, {"status": "waiting", "reason": "not relayed within 5 min"})
     args = ["--apply", "--wait", "5", "--base-url", "https://art.example.com", "--repo", "r", "--root", "{arch}/x"]
     assert upload.main([str(run_dir), *args]) == 5
+
+
+def test_the_dry_run_reports_the_planned_total_the_leg_declared(run_dir, real_ingest, monkeypatch, capsys):
+    """A leg seals one bundle per case, so `cases` is 1 however many the selection asked for. The
+    planned total is what a reader checks before shipping, so the dry run prints it beside the cases.
+
+    Skipped against an ingest that cannot declare a plan yet: the schema has to carry the property
+    before a bundle may name it, which is the order this change ships in."""
+    schema = json.loads((Path(real_ingest.__file__).parent / "bundle.schema.json").read_text())
+    if "plan" not in schema.get("properties", {}):
+        pytest.skip("the installed ingest seals no plan; upgrade it to read the planned total")
+    sent(monkeypatch)
+    (run_dir / "run.json").write_text(json.dumps({"arch": "x86_64", "counts": {"planned": 19, "not_selected": 0}}))
+    assert upload.main([str(run_dir), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert (doc["cases"], doc["planned"]) == (1, 19)
+
+
+def test_a_run_manifest_with_no_counts_reports_no_planned_total(run_dir, real_ingest, monkeypatch, capsys):
+    """run.json records the arch for every bench run but the counts only for an engine-driven one;
+    a manifest without them claims nothing rather than reporting a zero."""
+    sent(monkeypatch)
+    assert upload.main([str(run_dir), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["planned"] == ""
