@@ -15,9 +15,9 @@
 """gh_prs run sequences against real chdb tables: whatever failed is read again, and nothing is lost.
 
 A fake GitHub holds a known set of PRs; random runs (poll, reconcile, backfill) fail at random places, the
-clock steps, PRs are updated while a window is being paged and one second can hold more PRs than search
-lists. After clean polls every PR must be stored at its latest updatedAt, except those in a recorded
-truncated second, and the open-truncation view must agree with a model of what was covered since."""
+clock steps, PRs are updated while the list is being walked and one second can hold many PRs. After clean
+polls every PR must be stored at its latest updatedAt, and the open-truncation view (rows of earlier versions)
+must agree with a model of what was covered since."""
 
 import os
 import random
@@ -33,7 +33,7 @@ from test_gh_prs_chdb import ChdbStore, _pr, _run
 UTC = timezone.utc
 T0 = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
 SEEDS = int(os.environ.get("GH_PRS_SEEDS", "300"))
-CAP = 4
+BURST = 4
 
 
 @pytest.fixture
@@ -51,81 +51,98 @@ def _iso(when):
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _Down(FakeGitHub):
+    """Every page request fails."""
+
+    def connection(self, repo, after):
+        raise GraphQLError("network")
+
+
+def _truncated_row(sec="2026-03-01T10:00:00Z", count=4, at=T0):
+    return {
+        "host": "h1", "repo_id": "R_org/a", "repo": "org/a", "entity": "pr", "fetched_at": at,
+        "mode": "poll", "state": "truncated", "readable": 1, "http_status": 0, "issue_count": 5,
+        "rows_written": 1, "window_from": at - timedelta(days=1), "window_to": at,
+        "error_class": "truncated", "needs_reconcile": 1,
+        "props": {"truncated_seconds": f"{sec}:{count}"},
+    }  # fmt: skip
+
+
 def test_an_older_failed_window_is_not_forgotten_by_a_later_failing_run(store):
     prs = [_pr(1, "2026-02-20T00:00:00Z"), _pr(2, "2026-02-25T00:00:00Z")]
     _run(store, FakeGitHub({"org/a": prs}), max_catchup_days=60)
-    _run(store, FakeGitHub({"org/a": prs}, lie=1), now=T0 + timedelta(hours=1))
-    _run(store, FakeGitHub({"org/a": prs}, lie=1), mode="reconcile", now=T0 + timedelta(hours=2), days=3)  # fmt: skip
-    _run(store, FakeGitHub({"org/a": prs}, lie=1), mode="backfill", now=T0 + timedelta(hours=3), since=datetime(2026, 2, 28, tzinfo=UTC))  # fmt: skip
-    f = FakeGitHub({"org/a": prs})
-    assert _run(store, f, now=T0 + timedelta(hours=4)) == 0
-    assert (
-        f.searches[0][1] == "2026-02-28T12:00:00Z"
-    )  # from the last clean poll, not from a failure's window
-    f2 = FakeGitHub({"org/a": prs})
-    _run(store, f2, now=T0 + timedelta(hours=5))
-    assert f2.searches[0][1] == "2026-02-28T16:00:00Z"
+    _run(store, _Down({"org/a": prs}), now=T0 + timedelta(hours=1))
+    _run(store, _Down({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=2), days=3)  # fmt: skip
+    _run(store, _Down({"org/a": prs}), mode="backfill", now=T0 + timedelta(hours=3), since=datetime(2026, 2, 28, tzinfo=UTC))  # fmt: skip
+
+    def start(hours):
+        assert (
+            _run(store, FakeGitHub({"org/a": prs}), now=T0 + timedelta(hours=hours))
+            == 0
+        )
+        return store.rows("SELECT toString(window_from) AS f FROM gh_fetch_status ORDER BY audit_timestamp DESC LIMIT 1")[0]["f"]  # fmt: skip
+
+    # from the last clean poll, not from a failure's window
+    assert start(4) == "2026-02-28 12:00:00.000"
+    assert start(5) == "2026-02-28 16:00:00.000"
 
 
-def test_a_truncated_second_advances_the_poll_and_later_polls_skip_it(
-    store, monkeypatch
-):
-    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
-    burst = [_pr(n, "2026-03-01T10:00:00Z") for n in range(1, 5)]
-    prs = burst + [_pr(5, "2026-03-01T11:00:00Z")]
-    codes, starts = [], []
-    for i in range(4):
-        f = FakeGitHub({"org/a": prs})
-        codes.append(_run(store, f, now=T0 + timedelta(hours=i), max_catchup_days=60))
-        starts.append(f.searches[0][1])
-    assert codes == [2, 0, 0, 0]  # recorded once, then cut out of the overlap
-    assert store.rows("SELECT DISTINCT number FROM gh_pull_requests") == [{"number": 5}]
-    assert store.rows("SELECT toString(sec) AS s, pr_count FROM v_gh_pr_open_truncations") == [
-        {"s": "2026-03-01 10:00:00", "pr_count": 4}
-    ]  # fmt: skip
-    # a reconcile cuts the known second like a poll: it ends ok and the second stays open
-    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=5), days=2) == 0  # fmt: skip
-    assert len(store.rows("SELECT 1 FROM v_gh_pr_open_truncations")) == 1
-    # a second not yet known still ends the reconcile truncated
-    prs += [_pr(n, "2026-03-01T10:30:00Z") for n in range(6, 10)]
-    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=6), days=2) == 2  # fmt: skip
-    assert {r["s"] for r in store.rows("SELECT toString(sec) AS s FROM v_gh_pr_open_truncations")} == {"2026-03-01 10:00:00", "2026-03-01 10:30:00"}  # fmt: skip
-
-
-def test_a_covering_backfill_that_finishes_ok_closes_the_truncation(store, monkeypatch):
-    monkeypatch.setattr(gh_prs, "SEARCH_CAP", 2)
-    burst = [_pr(n, "2026-03-01T10:00:00Z") for n in range(1, 5)]
-    assert _run(store, FakeGitHub({"org/a": burst}), max_catchup_days=60) == 2
-    assert len(store.rows("SELECT 1 FROM v_gh_pr_open_truncations")) == 1
-    burst[:] = [
-        _pr(n, "2026-03-01T10:00:00Z") for n in range(1, 3)
-    ]  # the second now fits
-    assert _run(store, FakeGitHub({"org/a": burst}), mode="backfill", now=T0 + timedelta(hours=1), since=datetime(2026, 2, 28, tzinfo=UTC)) == 0  # fmt: skip
+def test_a_burst_over_the_old_search_cap_in_one_second_is_stored_whole(store):
+    burst = [_pr(n, "2026-03-01T10:00:00Z") for n in range(1, 1501)]
+    assert _run(store, FakeGitHub({"org/a": burst}, page=100), max_catchup_days=60) == 0
+    assert store.rows("SELECT uniqExact(number) AS n FROM gh_pull_requests") == [
+        {"n": 1500}
+    ]
+    assert store.rows("SELECT state, issue_count FROM gh_fetch_status") == [{"state": "ok", "issue_count": 1500}]  # fmt: skip
     assert store.rows("SELECT 1 FROM v_gh_pr_open_truncations") == []
 
 
-def test_a_pr_updated_while_its_window_is_paged_is_not_lost(store):
+def test_a_truncation_of_an_earlier_version_is_closed_by_an_ok_reconcile_not_a_poll(
+    store,
+):
+    prs = [_pr(n, "2026-03-01T10:00:00Z") for n in range(1, 5)]
+    gh_prs.GhFetchStatus.insert(store, [_truncated_row()], db=None)
+    view = "SELECT toString(sec) AS s, pr_count FROM v_gh_pr_open_truncations"
+    assert store.rows(view) == [{"s": "2026-03-01 10:00:00", "pr_count": 4}]
+    # a poll does not close it, and a reconcile that fails does not either
+    assert _run(store, FakeGitHub({"org/a": prs}), now=T0 + timedelta(hours=1), max_catchup_days=60) == 0  # fmt: skip
+    assert _run(store, _Down({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=2), days=2) == 2  # fmt: skip
+    assert len(store.rows(view)) == 1
+    # the next ok reconcile covering the second reads its PRs and closes it
+    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=3), days=2) == 0  # fmt: skip
+    assert store.rows(view) == []
+    assert store.rows("SELECT uniqExact(number) AS n FROM gh_pull_requests") == [
+        {"n": 4}
+    ]
+
+
+def test_a_reconcile_that_does_not_reach_the_second_leaves_it_open(store):
+    gh_prs.GhFetchStatus.insert(
+        store, [_truncated_row("2026-02-01T10:00:00Z")], db=None
+    )
+    prs = [_pr(1, "2026-03-01T10:00:00Z")]
+    assert _run(store, FakeGitHub({"org/a": prs}), mode="reconcile", now=T0 + timedelta(hours=1), days=2) == 0  # fmt: skip
+    assert len(store.rows("SELECT 1 FROM v_gh_pr_open_truncations")) == 1
+
+
+def test_a_pr_updated_while_the_walk_runs_is_read_by_the_next_poll(store):
     prs = [_pr(n, f"2026-02-2{n}T00:00:00Z") for n in range(1, 8)]
 
     class Moves(FakeGitHub):
-        def query(self, text, variables):
-            res = super().query(text, variables)
-            if (
-                text == gh_prs.SEARCH_QUERY
-                and variables["after"] == "2"
-                and not getattr(self, "done", 0)
-            ):
+        def connection(self, repo, after):
+            if after == "2" and not getattr(self, "done", 0):
                 self.done = 1
-                prs[0]["updatedAt"] = (
-                    "2026-03-02T00:00:00Z"  # leaves the window after being delivered
-                )
-            return res
+                prs[0]["updatedAt"] = "2026-03-01T11:59:00Z"
+            return super().connection(repo, after)
 
     f = Moves({"org/a": prs}, page=2)
     assert _run(store, f, max_catchup_days=60) == 0
-    assert {
-        r["number"] for r in store.rows("SELECT number FROM gh_pull_requests")
-    } >= set(range(2, 8))
+    got = {r["number"] for r in store.rows("SELECT number FROM gh_pull_requests")}
+    assert got >= set(range(2, 8))
+    assert _run(store, f, now=T0 + timedelta(hours=1)) == 0
+    assert store.rows(
+        "SELECT toString(argMax(updated_at, (updated_at, fetched_at))) AS u FROM gh_pull_requests WHERE number = 1 GROUP BY number"
+    ) == [{"u": "2026-03-01 11:59:00.000"}]
 
 
 class Injected(Exception):
@@ -152,7 +169,7 @@ class FlakyStore(ChdbStore):
 
 
 class Source(FakeGitHub):
-    """Fails or stops at the n-th search request, or updates a PR while it is being paged."""
+    """Fails or stops at the n-th page request, or updates a PR while it is being walked."""
 
     def __init__(self, prs, **kw):
         super().__init__(prs, page=2, **kw)
@@ -161,7 +178,7 @@ class Source(FakeGitHub):
         self.n = 0
 
     def query(self, text, variables):
-        if text == gh_prs.SEARCH_QUERY:
+        if text == gh_prs.PULLS_QUERY:
             self.n += 1
             if self.n == self.fail_at:
                 raise GraphQLError("network")
@@ -172,18 +189,8 @@ class Source(FakeGitHub):
         return super().query(text, variables)
 
 
-def _recorded_seconds(rows):
-    out = set()
-    for r in rows:
-        for item in (r["t"] or "").split(","):
-            if item:
-                out.add(item.rpartition(":")[0])
-    return out
-
-
 def _one_seed(seed, monkeypatch):
     rng = random.Random(seed)
-    monkeypatch.setattr(gh_prs, "SEARCH_CAP", CAP)
     session = pytest.importorskip("chdb.session").Session()
     try:
         for stmt in SchemaApplier.statements(
@@ -221,8 +228,8 @@ def _sequence(seed, rng, st):
             else:
                 put(nxt, clock)
                 nxt += 1
-        if rng.random() < 0.2:  # one second with more PRs than search lists
-            for _ in range(CAP + rng.randint(1, 3)):
+        if rng.random() < 0.2:  # many PRs in one second
+            for _ in range(BURST + rng.randint(1, 3)):
                 put(nxt, clock)
                 nxt += 1
         now = clock + rng.choice(
@@ -237,15 +244,12 @@ def _sequence(seed, rng, st):
             0,
             None,
         )
-        src.lie = 0
-        fault = rng.choice([None, None, "search", "stop", "lie", "write", "move"])
+        fault = rng.choice([None, None, "page", "stop", "write", "move"])
         k = rng.randint(1, 5)
-        if fault == "search":
+        if fault == "page":
             src.fail_at = k
         elif fault == "stop":
             src.stop_at = k
-        elif fault == "lie":
-            src.lie = 1
         elif fault == "write":
             st.fail_at = k
         elif fault == "move" and nodes:
@@ -269,15 +273,10 @@ def _sequence(seed, rng, st):
     for i in range(3):
         clock += timedelta(hours=1)
         src.fail_at = src.stop_at = src.move_at = None
-        src.lie, st.fail_at, st.calls = 0, None, 0
+        st.fail_at, st.calls = None, 0
         codes.append(_run(st, src, now=clock + timedelta(hours=1), max_catchup_days=60))
     assert codes[1:] == [0, 0], (seed, codes)
     assert not st.violations, (seed, st.violations[:2])
-    recorded = _recorded_seconds(
-        st.rows(
-            "SELECT props['truncated_seconds'] AS t FROM gh_fetch_status WHERE state = 'truncated'"
-        )
-    )
     stored = {
         r["number"]: r["u"]
         for r in st.rows(
@@ -286,42 +285,13 @@ def _sequence(seed, rng, st):
     }
     for number, node in nodes.items():
         latest = node["updatedAt"]
-        if latest in recorded:
-            continue
         want = latest.replace("T", " ").replace("Z", ".000")
         assert stored.get(number) == want, (seed, number, latest, stored.get(number))
-    # the open truncations are the recorded seconds no later ok reconcile/backfill has covered
-    runs = st.rows(
-        "SELECT mode, state, toString(window_from) AS wf, toString(window_to) AS wt, props['truncated_seconds'] AS t, "
-        "props['cut_seconds'] AS cut, "
-        "toUnixTimestamp64Milli(audit_timestamp) AS seq FROM gh_fetch_status ORDER BY audit_timestamp, fetched_at"
+    assert (
+        st.rows("SELECT 1 FROM gh_fetch_status WHERE state IN ('truncated', 'error')")
+        == []
     )
-    open_model = set()
-    for i, r in enumerate(runs):
-        for item in (r["t"] or "").split(",") if r["state"] == "truncated" else []:
-            if item:
-                open_model.add(
-                    (item.rpartition(":")[0].replace("T", " ").rstrip("Z"), i)
-                )
-    live = set()
-    for sec, i in open_model:
-        covered = any(
-            later["mode"] != "poll"
-            and later["state"] == "ok"
-            and later["wf"][:19] <= sec <= later["wt"][:19]
-            and sec
-            not in [
-                c.replace("T", " ").rstrip("Z") for c in (later["cut"] or "").split(",")
-            ]
-            for later in runs[i + 1 :]
-        )
-        if not covered:
-            live.add(sec)
-    got = {
-        r["s"][:19]
-        for r in st.rows("SELECT toString(sec) AS s FROM v_gh_pr_open_truncations")
-    }
-    assert got == live, (seed, got, live)
+    assert st.rows("SELECT 1 FROM v_gh_pr_open_truncations") == []
 
 
 @pytest.mark.parametrize("block", range(SEEDS // 25))

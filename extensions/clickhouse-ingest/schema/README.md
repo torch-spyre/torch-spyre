@@ -10,7 +10,7 @@ Applying them in filename order works from an empty database.
 
 | file | declares | depends on |
 |---|---|---|
-| `10-functional-tests.sql` | `test_cases`, `test_case_runs` | — |
+| `10-functional-tests.sql` | `test_cases`, `test_case_runs`, `run_case_counters` and `test_executed_monthly` with their MVs | — |
 | `20-artifacts.sql` | `artifacts`, `artifact_refs`, `artifact_tags`, `artifact_results`, `artifact_result_reasons` | — |
 | `25-artifact-dispatch.sql` | `artifact_subscriptions` + its `artifact_subscription_versions` log and MV, `dispatch_requests`, `artifact_dispatches` | — |
 | `26-dispatch-targets.sql` | `dispatch_targets` | — |
@@ -54,6 +54,15 @@ Applying them in filename order works from an empty database.
 | `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
 | `93-gh-pr-views.sql` | `v_gh_pr_created_monthly`, `v_gh_pr_first_review_monthly` (PRs by creation month; hours from creation to first review, human cut and all) | 92 |
 
+### Tests executed per month (10)
+
+`test_executed_monthly` holds one `uniqExactState(test_case_id)` plus `minState(ts)`/`maxState(ts)` per
+(component, month), filled by `test_executed_monthly_mv`; read it with `uniqExactMerge(tests)`,
+`minMerge(first_ts)` and `maxMerge(last_ts)` instead of scanning `test_case_runs`.
+Set and min/max states merge, so a repeated insert never double counts, and `migrations/033` backfills history with no
+cutoff and can be rerun. A run's rows deleted from `test_case_runs` are not removed from the aggregate.
+`parity/test_executed_monthly.sql` compares it with a direct read, counts and first/last ts, for a month.
+
 ### GitHub pull requests (92)
 
 - Scope: pull requests only, and only the latest state of each (no history; a PR's earlier versions are
@@ -75,22 +84,29 @@ Applying them in filename order works from an empty database.
   `props['closing_refs_truncated']` and `props['closing_refs_unresolved']` flag a cut or an unreadable reference.
 - Readers take the newest version per PR with `argMax` over `(updated_at, fetched_at)` and a `GROUP BY`; none
   uses `FINAL`.
-- Status and recovery: the next poll starts at the newest `window_to` of an earlier poll that ended `ok` or
-  `truncated`, minus the overlap. `partial`, `error`, `unreadable` and skipped rows, and every reconcile or
+- Status and recovery: the next poll starts at the newest `window_to` of an earlier poll that ended `ok` (or `truncated`,
+  in earlier versions), minus the overlap. `partial`, `error`, `unreadable` and skipped rows, and every reconcile or
   backfill row, never move it, so whatever a failed run missed is read again however many fail in a row. The
   `--max-catchup-days` cap applies only to the first run on an empty table. The status rows are ordered by their
   own `window_to`, not by `fetched_at`, so a clock step or two runs in one second cannot hide a clean run.
-- Truncated seconds: a single second holding more PRs than search can list is skipped and recorded in
-  `props['truncated_seconds']`; the run ends `truncated` (exit 2) once, the watermark moves past it, and later
-  polls cut the remembered second out of their windows, and a reconcile cuts the still-open seconds the same way: it ends `ok` with those seconds unread (`props['cut_seconds']`), so only a backfill covering a second closes it, and `stored_drift` leaves the cut seconds out. Those PRs are not collected.
-  `needs_reconcile = 1` is a property of that one row; `v_gh_pr_open_truncations` lists the seconds still open,
-  meaning no backfill (or reconcile that actually read it) covering the second has since finished `ok` (one that meets the second again
-  records it again; one that cut it out, `props['cut_seconds']`, does not count). A PR missed because it was updated while its window was being paged is read by the next poll.
-  The collector's login needs SELECT on `v_gh_pr_open_truncations` for reconcile. An older copy of the view already applied on dev or a sandbox keeps the old coverage rule (`CREATE VIEW IF NOT EXISTS` is a no-op): drop and recreate it there.
+- Listing: PRs are read with cursor pagination over `repository.pullRequests(orderBy: UPDATED_AT DESC)`, newest
+  first, until the first PR older than the window start; there is no result cap, so a run no longer ends
+  `truncated` and `props['truncated_seconds']` is no longer written. `issue_count` is the number of distinct PRs
+  read in the window (no independent count exists for a window, so there is no `count_mismatch` check either);
+  a page with a null node, no `pageInfo` or a cursor that does not advance ends the run `partial`.
+  `needs_reconcile = 1` is a property of that one row. Rows written by earlier versions stay valid:
+  `v_gh_pr_open_truncations` lists the seconds an earlier run could not list until a reconcile or backfill
+  covering the second finishes `ok` (a poll does not close one). The collector no longer reads the view.
+- Page ties: when the last PR of a page and the first of the next share an `updatedAt` second, the run counts it
+  in `props['page_ties']` (state stays `ok`). GitHub does not document the order of PRs inside one second, so such
+  a boundary is unverified against real GitHub; if `page_ties` is non-zero, run a reconcile or backfill over the
+  window and compare `stored_drift` and the stored counts.
+- Mid-walk updates: a PR updated while the walk runs moves to the top of the list and cursors are positions, so
+  a walk may read a PR twice (deduplicated: readers take the newest `updated_at`) or miss one. A missed PR was
+  updated after the run's window end, which is the run's start, and the next poll starts `--overlap-days`
+  (default 1) before that end, so it is read then.
 - Rate limits: a GitHub Enterprise Server GraphQL endpoint may return `rateLimit: null`. The remaining budget is then unknown, so `--reserve` pacing never engages and protection is reactive only (HTTP 429, 403, or a 200 `RATE_LIMITED`, which stops the host's run with exit 4).
-- Paging limit: search results that tie within the last second of a window (the run's own `now`, floored) may
-  duplicate one PR and skip another while the counts still agree; the next poll's overlap re-reads that second.
-- Exit codes of `gh-prs`: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
+- Exit codes of `gh-prs`: 0 done, 2 a repo unreadable or partial, 4 stopped by the
   rate limit, 3 ClickHouse unreachable at start (a failure mid-run is 2 with partial rows), 64 a usage or config error (bad flags, bad or unreadable config, an unset
   token or salt variable, no database, a `--repo` value that matches no configured repo, a collector clock more
   than `--clock-tolerance` seconds (default 300) from the ClickHouse server's). A clock refusal (64) writes no status row, so alert on exit 64 or
@@ -125,6 +141,9 @@ Behaviour notes for consumers of the stack:
 - Record types in `benchmark_excluded_record_types` no longer get verdicts; history already in
   `benchmark_metric_verdicts` is kept, new refreshes skip them.
 - `benchmark_baseline_purposes` is a view: editing it changes baseline eligibility for all history.
+- `benchmark_metric_policy` is a view with the same reach: changing a metric's `floor_pct` or
+  `higher_is_better` re-judges every verdict already on record, so a tier-only edit is the additive
+  one. An unlisted metric is not unjudged -- it defaults to `informational` at a 5 % floor.
 
 The new tables are append-only and the rest are views, so rolling back is dropping the new views
 and reverting the edited ones.
@@ -290,7 +309,7 @@ EXISTS` and `ADD ... IF NOT EXISTS`/`DROP ... IF EXISTS` are idempotent; an `INS
 If a migration still fails part-way (a sync times out, a replica goes down), the DDL it started may
 keep running on the other replicas, and its ledger row is not written. Migrations marked
 `-- RERUNNABLE` (`grep -l RERUNNABLE schema/migrations/*.sql`: today `007`, `009`, `010`, `012`, `023`,
-`025`, `028`, `029`, `031` and `032`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
+`025`, `028`, `029`, `031`, `032` and `033`) can be run again with `--cluster <c> --rerun <migration.sql>`, which first re-checks that the
 tables it inserts into are Replicated. Any other migration must not be rerun, in particular the
 unmarked ones that insert rows (`002`, `003`, `006`, `013`, `019`): look at what ran
 (`system.query_log`), run its remaining statements by hand on the connected replica, and record it.

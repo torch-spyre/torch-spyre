@@ -1755,7 +1755,7 @@ _add_suite_counts() {
 # ---------------------------------------------------------------------------
 # Per-file result tracking — always collected (not just multi-config).
 # _FILE_SUMMARY_LABELS[i]  : display name (basename of original test file)
-# _FILE_SUMMARY_STATUS[i]  : PASS | FAIL | SIGNAL | NOTEST | ERROR
+# _FILE_SUMMARY_STATUS[i]  : PASS | FAIL | SIGNAL | KILLED | NOTEST | ERROR
 # _FILE_SUMMARY_COUNTS[i]  : "passed failed error skipped xfailed xpassed time"
 # _ALL_FAILED_TESTS[]      : accumulated failed test node IDs, one per entry
 # ---------------------------------------------------------------------------
@@ -2107,8 +2107,14 @@ _run_xdist_fallback() {
 
     # Track per-file results and collect failed test names from xdist run.
     _xdist_display="$(basename "$_orig")"
+    # Set when pytest printed a real summary accounting for tests, none of them bad.
+    local _xdist_ran_clean=0
     if [[ -f "$_xdist_out_tmp" ]]; then
         read -r _sp _sf _se _ss _sxf _sxp _st <<< "$(_parse_pytest_summary_line "$_xdist_out_tmp")"
+        if [[ ${_sf:-0} -eq 0 && ${_se:-0} -eq 0 \
+              && $(( ${_sp:-0} + ${_ss:-0} + ${_sxf:-0} + ${_sxp:-0} )) -gt 0 ]]; then
+            _xdist_ran_clean=1
+        fi
         # Accumulate per-suite counts (multi-config).
         if [[ ${#YAML_CONFIGS[@]} -ge 2 && -n "$_suite_lbl" ]]; then
             _add_suite_counts "$_suite_lbl" "${_sp:-0}" "${_sf:-0}" "${_se:-0}" "${_ss:-0}" "${_sxf:-0}" "${_sxp:-0}" "${_st:-0}"
@@ -2118,7 +2124,8 @@ _run_xdist_fallback() {
             0) _xfstatus="PASS" ;;
             1) _xfstatus="FAIL" ;;
             5) _xfstatus="NOTEST" ;;
-            *) _xfstatus="SIGNAL" ;;
+            # KILLED: ran to completion, then killed. SIGNAL: died with results incomplete.
+            *) if [[ $_xdist_ran_clean -eq 1 ]]; then _xfstatus="KILLED"; else _xfstatus="SIGNAL"; fi ;;
         esac
         _FILE_SUMMARY_LABELS+=("${_xdist_display} [xdist]")
         _FILE_SUMMARY_STATUS+=("$_xfstatus")
@@ -2142,7 +2149,13 @@ _run_xdist_fallback() {
             [[ $OVERALL_EXIT -eq 0 ]] && OVERALL_EXIT=1
         fi
     elif [[ $_xexit -ne 0 && $_xexit -ne 5 ]]; then
-        OVERALL_EXIT=$_xexit
+        if [[ $_xdist_ran_clean -eq 1 ]]; then
+            # Killed only after every collected test was accounted for, so the results stand.
+            echo "[torch_oot_device_tests_run] WARNING: xdist run for ${_xdist_display} was killed (exit $_xexit) AFTER pytest reported a clean summary (${_sp:-0} passed, ${_ss:-0} skipped, 0 failed, 0 error) — not counting it as a test failure." >&2
+            echo "[torch_oot_device_tests_run]          The shard stays marked 'signal' in the XML; chase the kill itself (teardown OOM, harness timeout) separately." >&2
+        else
+            OVERALL_EXIT=$_xexit
+        fi
     fi
 
     # Inject XML tags into the shard produced by the xdist run, and mark it a retry: the

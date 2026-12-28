@@ -16,11 +16,27 @@ SELECT * FROM values(
     ('runtime_launch_ms',       'advisory',      false, 3),
     ('compile_ms',              'advisory',      false, 5),
     ('pt_util_percent',         'advisory',      true,  3),
+    -- A footprint, not a duration; op rows only, so advisory. Floor 5, not its
+    -- family's 3: tightening re-judges history the moment the view is recreated.
+    ('mem_size_mb',             'advisory',      false, 5),
     ('cpu_ms',                  'informational', false, 5),
     ('mean_ttft_ms',            'blocking',      false, 5),
     ('mean_tpot_ms',            'blocking',      false, 5),
     ('output_throughput',       'blocking',      true,  5),
     ('request_throughput',      'advisory',      true,  5),
+    -- Pooled inter-token gaps, not per-request: differs from mean_tpot_ms.
+    ('mean_itl_ms',             'advisory',      false, 5),
+    -- Submission to last token, queueing included; e2el had no row.
+    ('mean_e2el_ms',            'advisory',      false, 5),
+    -- Prompt plus generated; not comparable with output_throughput.
+    ('total_token_throughput',  'advisory',      true,  5),
+    -- Only each family's mean is judged; std_*, median_* and p<n>_* are not.
+    -- Without these, every latency_* and throughput_* run is judged on nothing.
+    ('avg_latency',             'advisory',      false, 5),
+    ('requests_per_second',     'advisory',      true,  5),
+    ('tokens_per_second',       'advisory',      true,  5),
+    -- Listed to be reviewed, not judged: denominator of the two rates.
+    ('elapsed_time',            'informational', false, 5),
     -- Accuracy evals (test_type quality): higher is better, unlike the time-like default.
     ('exact_match',             'advisory',      true,  2),
     ('acc_norm',                'advisory',      true,  2),
