@@ -3426,11 +3426,11 @@ def test_broadcast_outer_mul_fp32():
 
 
 def test_broadcast_unsqueeze_gather_weighted_sum():
-    """Issue #6390: gather rows, multiply by weights.unsqueeze(-1), sum over dim 1.
+    """Gather rows, multiply by weights.unsqueeze(-1), sum over dim 1 (#6390).
 
     The gathered [4, 2, 64] tensor has its stick on d2 while the unsqueezed
     [4, 2, 1] weights have theirs on d1, so each is broadcast along the other's
-    stick dim. Run eagerly, as in the issue.
+    stick dim. Runs eagerly.
     """
     w = torch.randn((8, 64), dtype=torch.float16)
     ids = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]], dtype=torch.int64)
