@@ -364,12 +364,18 @@ def ingest(
         )
     if not (fresh or new_places or new_cases or new_envs) and prior:
         return {**report, "status": "duplicate"}
+    # `cases` is this bundle's own; `plan.cases` is the leg's, which landings subtract from.
+    declared = meta.get("plan") if isinstance(meta.get("plan"), dict) else {}
+    planned = {
+        f"plan.{k}": str(v) for k, v in declared.items() if v != "" and v is not None
+    }
     insert_artifact_result(
         client, db, artifact_id=aid, run_id=rid, test_type=meta["test_type"], state=state, arch=meta["arch"],
         result_kind="performance", supersede=bool(prior),
         props={**base, "source": "bundle", "bundle_kind": "bench", "bundle_sha256": report["bundle_sha256"],
                "content_sha256": content, "cases": str(len(plan["cases"])), "repeats": str(len(plan["repeats"])),
-               "run_url": meta.get("run_url") or props.get("bundle_url", ""), **({"failed_cases": str(len(bad))} if bad else {})},
+               "run_url": meta.get("run_url") or props.get("bundle_url", ""), **planned,
+               **({"failed_cases": str(len(bad))} if bad else {})},
     )  # fmt: skip
     return {**report, "status": "ingested", "content_sha256": content}
 

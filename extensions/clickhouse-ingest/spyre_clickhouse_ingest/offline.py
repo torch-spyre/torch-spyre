@@ -1246,6 +1246,45 @@ def _unreserved(bag, dropped: list) -> None:
         del bag[k]
 
 
+def _plan_facts(src: Path) -> dict:
+    """What the leg was asked to run, from the engine's run.json; {} when there is none to read.
+
+    A Result says what one case measured, so the Results alone can only ever say what landed. The
+    planned total is the one thing that distinguishes a case that failed or never ingested from one
+    that was never selected, and the engine already counts it (run.py counts.planned) beside them.
+
+    Read leniently: sealing a single Result, or a hand-assembled folder, is a supported way in and
+    has no run.json. A malformed or partial manifest omits the fact rather than failing the seal --
+    nothing is hashed from it, and a bundle without it stays exactly as valid as it is today.
+    """
+    if src.is_file():
+        return {}
+    found = next(
+        (p for p in (src / "run.json", *sorted(src.rglob("run.json"))) if p.is_file()),
+        None,
+    )
+    if not found:
+        return {}
+    try:
+        doc = json.loads(found.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        print(
+            f"[warn] {found}: unreadable, so the bundle declares no plan",
+            file=sys.stderr,
+        )
+        return {}
+    counts = doc.get("counts") if isinstance(doc.get("counts"), dict) else {}
+    plan = {}
+    for key, source in (("cases", "planned"), ("not_selected", "not_selected")):
+        value = counts.get(source)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            plan[key] = value
+    name = doc.get("selection") or (doc.get("plan") or {}).get("selection")
+    if isinstance(name, str) and name:
+        plan["selection"] = name
+    return plan
+
+
 def bench_inputs(src: Path, stage: Path) -> tuple:
     """(staged Result files, attachments, facts) from a run directory, a folder of Results or one
     Result. The engine writes channel-owned keys (run.trust) into its Results; a sealed copy drops
@@ -1302,7 +1341,11 @@ def bench_inputs(src: Path, stage: Path) -> tuple:
         if len(runs) == 1 and UUID_RE.match(one)
         else ""
     )
-    return paths, [], {"artifact_id": next(iter(subjects)), "run_key": key}
+    return (
+        paths,
+        [],
+        {"artifact_id": next(iter(subjects)), "run_key": key, "plan": _plan_facts(src)},
+    )
 
 
 def _arch(value: str) -> str:
@@ -1402,6 +1445,9 @@ def write(args, validate_times: bool = True) -> Path:
         meta["tags"] = list(args.tags)
     if args.perf:
         meta["perf"] = dict(args.perf)
+    # What the leg was asked to run, when its run.json said; absent rather than guessed at.
+    if kind == "bench" and bench.get("plan"):
+        meta["plan"] = dict(bench["plan"])
     first, last, naive = _suite_window(results) if kind == "junit" else ("", "", 0)
     if naive and not (args.triggered_at and getattr(args, "ended_at", "")):
         print(
