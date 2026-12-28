@@ -27,7 +27,12 @@ import regex as re
 DEFAULT_DEVICE = "spyre"
 
 
+# DTYPE_STR_MAP's keys, used only if oot_test_constants.py can't be read.
+# Longest first, as DTYPE_NAMES_ORDERED is: a name must be tried before any
+# name it ends with (float8_e4m3fnuz before float8_e4m3fn).
 FALLBACK_DTYPES = [
+    "float8_e4m3fnuz",
+    "float8_e5m2fnuz",
     "float8_e4m3fn",
     "float8_e5m2",
     "complex128",
@@ -72,7 +77,7 @@ def dtype_names(torch_spyre):
                 return sorted(keys, key=len, reverse=True)
     except (OSError, SyntaxError, AttributeError):
         pass
-    return FALLBACK_DTYPES
+    return sorted(FALLBACK_DTYPES, key=len, reverse=True)
 
 
 def extract_dtype(method, dtypes):

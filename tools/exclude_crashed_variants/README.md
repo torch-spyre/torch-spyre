@@ -116,7 +116,8 @@ The output lists:
   variant the config doesn't run;
 - the diff.
 
-`--json FILE` writes the full plan.
+`--json FILE` writes the full plan. An edit's `platforms` lists the platforms
+it applies to, and is empty (`[]`) when it applies to every platform.
 
 ## How a crash becomes an edit
 

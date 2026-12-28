@@ -169,7 +169,11 @@ def main():
         help=f"branch of the crash-exclude PR on the fork (default: {CRASH_BRANCH})",
     )
     ap.add_argument("--keep-worktree", action="store_true")
-    ap.add_argument("--json", help="write the plan as JSON here")
+    ap.add_argument(
+        "--json",
+        help="write the plan as JSON here; an edit's `platforms` lists the "
+        "platforms it applies to, and is empty when it applies to every platform",
+    )
     args = ap.parse_args()
 
     ts = Path(args.torch_spyre)
@@ -296,10 +300,10 @@ def main():
                                 "mode": a.new_mode or a.mode,
                                 "whole_test": a.new_mode,
                                 "how": a.how,
+                                # [] = every platform (see --help)
                                 "platforms": [
                                     t[len("platform__") :] for t in a.platforms
-                                ]
-                                or "all",
+                                ],
                                 "crashes": [c.node for c in a.crashes],
                             }
                             for a in actions

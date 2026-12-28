@@ -24,7 +24,12 @@ import json
 import regex as re
 import yaml
 
-from crash_configs import excluded_items, platform_tags
+from crash_configs import (
+    DEFAULT_UNLISTED_MODE,
+    entry_mode,
+    excluded_items,
+    platform_tags,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +113,22 @@ def _group_tags(group, g):
     return tuple(sorted(t for t in tags if t.startswith("platform__")))
 
 
+def _key_end(group, g, after_tags=True):
+    """The line after which a new key of a group goes: the last line of its
+    `names:` list, its `mode:` line and (after_tags) its `tags:` block, so the
+    keys keep the repo's order `names:`, `mode:`, `tags:`, `edits:`. `mode:` is
+    optional (the framework defaults it), so a group may have only names."""
+    last = len(group) - 1
+    ends = [_child_end(group, 0, last, g + 2)]  # the names list
+    i_mode = _find(group, rf"^{' ' * (g + 2)}mode:")
+    if i_mode is not None:
+        ends.append(i_mode)
+    i_tags = _find(group, rf"^{' ' * (g + 2)}tags:") if after_tags else None
+    if i_tags is not None:
+        ends.append(_child_end(group, i_tags, last, g + 2))
+    return max(ends)
+
+
 def add_excludes(group, g, kind, items):
     """Add `edits.<kind>.exclude` items to one group's lines (list of str)."""
 
@@ -118,11 +139,9 @@ def add_excludes(group, g, kind, items):
     last = len(group) - 1
     i_edits = _find(group, rf"^{pad(2)}edits:\s*(#.*)?$")
     if i_edits is None:
-        i_mode = _find(group, rf"^{pad(2)}mode:")
-        if i_mode is None:
-            raise ValueError("group has no mode line")
+        at = _key_end(group, g)
         new = [f"{pad(2)}edits:", f"{pad(4)}{kind}:", f"{pad(6)}exclude:"] + item_lines
-        return group[: i_mode + 1] + new + group[i_mode + 1 :]
+        return group[: at + 1] + new + group[at + 1 :]
     e_end = _child_end(group, i_edits, last, g + 2)
     i_kind = _find(group, rf"^{pad(4)}{kind}:\s*(#.*)?$", i_edits, e_end)
     if i_kind is None:
@@ -143,21 +162,20 @@ def add_excludes(group, g, kind, items):
 
 def add_tags(group, g, tags):
     """Add platform tags to a group: to its `tags:` list, or as a new one
-    after its mode line (the layout torch-spyre's configs use)."""
+    after its mode line, before any `edits:` (the layout torch-spyre's configs
+    use)."""
 
     def pad(n):
         return " " * (g + n)
 
     i_tags = _find(group, rf"^{pad(2)}tags:")
     if i_tags is None:
-        i_mode = _find(group, rf"^{pad(2)}mode:")
-        if i_mode is None:
-            raise ValueError("group has no mode line")
+        at = _key_end(group, g, after_tags=False)
         return (
-            group[: i_mode + 1]
+            group[: at + 1]
             + [f"{pad(2)}tags:"]
             + [f"{pad(4)}- {t}" for t in tags]
-            + group[i_mode + 1 :]
+            + group[at + 1 :]
         )
     m = re.match(r"^(\s*tags:\s*)\[(.*)\](.*)$", group[i_tags])
     if m:
@@ -187,6 +205,8 @@ def _own_group(group, g, name_line):
             in_names = False
         if not in_names:
             own.append(ln)
+    if in_names:  # the group is only its names (`mode:` left to its default)
+        own.append(name_line)
     return own
 
 
@@ -202,11 +222,14 @@ def _count_names(group, g):
 
 
 def set_mode(group, g, mode, note):
-    """Change a group's mode, with the reason as the line's comment."""
+    """Change a group's mode, with the reason as the line's comment (or add the
+    mode line, after the names, when the group leaves `mode:` to its default)."""
+    line = f"{' ' * (g + 2)}mode: {mode}  # {note}"
     i = _find(group, rf"^{' ' * (g + 2)}mode:")
     if i is None:
-        raise ValueError("group has no mode line")
-    return group[:i] + [f"{' ' * (g + 2)}mode: {mode}  # {note}"] + group[i + 1 :]
+        at = _key_end(group, g, after_tags=False)
+        return group[: at + 1] + [line] + group[at + 1 :]
+    return group[:i] + [line] + group[i + 1 :]
 
 
 def _with_excludes(group, g, a):
@@ -333,12 +356,12 @@ def entry_map(text, index):
             rest["tags"] = plain_tags
         for n in g.get("names") or []:
             out[(n, platform_tags(g))] = (
-                g.get("mode", "mandatory_success"),
+                entry_mode(g),
                 frozenset(excluded_items(g, "ops")),
                 frozenset(excluded_items(g, "dtypes")),
                 json.dumps([other, rest], sort_keys=True, default=str),
             )
-    return out, f.get("unlisted_test_mode", "mandatory_success")
+    return out, f.get("unlisted_test_mode", DEFAULT_UNLISTED_MODE)
 
 
 def verify(before, after, actions_for_file):

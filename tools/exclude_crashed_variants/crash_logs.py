@@ -214,7 +214,10 @@ def parse_log(text, source, crashes=None, failures=False):
             fail(m["node"], "error" if _WERR.search(line) else "failed", "", clean)
     for node, f in fails.items():
         if node in crashes and crashes[node].kind == "crash":
-            continue  # the crash is what matters
+            # the crash is what matters, but the test also failed on this
+            # platform, so the exclude must cover it here too
+            crashes[node].sources.add(source)
+            continue
         c = crashes.setdefault(node, f)
         if c is not f:  # the same failure from another log
             c.evidence += [e for e in f.evidence if e not in c.evidence][:2]

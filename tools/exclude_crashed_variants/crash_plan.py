@@ -34,6 +34,7 @@ from crash_naming import (
 )
 from crash_configs import (
     canonical,
+    entry_mode,
     excluded_items,
     platform_tags,
     config_blocks,
@@ -55,8 +56,8 @@ class Action:
     # new:     the test is unlisted; add an entry
     platforms: tuple = ()  # () = every platform, else ('platform__ppc64le', ...)
     crashes: list = field(default_factory=list)
-    new_mode: str = None  # skip / xfail: the whole test changes mode (no
-    mode_note: str = None  # variant to exclude), with this comment
+    new_mode: str | None = None  # skip / xfail: the whole test changes mode (no
+    mode_note: str | None = None  # variant to exclude), with this comment
 
     def describe(self):
         where = (
@@ -234,9 +235,9 @@ def plan(
 
         def is_excluded(g, kind, item):
             if (kind, item) == SKIP:
-                return g.get("mode") == "skip"
+                return entry_mode(g) == "skip"
             if (kind, item) == XFAIL:
-                return g.get("mode") in ("xfail", "skip")
+                return entry_mode(g) in ("xfail", "skip")
             ex = excluded_items(g, kind)
             return item in ex or (
                 kind == "ops" and any(item.startswith(e + "_") for e in ex)
@@ -264,25 +265,16 @@ def plan(
                 ]
                 stop = True
                 break
-            if k not in WHOLE and any(g.get("mode") == "skip" for g in entries):
+            if k not in WHOLE and any(entry_mode(g) == "skip" for g in entries):
                 manual += [
                     (c, f"{name} is already skip in {b.config}") for c in i["crashes"]
                 ]
                 continue
-            if "crash" not in i["kinds"] and any(
-                g.get("mode") != "mandatory_success" for g in entries
-            ):
-                # pytest reports an xfail test's failure or setup error as XFAIL,
-                # so FAILED/ERROR here means a stale log or a different config
-                manual += [
-                    (
-                        c,
-                        f"{name} is {entries[0].get('mode')} but reported "
-                        f"{c.kind}: check by hand",
-                    )
-                    for c in i["crashes"]
-                ]
-                continue
+            # The checks below run in this order: a variant the config doesn't
+            # run needs nothing, whatever made it fail; a machine fault is
+            # reported as one before the mode check, so its reason isn't hidden
+            # behind "is xfail but reported failed".
+            #
             # variants of a dtype the config doesn't run (not in its supported
             # dtypes) need no exclude: e.g. a float64 crash on a build whose
             # config still ran float64
@@ -314,6 +306,20 @@ def plan(
             ):
                 manual += [
                     (c, systemic[c.node] + ": check the run, not the config")
+                    for c in i["crashes"]
+                ]
+                continue
+            if "crash" not in i["kinds"] and any(
+                entry_mode(g) != "mandatory_success" for g in entries
+            ):
+                # pytest reports an xfail test's failure or setup error as XFAIL,
+                # so FAILED/ERROR here means a stale log or a different config
+                manual += [
+                    (
+                        c,
+                        f"{name} is {entry_mode(entries[0])} but reported "
+                        f"{c.kind}: check by hand",
+                    )
                     for c in i["crashes"]
                 ]
                 continue
@@ -483,7 +489,7 @@ def plan(
                 b.index,
                 name,
                 {},
-                ref.get("mode", "mandatory_success"),
+                entry_mode(ref),
                 how,
                 tuple(sorted(tagset)),
             )

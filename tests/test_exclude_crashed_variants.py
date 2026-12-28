@@ -22,6 +22,8 @@ to a temporary directory, and git and gh are faked where the tool calls them.
 Run: python -m pytest tests/test_exclude_crashed_variants.py
 """
 
+import atexit
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -34,6 +36,7 @@ import yaml
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "tools" / "exclude_crashed_variants")
 )
+import crash_configs  # noqa: E402
 import crash_edits  # noqa: E402
 import crash_logs  # noqa: E402
 import crash_naming  # noqa: E402
@@ -215,8 +218,24 @@ CONSTANTS = textwrap.dedent("""\
     """)
 
 
+_TMP_DIRS: list[Path] = []
+
+
+@atexit.register
+def _remove_tmp_dirs():
+    for d in _TMP_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def tmp_dir():
+    """A temporary directory, removed when the test run ends."""
+    d = Path(tempfile.mkdtemp(prefix="test_exclude_crashed_variants_"))
+    _TMP_DIRS.append(d)
+    return d
+
+
 def make_root(files):
-    root = Path(tempfile.mkdtemp())
+    root = tmp_dir()
     (root / "tests" / "oot_framework").mkdir(parents=True)
     (root / "tests" / "oot_framework" / "oot_test_constants.py").write_text(CONSTANTS)
     cfg = root / "tests" / "configs" / "upstream_tests_beta"
@@ -385,6 +404,29 @@ class Failures(unittest.TestCase):
             )
         )
 
+    def test_crash_on_one_platform_and_failure_on_another(self):
+        """The crash decides the kind, but both platforms must be kept: the
+        exclude has to cover s390x too, where the same test failed."""
+        node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_python_ref_torch_fallback__refs_abs_spyre_float32"
+        crashes = crash_logs.parse_log(
+            f"worker 'gw0' crashed while running '{node}'\n", "ppc64le", failures=True
+        )
+        crashes = crash_logs.parse_log(
+            f"FAILED {node} - AssertionError: values differ\n",
+            "s390x",
+            crashes,
+            failures=True,
+        )
+        self.assertEqual(crashes[node].kind, "crash")
+        self.assertEqual(crashes[node].sources, {"ppc64le", "s390x"})
+        root = make_root({"test_ops.yaml": TEST_OPS})
+        actions, manual, _ = crash_plan.plan(crashes, root)
+        self.assertEqual(manual, [])
+        self.assertEqual(
+            [(a.platforms, list(a.items["ops"])) for a in actions],
+            [(("platform__ppc64le", "platform__s390x"), ["_refs_abs"])],
+        )
+
     def failure(
         self,
         node,
@@ -475,6 +517,56 @@ class Failures(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertIn("is xfail but reported failed", manual[0][1])
 
+    def test_device_fault_on_an_xfail_test_keeps_its_reason(self):
+        """A machine fault is reported as one, not as "is xfail but reported failed"."""
+        root = make_root({"test_ops.yaml": TEST_OPS})
+        node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_python_ref_executor__refs_abs_executor_aten_spyre_float16"
+        actions, manual, _ = crash_plan.plan(
+            self.failure(
+                node,
+                kind="error",
+                msg='RuntimeError: {"Device":"/dev/vfio/3","RAS":"A runtime error"}',
+            ),
+            root,
+        )
+        self.assertEqual(actions, [])
+        self.assertIn("device/runtime fault", manual[0][1])
+        self.assertNotIn("but reported", manual[0][1])
+
+    def test_entry_without_a_mode_is_mandatory_success(self):
+        """`mode:` is optional (the framework defaults it to mandatory_success):
+        a failing variant of such an entry is excluded, not sent to a person."""
+        text = textwrap.dedent("""\
+            test_suite_config:
+              files:
+                - path: ${TORCH_ROOT}/test/test_torch.py
+                  unlisted_test_mode: skip
+                  tests:
+                    - names:
+                        - TestTorchDeviceType::test_lazy_clone
+            """)
+        root = make_root({"test_torch.yaml": text})
+        node = "test_torch__oot_wrapper.py::TestTorchDeviceTypeSPYRE::test_lazy_clone_spyre_float32"
+        actions, manual, _ = crash_plan.plan(self.failure(node), root)
+        self.assertEqual(manual, [])
+        self.assertEqual(
+            [(a.how, a.mode, list(a.items["dtypes"])) for a in actions],
+            [("sibling", "mandatory_success", ["float32"])],
+        )
+        after = self.apply(root, actions)
+        es = yaml.safe_load(after)["test_suite_config"]["files"][0]["tests"]
+        self.assertEqual(
+            es,
+            [
+                {"names": ["TestTorchDeviceType::test_lazy_clone"]},
+                {
+                    "names": ["TestTorchDeviceType::test_lazy_clone"],
+                    "tags": ["platform__ppc64le"],
+                    "edits": {"dtypes": {"exclude": [{"name": "float32"}]}},
+                },
+            ],
+        )
+
     def test_strict_xpass_is_manual(self):
         root = make_root({"test_ops.yaml": TEST_OPS})
         node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_errors_spyre"
@@ -550,6 +642,40 @@ class JenkinsFormats(unittest.TestCase):
         sys_ = crash_logs.systemic_failures(crashes)
         self.assertEqual(len(sys_), 26)
         self.assertIn("device/runtime fault", sys_[ras])
+
+    def same_message_failures(self, n):
+        """n mandatory_success variants failing with one message."""
+        crashes = {}
+        for i in range(n):
+            node = f"test_ops__oot_wrapper.py::TestCommonSPYRE::test_python_ref_torch_fallback__refs_op{i}_spyre_float32"
+            crashes[node] = crash_logs.Crash(
+                node, "", "failed", "RuntimeError: device busy", sources={"power"}
+            )
+        return crashes
+
+    def test_systemic_threshold(self):
+        """One message in SYSTEMIC_COUNT (20) tests points at the run; 19 don't."""
+        self.assertEqual(crash_logs.SYSTEMIC_COUNT, 20)
+        self.assertEqual(
+            crash_logs.systemic_failures(self.same_message_failures(19)), {}
+        )
+        self.assertEqual(
+            len(crash_logs.systemic_failures(self.same_message_failures(20))), 20
+        )
+
+    def test_one_message_in_many_tests_is_not_excluded(self):
+        """Through plan(): at the threshold every failure goes to a person with
+        the run as the reason; below it, each failing variant is excluded."""
+        root = make_root({"test_ops.yaml": TEST_OPS})
+        actions, manual, done = crash_plan.plan(self.same_message_failures(20), root)
+        self.assertEqual((actions, done), ([], []))
+        self.assertEqual(len(manual), 20)
+        self.assertTrue(
+            all("check the run, not the config" in why for _, why in manual)
+        )
+        actions, manual, _ = crash_plan.plan(self.same_message_failures(19), root)
+        self.assertEqual(manual, [])
+        self.assertEqual([len(a.items["ops"]) for a in actions], [19])
 
     def test_failing_in_every_dtype_it_runs_becomes_xfail(self):
         """Seen on Jenkins (TestAsArray::test_copy_list on s390x): a test failing in
@@ -716,9 +842,36 @@ class Naming(unittest.TestCase):
         )
 
     def test_dtypes_read_from_constants(self):
+        """The fixture's 8 dtypes, longest first: the fallback list (which has
+        complex128 and more) would not pass."""
+        names = crash_naming.dtype_names(make_root({}))
+        self.assertNotIn("complex128", names)
+        self.assertEqual(
+            names,
+            [
+                "float8_e4m3fn",
+                "bfloat16",
+                "float16",
+                "float32",
+                "float64",
+                "int64",
+                "uint8",
+                "bool",
+            ],
+        )
+
+    def test_dtypes_fallback(self):
+        """Without oot_test_constants.py: the fallback list, longest first, so
+        float8_e4m3fnuz is matched before float8_e4m3fn."""
         root = make_root({})
-        self.assertEqual(crash_naming.dtype_names(root)[0], "float8_e4m3fn")
-        self.assertIn("uint8", crash_naming.dtype_names(root))
+        (root / "tests" / "oot_framework" / "oot_test_constants.py").unlink()
+        names = crash_naming.dtype_names(root)
+        self.assertEqual(names[:2], ["float8_e4m3fnuz", "float8_e5m2fnuz"])
+        self.assertEqual(names, sorted(names, key=len, reverse=True))
+        self.assertEqual(
+            crash_naming.extract_dtype("test_x_spyre_float8_e4m3fnuz", names),
+            "float8_e4m3fnuz",
+        )
 
 
 class Edits(unittest.TestCase):
@@ -838,7 +991,7 @@ class Edits(unittest.TestCase):
         node = "test_torch__oot_wrapper.py::TestTorchDeviceTypeSPYRE::test_lazy_clone_view_materialize_spyre_uint8"
         root = make_root({"test_torch.yaml": TEST_TORCH})
         # the configs don't list the test; its name comes from the pytorch source
-        src = Path(tempfile.mkdtemp())
+        src = tmp_dir()
         (src / "test").mkdir()
         (src / "test" / "test_torch.py").write_text(
             "class TestTorchDeviceType:\n    def test_lazy_clone_view_materialize(self): pass\n"
@@ -912,11 +1065,101 @@ class Edits(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertIn("listed twice", manual[0][1])
 
-    def test_unlisted_and_skipped_is_manual(self):
+    def test_unnamed_test_is_manual(self):
+        """Not in the config and no pytorch source to name it from."""
         node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_not_listed_add_spyre_float16"
         _, actions, manual = self.run_plan({"test_ops.yaml": TEST_OPS}, node)
         self.assertEqual(actions, [])
-        self.assertTrue(manual)
+        self.assertIn("cannot tell which test", manual[0][1])
+
+    def test_unlisted_and_skipped_is_manual(self):
+        """Named from the pytorch source, but unlisted in a config whose
+        unlisted_test_mode is skip: it doesn't run there, so nothing to edit."""
+        node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_not_listed_add_spyre_float16"
+        root = make_root({"test_ops.yaml": TEST_OPS})
+        src = tmp_dir()
+        (src / "test").mkdir()
+        (src / "test" / "test_ops.py").write_text(
+            "class TestCommon:\n    def test_not_listed(self): pass\n"
+        )
+        actions, manual, done = crash_plan.plan(crash(node), root, pytorch_root=src)
+        self.assertEqual((actions, done), ([], []))
+        self.assertIn(
+            "TestCommon::test_not_listed is not listed and its config skips "
+            "unlisted tests",
+            manual[0][1],
+        )
+
+    def test_unlisted_mode_defaults_to_xfail(self):
+        """A files block without unlisted_test_mode runs unlisted tests as
+        xfail, as the framework does (FileEntry.unlisted_test_mode)."""
+        text = textwrap.dedent("""\
+            test_suite_config:
+              files:
+                - path: ${TORCH_ROOT}/test/test_torch.py
+                  tests:
+                    - names:
+                        - TestTorchDeviceType::test_lazy_clone
+                      mode: mandatory_success
+            """)
+        root = make_root({"test_torch.yaml": text})
+        (block,) = crash_configs.config_blocks(root)
+        self.assertEqual(block.unlisted, "xfail")
+        self.assertEqual(crash_edits.entry_map(text, 0)[1], "xfail")
+
+    def keys_of(self, after, name, tagged):
+        tests = yaml.safe_load(after)["test_suite_config"]["files"][0]["tests"]
+        (g,) = [
+            t for t in tests if name in t["names"] and bool(t.get("tags")) == tagged
+        ]
+        return list(g)
+
+    def test_keys_keep_the_repo_order(self):
+        """Written entries use the repo's key order: names, mode, tags, edits."""
+        order = ["names", "mode", "tags", "edits"]
+        # a platform copy of an entry that already has edits
+        node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_python_ref_torch_fallback__refs_abs_spyre_float32"
+        root, actions, _ = self.run_plan(
+            {"test_ops.yaml": TEST_OPS}, node, sources=("power",)
+        )
+        after = self.edit(root, actions)["test_ops.yaml"]
+        name = "TestCommon::test_python_ref_torch_fallback"
+        self.assertEqual(self.keys_of(after, name, tagged=True), order)
+        # a new entry for an unlisted test, on one platform
+        node = "test_torch__oot_wrapper.py::TestTorchDeviceTypeSPYRE::test_lazy_clone_view_materialize_spyre_uint8"
+        root = make_root({"test_torch.yaml": TEST_TORCH})
+        src = tmp_dir()
+        (src / "test").mkdir()
+        (src / "test" / "test_torch.py").write_text(
+            "class TestTorchDeviceType:\n    def test_lazy_clone_view_materialize(self): pass\n"
+        )
+        actions, _, _ = crash_plan.plan(
+            crash(node, sources=("power",)), root, pytorch_root=src
+        )
+        after = self.edit(root, actions)["test_torch.yaml"]
+        name = "TestTorchDeviceType::test_lazy_clone_view_materialize"
+        self.assertEqual(self.keys_of(after, name, tagged=True), order)
+        # an exclude for a tagged entry that has no edits yet goes after its tags
+        text = TEST_TORCH + textwrap.indent(
+            textwrap.dedent("""\
+                - names:
+                    - TestTorchDeviceType::test_lazy_clone
+                  mode: xfail
+                  tags:
+                    - platform__ppc64le
+            """),
+            " " * 8,
+        )
+        node = "test_torch__oot_wrapper.py::TestTorchDeviceTypeSPYRE::test_lazy_clone_spyre_float32"
+        root, actions, _ = self.run_plan(
+            {"test_torch.yaml": text}, node, sources=("power",)
+        )
+        self.assertEqual([a.how for a in actions], ["edit"])
+        after = self.edit(root, actions)["test_torch.yaml"]
+        self.assertEqual(
+            self.keys_of(after, "TestTorchDeviceType::test_lazy_clone", tagged=True),
+            order,
+        )
 
     def test_verify_catches_a_wrong_edit(self):
         node = "test_ops__oot_wrapper.py::TestCommonSPYRE::test_python_ref_executor__refs_view_as_complex_executor_aten_spyre_float16"
@@ -1260,7 +1503,7 @@ class Platforms(unittest.TestCase):
     def test_unlisted_test_on_one_platform(self):
         node = "test_torch__oot_wrapper.py::TestTorchDeviceTypeSPYRE::test_lazy_clone_view_materialize_spyre_uint8"
         root = make_root({"test_torch.yaml": TEST_TORCH})
-        src = Path(tempfile.mkdtemp())
+        src = tmp_dir()
         (src / "test").mkdir()
         (src / "test" / "test_torch.py").write_text(
             "class TestTorchDeviceType:\n    def test_lazy_clone_view_materialize(self): pass\n"
@@ -1347,7 +1590,7 @@ class Layouts(unittest.TestCase):
                   - name: float16
                   - name: float32
             """)
-        src = Path(tempfile.mkdtemp())
+        src = tmp_dir()
         (src / "test").mkdir()
         (src / "test" / "test_x.py").write_text(
             "class TestX:\n    def test_a(self): pass\n"
@@ -1462,6 +1705,25 @@ class OpenPr(unittest.TestCase):
         self.assertLessEqual(len(body), crash_pr.BODY_LIMIT)
         body = crash_pr.pr_update("x" * 70000, [self.action()], [], {"power"}, "now")
         self.assertLessEqual(len(body), crash_pr.BODY_LIMIT)
+
+    def test_update_drops_the_evidence_before_the_table(self):
+        """Over the limit with the evidence but not without it: the table row
+        stays, the <details> evidence goes, and nothing is cut mid-text."""
+        a = self.action()
+        full = crash_pr.pr_update("", [a], [], {"power"}, "now")
+        table_only = full[: full.index("\n<details>")]
+        evidence = len(full) - len(table_only)
+        self.assertGreater(evidence, 20)
+        # old body + table fits; old body + table + evidence doesn't
+        old = "x" * (crash_pr.BODY_LIMIT - len(table_only) - evidence // 2)
+        body = crash_pr.pr_update(old, [a], [], {"power"}, "now")
+        self.assertLessEqual(len(body), crash_pr.BODY_LIMIT)
+        self.assertIn(
+            "| `test_ops.yaml` | `TestCommon::test_python_ref_errors` | op `_refs_amax` |",
+            body,
+        )
+        self.assertNotIn("<details>", body)
+        self.assertNotIn("truncated", body)
 
     def test_new_pr_body(self):
         body = crash_pr.pr_body([self.action()], [], {"power"}, "7141")

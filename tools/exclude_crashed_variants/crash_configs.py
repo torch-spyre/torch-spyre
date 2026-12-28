@@ -41,9 +41,19 @@ class Block:
     path: str  # ${TORCH_ROOT}/test/test_ops.py
     unlisted: str  # unlisted_test_mode
     groups: list  # the parsed `tests:` groups
-    global_dtypes: frozenset = (
-        None  # the config's global.supported_dtypes (None: no filter)
-    )
+    global_dtypes: frozenset | None = None  # global.supported_dtypes (None: no filter)
+
+
+# The framework's defaults when a config leaves these out
+# (tests/oot_framework/oot_test_config_models.py: TestEntry.mode,
+# FileEntry.unlisted_test_mode).
+DEFAULT_MODE = "mandatory_success"
+DEFAULT_UNLISTED_MODE = "xfail"
+
+
+def entry_mode(group):
+    """A test entry's mode, with the framework's default when `mode:` is left out."""
+    return group.get("mode", DEFAULT_MODE)
 
 
 def config_blocks(root, configs=CONFIG_GLOB):
@@ -73,7 +83,7 @@ def config_blocks(root, configs=CONFIG_GLOB):
                         p.relative_to(root),
                         i,
                         f["path"],
-                        f.get("unlisted_test_mode", "mandatory_success"),
+                        f.get("unlisted_test_mode", DEFAULT_UNLISTED_MODE),
                         f.get("tests") or [],
                         gdt,
                     )
