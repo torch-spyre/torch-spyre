@@ -2442,7 +2442,8 @@ class TestSize1RestickifyForBroadcastStick(TestCase):
                 [
                     try_device_coordinates(target, in_dep, None),
                     try_device_coordinates(out_stl, out_dep, None),
-                ]
+                ],
+                [target, out_stl],
             )
         )
 
