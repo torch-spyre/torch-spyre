@@ -191,12 +191,33 @@
         "properties": {
           "path": {
             "type": "string",
-            "pattern": "^(results/[^/]+\\.(xml|json|txt)|attachments/[^\\s]+)$"
+            "pattern": "^(results/(repeat-[0-9]+/)?[^/]+\\.(xml|json|txt)|attachments/[^\\s]+)$"
           },
           "sha256": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
           }
+        }
+      }
+    },
+    "plan": {
+      "description": "bench bundles: what the LEG was asked to run, from the engine's run.json, so a case that never reported can be told from one that was never selected. Constant across every bundle of a leg (a bench leg seals one bundle per case), and about the leg, not this bundle: `cases` is the planned total, which the cases that land are a subset of. Optional and informational -- no id is hashed from it, and a bundle sealed without a run.json beside its Results omits it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cases": {
+          "description": "run.json counts.planned: the cases the selection resolved to for this leg.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_selected": {
+          "description": "run.json counts.not_selected: planned cases the leg never reached.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "selection": {
+          "description": "The selection the leg was dispatched with, as the engine resolved it.",
+          "type": "string"
         }
       }
     },

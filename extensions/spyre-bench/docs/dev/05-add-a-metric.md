@@ -142,7 +142,9 @@ So the recipe is: if your harness can emit `generic` rows, a new metric is a pac
 the rows come from a producer with a fixed field list, the metric also needs an ingest change in the same pull
 request or a follow-up, reviewed by the ingest's owners ([guide 10](10-contribute.md)). Stored metric names follow the
 producer's conventions; the registry name is what Results, Expectations and Analyses use, so keep a mapping in your
-harness when they differ. The stored view policy keys on the stored names (`kernel_mean_ms`, `mean_ttft_ms`), so a metric gets a stored verdict only when that policy lists it.
+harness when they differ. The stored view policy keys on the stored names (`kernel_mean_ms`, `mean_ttft_ms`). A metric the
+policy does not list still gets a stored verdict: the join defaults it to `informational`, with a 5 % floor and a direction
+guessed from the name. Listing it is what sets its tier, and only a `blocking` or `advisory` tier reaches a gate.
 
 ## Step 5. Decide how noisy it is
 

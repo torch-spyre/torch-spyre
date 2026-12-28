@@ -249,8 +249,18 @@ def series_prefix(meta: dict, trust: str) -> str:
     return wf + "/"
 
 
-def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
-    """Record a bench bundle; `report` carries the run, artifact and trust the caller derived."""
+def ingest(
+    client, db, root, meta, aid, rid, props, report, dry_run, env_only=False
+) -> dict:
+    """Record a bench bundle; `report` carries the run, artifact and trust the caller derived.
+
+    `env_only` writes the environment alone -- fingerprints and placements, no benchmarks, no
+    benchmark_runs and no verdict. A leg on the `xml` route ingests its measurements as report.xml
+    because a bundle carries no per-kernel rows, which left it with no environment at all: its
+    fingerprint, cleanliness and placement reached nothing. Those tables are keyed by env_id and
+    run_id and share no row with benchmark_runs or artifact_results, so writing them beside an xml
+    ingest adds the missing half without touching the measurements or double-counting a thing.
+    """
     from .bundle import prior_trust
 
     trust = report.get("trust") or "external"
@@ -260,7 +270,9 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
     plan = build(root, trust)
     held, placed = recorded(client, db, rid)
     fresh, same = [], 0
-    for r in plan["repeats"]:
+    # Reconciled only when the repeats are going to be written: env_only adds none, so a bundle
+    # whose rows already landed through the xml route is not a conflict for it.
+    for r in [] if env_only else plan["repeats"]:
         have = held.get((r["bid"], r["repeat"]))
         if have is None:
             fresh.append(r)
@@ -301,19 +313,18 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
             "purpose, validity, clean.exclusive and environment labels are stored as claims"
         )
     if dry_run:
-        return {
-            **report,
-            "status": "would-ingest"
-            if fresh or new_places or not prior
-            else "duplicate",
-        }
+        pending = (
+            (new_envs or new_places) if env_only else (fresh or new_places or not prior)
+        )
+        return {**report, "status": "would-ingest" if pending else "duplicate"}
     content = content_digest(root)
     base = {"run.trust": trust, "run.content_sha256": content, "run.bundle_sha256": report["bundle_sha256"],
             **upload_row_props(props)}  # fmt: skip
     if props.get("uploader"):
         base["uploader"] = str(props["uploader"])
     EnvironmentFingerprints.insert(client, [plan["envs"][e] for e in new_envs], db=db)
-    schema.Benchmarks.insert(client, [plan["cases"][b] for b in new_cases], db=db)
+    if not env_only:
+        schema.Benchmarks.insert(client, [plan["cases"][b] for b in new_cases], db=db)
     rows = []
     for n in new_places:
         p = plan["places"][n]
@@ -328,6 +339,10 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
                       **({"placement.merged": "1"} if p["merged"] else {})},
         })  # fmt: skip
     RunPlacements.insert(client, rows, db=db)
+    # The environment's own half is in; the measurements are the xml ingest's to record.
+    if env_only:
+        report.update(benchmark_runs=0, new_benchmarks=0)
+        return {**report, "status": "environment", "content_sha256": content}
     runs = [
         {"run_id": rid, "benchmark_id": r["bid"], "component": r["component"], "backend": r["backend"],
          "measurements": r["samples"], "iterations": r["iterations"],
@@ -349,12 +364,18 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
         )
     if not (fresh or new_places or new_cases or new_envs) and prior:
         return {**report, "status": "duplicate"}
+    # `cases` is this bundle's own; `plan.cases` is the leg's, which landings subtract from.
+    declared = meta.get("plan") if isinstance(meta.get("plan"), dict) else {}
+    planned = {
+        f"plan.{k}": str(v) for k, v in declared.items() if v != "" and v is not None
+    }
     insert_artifact_result(
         client, db, artifact_id=aid, run_id=rid, test_type=meta["test_type"], state=state, arch=meta["arch"],
         result_kind="performance", supersede=bool(prior),
         props={**base, "source": "bundle", "bundle_kind": "bench", "bundle_sha256": report["bundle_sha256"],
                "content_sha256": content, "cases": str(len(plan["cases"])), "repeats": str(len(plan["repeats"])),
-               "run_url": meta.get("run_url") or props.get("bundle_url", ""), **({"failed_cases": str(len(bad))} if bad else {})},
+               "run_url": meta.get("run_url") or props.get("bundle_url", ""), **planned,
+               **({"failed_cases": str(len(bad))} if bad else {})},
     )  # fmt: skip
     return {**report, "status": "ingested", "content_sha256": content}
 

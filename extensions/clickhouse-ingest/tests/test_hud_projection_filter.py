@@ -19,7 +19,7 @@ import pytest
 import regex as re
 from spyre_clickhouse_ingest.apply_schema import SCHEMA_DIR, SchemaApplier
 
-MIGRATION = SCHEMA_DIR / "migrations" / "031_hud_mv_prefers_run_props.sql"
+MIGRATION = SCHEMA_DIR / "migrations" / "032_hud_mv_numeric_tensor_parallel.sql"
 
 
 def _mv(sql: str) -> str:
@@ -93,12 +93,13 @@ def test_only_measured_model_rows_reach_the_hud(
 
 
 def test_the_mv_migrations_can_be_rerun():
-    # Rerunning 023, 025 or 029 reinstalls the MV without the later change; 031 is the way back.
+    # Rerunning an earlier one reinstalls the MV without the later change; 032 is the way back.
     for n in (
         "023_hud_mv_measured_model_rows.sql",
         "025_hud_mv_skips_reference_rows.sql",
         "029_hud_mv_skips_bench_rows.sql",
         "031_hud_mv_prefers_run_props.sql",
+        "032_hud_mv_numeric_tensor_parallel.sql",
     ):
         assert SchemaApplier.RERUNNABLE.search(
             (SCHEMA_DIR / "migrations" / n).read_text()
@@ -175,8 +176,8 @@ HUD_SCHEMA_FILES = (
 )
 
 
-def _project(name_props: str, run_props: str):
-    """(dtype, args) the HUD gets for one run, given the benchmark's and the run's props."""
+def _raw_project(name_props: str, run_props: str):
+    """(dtype, args) as stored, args still quoted: a broken JSON shows up here."""
     session = pytest.importorskip("chdb.session")
     import uuid
 
@@ -199,6 +200,12 @@ def _project(name_props: str, run_props: str):
     ).data()
     out = out.decode() if isinstance(out, bytes) else out
     dtype, args = out.rstrip("\n").split("\t")
+    return dtype, args
+
+
+def _project(name_props: str, run_props: str):
+    """(dtype, args) the HUD gets for one run, given the benchmark's and the run's props."""
+    dtype, args = _raw_project(name_props, run_props)
     return dtype, args.replace('"', "")
 
 
@@ -231,3 +238,15 @@ def test_the_run_value_wins_over_a_different_name_value_per_key():
 def test_an_empty_run_value_does_not_blank_the_name_value():
     dtype, _ = _project(NAME_PROPS, ", 'dtype', ''")
     assert dtype == "bf16"
+
+
+# The ingest validates neither spelling, and args is concatenated, not escaped.
+@pytest.mark.parametrize("tp", ['4","input_len":"999', '4"', "abc", "-1", "4.0", "0"])
+def test_a_run_tensor_parallel_the_hud_cannot_read_falls_back_to_the_name(tp):
+    _, args = _raw_project(NAME_PROPS, f", 'tensor_parallel', '{tp}'")
+    assert args == '{"tensor_parallel_size":"1","input_len":"128","output_len":"64"}'
+
+
+def test_a_numeric_run_tensor_parallel_still_reaches_the_hud_as_json():
+    _, args = _raw_project(NAME_PROPS, ", 'tensor_parallel', '04'")
+    assert args == '{"tensor_parallel_size":"4","input_len":"128","output_len":"64"}'

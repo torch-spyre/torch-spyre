@@ -6,7 +6,7 @@
     "description": "DRAFT seed. Canonical dimension names, so two teams do not spell one dimension three ways. A canonical name is the FLAT prop name the store already hashes (`tensor_parallel`); the grouped authoring path (`system.parallelism.tensor`) is an ALIAS the resolver rewrites to it, and is never stored. `role` says identity (hashed) or context (recorded only). `stability`: development may change, stable may not change meaning, deprecated is rewritten to `renamed_to`. An unknown name warns by default and fails under --strict. `name_token`/`name_order` drive the derived benchmark name. `default` + `omit_if_default` mean a value equal to the default is NOT written as a prop: that is how a newly-required dimension can be stated in a file without re-keying a benchmark that was already implicitly running with that value. Every rewrite here is write-time; stored rows are never touched, because their benchmark_id was hashed when they were written.",
     "disagreements_with_metric_context": {
       "note": "core/metric-context.yaml is the authority and these must be reconciled IN that file, not forked here.",
-      "tensor_parallel": "spelled `tp` there, key system.tp",
+      "tensor_parallel": "the metric-context facet is `tp` (key system.tp); the stored prop is `tensor_parallel`. Separate namespaces, resolved: the facet id stays `tp` and maps to the prop `tensor_parallel`",
       "request_rate": "declared `ident: prop` there (recorded, not hashed); identity here, because an open-loop rate changes the workload and two rates are not comparable",
       "kv_cache_dtype": "present there; confirm its ident class before relying on this entry",
       "accelerator_count": "device count is a label there, identity here"
@@ -113,7 +113,7 @@
         "tp",
         "tp_size"
       ],
-      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here. core/metric-context.yaml spells this facet `tp` with key `system.tp`; the two must be reconciled in that file rather than kept as rival spellings.",
+      "description": "Cards the model is sharded across. `tensor_parallel` is the v1 spelling and still resolves here. core/metric-context.yaml names the corresponding facet `tp` (key `system.tp`). The facet id and the stored prop are separate namespaces: facet `tp` maps to prop `tensor_parallel`, and neither is renamed.",
       "name_token": "tp",
       "name_token_style": "num",
       "name_order": 30,

@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 from . import bench_invalidation, sendnn, vllm
 from .identity import DerivedId, RunId
+from .junit import RunCoordinates
 from .offline import (
     ADMIN_KINDS,
     FAILED,
@@ -58,8 +59,19 @@ SOURCE = "bundle"
 TRUST_PROP = "run.trust"
 
 
-def run_id(meta: dict) -> str:
-    """The run_id the bundle's rows land under: a Jenkins key hashes as a connected run's."""
+def run_id(meta: dict, args=None) -> str:
+    """The run_id the bundle's rows land under: a Jenkins key hashes as a connected run's.
+
+    A threaded --run-id wins for --bench-env-only, as it does on the xml route (RunId.for_args):
+    that ingest IS the environment half of the threaded leg, so hashing the bundle's own key files
+    its fingerprint and placements under an id the measured rows never carry. No other kind may
+    follow it -- they each write a verdict, which under the measured leg's id reads as a second
+    run of it and is refused as "already recorded by another run or bundle".
+    """
+    if getattr(args, "bench_env_only", False):
+        threaded = RunCoordinates.threaded_run_id(args)
+        if threaded:
+            return threaded
     key = meta["run_key"]
     source = SOURCE if is_manual(key) else "jenkins"
     return RunId.derive(source, key, meta["arch"], meta["test_type"])
@@ -438,7 +450,7 @@ def _ingest(root: Path, args) -> dict:
         raise BundleError(
             f"artifact {r.artifact_id} has no arch/component to default to; set them"
         )
-    aid, rid = r.artifact_id, run_id(meta)
+    aid, rid = r.artifact_id, run_id(meta, args)
     report = {"run_key": meta["run_key"], "run_id": rid, "artifact_id": aid, "artifact_from": via,
               "test_type": meta["test_type"], "arch": meta["arch"], "bundle_sha256": sha}  # fmt: skip
     trust = effective_trust(meta.get("trust", ""), getattr(args, "channel_trust", ""))
@@ -517,7 +529,16 @@ def _ingest_bench(
              "bundle_url": args.bundle_url}  # fmt: skip
     try:
         out = bench_bundle.ingest(
-            client, db, root, meta, aid, rid, props, report, args.dry_run
+            client,
+            db,
+            root,
+            meta,
+            aid,
+            rid,
+            props,
+            report,
+            args.dry_run,
+            env_only=getattr(args, "bench_env_only", False),
         )
     except BundleError:
         raise
@@ -632,7 +653,7 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
     """The live vLLM leg's v2 rows: benchmarks + benchmark_runs, then its performance verdict."""
     from .client import tables_present
     from .schema import ARTIFACT_RESULTS, BENCHMARK_RUNS, BENCHMARKS
-    from .writer import upload_row_props
+    from .writer import run_level_bundle_props, upload_row_props
 
     if not tables_present(
         client, db, tables=(BENCHMARKS, BENCHMARK_RUNS, ARTIFACT_RESULTS)
@@ -648,7 +669,11 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
             db,
             rows,
             rid,
-            row_props={**upload_row_props(props), **vllm.case_props(props)},
+            row_props={
+                **upload_row_props(props),
+                **run_level_bundle_props(props),
+                **vllm.case_props(props),
+            },
             append=is_append(props),
         )
         record_verdict(client, db, meta, aid, rid, props, perf.get("state", "passed"),
@@ -687,6 +712,7 @@ def write_generic(client, db, root, meta, aid, rid, props) -> int:
     from .writer import (
         benchmarks_already_ingested,
         insert_benchmarks,
+        run_level_bundle_props,
         upload_row_props,
     )
 
@@ -705,7 +731,8 @@ def write_generic(client, db, root, meta, aid, rid, props) -> int:
                 continue
             n += insert_benchmarks(client, db, component, rid, generic_entries(benchmark_entries(path)),
                                    report_kind=GENERIC_KIND, source_file=path.name,
-                                   row_props=upload_row_props(props))  # fmt: skip
+                                   row_props={**upload_row_props(props),
+                                              **run_level_bundle_props(props)})  # fmt: skip
         record_verdict(client, db, meta, aid, rid, props, "passed", 0.0)
     except Exception as err:  # noqa: BLE001 -- a write error is a retry; the writes dedup
         raise BundleError(f"benchmarks write failed: {err!r}", FAILED) from None
