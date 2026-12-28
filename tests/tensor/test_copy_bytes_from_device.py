@@ -54,7 +54,7 @@ def _reference_bytes(dev: torch.Tensor) -> torch.Tensor:
     stl = SpyreTensorLayout([m, 128], torch.int8)
     alias = torch.empty(0, dtype=torch.int8, device=dev.device)
     alias.set_(dev.untyped_storage(), 0, [m, 128], [128, 1])
-    view = reinterpret_tensor_with_layout(alias, [m, 128], [128, 1], 0, stl)
+    view = reinterpret_tensor_with_layout(alias, (m, 128), (128, 1), 0, stl)
     return view.cpu().reshape(-1).view(torch.uint8)
 
 
