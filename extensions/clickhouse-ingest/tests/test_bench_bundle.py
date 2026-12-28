@@ -295,6 +295,28 @@ def test_ingest_writes_every_table_derives_trust_and_is_idempotent(tmp_path, db)
     assert db.rows("SELECT count() FROM benchmark_runs") == [(6,)]
 
 
+def test_an_environment_with_no_fingerprint_keys_is_named_in_the_report(tmp_path, db):
+    """env_id is the fingerprint map's own hash, so a probe that read nothing hands every host the
+    one id. The rows still land -- placement references them, and a leg must not lose its numbers to
+    a dead probe -- but an ingest that says nothing lets that shared id pass for an identified host."""
+    bare = result()
+    bare["status"]["environment"]["fingerprint"] = {}
+    out = seal(tmp_path, run_dir(tmp_path, bare))
+    dry = ingest(out, dry_run=True)
+    assert "no fingerprint keys" in dry["empty_fingerprints"]
+    assert ENV in dry["empty_fingerprints"], "the report does not name the environment"
+    rep = ingest(out)
+    assert "naming no host" in rep["empty_fingerprints"]
+    assert db.rows("SELECT count() FROM environment_fingerprints") == [(1,)]
+    assert db.rows("SELECT count() FROM benchmark_runs") == [(3,)]
+
+
+def test_a_recorded_fingerprint_is_not_reported_as_empty(tmp_path, db):
+    out = seal(tmp_path, run_dir(tmp_path, result()))
+    assert "empty_fingerprints" not in ingest(out, dry_run=True)
+    assert "empty_fingerprints" not in ingest(out)
+
+
 def test_a_measuring_svt_leg_is_performance_at_its_own_tier(tmp_path, db):
     """torch-spyre#7437: an SVT suite that measures keeps test_type 'svt' on a performance
     verdict, and v_benchmark_results_enriched reports its rows under that tier -- so a reader
