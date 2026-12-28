@@ -855,13 +855,12 @@ PYBIND11_MODULE(_C, m) {
         py::call_guard<py::gil_scoped_release>());
 
   // Raw device -> pinned host copy of a byte range of a Spyre tensor.
-  m.def(
-      "_copy_bytes_from_device", &spyre::copy_bytes_from_device,
-      py::arg("src"), py::arg("dst"), py::arg("byte_offset"),
-      R"doc(Copy the device bytes [byte_offset, byte_offset + dst.nbytes()) of
+  m.def("_copy_bytes_from_device", &spyre::copy_bytes_from_device,
+        py::arg("src"), py::arg("dst"), py::arg("byte_offset"),
+        R"doc(Copy the device bytes [byte_offset, byte_offset + dst.nbytes()) of
 src into the pinned CPU tensor dst, without conversion. Synchronous.
 Private: for sleep and wake-up, and for weight read-back checks.)doc",
-      py::call_guard<py::gil_scoped_release>());
+        py::call_guard<py::gil_scoped_release>());
 
   // Device-side fill using FillDMA (no host buffer or H2D copy)
   m.def("fill_tensor", &spyre::spyre_fill_tensor,

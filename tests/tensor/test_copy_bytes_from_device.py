@@ -65,7 +65,9 @@ class TestCopyBytesFromDevice(TestCase):
     @requires_spyre
     def test_whole_allocation_matches_reference(self):
         dev = torch.randn(1 << 20, dtype=torch.float16).to("spyre")
-        out = torch.empty(dev.untyped_storage().nbytes(), dtype=torch.uint8).pin_memory()
+        out = torch.empty(
+            dev.untyped_storage().nbytes(), dtype=torch.uint8
+        ).pin_memory()
         _copy_bytes_from_device(dev, out, 0)
         self.assertEqual(out, _reference_bytes(dev))
 

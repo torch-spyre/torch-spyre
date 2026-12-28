@@ -249,11 +249,11 @@ void SpyreStream::copyProgramAsync(
 
 void SpyreStream::copyBytesFromDevice(
     const at::Tensor& dst, const flex::CompositeAddress* device_address) const {
-  TORCH_CHECK(dst.is_cpu() && dst.is_contiguous() &&
-                  static_cast<size_t>(dst.nbytes()) ==
-                      device_address->total_size(),
-              "copyBytesFromDevice: dst must be contiguous CPU memory of the "
-              "device range's size");
+  TORCH_CHECK(
+      dst.is_cpu() && dst.is_contiguous() &&
+          static_cast<size_t>(dst.nbytes()) == device_address->total_size(),
+      "copyBytesFromDevice: dst must be contiguous CPU memory of the "
+      "device range's size");
   // No conversion: the DMA writes dst's pinned pages directly. Pageable
   // memory is refused, so the transfer never takes the staging path.
   auto* allocator =
