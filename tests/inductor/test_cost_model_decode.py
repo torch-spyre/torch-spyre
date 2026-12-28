@@ -1358,7 +1358,7 @@ def _allocator_features(
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
     from torch_spyre._inductor.scratchpad import sa_cooptimizer
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)

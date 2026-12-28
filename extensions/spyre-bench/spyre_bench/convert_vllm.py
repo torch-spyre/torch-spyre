@@ -25,8 +25,9 @@ filename-driven `kind: "vllm"` path keys on name tokens alone and silently merge
 uploaded under one filename, which is what this exists to avoid.
 
 Repeats: `--repeats` folds inputs that convert to the SAME benchmark -- same name, same props --
-into one row, so three runs of one configuration upload as one averaged row rather than three rows
-the store cannot tell apart. See fold_repeats for why that has to happen here.
+into one row, so three runs of one configuration upload as one three-sample row rather than three
+rows the store cannot tell apart. `--repeat-metrics mean` averages them instead. See fold_repeats
+for why that has to happen here, and DEFAULT_REPEAT_METRICS for why samples is the default.
 
 Trust: a converted run is one we did not orchestrate, so every row is stamped `run.validity=external`
 and `run.purpose=upload`. That keeps it out of every baseline window and caps any regression it is
@@ -70,9 +71,10 @@ _SERVE_PERCENTILE_RE = re.compile(r"^(?:mean|median|std|p\d+)_(?:ttft|tpot|itl|e
 
 # The schema a run_mode label names, for --run-mode on a record whose shape we do not recognise.
 _SCHEMA_OF_RUN_MODE = {"latency": "latency", "throughput": "throughput", "serve": "serve", "serving": "serve"}
-# The label a schema carries by default. "serving" matches the sweep cases in the shared catalog
-# (catalogs/llm, examples/real-vllm-bench); --run-mode serve spells it the other way.
-RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serving"}
+# The label a schema carries by default. `serve` is what every serving case under
+# suites/llm-serving/ declares, and what the DimensionRegistry's run_mode enum names;
+# `serving` is an accepted input alias only.
+RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serve"}
 RUN_MODES = tuple(_SCHEMA_OF_RUN_MODE)
 
 # Identity dimensions vLLM's client-side JSON reports itself, per schema: prop name <- record field.
@@ -135,6 +137,8 @@ _SLUG_STRIP_RE = re.compile(r"[^a-z0-9.-]+")
 REPEAT_COUNT_PROP = "run.repeat_count"
 # What a metric becomes when repeats are folded.
 REPEAT_METRICS = ("mean", "samples")
+# Matches the envelope's own `fold` default, so one configuration resolves the same either way.
+DEFAULT_REPEAT_METRICS = "samples"
 
 
 def detect_schema(record):
@@ -321,7 +325,7 @@ def identity(row):
     return (row["name"], tuple(sorted((k, str(v)) for k, v in row["props"].items())))
 
 
-def fold_repeats(batch, how="mean", warn=None):
+def fold_repeats(batch, how=DEFAULT_REPEAT_METRICS, warn=None):
     """One row from repeats of one benchmark, or `batch[0]` when there is only the one.
 
     `how` says what a metric becomes: "mean" its arithmetic mean across the repeats that measured
@@ -362,7 +366,7 @@ def fold_repeats(batch, how="mean", warn=None):
     }
 
 
-def group_repeats(path_rows, how="mean", warn=None):
+def group_repeats(path_rows, how=DEFAULT_REPEAT_METRICS, warn=None):
     """`path_rows` regrouped by identity: [(sources, [one folded row]), ...], first-seen order.
 
     Keyed on the converted identity, never on the file name -- repeats of one run are commonly
@@ -444,7 +448,7 @@ def execute(a):
     path_rows = [([path], rows) for path, rows in convert_paths(paths, a)]
     if a.repeats:
         warn = []
-        path_rows = group_repeats(path_rows, a.repeat_metrics or "mean", warn)
+        path_rows = group_repeats(path_rows, a.repeat_metrics or DEFAULT_REPEAT_METRICS, warn)
         for message in warn:
             print(f"warning: {message}", file=sys.stderr)
     rows = [row for _, batch in path_rows for row in batch]
@@ -501,11 +505,12 @@ def parser():
     ap.add_argument("--name", help="the benchmark name, overriding the one built from the model and the dimensions")
     ap.add_argument("--repeats", action="store_true",
                     help="fold inputs that convert to the same benchmark (same model, same launch parameters, same "
-                         "client dimensions) into one row: metrics averaged, iterations summed, the count recorded "
-                         f"as run_props[{REPEAT_COUNT_PROP!r}]")  # fmt: skip
+                         "client dimensions) into one row: every repeat's value kept as a sample, iterations summed, "
+                         f"the count recorded as run_props[{REPEAT_COUNT_PROP!r}]")  # fmt: skip
     ap.add_argument("--repeat-metrics", choices=REPEAT_METRICS,
-                    help="with --repeats, what a metric becomes: 'mean' (default) the mean over the repeats, "
-                         "'samples' every repeat's value, which the store means for display and keeps the spread of")  # fmt: skip
+                    help=f"with --repeats, what a metric becomes: {DEFAULT_REPEAT_METRICS!r} (default) every repeat's "
+                         "value, which the store means for display and keeps the spread of, 'mean' the mean over the "
+                         "repeats, which is the one number the file itself states")  # fmt: skip
     return ap
 
 

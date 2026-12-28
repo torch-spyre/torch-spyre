@@ -78,6 +78,8 @@ logger = get_inductor_logger("insert_restickify")
 #   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
 #   op._tiled_reduction_accum_name  set by coarse_tile; read by finalize_layouts
 #   op._input_layout_overrides      set by insert_post_mutation_restickify; read by codegen
+#   op._mutation_relayout_copy      set on a mutation relayout's copy-in (here and in
+#                                   nonstick_dim_order); read by the LX relayout gates
 #   op._emit_set_layout             set by insert_post_mutation_restickify; read by codegen
 #   op._read_copy_elision_record    set by propagate_layouts; moved/updated by insert_restickify_on_node_inputs
 #   tensor_box.layouts        set by stickify (graph inputs); consumed+deleted by finalize_layouts
@@ -1042,6 +1044,7 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
         )
         buf_tmp_name = buf_tmp.get_name()
         buf_tmp._input_layout_overrides = {target_name: orig_stl_layout}
+        buf_tmp._mutation_relayout_copy = True
 
         # Step 2: retarget the mutation to buf_tmp while preserving the original slice offset.
         # A plain MutationLayoutSHOULDREMOVE(buf_tmp) would lose the offset; wrapping buf_tmp

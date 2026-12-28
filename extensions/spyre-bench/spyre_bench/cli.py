@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""spyre-bench command line: validate, explain, ids, list, plan, run, upload, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, suites, mk, query, gen-schemas."""
+"""spyre-bench command line: validate, explain, ids, list, plan, run, upload, resolve-results, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, suites, mk, query, gen-schemas."""
 
 import sys
 
@@ -27,6 +27,10 @@ VERBS = {
     "convert-vllm": (
         "spyre_bench.convert_vllm",
         "convert native `vllm bench {latency,throughput,serve}` JSON into a benchmarks results file",
+    ),
+    "resolve-results": (
+        "spyre_bench.resolve_results",
+        "resolve a bench/v1alpha1 BenchmarkResults envelope into a benchmarks results file",
     ),
     "ondemand": (
         "spyre_bench.ondemand",

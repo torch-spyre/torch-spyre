@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: lm-eval
+  description: One model checkpoint scored on one configured evaluation task.
+spec:
+  type: quality
+  level: service
+  tier: extended
+  est_hours: 1
+  system: from-slot
+  workload:
+    type: llm/lm-eval
+  metrics:
+    required: [llm.eval.n_samples]
+  run:
+    repeats: 1
+  matrix:
+    name_template: lm-eval-{model}-{benchmark}
+    axes:
+      model:
+        slot: eval_models
+        token: '{name}'
+        set:
+          system: '{system}'
+          workload.flags.eval_model: '{model}'
+          workload.flags.revision: '{revision}'
+      benchmark:
+        slot: eval_tasks
+        token: '{name}'
+        set:
+          workload.eval.task: '{task}'
+          workload.eval.limit: '{limit}'
+          workload.eval.num_fewshot: '{num_fewshot}'
+          workload.flags.settings_sha256: '{settings_sha256}'
+          run.timeout: '{timeout}'

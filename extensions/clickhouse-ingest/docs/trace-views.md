@@ -25,6 +25,58 @@ Signals are named by run props (`role.total|wait|compute|busy`, `agg.<signal>`);
 into a `benchmarks` bundle, one results file per (rank, prompt, repeat) (the writer folds rows of one benchmark within a file), then
 `results --from-bundle DIR`. The description format is in the module docstring; `tests/trace_fixture.py` is a worked example.
 
+## The serve-step producer (`step_trace`)
+
+A serve run's step axis needs no profiler. `vllm serve --enable-logging-iteration-details` logs one line per engine iteration into
+the case's `<case>_server.log`, and `step_trace` turns those lines into a description for the command above -- three commands end to end:
+
+```
+python -m spyre_clickhouse_ingest.step_trace CASE_server.log --out DIR --case CASE --world-size N \
+    --measured-run-id MEASURED_RUN_UUID
+python -m spyre_clickhouse_ingest.trace_bundle DIR/trace.json --out BUNDLE --artifact-id UUID --arch ARCH
+python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
+```
+
+| it writes | holds |
+|---|---|
+| `step_ms` (role `total`, rule `max`) | the engine iteration, host and device together -- *not* `torch_spyre_ms`, which is the region inside a step |
+| `ctx_requests`, `ctx_tokens`, `gen_requests`, `gen_tokens` | unitless counts of what the iteration was asked to do; no role, they are what tells a slow prefill from a slow decode |
+| `kind` | `ttft` when the iteration admitted any context request (continuous batching lets one carry both), else `itl` |
+| `cold` | the first step of each kind: the first token pays the prefill, the first decode step pays the expansion |
+
+**One rank, whatever the tensor parallelism.** One engine process logs these, so the trace is rank 0 alone and
+`v_bench_rank_coverage` reports a `tp4` case as 1 of 4 present. That is the honest state; the per-rank, per-kernel half needs real
+traces. **One engine, too:** two engines logging into one file are two step series, and a mixed log is refused unless `--engine` names
+one. A log holding two server runs (the iteration counter restarts) is refused outright.
+
+Dropped and counted, never silently: an iteration marked `(dummy)` is a step the scheduler synthesised rather than work the model did,
+and vLLM's timing half is conditional, so an iteration can be logged with no elapsed time at all. Neither is a step. The engine's own
+counter runs across both kinds, so each kind is re-indexed from zero -- schema 87 wants `(kind, step_index)` unique within a rank.
+Note that `v_bench_step_records.step` numbers only `itl`: every prefill step is labelled `ttft`, so select a particular one by
+`step_index`.
+
+### Linking a step trace to the run it measured
+
+The step rows land under a **run of their own** and carry the measured run as a pointer:
+`benchmark_runs.props['run.measured_run_id']`, written by `--measured-run-id` (`measured_run_id` in the trace description) on
+every step *and* span row of the bundle. Omitted entirely when not passed, so a trace without it is byte-for-byte what it was.
+
+**Sharing the measured run's `run_id` is impossible, not merely discouraged.** `bundle.existing_run` reads
+`props['bundle_sha256']` from every `artifact_results` row of a run, and the measured run's own verdict is always one of them, so a
+second bundle against that `run_id` raises `run ... is already recorded by another run or bundle` and exits 2. `--append-to-run`
+fails on the kind mismatch, and an xml-route run is refused the same way (an empty digest is still a digest). Hence the pointer.
+
+**The join is the reader's job.** Nothing in schema 87 or 90 exposes the prop -- the views select the `run.*` props they name, and
+this is not one of them -- so a dashboard reads it straight off the base table:
+
+```sql
+SELECT DISTINCT run_id FROM benchmark_runs WHERE props['run.measured_run_id'] = {measured:String}
+```
+
+`run_id` is stored canonical (lowercase, hyphenated) however the flag was spelled, so the comparison above needs no normalising.
+A measured run with no step trace yields nothing, which is the honest answer; a step run never resolves to more than one measured
+run, because one trace is one serve case.
+
 ## The optional span table (90)
 
 A sandbox seeded from prod fills the table by itself: seeding is an INSERT SELECT into `benchmark_runs`, which fires the MV. `mv_bench_span_values` copies the unnested spans of every `benchmark_runs` row inserted after it exists. Create it before the first span
@@ -72,3 +124,45 @@ folds those files by key (a run writes one per worker pid, and a cache replay re
 of the records for one key the one that priced the most of it is kept) and records them. In
 torch-spyre, `make bench-kernel-cost` is both steps. A torn last line from a process killed
 mid-append is skipped and counted, not fatal.
+
+## Compile cost records (`record_type` compile_pass)
+
+How much of a build's nightly went into *compiling*, beside the per-kernel predictions above.
+Same treatment: no new table and no view, and `compile_pass` is already in
+`benchmark_excluded_record_types`, so a slower compile never reads as a slower kernel.
+
+A vLLM trace already writes `compile_pass` rows per run; these are the perf suite's per *build*,
+and the two do not collide -- a trace reader selects by the `run_id`s of its own trace heads.
+
+| scope | `name` | identity props | measurements |
+|---|---|---|---|
+| `run` | `compile/total` | `record_type`, `scope` = `run` | `total_s`, `frontend_s`, `backend_s`, `n_processes`, `cache_entries`, `cache_hits`, `cache_misses` |
+| `process` | `compile/op/<op>` | plus `op`, `input_shapes` | the same, for that op |
+| `pass` | `compile/pass/<op>/<Pipeline>:<pass>` | plus `pass`, `pipeline` | `self_s` |
+
+`pass` and `self_s` are the slots the vLLM trace's compile rows already use, so one reader serves
+both. `iterations` counts the processes a row was folded from.
+
+**`total_s` is not the sum of the pass times.** It includes the backend compile, which is not a
+pass, and pass times are *self* time so that nesting does not double-count. `frontend_s` is
+`total_s - backend_s`, a subtraction rather than a span of its own.
+
+**An empty pass set is a real result, not a gap.** A compile served by a warm Inductor FX or Spyre
+kernel cache runs no pass at all. A row's `source` run prop says `no_compile_trace` when no
+profiled run compiled.
+
+## Writing the compile records
+
+`--compile-dir` makes each perf-suite worker write `compile_summary.<pid>.json`. Then
+
+```
+python -m spyre_clickhouse_ingest.compile_cost SUMMARY_DIR --out DIR
+results --kind benchmarks --benchmarks-dir DIR --component torch-spyre --artifact-id UUID --arch ARCH
+```
+
+In torch-spyre, `make bench-compile-cost` is both steps, and the nightly cell of
+`bench-on-demand.yml` runs it: collecting turns torch-spyre's compile spans on for every compile,
+which is cadence work rather than every-run work (`SPYRE_PERF_COMPILE_REPORT=1`). A summary a
+worker was killed mid-write of is skipped and counted, not fatal. A process is folded into its
+`(op, shape)`, never kept per pid -- a pid is not stable across nights, so a row keyed by one
+could never form a series.

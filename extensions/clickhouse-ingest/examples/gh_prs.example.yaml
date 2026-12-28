@@ -1,0 +1,26 @@
+# Example config for `python -m spyre_clickhouse_ingest.gh_prs`; every name here is synthetic.
+# Tokens and the author salt are read from the environment variables NAMED here.
+rules_version: example-1          # stamped on every row; bump it when a rule below changes, then reconcile or backfill
+author_salt_env: GH_PRS_AUTHOR_SALT
+
+hosts:
+  github.com:
+    api: https://api.github.com/graphql
+    token_env: GH_PRS_TOKEN_PUBLIC
+  ghe.example.com:
+    api: https://ghe.example.com/api/graphql
+    token_env: GH_PRS_TOKEN_GHE
+
+repos:
+  - {host: github.com, repo: example-org/alpha}
+  - {host: ghe.example.com, repo: example-org/beta}
+
+rules:
+  non_human_actor_types: [Bot]     # GraphQL actor types that are not people; Mannequin (imported users) stays human
+  bot_logins: ['\[bot\]$', ^dependabot$]
+  agent_logins: [^example-agent]
+  promotion:                       # a PR from head to base that only moves already-merged work
+    - {base: ^main$, head: ^staging$}
+  backport_head: ['^backport[/-]']
+  backport_base: ['^release[/-]']
+  # feature_head, revert_title and revert_head default to common conventions

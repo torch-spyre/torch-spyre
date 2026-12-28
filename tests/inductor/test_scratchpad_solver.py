@@ -48,12 +48,14 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
+    solved_bindings,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-    solved_bindings,
 )
 from utils_inductor import cached_randn, compare_with_cpu
 

@@ -790,6 +790,10 @@ _cache_config_ignore_prefix: list[str] = [
     "precomputed_kernel_key",
 ]
 
+# Strict mode assumes that a block of uninitialized memory contains NaN
+# values, that can corrupt operations if unmitigated
+padding_strict_mode: bool = os.environ.get("SPYRE_PADDING_STRICT_MODE", "0") == "1"
+
 
 def _precomputed_kernel_key_from_env() -> str:
     value = os.environ.get("TORCH_SPYRE_PRECOMPUTED_KERNEL_KEY", "0")

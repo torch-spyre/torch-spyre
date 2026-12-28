@@ -120,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "${REQUEST_JSON}" | jq -e 'type == "object"' > /dev/null
-          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET'
+          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_TYPE'
           for key in ${allowed}; do
             value=$(printf '%s' "${REQUEST_JSON}" | jq -r --arg k "${key}" 'if has($k) then .[$k] else empty end | select(type == "string" and test("\\A[A-Za-z0-9._,=#@+-]{0,300}\\z"))')
             [ -z "${value}" ] || echo "${key}=${value}" >> "$GITHUB_ENV"
@@ -131,6 +131,11 @@ jobs:
           # references no secrets at all. Say so rather than drop the request without a word.
           if [ "$(printf '%s' "${REQUEST_JSON}" | jq -r '.BENCH_SENDNN // "false"')" = true ]; then
             echo "::notice::sendnn=true was asked for but a fork head cannot measure the old stack: that leg needs cluster credentials, which this workflow never references. Only the new stack's numbers follow."
+          fi
+          # BENCH_CLEAN, and the BENCH_MAX_WAIT that only ever comes with it, are out for the same
+          # reason: the exclusive-node lease is the Jenkins leg's, not a shared GHA runner's.
+          if [ "$(printf '%s' "${REQUEST_JSON}" | jq -r '.BENCH_CLEAN // ""')" = 1 ]; then
+            echo "::notice::clean was asked for but this leg runs on a shared GHA runner, which holds no exclusive-node lease: the cases still run, and their cleanliness is recorded as \`exclusive: none\`."
           fi
 
       - name: Install uv

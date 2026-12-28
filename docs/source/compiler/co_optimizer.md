@@ -319,7 +319,7 @@ the graph is physically rewritten to apply it, the divisions the solve chose are
 the tiled graph's ops, and the placement stands.
 
 **Status: landed for both solvers, off by default.** `CoreDivisionAndTiling.tiling`
-/ `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
+in `optimizer/tiling.py` and `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
 

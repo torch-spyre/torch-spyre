@@ -33,9 +33,11 @@ from spyre_bench import cliutil, ingest_adapter
 from spyre_bench.cliutil import UsageError
 
 UPLOAD_SCHEMA = "bench.upload/1"
-# The tiers a results bundle may declare, as the ingest's offline.BENCHMARK_TEST_TYPES admits them:
-# the legacy pair plus this engine's own two legs, so a bench run can label its upload as one.
-TEST_TYPES = ("perf", "quality", "bench", "bench-quality")
+# The tiers a results bundle may declare, as the ingest's
+# offline.BENCHMARK_TEST_TYPES admits them: the legacy pair, this engine's
+# own two legs, and the stages a measuring SVT/FVT leg keeps.
+TEST_TYPES = ("perf", "quality", "bench", "bench-quality",
+              "fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic")  # fmt: skip
 SEAL_TRUST = ("lab", "external")
 
 
@@ -85,10 +87,13 @@ def describe(off, path):
         meta, sha, content = off.check(root), off.digest(root), off.content_digest(root)
         cases = sorted((root / "results").glob("*.json")) if meta.get("kind") == "bench" else []
         repeats = sum(len(json.loads(c.read_text())["status"]["repeats"]) for c in cases)
+    # The leg's planned total, so a bundle about to declare the wrong one is visible before it ships;
+    # '' when the sealed directory carried no run.json to read it from.
+    planned = (meta.get("plan") or {}).get("cases", "")
     return {"kind": meta.get("kind", "junit"), "artifact_id": meta.get("artifact_id", ""), "arch": meta.get("arch", ""),
             "run_key": meta.get("run_key") or f"manual:<uploader>:{sha}", "bundle_sha256": sha,
             "content_sha256": content, "trust_label": meta.get("trust", ""), "cases": len(cases), "repeats": repeats,
-            "receipt": off.receipt_id(sha)}  # fmt: skip
+            "planned": planned, "receipt": off.receipt_id(sha)}  # fmt: skip
 
 
 SEAL_ONLY = (("arch", None), ("test_type", None), ("seal_trust", None), ("redact_host", False),
@@ -162,7 +167,7 @@ def emit(doc, a):
     if a.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
         return
-    rows = [(k, doc[k]) for k in ("status", "reason", "kind", "bundle", "artifact_id", "arch", "trust_label", "run_key", "cases", "repeats", "bundle_sha256",
+    rows = [(k, doc[k]) for k in ("status", "reason", "kind", "bundle", "artifact_id", "arch", "trust_label", "run_key", "cases", "planned", "repeats", "bundle_sha256",
                                   "content_sha256", "url", "at", "receipt", "next") if doc.get(k) not in (None, "")]  # fmt: skip
     print("\n".join(f"{k:<15} {v}" for k, v in rows))
 

@@ -88,6 +88,34 @@ class TestSixteenBitLanesRaise:
             _compile(fn)(a.to(DEVICE), a.to(DEVICE))
 
 
+class TestFloat32HeldIndexRaises:
+    """Bitwise ops on an int32 index that the device holds as fp32."""
+
+    # TODO: when a caller needs these, convert the index to int32 on the device
+    # (exact below 2**24) and compare against the CPU instead.
+    @expects_raise
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            lambda i, j: i & 1,
+            lambda i, j: i >> 1,
+            lambda i, j: i ^ j,
+        ],
+        ids=["and_scalar", "rshift", "xor_of_two_indices"],
+    )
+    def test_raises(self, fn):
+        # Distinct integer keys, so each topk value is an exact index.
+        keys = torch.randperm(4096, generator=torch.Generator().manual_seed(0))
+        keys = keys[: 4 * 256].reshape(4, 256).to(torch.float32)
+
+        def f(a, b):
+            top = torch.ops.spyre.topkvalue
+            return fn(top(a, 64, -1, True), top(b, 64, -1, True))
+
+        with pytest.raises(Exception, match="fp32-held int32 index"):
+            _compile(f)(keys.to(DEVICE), keys.flip(-1).to(DEVICE))
+
+
 class TestUnsoundViewsRaise:
     """Views between dtypes the device does not hold at PyTorch's element size,
     and of bfloat16."""
