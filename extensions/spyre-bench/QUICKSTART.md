@@ -40,7 +40,7 @@ spyre-bench suites --path kernel-ops
 |---|---|
 | `kernel-ops` | one Benchmark per operator (matmul, softmax, attention, …) with its shape matrix |
 | `model-layer` | a model or one block, in prefill / decode / generate — the model is a **slot** |
-| `llm-eval` | GSM8K and MMLU accuracy over fifty vendored questions |
+| `llm-eval` | one quality case for each combination of an `eval_models` row and an `eval_tasks` row |
 
 The split never moves:
 
@@ -80,6 +80,7 @@ uv pip install .                      # or: uv pip install ".[jsonschema]" for f
 
 spyre-bench suites                    # the bundles
 spyre-bench catalogs                  # the shared Models/Datasets/Stores they refer to
+spyre-bench catalogs --models         # and what each declares: also --datasets, --environments
 
 C=$(spyre-bench catalogs --path llm)
 spyre-bench validate examples/real-perf-suite --central "$C"
@@ -178,14 +179,17 @@ spyre-bench convert-vllm serve.json --dataset trace-cics --machine-config spyre-
     --machine spyre-node7 --machine-notes "warm cache" --arch s390x --out results/
 #   -> results/serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200.json
 
-# The same run measured three times: fold the repeats into one averaged row
+# The same run measured three times: fold the repeats into one three-sample row
 spyre-bench convert-vllm run1/bench_all_seq_c5.json run2/bench_all_seq_c5.json \
     run3/bench_all_seq_c5.json --repeats --tensor-parallel 4 --arch s390x --out results/
-#   -> one results/serving_..._tp4_c5_n200.json, metrics meaned, iterations 600,
-#      run_props["run.repeat_count"] = "3"
+#   -> one results/serving_..._tp4_c5_n200.json, each metric carrying all three
+#      values, iterations 600, run_props["run.repeat_count"] = "3"
 
-# The Dataset defaults this package ships (the dashboard picker offers the same list)
+# What this package ships, as the dashboard's cards and the converter's picker read it. Most Models
+# carry no description; the listing reports an empty one rather than inventing text.
 spyre-bench catalogs --datasets --json
+spyre-bench catalogs --models --json
+spyre-bench catalogs --environments --json
 ```
 
 `--dataset` and `--machine-config` are part of the benchmark's identity (`props`), so one model on
@@ -200,10 +204,13 @@ never their filename: a script run three times writes one name three times, and 
 renames duplicate uploads apart before the converter sees them. A dimension the records disagree on
 (a different `max_concurrency`, say) makes them separate benchmarks, and they stay separate rows.
 
-Folded metrics are the mean across the repeats, `iterations` is their sum, and the count lands in
-`run_props["run.repeat_count"]` — run context, so three repeats today and four next week stay one
-trend line. `--repeat-metrics samples` keeps every repeat's value instead; the store means a
-multi-sample metric for display, so the headline number is the same and the spread survives.
+A folded metric keeps every repeat's value as a sample, `iterations` is their sum, and the count
+lands in `run_props["run.repeat_count"]` — run context, so three repeats today and four next week
+stay one trend line. The store means a multi-sample metric for display, so the headline number is
+the one a mean would show and the spread survives to be read as `cv_pct`. `--repeat-metrics mean`
+averages them in the file instead, which is the one number the file itself then states. This
+default matches the `fold: samples` of the portable results envelope, so a configuration lands the
+same whichever path it arrived by.
 A metric only some repeats measured (a run's `--metric-percentiles` decide which percentiles it
 has) is still folded, over the repeats that measured it, and named on stderr.
 

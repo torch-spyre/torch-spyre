@@ -47,6 +47,7 @@ from .padding import (
     insert_bmm_padding,
     insert_restickify_padding,
     insert_staggered_ea_padding,
+    track_padding_value,
 )
 from .reserved_dims_contract import apply_reserved_dims_contract
 from .temp_passes import (
@@ -106,6 +107,7 @@ from .scheduler import (
 )
 from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
+from .bool_formats import unify_bool_formats
 from .loop_carries import apply_loop_carries, elide_loop_carry_self_copies
 from .loop_checker import check_loops
 from .loop_node import (
@@ -611,11 +613,15 @@ class CustomPreSchedulingPasses:
             # after checking it the same way.
             apply_loop_carries,
             elide_loop_carry_self_copies,
+            # Bools are stored as fp16 or fp32; give each op's operands one format.
+            # Needs the in-place carries above, to widen a carry's storage.
+            unify_bool_formats,
             propagate_spyre_tensor_layouts,
             validate_ops,
             optimize_restickify_locations,
             reorder_nonstick_dims,
             finalize_layouts,
+            track_padding_value,
             # insert_restickify's advance-transfer logic (see its own
             # docstring) branches on whether old_name is already in a loop
             # (`is_looped`), to decide whether the per-trip advance belongs

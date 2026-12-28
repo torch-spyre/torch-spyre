@@ -25,8 +25,15 @@ filename-driven `kind: "vllm"` path keys on name tokens alone and silently merge
 uploaded under one filename, which is what this exists to avoid.
 
 Repeats: `--repeats` folds inputs that convert to the SAME benchmark -- same name, same props --
-into one row, so three runs of one configuration upload as one averaged row rather than three rows
-the store cannot tell apart. See fold_repeats for why that has to happen here.
+into one row, so three runs of one configuration upload as one three-sample row rather than three
+rows the store cannot tell apart. `--repeat-metrics mean` averages them instead. See fold_repeats
+for why that has to happen here, and DEFAULT_REPEAT_METRICS for why samples is the default.
+
+Trust: a converted run is one we did not orchestrate, so every row is stamped `run.validity=external`
+and `run.purpose=upload`. That keeps it out of every baseline window and caps any regression it is
+given at `suspected`. `--purpose` is the only part an uploader may change, and only
+`--purpose nightly|weekly|merge` makes the run build baselines. `run.trust` is not written here at
+all -- the receiving channel assigns it. See EXTERNAL_RUN_PROPS.
 
 Scope: this writes results content only. It does not seal a bundle.json around it and never talks
 to Artifactory or ClickHouse -- `spyre-bench upload` does that with the output. It is also not the
@@ -64,9 +71,10 @@ _SERVE_PERCENTILE_RE = re.compile(r"^(?:mean|median|std|p\d+)_(?:ttft|tpot|itl|e
 
 # The schema a run_mode label names, for --run-mode on a record whose shape we do not recognise.
 _SCHEMA_OF_RUN_MODE = {"latency": "latency", "throughput": "throughput", "serve": "serve", "serving": "serve"}
-# The label a schema carries by default. "serving" matches the sweep cases in the shared catalog
-# (catalogs/llm, examples/real-vllm-bench); --run-mode serve spells it the other way.
-RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serving"}
+# The label a schema carries by default. `serve` is what every serving case under
+# suites/llm-serving/ declares, and what the DimensionRegistry's run_mode enum names;
+# `serving` is an accepted input alias only.
+RUN_MODE_OF_SCHEMA = {"latency": "latency", "throughput": "throughput", "serve": "serve"}
 RUN_MODES = tuple(_SCHEMA_OF_RUN_MODE)
 
 # Identity dimensions vLLM's client-side JSON reports itself, per schema: prop name <- record field.
@@ -85,6 +93,32 @@ _FLAG_DIMS = ("tensor_parallel", "max_model_len", "max_num_seqs", "input_len", "
 _FLAG_STRING_DIMS = ("dataset", "machine_config")
 # Run facts: where it ran, but never what separates one series (the host label and free notes).
 _RUN_STRING_FIELDS = ("machine", "machine_notes")
+# The trust chain of a converted run, stamped by the converter because the producer cannot state it.
+#
+# A file reaching this command is by construction a run we did not orchestrate: there is no placement
+# probe behind it, no environment fingerprint, and no ValidityPolicy that judged it, so the engine's
+# usual validity block (engine._validity_block) is never written for it. Left unstated, both failure
+# directions are silent. The verdict view (schema 85) treats an ABSENT `run.purpose` as
+# baseline-eligible, so the run joins the baseline window of its series and becomes the median later
+# runs are judged against; and the readers' validity cap is guarded on a non-empty validity, so an
+# absent one caps nothing and the run can be reported `regressed` on no judgement at all.
+#
+# `external` is the engine's own word for exactly this (core/pack.yaml admits it for run.validity, and
+# engine.VALIDITY_ORDER ranks it below `unqualified_env`), so a converted run caps any regression at
+# `suspected` with reason `validity_external`.
+#
+# Validity alone does NOT keep the run out of baselines -- the view's `eligible` reads purpose and
+# invalidation state, never validity -- so the off-baseline PURPOSE is what does that work:
+# benchmark_baseline_purposes is ('nightly', 'weekly', 'merge') and `upload` is in none of them.
+#
+# `run.trust` is deliberately NOT written here: it is in the ingest's RESERVED_RUN_KEYS
+# (spyre_clickhouse_ingest.offline), assigned by the receiving channel from the upload's own trust and
+# REFUSED outright in a results file. That is the same rule for the same reason -- a producer must not
+# be able to assert its own trustworthiness -- and it is why validity is not a flag either. Purpose is
+# a flag because it declares INTENT, not trustworthiness.
+VALIDITY_PROP, PURPOSE_PROP = "run.validity", "run.purpose"
+EXTERNAL_RUN_PROPS = {VALIDITY_PROP: "external"}
+DEFAULT_PURPOSE = "upload"
 # prop -> name token prefix for the string dimensions, read in this order after the model.
 _NAME_SLUG_TOKENS = (("dataset", "ds"), ("machine_config", "mc"))
 # prop -> name token prefix, in the order the catalog's case names spell them
@@ -103,6 +137,8 @@ _SLUG_STRIP_RE = re.compile(r"[^a-z0-9.-]+")
 REPEAT_COUNT_PROP = "run.repeat_count"
 # What a metric becomes when repeats are folded.
 REPEAT_METRICS = ("mean", "samples")
+# Matches the envelope's own `fold` default, so one configuration resolves the same either way.
+DEFAULT_REPEAT_METRICS = "samples"
 
 
 def detect_schema(record):
@@ -199,14 +235,20 @@ def slugify_model(model):
 
 
 def build_run_props(a):
-    """The row's run facts: where it ran and the uploader's notes. None of these key a benchmark, so
-    two hosts measuring the same dataset stay one series unless the hardware config differs."""
+    """The row's run facts: where it ran, the uploader's notes, and the trust chain of a converted run.
+
+    None of these key a benchmark, so two hosts measuring the same dataset stay one series unless the
+    hardware config differs. See EXTERNAL_RUN_PROPS for why `external` and an off-baseline purpose are
+    the defaults, and why only the purpose is a flag.
+    """
     run_props = {"arch": a.arch} if a.arch else {}
     for key in _RUN_STRING_FIELDS:
         value = getattr(a, key, None)
         if isinstance(value, str) and value.strip():
             run_props[key] = value.strip()
-    return run_props
+    purpose = getattr(a, "purpose", None)
+    purpose = purpose.strip() if isinstance(purpose, str) and purpose.strip() else DEFAULT_PURPOSE
+    return {**run_props, **EXTERNAL_RUN_PROPS, PURPOSE_PROP: purpose}
 
 
 def build_props(record, schema, run_mode, model, a):
@@ -283,7 +325,7 @@ def identity(row):
     return (row["name"], tuple(sorted((k, str(v)) for k, v in row["props"].items())))
 
 
-def fold_repeats(batch, how="mean", warn=None):
+def fold_repeats(batch, how=DEFAULT_REPEAT_METRICS, warn=None):
     """One row from repeats of one benchmark, or `batch[0]` when there is only the one.
 
     `how` says what a metric becomes: "mean" its arithmetic mean across the repeats that measured
@@ -324,7 +366,7 @@ def fold_repeats(batch, how="mean", warn=None):
     }
 
 
-def group_repeats(path_rows, how="mean", warn=None):
+def group_repeats(path_rows, how=DEFAULT_REPEAT_METRICS, warn=None):
     """`path_rows` regrouped by identity: [(sources, [one folded row]), ...], first-seen order.
 
     Keyed on the converted identity, never on the file name -- repeats of one run are commonly
@@ -406,7 +448,7 @@ def execute(a):
     path_rows = [([path], rows) for path, rows in convert_paths(paths, a)]
     if a.repeats:
         warn = []
-        path_rows = group_repeats(path_rows, a.repeat_metrics or "mean", warn)
+        path_rows = group_repeats(path_rows, a.repeat_metrics or DEFAULT_REPEAT_METRICS, warn)
         for message in warn:
             print(f"warning: {message}", file=sys.stderr)
     rows = [row for _, batch in path_rows for row in batch]
@@ -452,16 +494,23 @@ def parser():
                     help="the hardware configuration measured, e.g. spyre-4card: part of the row's identity (mc-<slug>)")  # fmt: skip
     ap.add_argument("--machine", help="the machine or host that measured it (run context, not identity)")
     ap.add_argument("--machine-notes", help="free-text notes about the machine (run context, not identity)")
+    ap.add_argument(
+        "--purpose",
+        help=f"what the run was for, as run_props[{PURPOSE_PROP!r}] (default {DEFAULT_PURPOSE}, which builds no "
+        "baseline). A baseline purpose (nightly, weekly, merge) lets the run join its series' baseline window: "
+        "say it only for a run you orchestrated as one. run.trust and run.validity stay external either way",
+    )
     ap.add_argument("--backend", default="spyre", help="the stack measured (default spyre)")
     ap.add_argument("--arch", help="where it ran, e.g. s390x: recorded as run_props.arch (default: unrecorded)")
     ap.add_argument("--name", help="the benchmark name, overriding the one built from the model and the dimensions")
     ap.add_argument("--repeats", action="store_true",
                     help="fold inputs that convert to the same benchmark (same model, same launch parameters, same "
-                         "client dimensions) into one row: metrics averaged, iterations summed, the count recorded "
-                         f"as run_props[{REPEAT_COUNT_PROP!r}]")  # fmt: skip
+                         "client dimensions) into one row: every repeat's value kept as a sample, iterations summed, "
+                         f"the count recorded as run_props[{REPEAT_COUNT_PROP!r}]")  # fmt: skip
     ap.add_argument("--repeat-metrics", choices=REPEAT_METRICS,
-                    help="with --repeats, what a metric becomes: 'mean' (default) the mean over the repeats, "
-                         "'samples' every repeat's value, which the store means for display and keeps the spread of")  # fmt: skip
+                    help=f"with --repeats, what a metric becomes: {DEFAULT_REPEAT_METRICS!r} (default) every repeat's "
+                         "value, which the store means for display and keeps the spread of, 'mean' the mean over the "
+                         "repeats, which is the one number the file itself states")  # fmt: skip
     return ap
 
 

@@ -933,3 +933,126 @@ def test_buffer_lifetimes_widen_an_advancing_write_over_its_loop():
     # end, plus 1 (exclusive), not only over its own slot (1, 2).
     ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
     assert _lifetimes(ops) == {"pre": (0, 1), "w": (1, 3), "k": (2, 3)}
+
+
+# ------------------------------------------------------- served_reads_by_buffer
+
+
+def _served(ops, inputs=()):
+    """``served_reads_by_buffer`` of the program over ``ops``."""
+    from torch_spyre._inductor.scratchpad.utils import served_reads_by_buffer
+
+    graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
+    return served_reads_by_buffer(LoopProgram(graph))
+
+
+def test_served_reads_of_a_loop_free_program_are_the_flat_count():
+    ops = [_Op("p"), _Op("a", reads=["p", "in0"]), _Op("b", reads=["p", "in0"])]
+    got = _served(ops, ["in0"])
+    # p: two reads after its write; in0: two reads less the clone-in.
+    assert got["p"] == 2 and got["in0"] == 1
+
+
+def test_a_read_fixed_across_the_loop_is_served_every_trip():
+    ops = [_Op("p"), _stamped("k", reads=["p", "in0"])]
+    got = _served(ops, ["in0"])
+    assert got["p"] == 4 and got["in0"] == 3
+
+
+def test_a_read_that_walks_the_buffer_is_served_once():
+    walk = {"p": 64 * _U[0], "in0": 64 * _U[0]}
+    ops = [_Op("p"), _stamped("k", reads=["p", "in0"], read_index=walk)]
+    got = _served(ops, ["in0"])
+    assert got["p"] == 1 and got["in0"] == 0
+
+
+def test_two_reads_of_one_buffer_by_one_op_count_once_at_the_larger_count():
+    # One read walks p, the other (at offset 512) is fixed: the op is one
+    # accessing op, priced at its larger transfer count.
+    k = _stamped("k", reads=["p", "p@512"], read_index={"p": 64 * _U[0]})
+    assert _served([_Op("p"), k])["p"] == 4
+
+
+def test_a_declared_trip_count_serves_its_maximum():
+    from torch._inductor.virtualized import V
+
+    from torch_spyre._inductor.pass_utils import declared_dims
+
+    s70 = sympy.Symbol("s70", integer=True, positive=True)
+    ops = [_stamped("k", counts=(s70,), reads=["in0"])]
+    # The planner runs under a graph; this one has no hint to compare against.
+    graph = SimpleNamespace(sizevars=SimpleNamespace())
+    with declared_dims({"s70": (1, 8, 1)}), V.set_graph_handler(graph):
+        assert _served(ops, ["in0"])["in0"] == 7  # 8 trips less the clone-in
+
+
+def test_an_unbacked_trip_count_serves_one_read():
+    ops = [_stamped("k", counts=(_U[2],), reads=["in0"])]
+    assert _served(ops, ["in0"])["in0"] == 0
+
+
+def test_each_level_estimates_its_own_trip_count():
+    # An unbacked outer count (one trip, estimated) around a known inner one
+    # (4 trips): the read is fixed at both levels, so it is served 1 * 4 times,
+    # as cost_features prices it, not 1 for the unresolved product.
+    ops = [_stamped("k", gid=(0, 1), counts=(_U[2], 4), reads=["in0"])]
+    assert _served(ops, ["in0"])["in0"] == 3
+
+
+def test_flat_served_reads_count_every_use_but_the_first():
+    # The co-optimizing planner's count until #7373: one read per use after the
+    # first (the producing write, or an input's clone-in), however many trips.
+    from torch_spyre._inductor.scratchpad.utils import flat_served_reads
+
+    assert flat_served_reads({"a": [0, 3, 5], "b": [2], "c": []}) == {
+        "a": 2,
+        "b": 0,
+        "c": 0,
+    }
+
+
+def test_a_carry_updated_in_place_every_trip_is_served_every_trip():
+    # c is produced before the loop, then read and rewritten in place by k on
+    # each of the loop's 4 trips (an accumulator). Its first use is the
+    # producing write; k reads the same addresses every trip, all from LX.
+    ops = [_Op("c"), _stamped("k", reads=["c"], writes=["c"])]
+    assert _served(ops)["c"] == 4
+
+
+def test_estimated_access_transfers_estimates_each_level():
+    # The one statement of the estimate that cost_features and the LX planner
+    # share: each level's count estimated on its own, then multiplied. The exact
+    # count (access_transfers) stays the symbolic product.
+    from torch_spyre._inductor.loop_facts import access_transfers
+    from torch_spyre._inductor.pass_utils import (
+        estimated_access_transfers,
+        op_read_writes,
+    )
+
+    op = _stamped("k", gid=(0, 1), counts=(_U[2], 4), reads=["in0"])
+    (dep,) = [d for d in op_read_writes(op).reads if isinstance(d, MemoryDep)]
+    assert estimated_access_transfers(op, dep) == 4
+    assert access_transfers(op, dep) == 4 * _U[2]
+
+
+def test_a_refused_advance_counts_one_read_and_is_counted():
+    from torch_spyre._inductor import pass_counters
+    from torch_spyre._inductor.pass_counters import COUNTERS
+
+    # A loop-tiling (strict) op that lists none of its loop variables raises
+    # LoopVariablePairingError when its advance is read.
+    ops = [_Op("p"), _stamped("k", reads=["p"], hints=0, strict=True)]
+    with pass_counters.counting():
+        before = COUNTERS.snapshot()
+        assert _served(ops)["p"] == 1
+        refusals = COUNTERS.since(before).get(pass_counters.SERVED_READS_REFUSALS)
+    assert refusals == 1
+
+
+def test_served_reads_have_the_keys_of_liveness():
+    from torch_spyre._inductor.scratchpad.utils import liveness
+
+    ops = [_Op("p", reads=["in0"]), _stamped("k", reads=["p"])]
+    graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
+    program = LoopProgram(graph)
+    assert list(_served(ops, ["in0", "in1"])) == list(liveness(program))

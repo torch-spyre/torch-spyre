@@ -335,6 +335,11 @@ count directly. Two loops of 128 experts, each expert a `[64, 128]` output with 
 Both cost 128 experts of work on both models. A reduction-tiled loop makes one pass per
 K slice; a loop that tiles an output dimension walks its output once and makes one pass.
 
+The two also price a loop-invariant matmul operand differently. The allocator
+(`loop_reread_scale = 0`) leaves its repeated passes in `R` at the peak rate. The report
+takes them out of `R` and charges them once through the fitted `loop_reread_scale` term
+(see the [appendix](#appendix-the-re-fetch-column)).
+
 ### Delivering the operand a loop walks
 
 The single-pass delivery estimate applies only when every op in the bundle is
@@ -608,9 +613,9 @@ BENCH_OP=matmul_row_tiling BENCH_ROWS=4096 BENCH_COLS=2048 BENCH_N=1024 \
 
 ```text
       kernel   predicted us  ops
-           0          423.1  1
-                      423.1    loop 0, runs 8 times
-                      423.1      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
+           0          410.3  1
+                      410.3    loop 0, runs 8 times
+                      410.3      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
 ```
 
 The three tensors total 29.4 MB — A is 16.8, the output 8.4, B only 4.2 — yet the loop

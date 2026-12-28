@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -422,17 +423,30 @@ inline std::string fixedCharField(const char (&field)[N]) {
   return std::string(field, strnlen(field, N));
 }
 
+// Name of a collective algorithm ID. The producer registers its names with
+// flex and libaiupti resolves them, so the name is whole however long it is.
+// An ID nobody registered is written as algo_0x<id> so the gap is visible in
+// the trace instead of the arg silently going missing.
+//
+// BUILD REQUIREMENT: this needs a libaiupti header that has coll_algo_id and
+// AIUpti_GetCollAlgoName() (libaiupti#213). Older headers do not compile; there
+// is no fallback, because dropping the coll_* args silently would hide it.
+inline std::string collAlgoName(uint32_t id) {
+  const std::string_view name = AIUpti_GetCollAlgoName(id);
+  return name.empty() ? std::format("algo_0x{:08x}", id) : std::string(name);
+}
+
 // Collective-communication metadata, when the producer set any. Emitted as
 // trace args only, so activity names and grouping are unaffected. The first
 // byte is checked before building a string because most records carry none.
 //
-// Producer contract (libaiupti AIUpti_ActivityCompute/_ActivityMemcpy): the
-// names are fixed char[AIUPTI_COLL_NAME_SIZE] arrays, empty when not set, and
-// coll_bytes is 0 both for a zero-byte transfer and when unknown. flex fills
-// coll_algo only from a structured "[Coll,Algo,Bytes]" label, whose fields are
-// all required, so a non-empty coll_algo means coll_bytes was really parsed.
-// On collective records coll_bytes is therefore the number when known
-// (including a real 0) and "" when the label carried no size.
+// Producer contract (libaiupti AIUpti_ActivityCompute/_ActivityMemcpy):
+// coll_group is a fixed char[AIUPTI_COLL_NAME_SIZE] array, empty when not set.
+// coll_algo_id is the algorithm ID, 0 when not set. coll_bytes is 0 both for a
+// zero-byte transfer and when unknown. A non-empty algorithm means coll_bytes
+// was really parsed, so on a collective record that names no algorithm a zero
+// is reported as "" (size unknown), and on one that does it is reported as the
+// number (including a real 0).
 //
 // coll_id is the spyre-comms collective ID from a "[Coll,Algo,Bytes,CollId]"
 // label. 0 is a valid ID, so has_coll_id says whether it was set. It is the
@@ -440,16 +454,8 @@ inline std::string fixedCharField(const char (&field)[N]) {
 // so device events can be joined to the invocation that issued them, and it
 // is equal across ranks for the same collective.
 
-template <class T, class = void>
-struct HasCollFields : std::false_type {};
-template <class T>
-struct HasCollFields<T, std::void_t<decltype(std::declval<T&>().coll_group),
-                                    decltype(std::declval<T&>().coll_algo),
-                                    decltype(std::declval<T&>().coll_bytes)>>
-    : std::true_type {};
-
-// coll_id is newer than the other coll fields, so it is detected separately and
-// older libaiupti headers still get coll_group/coll_algo/coll_bytes.
+// coll_id is newer than the other coll fields and stays optional, so it is
+// detected separately: headers without it still get the coll_* args.
 template <class T, class = void>
 struct HasCollIdFields : std::false_type {};
 template <class T>
@@ -465,20 +471,18 @@ inline void addCollMetadata(trace_activity_type& trace_activity,
       trace_activity->addMetadata("collective_id", activity->coll_id);
     }
   }
-  if constexpr (HasCollFields<aiupti_activity_type>::value) {
-    if (activity->coll_group[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_group",
-                                        fixedCharField(activity->coll_group));
-    }
-    if (activity->coll_algo[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_algo",
-                                        fixedCharField(activity->coll_algo));
-    }
-    if (activity->coll_bytes != 0 || activity->coll_algo[0] != '\0') {
-      trace_activity->addMetadata("coll_bytes", activity->coll_bytes);
-    } else if (activity->coll_group[0] != '\0') {
-      trace_activity->addMetadataQuoted("coll_bytes", "");
-    }
+  if (activity->coll_group[0] != '\0') {
+    trace_activity->addMetadataQuoted("coll_group",
+                                      fixedCharField(activity->coll_group));
+  }
+  if (activity->coll_algo_id != 0) {
+    trace_activity->addMetadataQuoted("coll_algo",
+                                      collAlgoName(activity->coll_algo_id));
+  }
+  if (activity->coll_bytes != 0 || activity->coll_algo_id != 0) {
+    trace_activity->addMetadata("coll_bytes", activity->coll_bytes);
+  } else if (activity->coll_group[0] != '\0') {
+    trace_activity->addMetadataQuoted("coll_bytes", "");
   }
 }
 

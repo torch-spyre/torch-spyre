@@ -28,9 +28,20 @@ Result file. The sealer:
 - copies each Result into `results/`, dropping channel-owned keys the engine writes (`run.trust` and the other
   reserved keys below) and saying so on stderr;
 - takes the subject `artifact_id` from the Results (they must agree), `--trigger-type` as the tier (`perf` by
-  default, or `quality`) and `arch` from `--arch`;
+  default, or `quality`, `bench`, `bench-quality`, or an `fvt*`/`svt*` stage whose leg measures — the verdict
+  is `performance` at whichever one it names) and `arch` from `--arch`;
 - sets `run_key` to `manual:spyre-bench:<engine run id>` when every Result carries the same run id, so
-  sealing the same run again, on another host or by another route, is the same run.
+  sealing the same run again, on another host or by another route, is the same run;
+- reads `run.json` beside the Results, when the directory has one, and declares the leg's plan in the bundle's
+  `plan`: `cases` (the engine's `counts.planned`), `not_selected`, and the `selection` name.
+
+`plan` describes the LEG, not the bundle. A leg seals one bundle per case, so every bundle of a leg declares
+the same planned total and the cases that land are a subset of it. It reaches the warehouse as
+`artifact_results.props['plan.cases']`, where it is the only thing that tells a case which failed or never
+ingested from one that was never selected — a Result says what one case measured, so the Results alone can
+only ever say what landed. Optional and informational: no id is hashed from it, a directory with no `run.json`
+(a single Result, a hand-assembled folder) simply omits it, and a manifest that cannot be read leaves it out
+with a warning rather than failing the seal.
 
 Other seal flags apply as for every kind: `--seal-trust lab|external|none` (a claim that can only lower the
 channel's trust; `none` writes no label and is for a CI job), `--redact-host`, `--redact-user`,

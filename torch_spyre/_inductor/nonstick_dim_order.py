@@ -155,6 +155,30 @@ class _DeferredReorder(NamedTuple):
     kind: Literal["copy", "producer_rewrite"]
 
 
+def redirect_deferred_reorders(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    new_op: ComputedBuffer,
+    shuffled: dict[str, tuple[str, ElementArrangement]],
+) -> None:
+    """Point the reorders deferred for ``op`` at the ``new_op`` that replaced it.
+
+    ``shuffled`` maps each shuffled operand to its copy and the copy's EA.
+    """
+    deferred = getattr(graph, "nonstick_deferred", [])
+    for i, entry in enumerate(deferred):
+        if entry.op is not op:
+            continue
+        entry = entry._replace(op=new_op)
+        if entry.kind == "copy" and entry.buf_name in shuffled:
+            name, ea = shuffled[entry.buf_name]
+            entry = entry._replace(
+                buf_name=name,
+                required_stl=entry.required_stl.with_element_arrangement(ea),
+            )
+        deferred[i] = entry
+
+
 def _is_dense_contiguous(size: list[int], stride: list[int]) -> bool:
     """Return True if (size, stride) describes a dense row-major contiguous tensor.
 
@@ -576,7 +600,7 @@ def _retile_entry_per_stick(
             f"cannot re-tile {dep.name}: no size-1 stick target for {value_stl}"
         )
     stride_idx = _indirect_stride_idx(
-        device_coordinates(retiled_stl, dep, sizes), access_subs
+        device_coordinates(retiled_stl, dep, sizes, op=op), access_subs
     )
     if stride_idx is None or stride_idx == 0:
         raise Unsupported(
@@ -1038,6 +1062,9 @@ def _apply_correctness_constraints(
             continue
         if not hasattr(op, "data"):
             continue
+        # A zero-element op emits no kernel, so it constrains no layout (#4929).
+        if op.is_no_op():
+            continue
 
         if not isinstance(op.data, Scatter):
             load = indirect_info_from_op(op).load
@@ -1247,7 +1274,6 @@ def _insert_mutation_relayout_copy(
     )
 
     buf_tmp_layout = _fixed_tiled(target_layout, required_stl)
-    orig_stl_layout = target_layout
 
     # Step 1: copy-in: target (current layout) -> buf_tmp (required_stl).
     _, buf_tmp = _create_restickify_node(
@@ -1260,7 +1286,12 @@ def _insert_mutation_relayout_copy(
         mutation_op,
     )
     buf_tmp_name = buf_tmp.get_name()
-    buf_tmp._input_layout_overrides = {target_name: orig_stl_layout}
+    # The copy-in reads the target with the target's own layout, which is what
+    # work division and codegen use for an input without an override, so record
+    # none: a snapshot of that layout would go stale once a later pass (restickify
+    # padding, for one) replaces it (#4404). Mark the copy-in instead, so the LX
+    # relayout gates still recognize it.
+    buf_tmp._mutation_relayout_copy = True
 
     # Step 2: retarget the mutation to buf_tmp, preserving any slice offset.
     mutation_name = mutation_op.get_name()
@@ -1325,8 +1356,12 @@ def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
     """
     for entry in getattr(V.graph, "nonstick_deferred", []):
         buf = graph.try_get_buffer(entry.buf_name)
-        if buf is None:
+        # insert_restickify also rebuilds ops between the two phases, without
+        # redirect_deferred_reorders, so take the instance the graph holds now.
+        op = graph.try_get_buffer(entry.op.get_name())
+        if buf is None or op is None:
             continue
+        entry = entry._replace(op=op)
         if entry.kind == "producer_rewrite":
             _rewrite_producer_layout(buf, entry.required_stl)
         elif entry.kind == "copy":

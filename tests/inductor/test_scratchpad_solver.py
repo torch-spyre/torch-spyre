@@ -48,12 +48,14 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
+    solved_bindings,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-    solved_bindings,
 )
 from utils_inductor import cached_randn, compare_with_cpu
 
@@ -1015,6 +1017,17 @@ class BaseLayoutSolverTests:
         # Empty is allowed: buffers may be registered before their uses are
         # known and filled in afterwards.
         LifetimeBoundBuffer("P", 20, [])
+
+    def test_residency_reads_prefer_the_served_count(self):
+        # served_reads is what residency serves (loop trips included);
+        # read_count stays one per accessing op.
+        b = LifetimeBoundBuffer("I", 20, [3], first_use_is_read=True, served_reads=3)
+        self.assertEqual(b.read_count, 1)
+        self.assertEqual(b.residency_reads, 3)
+        # Without it, the flat count less the first use (the write or clone-in).
+        inp = LifetimeBoundBuffer("I", 20, [3, 5], first_use_is_read=True)
+        self.assertEqual(inp.residency_reads, 1)
+        self.assertEqual(LifetimeBoundBuffer("C", 20, [3, 5, 8]).residency_reads, 2)
 
     def test_read_count_counts_every_use_of_a_read_first_buffer(self):
         # A computed buffer's first use is its producing write, so only the later

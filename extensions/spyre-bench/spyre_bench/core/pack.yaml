@@ -12,7 +12,10 @@ spec:
     - {name: filesystem, for: Store, schema: schemas/store-filesystem.json}
     - {name: http, for: Store, schema: schemas/store-http.json}
   vocabularies:
-    test_types: [perf, quality]
+    # fvt*/svt*: a suite stage whose cases measure rather than assert. The
+    # tier rides to the store as the bundle's test_type, so the Suite is
+    # recorded as SVT/FVT performance, not flattened into perf (#7437).
+    test_types: [perf, quality, fvt, fvt-static, fvt-dynamic, svt, svt-static, svt-dynamic]
     levels: [service]
     # on-demand: a hand-requested run, never a baseline; CI has recorded it for a while.
     purposes: [pr, nightly, weekly, release, reference, qualification, investigate, on-demand]
@@ -62,6 +65,10 @@ spec:
     - {key: env.fp.host.smt, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.host.llc_domains, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.host.sub_numa, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2, description: "sub-NUMA clustering on or off; free-form"}
+    # Hashed from v1: two vendors' chassis cool and clock differently, so they are two environments,
+    # not one. A host reporting these forks its env_id and rebuilds its baseline, which is the point.
+    - {key: env.fp.host.vendor, class: environment, role: root, type: string, fingerprint: true, description: "who built the machine (DMI sys_vendor, device-tree vendor, sysinfo Manufacturer)"}
+    - {key: env.fp.host.product, class: environment, role: root, type: string, fingerprint: true, description: "the machine model (DMI product_name, device-tree model, sysinfo Type and Model)"}
     - {key: env.fp.device.numa_node, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2, description: "NUMA node local to the device; free-form string"}
     - {key: env.fp.device.pcie_width, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}
     - {key: env.fp.device.pcie_gen, class: environment, role: root, type: string, fingerprint: true, fingerprint_since: 2}

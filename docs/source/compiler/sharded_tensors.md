@@ -39,9 +39,16 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   `mm`/`bmm` to one two-loader reduction, so every matmul shape the
   planner admits is a shard-local reduction with the same contract:
   exactly one pinned split, one core per shard, and a result whose
-  placement the planner records. Four shapes are admitted today:
+  placement the planner records. Six shapes are admitted today:
   *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
-  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
+  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`
+  — and one operand may instead be `Replicate()`d and walk the shard dim
+  (the 3-D MoE dispatch form: a batched routing matrix `A_b` `[E, T, F]`
+  `Replicate()`d against expert-major activations `y_e` `[E, F, d]`
+  `Shard(0)`; a replica is one unified copy with no per-core shard
+  boundaries, so each core slicing its batch slice of it is ordinary
+  unified addressing — a plain operand walking the shard dim stays
+  rejected);
   *row-sharded mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
   every core reads whole, result `Shard(0)`; *column-parallel mm*
   (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a plain or
@@ -54,7 +61,12 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   multiplies its own slices into a partial result, the partials are
   combined across cores (as for split-K of an ordinary matmul), and the
   result is an ordinary unsharded tensor (see the placement rules below
-  for the weight-storage caveat). The
+  for the weight-storage caveat) — and the other operand may instead be
+  `Replicate()`d (the MoE routing-matrix form: a host-built 0/1 routing
+  matrix `A` `[T, F]` `Replicate()`d against `y_e` `[F, d]` `Shard(0)`;
+  core *c* multiplies its K slice against its slice of the one unified
+  replica copy and the ring combines the partials, so the result is
+  ordinary). The
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
   `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks are
@@ -147,8 +159,13 @@ everything outside it fails at compile time with a specific message:
   fp16 first.
   `to_sharded(x, Replicate())` declares such an operand explicitly: one
   unified copy, tagged `Replicate()` on its storage (see
-  [`to_sharded`](#to_sharded)). A plain `.to("spyre")` tensor is accepted
-  the same way. Placements combine in a pointwise op as follows:
+  [`to_sharded`](#to_sharded)). For pointwise ops a plain `.to("spyre")`
+  tensor is accepted the same way; the matmul forms whose other operand
+  walks the shard dim are the exception — the routing-matrix `mm` and the
+  batch-sharded `bmm` with a `Replicate()`d batched operand require the
+  explicit tag, and a plain tensor there is rejected at compile time with
+  a message naming the `Replicate()`d form. Placements combine in a
+  pointwise op as follows:
 
   | Operands | Result |
   | --- | --- |
@@ -192,9 +209,18 @@ everything outside it fails at compile time with a specific message:
   bundle `input_arg`).
 * Each sharded input must be a base tensor (`check_sharded_input` in
   `sharded_hbm.py`) whose kernel-argument layout is the shard-local
-  `SpyreTensorLayout`, and the committed device layout must be the default
-  global one — a restickified or otherwise relaid tensor cannot use chunk
-  addressing (`_non_unified_shard_bytes` in `spyre_kernel.py`).
+  `SpyreTensorLayout`. The committed device layout depends on who reads
+  the buffer (`_non_unified_shard_bytes` in `spyre_kernel.py`): a buffer
+  that leaves the graph — a graph output or input, a mutation alias, or
+  an extern reader's operand — must carry the default layout itself, up
+  to size-1 device dims, because the host and extern readers see the
+  default layout's bytes; an internal intermediate whose every reader is
+  a kernel in the same graph may instead commit a *permutation* of the
+  default (the same device dims, sizes, strides and valid-element
+  groups, reordered — what `nonstick_dim_order`'s matmul perf reorder
+  produces). A restickified or otherwise relaid tensor — device dims
+  that are not the default's, reordered — cannot use chunk addressing
+  under either rule.
 * In-place writes into sharded storage are rejected, and so are in-place
   writes of sharded data into an unsharded tensor (`b.add_(x_sharded)` with
   `b` a replica): replicas are read-only.

@@ -1186,7 +1186,7 @@ class _GatherMulticoreScenarios:
     # absent. An index of fewer sticks than cores is laid out one entry per stick
     # first, so c0 splits per entry; a longer one splits in whole sticks, and a
     # partial last stick stays unsplit, since the last core would read the index's
-    # padding lanes as rows (expected_gather_entry_split). c1 always stays unsplit.
+    # padding lanes as rows (expected_entry_split). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already
@@ -1357,13 +1357,11 @@ class _GatherMulticoreScenarios:
         self.assert_gather_entry_split(source_codes[0], index_size=1000, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
-    def test_work_division_partial_stick_unsplit_by_indirect_rule(self):
-        """The indirect-access rule alone keeps a partial-stick entry dim unsplit.
-
-        The planner sees a gather's only direct input, the index, whose stick dim
-        differs from the output's, so the restickify-padding rule also blocks the
-        dim. With that rule disabled the entry dim must still stay on one core. The
-        index is not spread here, which would leave no partial stick to guard.
+    def test_work_division_partial_stick_split_by_entry_rule(self):
+        """With the restickify-padding rule disabled, a partial-stick entry dim is
+        limited only by the per-core entry rule: 40 entries split 5 ways at 8 cores
+        (8 entries per core), and stay unsplit at 4 cores, where no divisor of 40
+        gives a per-core count the backend accepts. The index is not spread here.
         """
 
         def make():
@@ -1385,7 +1383,7 @@ class _GatherMulticoreScenarios:
             _, source_codes = run_and_get_code(
                 torch.compile(self._gather_fn, dynamic=False), *make()
             )
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=40, data_size=64)
 
     # -- index padding: lanes past the index length are never dereferenced --
     def _gather_with_index_padding(self, dtype, pad):

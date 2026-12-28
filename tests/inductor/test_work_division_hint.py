@@ -3575,7 +3575,7 @@ def test_candidate_division_reduction_follows_the_ownership_policy(k_fast):
         iter_space=(m, n, k),
         write_index=128 * m + n,
         stick_host_stride=1,
-        k_fast=k_fast,
+        k_fast_indexed=frozenset({m, n}) if k_fast else None,
     )
     reduction = pass_utils_module.completed_reduction_for_splits(
         prep, {m: 2, n: 4, k: 4}, 32

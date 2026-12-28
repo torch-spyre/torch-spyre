@@ -514,6 +514,31 @@ def bandwidth_notes(rec, bw, ctx):
     return out
 
 
+# The probe file spells these unprefixed; `node` is placement, not cleanliness.
+CLEAN_PROPS = {
+    "exclusive": "run.clean.exclusive",
+    "access": "run.clean.access",
+    "wait_s": "run.clean.wait_s",
+    "hold_s": "run.clean.hold_s",
+    "co_tenants": "run.clean.other_load",
+    "other_load": "run.clean.other_load",
+    "devices_exclusive": "run.clean.devices_exclusive",
+    "load_clean": "run.clean.load_clean",
+}
+
+
+def clean_props(clean):
+    """The probe file's clean facts as run.clean.* props, as stored (strings);
+    undeclared keys and empty values are dropped."""
+    out = {}
+    for key, prop in CLEAN_PROPS.items():
+        value = (clean or {}).get(key)
+        if value is None or value == "":
+            continue
+        out[prop] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    return out
+
+
 def run_case(rec, ctx, popen):
     """Execute every repeat of one case; returns the case outcome (see run.json)."""
     out = ctx["out"]
@@ -561,6 +586,7 @@ def run_case(rec, ctx, popen):
     uses_wrapper = any("{" + pinning_run.WRAPPER_TOKEN + "}" in str(w) for w in rec["command"])
     # Only for a command that asks for it: raw/ stays untouched for every other case.
     uses_raw_repeat = any("{raw_repeat_dir}" in str(w) for w in rec["command"])
+    clean = clean_props(ctx["env_file"].get("clean"))
     sidecar_seen = False
     for repeat, cache in schedule:
         rdir = case_dir / repeat_subdir(repeat)
@@ -634,6 +660,7 @@ def run_case(rec, ctx, popen):
                     "run.profile_level": vals["profile_level"],
                     **(pinning or {}),
                     **bw,
+                    **clean,
                 },
                 "warmup_discarded": warm,
             }
@@ -793,6 +820,7 @@ def ingest_commands(outcomes, recs, ctx):
             "case": rec["name"],
             "profile": profile,
             "test_type": rec.get("test_type") or "perf",
+            "purpose": (ctx.get("plan") or {}).get("purpose") or "",
             "dataset": dataset,
             "machine_config": machine_config,
         }
@@ -807,6 +835,18 @@ def ingest_commands(outcomes, recs, ctx):
             for key in ("dataset", "machine_config"):
                 if vals[key]:
                     argv += ["--bundle-prop", f"{key}={vals[key]}"]
+        # Which commit each component was at. The engine records this itself only on a `bench`
+        # bundle, built from the Results; a measurement ingest (perf XML, or a vLLM/benchmarks
+        # bundle) has no Result, so without this its rows name the artifact and nothing that rode
+        # on it. The ingest routes the flag to run props or bundle props by input kind.
+        if not custom:
+            for key, value in sorted((ctx.get("subject_attrs") or {}).items()):
+                if value:
+                    argv += ["--subject-attr", f"{key}={value}"]
+            # Same reason: a measurement ingest has no Result to read the plan's purpose from, so
+            # without the flag its rows reach the warehouse with no cadence and join no baseline.
+            if vals["purpose"]:
+                argv += ["--purpose", vals["purpose"]]
         entry = seen.setdefault(
             tuple(argv), {"cases": [], "default": not custom, "threads": custom or profile in THREADS_RUN_ID}
         )

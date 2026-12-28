@@ -1,0 +1,252 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "ResultsAdapter",
+  "metadata": {
+    "name": "llm-d-benchmark-report-v0.2",
+    "description": "Imports an llm-d Benchmark Report (BR) v0.2 artifact. Re-derived from the live br_v0_2_example.yaml and br_v0_2_json_schema.json (title 'Benchmark Report v0.2.x'), vendored beside this file as llm-d-br-input.json, NOT from the README. BR reports exist for guidellm, inferencemax, inference-perf and vllm-benchmark, but per the BR README they are produced by the llm-d-benchmark harness or its converter from those tools' native output -- so 'no team-written post-process' holds only once that converter has run. What BR does not provide is an identity model -- it states no rule for which fields make two runs the same benchmark -- so the mapping below IS the design work.",
+    "reference": "https://github.com/llm-d/llm-d-benchmark/blob/main/benchmark-report/llmd_benchmark_report/br_v0_2_json_schema.json",
+    "derived_from_revision": "0.2.1"
+  },
+  "detect": {
+    "all_of": [
+      "kind",
+      "version",
+      "run",
+      "scenario",
+      "results"
+    ],
+    "equals": {
+      "kind": "benchmark-report"
+    },
+    "version_prefix": "0.2"
+  },
+  "run_mode": "serve",
+  "_comment_infinity": "Two different things, both real. The SCHEMA gives `concurrency` a default of `null`, which means 'not set'. The live EXAMPLE instead writes YAML `.inf`, which renders as the bare token `Infinity` when dumped to JSON and is not valid JSON at all. A reader has to accept both and treat either as 'no concurrency set' -- never as a very large concurrency, which would make an open-loop run look like the most saturated closed-loop run in the store.",
+  "lenient_json": [
+    "Infinity",
+    "-Infinity",
+    "NaN"
+  ],
+  "_comment_records": "v0.2 puts the aggregates under results.request_performance.aggregate, split into requests / throughput / latency. `time_series` beside it is per-interval and is not a measurement.",
+  "records": "$.results.request_performance.aggregate",
+  "_comment_identity": "BR splits each stack component into metadata / standardized / native. Only `standardized` is vendor-neutral, so only it is eligible for identity; `native` is carried as run context. The engine component is selected on standardized.kind == 'inference_engine' -- `kind` lives in `standardized`, NOT in `metadata`, which carries only schema_version, label, cfg_id and description.",
+  "engine": "$.scenario.stack[?(@.standardized.kind=='inference_engine')].standardized",
+  "_comment_engine_required": "The schema requires kind, tool, tool_version, role, replicas, model and accelerator on an inference_engine, and requires model and count on the accelerator. So a BR import always carries the accelerator, which an envelope authored by hand need not.",
+  "system": [
+    {
+      "key": "model.name",
+      "from": "{engine}.model.name"
+    },
+    {
+      "_comment": "BR has NO model revision: InferenceEngineModel declares only `name`, with additionalProperties false. An earlier draft of this adapter mapped model.revision and could never have matched.",
+      "key": "model.revision",
+      "unavailable_in_br": true
+    },
+    {
+      "key": "accelerator.model",
+      "from": "{engine}.accelerator.model"
+    },
+    {
+      "key": "accelerator.count",
+      "from": "{engine}.accelerator.count"
+    },
+    {
+      "key": "parallelism.tensor",
+      "from": "{engine}.accelerator.parallelism.tp"
+    },
+    {
+      "key": "parallelism.pipeline",
+      "from": "{engine}.accelerator.parallelism.pp"
+    },
+    {
+      "key": "parallelism.expert",
+      "from": "{engine}.accelerator.parallelism.ep"
+    },
+    {
+      "key": "parallelism.data",
+      "from": "{engine}.accelerator.parallelism.dp"
+    },
+    {
+      "key": "engine",
+      "from": "{engine}.tool"
+    },
+    {
+      "key": "role",
+      "from": "{engine}.role"
+    },
+    {
+      "key": "replicas",
+      "from": "{engine}.replicas"
+    }
+  ],
+  "_comment_load": "load.standardized declares tool, tool_version, parallelism, source, stage, input_seq_len, output_seq_len, prefix, multi_turn, rate_qps and concurrency. There is no load_type, no num_requests, no input_tokens/output_tokens and no dataset.name -- an earlier draft mapped all five and none exists.",
+  "load": [
+    {
+      "_comment": "Derived, not read: BR has no load_type. A finite rate_qps is open-loop; otherwise the run is closed-loop on `concurrency`.",
+      "key": "model_type",
+      "value": "open_loop",
+      "when": {
+        "$.scenario.load.standardized.rate_qps": {
+          "finite": true
+        }
+      }
+    },
+    {
+      "key": "model_type",
+      "value": "closed_loop",
+      "otherwise": true
+    },
+    {
+      "key": "concurrency",
+      "from": "$.scenario.load.standardized.concurrency",
+      "optional": true,
+      "drop_when_not_finite": true
+    },
+    {
+      "key": "request_rate",
+      "from": "$.scenario.load.standardized.rate_qps",
+      "optional": true,
+      "drop_when_not_finite": true
+    },
+    {
+      "_comment": "The requested count is results.request_performance.aggregate.requests.total, a plain integer rather than a Statistics object. It maps to `num_prompts`, NOT to `num_requests`: the registry reserves num_requests for an offline throughput run's own count field, so importing a serving run under it would put a BR report in a different series from an identical vLLM run -- the exact failure this proposal exists to prevent.",
+      "key": "num_prompts",
+      "from": "$.results.request_performance.aggregate.requests.total"
+    },
+    {
+      "_comment": "input_seq_len and output_seq_len are SequenceLength OBJECTS ({distribution, value, std_dev}), not scalars. Only a `fixed` distribution has a single identity value; a gaussian or sampled one must be keyed on the distribution, not on `value`, or two different workloads would share a benchmark.",
+      "key": "input_len",
+      "from": "$.scenario.load.standardized.input_seq_len.value",
+      "only_when": {
+        "$.scenario.load.standardized.input_seq_len.distribution": "fixed"
+      }
+    },
+    {
+      "key": "input_len_distribution",
+      "from": "$.scenario.load.standardized.input_seq_len.distribution",
+      "unless_fixed": true
+    },
+    {
+      "key": "output_len",
+      "from": "$.scenario.load.standardized.output_seq_len.value",
+      "optional": true,
+      "only_when": {
+        "$.scenario.load.standardized.output_seq_len.distribution": "fixed"
+      }
+    },
+    {
+      "key": "output_len_distribution",
+      "from": "$.scenario.load.standardized.output_seq_len.distribution",
+      "optional": true,
+      "unless_fixed": true
+    },
+    {
+      "_comment": "`source` is BR's LoadSource enum (for example `sampled`), the closest thing it has to a dataset name. `stage` lives under load, not under run.",
+      "key": "dataset",
+      "from": "$.scenario.load.standardized.source"
+    },
+    {
+      "key": "token_count_source",
+      "value": "server"
+    },
+    {
+      "_comment": "BR has no warmup field at all, so this is asserted, not read. `serve` requires it, and 0 is the registry default, so stating it adds no prop -- but it is an ASSUMPTION about the producer's measured window, and a BR report whose harness did include warmup would be recorded wrongly. Worth raising with llm-d rather than guessing forever.",
+      "key": "warmup_included",
+      "value": 0,
+      "assumed_not_read": true
+    }
+  ],
+  "_comment_native": "BR's own `native` blocks, carried whole into run context so nothing is lost and nothing is promoted to a key just to survive. A stack component's native is {args, envars} -- the env key is `envars`, not `env`.",
+  "native_from": [
+    "$.scenario.stack[*].native.args",
+    "$.scenario.stack[*].native.envars",
+    "$.scenario.load.native"
+  ],
+  "_comment_metrics": "BR metrics are Statistics objects with a validated `units` string, so the adapter reads the unit from the artifact and converts through the MetricRegistry rather than trusting the name. The units here are NOT the canonical ones: time_to_first_token and request_latency are in `s` (canonical ms), while inter_token_latency, time_per_output_token and normalized_time_per_output_token are in `s/token`, for which the registry has no conversion -- so those three are carried under their BR names with their unit recorded, not aliased onto a per-request ms metric.",
+  "measurements": {
+    "statistics_shape": true,
+    "unit_from": "units",
+    "_comment_take": "Per family, because only the latency names have canonical spellings that encode a statistic (mean_ttft_ms, p99_ttft_ms). The throughput and length families have a canonical name for the mean ONLY -- there is no precedent anywhere for `p50_request_throughput` -- so taking percentiles there would invent metric names.",
+    "take": {
+      "latency.*": [
+        "mean",
+        "p50",
+        "p90",
+        "p99",
+        "max"
+      ],
+      "throughput.*": [
+        "mean"
+      ],
+      "requests.*": [
+        "mean"
+      ]
+    },
+    "from": {
+      "throughput.request_rate": "request_throughput",
+      "throughput.output_token_rate": "output_throughput",
+      "throughput.total_token_rate": "total_token_throughput",
+      "throughput.input_token_rate": "input_throughput",
+      "latency.time_to_first_token": "ttft",
+      "latency.request_latency": "e2el",
+      "latency.inter_token_latency": "br.inter_token_latency",
+      "latency.time_per_output_token": "br.time_per_output_token",
+      "requests.input_length": "input_length",
+      "requests.output_length": "output_length"
+    },
+    "_comment_exclude": "Named explicitly so a drop is deliberate. `normalized_time_per_output_token` is excluded rather than mapped: it is BR's TPOT normalised by output length, which no canonical name covers, and leaving it unlisted would have dropped it silently.",
+    "exclude": [
+      "requests.multimodal",
+      "requests.request_size",
+      "throughput.image_rate",
+      "throughput.video_rate",
+      "throughput.audio_rate",
+      "latency.normalized_time_per_output_token"
+    ]
+  },
+  "_comment_repeats": "run.eid groups the STAGES of one run, NOT its repeats, so it must not be used to fold. Repeats are separate reports and have to be grouped by matching identity across files -- which is what the envelope's `fold` does once they are converted.",
+  "fold": "samples",
+  "run_props": [
+    {
+      "key": "producer.tool",
+      "from": "$.producer.name"
+    },
+    {
+      "key": "producer.tool_version",
+      "from": "$.producer.version"
+    },
+    {
+      "key": "br_version",
+      "from": "$.version"
+    },
+    {
+      "key": "br_run_uid",
+      "from": "$.run.uid"
+    },
+    {
+      "key": "br_run_eid",
+      "from": "$.run.eid"
+    },
+    {
+      "_comment": "`stage` is under scenario.load.standardized, not under run.",
+      "key": "br_stage",
+      "from": "$.scenario.load.standardized.stage"
+    },
+    {
+      "key": "br_load_tool",
+      "from": "$.scenario.load.standardized.tool"
+    },
+    {
+      "key": "br_load_tool_version",
+      "from": "$.scenario.load.standardized.tool_version"
+    },
+    {
+      "key": "failed_requests",
+      "from": "$.results.request_performance.aggregate.requests.failures"
+    }
+  ],
+  "_comment_iterations": "requests.total, the only plain request count in v0.2.",
+  "iterations": {
+    "from": "$.results.request_performance.aggregate.requests.total"
+  }
+}

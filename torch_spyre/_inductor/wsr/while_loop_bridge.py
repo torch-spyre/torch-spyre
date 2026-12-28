@@ -324,9 +324,11 @@ def _transplant_buffer_registrations(
     against the spliced ops (e.g. coarse_tile.py's read-copy planning) fails
     with "Failed to find buffer/operation matching name ...".
 
-    Only copies the dict/list entries this bridge and its callers are known
-    to read (name_to_buffer/buffers/name_to_op) -- not a general graph
-    merge.
+    Only copies the entries this bridge and its callers are known to read
+    (name_to_buffer/buffers/name_to_op/mutated_buffers) -- not a general graph
+    merge. make_loader consults mutated_buffers: without it, a buffer written
+    only through mutations (the output of a cat) reads as its placeholder
+    body.
     """
     for op in body_ops:
         op_name = getattr(op, "get_operation_name", lambda: None)()
@@ -338,6 +340,8 @@ def _transplant_buffer_registrations(
                 graph.name_to_buffer[buf_name] = buf
                 if buf not in graph.buffers:
                     graph.buffers.append(buf)
+            if buf_name in body_graph.mutated_buffers:
+                graph.mutated_buffers.add(buf_name)
 
 
 def _substitute_direct_input_refs(

@@ -1000,12 +1000,16 @@ class TestSpliceWhileLoop(unittest.TestCase):
         while_op.body_subgraph.graph.name_to_buffer = {
             "while_loop_body_graph_0_0_buf5": produced_buf
         }
+        while_op.body_subgraph.graph.mutated_buffers = {
+            "while_loop_body_graph_0_0_buf5"
+        }
 
         graph = mock.Mock()
         graph.operations = [while_op]
         graph.name_to_op = {}
         graph.name_to_buffer = {}
         graph.buffers = []
+        graph.mutated_buffers = set()
 
         carries = bridge.carry_bindings_for(while_op)
         self.assertEqual(len(carries), 1)
@@ -1026,6 +1030,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         )
         self.assertIn(produced_buf, graph.buffers)
         self.assertEqual(graph.name_to_op.get("producer_op"), producer_op)
+        self.assertIn("while_loop_body_graph_0_0_buf5", graph.mutated_buffers)
 
     def test_mutated_carry_read_elsewhere_detected_as_extra_reader(self):
         """A read of a mutated carry's placeholder AFTER its own producer

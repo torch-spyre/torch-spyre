@@ -1850,23 +1850,14 @@ def test_v_projection_cache_handoff_preserves_persistent_alias(
     ]
     assert len(updates) == 1
     update = updates[0]
-    if rows == 64:
-        observed.assert_emitted_in_lx(expected_plans=0)
-        assert set(projected.allocation) == {"hbm_pool"}
-        assert set(update.args[-1].allocation) == {"hbm"}
-        assert any(
-            arg.allocation == projected.allocation for arg in update.args[:-1]
-        ), "the short scatter must read the original HBM projection"
-        assert (
-            math.prod(int(split) for _, split in update.iteration_space.values())
-            <= rows // 32
-        ), "index sticks do not permit a larger scatter division"
-        assert all("lx" not in arg.allocation for arg in update.args)
-        return
+    # The index entry dim divides by entries, so the scatter's division follows
+    # the entry count (16 cores at 512 rows, 32 cores at 64 rows). Its V input
+    # then needs an LX relayout from the projection's 32-core division.
+    scatter_split = 16 if rows == 512 else 32
     observed.assert_emitted_in_lx(expected_plans=1)
     (plan,) = observed.plans
     assert plan.source_view.num_cores == 32
-    assert plan.destination_view.num_cores == 16
+    assert plan.destination_view.num_cores == scatter_split
     assert len(plan.consumer_names) == 1, (
         "later original reader was unnecessarily rewritten"
     )
@@ -1881,7 +1872,7 @@ def test_v_projection_cache_handoff_preserves_persistent_alias(
     ) == [4, 8]
     assert [
         int(split) for _, split in update.iteration_space.values() if int(split) > 1
-    ] == [16]
+    ] == [scatter_split]
 
 
 def test_gate_up_full_parent_repartition(monkeypatch):

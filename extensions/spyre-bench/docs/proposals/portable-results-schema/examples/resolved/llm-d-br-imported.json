@@ -1,0 +1,100 @@
+{
+  "benchmarks": [
+    {
+      "backend": "",
+      "iterations": 500,
+      "measurements": {
+        "br.mean_inter_token_latency_s_per_token": [
+          0.0368578234128654
+        ],
+        "br.mean_time_per_output_token_s_per_token": [
+          0.0368578234128654
+        ],
+        "input_throughput": [
+          2262.448
+        ],
+        "max_ttft_ms": [
+          57.4655020609498
+        ],
+        "mean_e2el_ms": [
+          36.8578234128654
+        ],
+        "mean_input_length": [
+          2262.448
+        ],
+        "mean_output_length": [
+          2262.448
+        ],
+        "mean_ttft_ms": [
+          36.8578234128654
+        ],
+        "output_throughput": [
+          2262.448
+        ],
+        "p50_ttft_ms": [
+          36.22930939309299
+        ],
+        "p90_ttft_ms": [
+          42.62634576298297
+        ],
+        "p99_ttft_ms": [
+          50.294897216372185
+        ],
+        "request_throughput": [
+          2262.448
+        ],
+        "total_token_throughput": [
+          2262.448
+        ]
+      },
+      "name": "serve_qwen3-0.6b_ds-sampled_tp8_r10_n500_in2148",
+      "props": {
+        "accelerator": "NVIDIA-H100-80GB-HBM3",
+        "accelerator_count": 8,
+        "dataset": "sampled",
+        "engine": "llm-d",
+        "input_len": 2148,
+        "load_model_type": "open_loop",
+        "model": "Qwen/Qwen3-0.6B",
+        "num_prompts": 500,
+        "output_len_distribution": "gaussian",
+        "replicas": 2,
+        "request_rate": 10,
+        "role": "decode",
+        "run_mode": "serve",
+        "tensor_parallel": 8
+      },
+      "run_props": {
+        "br_load_tool": "inference-perf",
+        "br_load_tool_version": "0.3.0",
+        "br_run_eid": "d9c5a5ddce6c2f885a9f8e6a6a6db0fb",
+        "br_run_uid": "38b1f169ca178b756f7483523b17de61",
+        "br_stage": 3,
+        "br_version": "0.2.1",
+        "failed_requests": 0,
+        "native.inference-perf.config.load.num_workers": 112,
+        "native.inference-perf.config.load.type": "constant",
+        "native.inference-perf.config.server.type": "vllm",
+        "native.llm-d.--max-model-len": 1024,
+        "native.llm-d.--tensor-parallel-size": 8,
+        "native.llm-d.VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+        "native.llm-d.VLLM_LOGGING_LEVEL": "DEBUG",
+        "producer.tool": "llm-d-benchmark",
+        "producer.tool_version": "1.0.0",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external",
+        "unit.max_ttft_ms": "ms",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p50_ttft_ms": "ms",
+        "unit.p90_ttft_ms": "ms",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
+      },
+      "tags": []
+    }
+  ]
+}

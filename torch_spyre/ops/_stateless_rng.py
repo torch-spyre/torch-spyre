@@ -54,7 +54,7 @@ ELEMENTS_PER_STICK = 32
 # A row's elements are padded to whole groups of this many sticks, a multiple of
 # 32, so the sticks split evenly over 32 cores.
 STICKS_PER_ROW_UNIT = 32
-# The element index is held exactly in float32 to form swap16 without int32 shifts.
+# The element index comes from a float32 arange, exact below 2**24.
 MAX_ELEMENTS = 1 << 24
 MAX_COLS = UNIFORMS_PER_ELEMENT * MAX_ELEMENTS
 MAX_OFFSET = 1 << 31
@@ -215,33 +215,19 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     return torch.clamp(u, max=UNIFORM_MAX)[:, :cols]
 
 
-def _floor(x: torch.Tensor) -> torch.Tensor:
-    """``floor`` of non-negative float32 values, as float32."""
-    return torch.ops.spyre.to_int_floored(x, torch.int32).to(torch.float32)
-
-
 def _uniforms32(w: list[torch.Tensor]) -> list[torch.Tensor]:
     """``(w + 0.5) * 2**-32`` of each int32 output word ``w``, as float32.
 
-    Each word is split into its top byte and its low 24 bits, as exact integers
-    in float32, and the two are summed at their weights. Words below 2**23 give
-    exact values; for larger ones float32 rounds the sum.
+    Each word is split into its 16-bit halves, exact integers in float32, and the
+    two are summed at their weights, so float32 rounds only the sum.
     """
-    # TODO: with int32 shifts and masks (torch-spyre#5852), take each word's
-    # halves as ``(w >> 16) & 0xFFFF`` and ``w & 0xFFFF`` and sum
-    # ``hi * 2**-16 + (lo + 0.5) * 2**-32``, which needs neither conversion op
-    # nor the byte split below.
-    to24, top3 = torch.ops.spyre.i16_low24_to_fp32, torch.ops.spyre.i16_top3_to_fp32
-    low = [to24(x) * 2.0**24 - 1 for x in w]
-    # top3 packs three words' top bytes into one 24-bit value, (t0, t1, t2).
-    packed = top3(w[0], w[1], w[2]) * 2.0**24 - 1
-    t0 = _floor(packed * 2.0**-16)
-    rest = packed - t0 * 65536
-    t1 = _floor(rest * 2.0**-8)
-    t2 = rest - t1 * 256
-    t3 = _floor((top3(w[3], w[3], w[3]) * 2.0**24 - 1) * 2.0**-16)
-    tops = (t0, t1, t2, t3)
-    return [t * 2.0**-8 + (lo + 0.5) * 2.0**-32 for t, lo in zip(tops, low)]
+    uniforms = []
+    for x in w:
+        # ``>>`` fills with the sign, so the mask keeps the high half unsigned.
+        hi = ((x >> 16) & 0xFFFF).to(torch.float32)
+        lo = (x & 0xFFFF).to(torch.float32)
+        uniforms.append(hi * 2.0**-16 + (lo + 0.5) * 2.0**-32)
+    return uniforms
 
 
 def _counter_words(elements: int, device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -250,15 +236,15 @@ def _counter_words(elements: int, device) -> tuple[torch.Tensor, torch.Tensor]:
     Element ``k`` holds ``k`` and ``swap16(k)``, so its low and high halves give
     the two instances' words.
     """
-    # One ramp, exact in float32, gives the element index k and its high half. It
-    # is the same for every row, so it is computed once and broadcast.
+    # One ramp, exact in float32, gives the element index k. It is the same for
+    # every row, so it is computed once and broadcast.
     ramp = torch.arange(elements, dtype=torch.float32, device=device)
     ramp = ramp.reshape(1, elements // ELEMENTS_PER_STICK, ELEMENTS_PER_STICK)
     # The values are non-negative, so the device conversion's floor is the trunc
     # of a cast, without the cast's extra kernels.
     to_int = torch.ops.spyre.to_int_floored
     k = to_int(ramp, torch.int32)
-    swapped = k * 65536 + to_int(ramp * 2.0**-16, torch.int32)
+    swapped = (k << 16) | (k >> 16)
     # Both views before the first cipher op, so no view falls between kernels.
     return k.view(torch.int16), swapped.view(torch.int16)
 

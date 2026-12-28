@@ -360,12 +360,23 @@ class SpillCostTest(TestCase):
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
-                b = self._buf(2048, uses, boundary)
-                mine = SaCoOptimizingSolver._spill_cost(b)
-                theirs = _LifetimeBufferWithCpVars.spill_cost(
-                    type("_S", (), {"buffer": b})()
-                )
-                self.assertEqual(mine, theirs, f"{boundary} uses={uses}")
+                for served in (None, 0, 4):
+                    b = self._buf(2048, uses, boundary)
+                    b.served_reads = served
+                    mine = SaCoOptimizingSolver._spill_cost(b)
+                    theirs = _LifetimeBufferWithCpVars.spill_cost(
+                        type("_S", (), {"buffer": b})()
+                    )
+                    self.assertEqual(
+                        mine, theirs, f"{boundary} uses={uses} served={served}"
+                    )
+
+    def test_a_served_count_prices_a_loop_read_every_trip(self):
+        # One flat read, inside a 4-trip loop at a fixed index: 4 reads served,
+        # plus the producer write.
+        b = self._buf(2048, [0, 1], BufferType.Intermediate)
+        b.served_reads = 4
+        self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 5 * 2048)
 
 
 if __name__ == "__main__":

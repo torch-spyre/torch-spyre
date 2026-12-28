@@ -73,6 +73,8 @@ from torch_spyre._inductor.views import (
     _coordinates_memo_key,
     _decompose_constant_offset,
     align_tensors,
+    align_tensors_pure,
+    build_alignment_inputs,
     compute_coordinates,
     normalize_coordinates,
     tiling_expr_to_device_expr,
@@ -1606,6 +1608,38 @@ class TestNormalizeCoordinatesFusion(TestCase):
         )
         self.assertEqual([int(t.dim_size) for t in terms], [8, 3, 64])
 
+    def test_split_residual_clamped_to_term_range(self):
+        """A windowed read with stride > kernel needs the residual raised.
+
+        A pool over a 128-wide axis at k=5 s=10 is the coordinate 10*c0 + c3
+        with c0 over 13 output positions.  The split gives the inner (window)
+        term the stride basis 10 and floors the outer residual to
+        128 // 10 == 12, below c0's range of 13: output position 12, which
+        reads columns 120..124 inside the axis, would have no slot.  The clamp
+        raises the residual to the positions the term carries.  Exactly-tiling
+        and s <= k geometries are untouched: s=9 keeps 14 and s=5 keeps 25.
+        Pairs with _pool_spatial_pitch_scale in codegen/superdsc.py, which
+        scales the strides spanning the (outer, window) pair.
+        """
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 13, c3: 5}, [128], [10 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [13, 10])
+        # Floor already sufficient: no change.
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 14, c3: 5}, [128], [9 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [14, 9])
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 25, c3: 5}, [128], [5 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [25, 5])
+
+    def test_split_residual_clamp_capped_at_var_range(self):
+        """A Mod digit whose radix exceeds its variable's range carries only the
+        range: ``10*Mod(c0, 16) + c3`` with c0 over 13 positions needs 13 slots,
+        not 16 (which would declare 160 columns on a 128-wide axis)."""
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 13, c3: 5}, [128], [10 * sympy.Mod(c0, 16) + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [13, 10])
+
     def test_adjacent_fusion_unchanged(self):
         """No placeholder: the historical predicate is untouched."""
         k = sympy.Symbol("c1")
@@ -1657,6 +1691,56 @@ class TestNormalizeCoordinatesFusion(TestCase):
                 [4, 1, 64],
                 [k, sympy.Integer(3), sympy.Mod(k, 64)],
             )
+
+
+class TestAlignScatterIndirectSymbol(TestCase):
+    """align_tensors_pure with a scatter's indirect symbol in a destination coord.
+
+    Inputs are the ones enforce_indirect_access_layout builds for
+    dst(4, 64).scatter_reduce(1, idx(4, 32), src(4, 32), "sum") in fp16 (#4637):
+    the scatter column tmp0 is not a loop var, only in indirect_sizes.  Looking
+    it up in the loop ranges raised KeyError: tmp0.
+    """
+
+    def test_indirect_symbol_without_split(self):
+        d0, d1, tmp0 = (
+            sympy.Symbol(n, integer=True, nonnegative=True)
+            for n in ("d0", "d1", "tmp0")
+        )
+        zero = sympy.Integer(0)
+        inputs = build_alignment_inputs(
+            {d0: (sympy.Integer(4), 1), d1: (sympy.Integer(32), 1)},
+            [
+                # idx is int32, 32 elements per stick; src and dst are fp16, 64.
+                {
+                    "elems_per_stick": 32,
+                    "size": [1, 4, 32],
+                    "coordinates": [zero, d0, d1],
+                },
+                {
+                    "elems_per_stick": 64,
+                    "size": [1, 4, 64],
+                    "coordinates": [zero, d0, d1],
+                },
+                {
+                    "elems_per_stick": 64,
+                    "size": [1, 4, 64],
+                    "coordinates": [zero, d0, tmp0],
+                },
+            ],
+            indirect_sizes={tmp0: sympy.Integer(64)},
+        )
+
+        space, tensors, _ = align_tensors_pure(inputs)
+
+        # tmp0 addresses dst but is not a loop of the op.
+        self.assertEqual(space, {d0: (4, 1), d1: (32, 1)})
+        # dst's column dim is its stick dim, so tmp0, the indirect column, splits
+        # into a stick index floor(tmp0/64) and an offset in the stick Mod(tmp0, 64).
+        self.assertEqual(
+            tensors[2]["coordinates"],
+            [sympy.floor(tmp0 / 64), d0, sympy.Mod(tmp0, 64)],
+        )
 
 
 class TestFlatDenseProjectionLayout(TestCase):
