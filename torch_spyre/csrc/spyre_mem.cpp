@@ -3698,4 +3698,49 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("resize_", TORCH_FN(spyre_resize_));
 }
 
+void copy_bytes_from_device(const at::Tensor& src, const at::Tensor& dst,
+                            int64_t byte_offset) {
+  TORCH_CHECK(dst.device().is_cpu() && dst.is_contiguous(),
+              "_copy_bytes_from_device: dst must be a contiguous CPU tensor");
+  TORCH_CHECK(src.is_privateuseone() && !spyre_is_sharded(src),
+              "_copy_bytes_from_device: src must be an unsharded Spyre tensor");
+  const flex::CompositeAddress* whole = get_composite_address(src);
+  const size_t length = static_cast<size_t>(dst.nbytes());
+  TORCH_CHECK(byte_offset >= 0 && length > 0 &&
+                  static_cast<size_t>(byte_offset) + length <=
+                      whole->total_size(),
+              "_copy_bytes_from_device: bytes [", byte_offset, ", +", length,
+              ") are outside the allocation of ", whole->total_size());
+  // The DMA works in 128-byte units. An unaligned request is refused here,
+  // before anything is enqueued: the runtime refuses it too, but that error
+  // leaves the stream in an error state for the rest of the process.
+  constexpr size_t kDmaAlign = 128;
+  TORCH_CHECK(byte_offset % kDmaAlign == 0 && length % kDmaAlign == 0,
+              "_copy_bytes_from_device: byte_offset and length must be multiples "
+              "of 128 bytes (got offset ", byte_offset, ", length ", length, ")");
+  // The chunks of src's allocation that hold the requested bytes, in order.
+  std::vector<flex::Chunk> parts;
+  size_t skip = static_cast<size_t>(byte_offset);
+  size_t left = length;
+  for (const auto& chunk : whole->chunks()) {
+    if (left == 0) break;
+    if (skip >= chunk.size) {
+      skip -= chunk.size;
+      continue;
+    }
+    flex::Chunk part = chunk;
+    part.addr.offset += skip;
+    part.size = std::min(chunk.size - skip, left);
+    TORCH_CHECK(part.size % kDmaAlign == 0 && part.addr.offset % kDmaAlign == 0,
+                "_copy_bytes_from_device: device chunk is not 128-byte aligned");
+    left -= part.size;
+    skip = 0;
+    parts.push_back(part);
+  }
+  const flex::CompositeAddress range(parts);
+  SpyreStream stream = getCurrentStream(src.device());
+  stream.copyBytesFromDevice(dst, &range);
+  stream.synchronize();
+}
+
 }  // namespace spyre

@@ -52,6 +52,11 @@ class SpyreStream {
   // read by the DMA after return.
   void copyAsync(const at::Tensor& src, const at::Tensor& dst,
                  bool stage_pageable_h2d = false) const;
+
+  // Raw device -> host copy of the bytes of device_address into contiguous
+  // pinned CPU dst (no conversion). Enqueues only; the caller synchronizes.
+  void copyBytesFromDevice(const at::Tensor& dst,
+                           const flex::CompositeAddress* device_address) const;
   void copyProgramAsync(void* prog_cpu_ptr,
                         const flex::CompositeAddress* device_address) const;
 

@@ -247,6 +247,24 @@ void SpyreStream::copyProgramAsync(
                 /*host2device=*/true);
 }
 
+void SpyreStream::copyBytesFromDevice(
+    const at::Tensor& dst, const flex::CompositeAddress* device_address) const {
+  TORCH_CHECK(dst.is_cpu() && dst.is_contiguous() &&
+                  static_cast<size_t>(dst.nbytes()) ==
+                      device_address->total_size(),
+              "copyBytesFromDevice: dst must be contiguous CPU memory of the "
+              "device range's size");
+  // No conversion: the DMA writes dst's pinned pages directly. Pageable
+  // memory is refused, so the transfer never takes the staging path.
+  auto* allocator =
+      static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
+  TORCH_CHECK(allocator->isPinnedPtr(dst.data_ptr()),
+              "copyBytesFromDevice: dst must be pinned host memory");
+  copyAsyncImpl(dst.data_ptr(), static_cast<size_t>(dst.nbytes()),
+                device_address, /*dci=*/nullptr, /*host2device=*/false,
+                std::make_shared<c10::Storage>(dst.storage()));
+}
+
 void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
                             bool stage_pageable_h2d) const {
   SPYRE_RUNTIME_DEBUG() << "src (" << src.scalar_type()

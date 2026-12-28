@@ -53,6 +53,11 @@ void copy_kv_page_raw(const at::Tensor& cache, size_t block_id,
  */
 at::Tensor spyre_fill_tensor(const at::Tensor& self, double value);
 
+// Copy the device bytes [byte_offset, byte_offset + dst.nbytes()) of the Spyre
+// tensor src into the pinned CPU tensor dst, byte for byte. Synchronous.
+void copy_bytes_from_device(const at::Tensor& src, const at::Tensor& dst,
+                            int64_t byte_offset);
+
 class SpyreTensorLayout;
 at::Tensor spyre_empty_with_layout(
     c10::IntArrayRef size, c10::IntArrayRef stride, c10::ScalarType dtype,
