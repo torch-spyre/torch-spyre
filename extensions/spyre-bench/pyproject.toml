@@ -32,7 +32,7 @@ dev = [
 
 # Core schemas, packs and shared catalogs are data read from the package directory at run time.
 [tool.setuptools]
-packages = ["spyre_bench"]
+packages = ["spyre_bench", "spyre_bench.spyre"]
 
 [tool.setuptools.package-data]
 spyre_bench = [

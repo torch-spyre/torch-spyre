@@ -21,9 +21,13 @@ exactly one rank. Parsing a particular profiler's report into the description be
 this module names no signal.
 
 trace.json: {component, backend?, case: {name, props?}, roles: {total, wait?, compute?, busy?},
-rank_rules?: {signal: max|min|sum|median|mean}, group_id?, reporter_version?, reporter_version_source?,
-trace_uri?, ranks: [{rank, prompt?, repeat?, steps: [{kind: ttft|itl, cold?, index?, values: {signal: x}}],
-spans?: [{step, seq, parent_seq, depth, layer, lane, name, start_ns, dur_ns}]}]}
+rank_rules?: {signal: max|min|sum|median|mean}, group_id?, measured_run_id?, reporter_version?,
+reporter_version_source?, trace_uri?, ranks: [{rank, prompt?, repeat?, steps: [{kind: ttft|itl, cold?,
+index?, values: {signal: x}}], spans?: [{step, seq, parent_seq, depth, layer, lane, name, start_ns, dur_ns}]}]}
+
+`measured_run_id` points at the run whose verdict measured this trace. It is a pointer, not a shared
+identity: a bundle cannot reuse that run's `run_id` (the run already carries a verdict, so `bundle`
+refuses the second bundle), so the trace lands under its own run and the reader joins the two.
 """
 
 import argparse
@@ -31,6 +35,7 @@ import json
 import math
 import statistics
 import sys
+import uuid
 from pathlib import Path
 
 from .identity import BenchmarkId
@@ -55,6 +60,18 @@ class TraceError(ValueError):
 
 def _finite(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def run_id(value) -> str:
+    """`value` as a canonical UUID, or "" when it is not one.
+
+    Canonical because the prop is joined against a `run_id` column, which reads
+    back lowercase and hyphenated: a pointer spelled any other way would miss.
+    """
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return ""
 
 
 def _rule(trace: dict, signal: str) -> str:
@@ -85,6 +102,12 @@ def validate(trace: dict) -> None:
     if "world_size" not in (trace["case"].get("props") or {}):
         raise TraceError(
             "case.props.world_size is required: it is part of the benchmark identity"
+        )
+    measured = trace.get("measured_run_id") or ""
+    if measured and not run_id(measured):
+        raise TraceError(
+            f"measured_run_id must be a UUID, got {measured!r}: it points at the "
+            "run_id of the run this trace measured"
         )
     seen = set()
     lengths: dict = {}
@@ -245,7 +268,9 @@ def emit(trace: dict) -> dict:
     }
     case_id = _identity_id(comp, case["name"], step_props)
     declared = {s: r for s, r in (trace.get("rank_rules") or {}).items()}
+    # The measured run is pointed at, never shared: see the module docstring.
     common = {"run.world_size": world, "run.group_id": trace.get("group_id", ""),
+              "run.measured_run_id": run_id(trace.get("measured_run_id", "")),
               "run.reporter_version": trace.get("reporter_version", ""),
               "run.reporter_version_source": trace.get("reporter_version_source", ""),
               "run.trace_uri": trace.get("trace_uri", ""),

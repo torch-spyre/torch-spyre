@@ -173,6 +173,8 @@ def test_the_case_id_of_a_span_benchmark_is_the_step_benchmarks_id():
         (lambda t: t["ranks"][0]["spans"][0].update(dur_ns=-1), "dur_ns within"),
         (lambda t: t["ranks"][0]["spans"][0].update(layer=40000), "layer within"),
         (lambda t: t["ranks"][0]["spans"][0].update(depth=0.5), "integral"),
+        (lambda t: t.update(measured_run_id="run-42"), "measured_run_id must be"),
+        (lambda t: t.update(measured_run_id=7), "measured_run_id must be"),
     ],
 )
 def test_a_malformed_trace_is_refused(mutate, problem):
@@ -180,6 +182,19 @@ def test_a_malformed_trace_is_refused(mutate, problem):
     mutate(t)
     with pytest.raises(trace_bundle.TraceError, match=problem):
         trace_bundle.emit(t)
+
+
+def test_the_measured_run_is_pointed_at_by_the_span_rows_too():
+    """A span row drops the role and agg props, never the pointer to the measured run."""
+    t = small()
+    t["measured_run_id"] = "0a3c6f1e-7b2d-5c4a-9e8f-1d2c3b4a5968"
+    rows = trace_bundle.emit(t)["rank2-rep0.json"]["benchmarks"]
+    assert len(rows) == 7
+    assert {r["run_props"]["run.measured_run_id"] for r in rows} == {
+        t["measured_run_id"]
+    }
+    assert all("run.measured_run_id" not in r["run_props"] for r in
+               trace_bundle.emit(small())["rank2-rep0.json"]["benchmarks"])  # fmt: skip
 
 
 def test_a_signal_missing_in_one_step_is_refused():
