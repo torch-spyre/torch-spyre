@@ -311,31 +311,28 @@ compile signature is `("replicate", locality, copies, core_to_replica)`,
 topology can never share a compiled entry with it.
 
 **Localized replicas.** `to_sharded(x, Replicate(), locality=...)` keeps
-whole-tensor copies placed by the same convention as shards (copy *k* in
-memory domain `k % D`):
+whole-tensor copies placed by the core-to-domain map (see
+[Core-to-domain map](#core-to-domain-map)). Core *c*'s *home domain* is
+`home(c)`, the domain its shard lives in:
 
 | `locality` | Copies | Core *c* reads | Copy *k* lives in memory domain |
 | --- | --- | --- | --- |
 | `"unified"` (default) | 1 | copy 0, through ordinary unified addressing | wherever Flex places it |
-| `"hbm_group"` | one per memory domain (*D*) | copy `c % D` | `k` |
-| `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `k % D` |
+| `"hbm_group"` | one per home domain of the active cores | the copy in `home(c)` | the *k*-th home domain |
+| `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `home(c)` |
 
-Shard *c* is allocated in domain `c % D`, so with either localized layout core
-*c* reads a copy in the domain of its own shard. This is a numbering
-convention, not the hardware map: Flex's per-domain `core_affinity` (on 1p5,
-domain 0 serves cores 0-2, domain 1 cores 2-4, and so on) is not consulted
-yet, so a core's copy is not necessarily in a domain that lists it. On a backend with one memory
-domain (*D* = 1), `"core"` still keeps `SENCORES` copies, all in that one
-domain, and `"hbm_group"` keeps one; the layouts differ in the receipt and the
-compile signature, not in where the bytes sit. `"hbm_group"` needs *D* no
-larger than the active core count and fails at allocation otherwise. The copies
-cost *D* or `SENCORES` times the tensor's device bytes: use them for small
-operands read by every core (biases, scales, replicated weights). Localized
-replicas are opt-in; no speedup over unified has been measured yet. The receipt
-(`replication_info`) records the locality, the copy count and the core map, and
-all three are part of the compile signature, so the three layouts never share a
-compiled entry, even on a one-domain backend. In a sharded kernel each core
-reads its own copy (see the placement table above).
+So with either localized layout core *c* reads a copy in the domain of its own
+shard, and that domain lists core *c* in the table. On the 1p5 table
+`home(c)` is `c // 2`: `"hbm_group"` keeps 4 copies at `SENCORES=8` (cores 0-7
+only touch domains 0-3) and 8 at `SENCORES=16`, and core *c* reads copy
+`c // 2`. The copies cost that many (or `SENCORES`) times the tensor's device
+bytes: use them for small operands read by every core (biases, scales,
+replicated weights). Localized replicas are opt-in; no speedup over unified
+has been measured yet. The receipt (`replication_info`) records the locality,
+the copy count and the core map, and all three are part of the compile
+signature, so the three layouts never share a compiled entry, even on a
+one-domain backend. In a sharded kernel each core reads its own copy (see the
+placement table above).
 
 Reads of a localized replica see copy 0, an ordinary unified tensor
 (`.cpu()` and eager reads are unchanged). Writes must reach every copy:
@@ -376,6 +373,58 @@ supported dtype with compact storage. Degenerate shapes and out-of-range
 placement dims are rejected by the planner before allocation. If validation
 passes but allocation or any shard copy fails, no tensor is returned — the
 result is dropped and freed; nothing falls back to unified storage.
+
+### Core-to-domain map
+
+Shards and localized replicas are placed by one table, `core_affinity`: memory
+domain id → the cores local to it, in the shape of Flex's
+`MemoryDomain::core_affinity`. On 1p5 the domains overlap (domain 0 = cores
+0-2, 1 = 2-4, 2 = 4-6, 3 = 6-7, 4 = 8-10, 5 = 10-12, 6 = 12-14, 7 = 14-15), so
+a core at the edge of a domain is local to two of them. Each active core gets
+one home domain: of the domains listing it, the one that is home to the fewest
+lower-numbered cores so far (ties to the lowest id), which spreads the cores
+evenly. `torch_spyre._C.core_affinity()` returns the table and
+`torch_spyre._C.core_domain_map(num_cores, core_affinity=None)` the resulting
+map, for any table, with no runtime.
+
+**What torch-spyre owns, and what it does not.** torch-spyre owns the
+placement policy: the home domain of each core, the copy counts and which core
+reads which copy. The table is Flex's: it is the real 1p5 table of
+`Device1p5MemoryTopology::populate`, and Flex is where it belongs. The copy in
+[core_domain_map.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/core_domain_map.cpp)
+is a **temporary bridge**, not a second source of truth to evolve. It exists
+because Flex cannot report that table on the emulated and VF devices:
+
+* `EMUL1p5` reports 4 synthetic, disjoint domains and a VF reports one, so
+  reading Flex's topology there would give different home domains and copy
+  counts than on hardware, and the overlapping-domain behaviour could not be
+  exercised without a device.
+* Flex's `Bind` places an allocation only into the pre-allocated regions of
+  the domain it names, so a domain the device lacks cannot be bound.
+* Flex cannot simply report 8 domains in emulation. `EMUL1p5` runs on 1p0
+  addressing, which has 5 usable tensor segments, and a region past that
+  ceiling is never handed out. Eight backed domains do not fit.
+
+Because the table can have more domains than the device, the map's domain ids
+are logical. On a device with fewer Flex domains (*F*) the allocator folds
+them onto Flex's, logical domain `d` going to Flex domain `d % F` (the
+identity on native 1p5, where *F* = 8). The placement logic therefore runs
+the same in emulation and on a VF; only where the bytes physically sit
+differs. With *F* = 1 every copy and shard is in the one domain, and the
+layouts differ in the receipt and the compile signature only.
+
+**Native 1p5.** On native 1p5 (#5830) Flex already reports the real table, so
+`core_affinity()` reads it from Flex's topology and the fold is the identity.
+The table in `core_domain_map.cpp` and the fold (`flex_domain`, `fold_domain`)
+are only needed for the emulated and VF devices, and they are the only two
+places that change; each says so where it is defined. The map builder and
+everything above it stay.
+
+Whether `locality="core"` is worth keeping next to `"hbm_group"` is not
+settled: it only wins if cores of one domain collide on the same bytes. The
+emulator cannot show that, so it is verified in testing, from a timing run on a
+real device (`tests/sharding/bench_replica_locality.py timing`, #7361). Both
+stay until that run shows whether `"core"` beats `"hbm_group"`.
 
 ### `is_replicated`
 
@@ -486,9 +535,10 @@ The sharded storage lives in the Spyre allocator,
   shard count, per-shard bytes, the global shape the storage was allocated
   for) marks the storage as sharded; a `shard_view`
   back-pointer lets a view's `DataPtr` deleter free its enclosing
-  `ShardViewCtx`. Each shard's allocation is placed round-robin: shard *i*
-  is bound to Flex memory domain `i % num_memory_domains()`, spreading the
-  shards across the device's domains.
+  `ShardViewCtx`. Each shard's allocation is bound to a Flex memory domain
+  by the core-to-domain map: shard *i* goes to core *i*'s home domain,
+  folded onto the device's domains (`num_memory_domains()`); see
+  [Core-to-domain map](#core-to-domain-map).
 
 On top of that,
 [spyre_mem.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_mem.cpp)
@@ -587,7 +637,8 @@ artifacts** — a compiled kernel names its sharded arguments symbolically
 and the runner resolves them against the actual tensor at call time.
 
 The pybind surface (`_spyre_empty_sharded`, `_spyre_is_sharded`,
-`_spyre_sharding_info`, `num_memory_domains`) is declared in
+`_spyre_sharding_info`, `num_memory_domains`, `core_affinity`,
+`core_domain_map`) is declared in
 [module.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/module.cpp)
 and mirrored in
 [_C.pyi](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_C.pyi).
@@ -711,7 +762,7 @@ milestone 1:
 
 * `ShardPlacementEntry.physical` — the opaque per-entry physical mapping
   (today: domain, region, segment, offset, filled from the live region
-  map at allocation time; shards spread round-robin across domains).
+  map at allocation time; shards are placed by the core-to-domain map).
   Non-identity *placement policies* would land here.
 * `SpyreShardingSpec.bindings()` / `ShardChunkBinding` — binds each
   semantic shard to a placement slot and core. Today the map is identity;

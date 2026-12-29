@@ -160,11 +160,11 @@ bool spyre_is_replicated(const at::Tensor& tensor);
 const ReplicatedStorageInfo* replication_of(const at::Tensor& tensor);
 
 // Whether `tensor`'s storage is a per-core or per-HBM-group replica: one
-// whole-tensor copy per core or memory domain.
+// whole-tensor copy per core or per home memory domain.
 bool spyre_is_localized_replica(const at::Tensor& tensor);
 
 // A per-core or per-HBM-group replica of `size`: one whole-tensor copy per
-// core (kCore) or memory domain (kHbmGroup), each in the default layout of
+// core (kCore) or home memory domain (kHbmGroup), each in the default layout of
 // `size`. Reads see copy 0; writes must reach every copy (copy_ from the CPU
 // and fill_ do, other writes fail closed).
 at::Tensor spyre_empty_replicated(c10::IntArrayRef size, c10::ScalarType dtype,

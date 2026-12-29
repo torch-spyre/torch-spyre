@@ -334,7 +334,7 @@ def _to_replicated(
     ``UNIFIED`` (the default) is one unified copy, read by every core with
     ordinary unified addressing; there is no shard table or shard count. A
     localized replica (``HBM_GROUP`` or ``CORE``) keeps one whole-tensor copy
-    per memory domain or per active core, and every copy is written. Either
+    per home memory domain or per active core, and every copy is written. Either
     way the placement is recorded on the storage, its receipt is validated
     before any data is copied, and it joins the compile guards and cache key.
     """
@@ -390,11 +390,13 @@ def to_sharded(
     ``Replicate()`` (or ``[Replicate()]``) instead keeps whole-tensor copies
     and records the placement on the storage. ``locality`` says where:
     ``"unified"`` (the default) is one unified copy that every core reads;
-    ``"hbm_group"`` keeps one copy per memory domain and ``"core"`` one copy
-    per active core (``SENCORES`` must be 8 or 16), so each core reads a copy
-    near it. A replica is not sharded (``is_sharded`` is ``False``), takes no
-    ``num_shards``, and is the operand to pair with a sharded tensor in a
-    pointwise op; ``replication_info`` returns its placement receipt.
+    ``"hbm_group"`` keeps one copy per home memory domain of the active cores
+    and ``"core"`` one copy per active core (``SENCORES`` must be 8 or 16), so
+    each core reads a copy in its own home domain (the one its shard is placed
+    in; see ``core_domain_map``). A replica is not sharded (``is_sharded`` is
+    ``False``), takes no ``num_shards``, and is the operand to pair with a
+    sharded tensor in a pointwise op; ``replication_info`` returns its
+    placement receipt.
 
     The result is a plain ``torch.Tensor`` on the ``spyre`` device whose
     storage is split across the device's cores — the same relationship

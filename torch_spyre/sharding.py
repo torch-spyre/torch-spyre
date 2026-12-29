@@ -137,8 +137,8 @@ class ReplicaLocality(enum.Enum):
     """Where the copies of a ``Replicate()`` tensor live.
 
     ``UNIFIED`` is one copy that every core reads. ``HBM_GROUP`` is one copy
-    per memory domain, and ``CORE`` one copy per core; together they are the
-    localized replicas.
+    per home memory domain (see ``CoreDomainMap``), and ``CORE`` one copy per
+    core; together they are the localized replicas.
     """
 
     UNIFIED = "unified"
@@ -203,43 +203,132 @@ class ReplicatedReceipt:
 PlacementReceipt = ShardedReceipt | ReplicatedReceipt
 
 
-def expected_core_to_replica(
-    locality: ReplicaLocality, num_cores: int, num_domains: int
-) -> tuple[int, ...] | None:
-    """The core -> copy map the current backend binds for ``locality``.
+@dataclasses.dataclass(frozen=True, slots=True)
+class CoreDomainMap:
+    """Which memory domain each core is placed in, for one active core count.
 
-    ``CORE`` is the identity. ``HBM_GROUP`` reads copy ``c % num_domains``:
-    shard ``c`` is allocated in domain ``c % num_domains``, so core ``c``
-    reads the copy in the same domain as its own shard. That is the shard
-    numbering convention, not Flex's ``core_affinity``, which this does not
-    consult. A non-identity binding policy (#5829) would be a different map
-    here.
+    Derived from ``_C.core_affinity()``, the core -> memory domain table
+    torch-spyre places by (a temporary copy of Flex's real 1p5 table; see
+    ``docs/source/compiler/sharded_tensors.md``). Shard ``c`` and the per-core
+    replica copy ``c`` live in core ``c``'s home domain, ``core_to_domain[c]``.
+    A per-HBM-group replica keeps one copy per entry of ``domains`` (copy ``j``
+    in ``domains[j]``) and core ``c`` reads copy ``core_to_group[c]``. Domain
+    ids are logical: on a device with fewer Flex domains than the table has
+    (emulation, VF) they are folded onto Flex's by ``fold_domain``.
+    """
+
+    core_to_domain: tuple[int, ...]
+    domains: tuple[int, ...]
+    core_to_group: tuple[int, ...]
+
+    @property
+    def num_cores(self) -> int:
+        return len(self.core_to_domain)
+
+
+def core_domain_map_from_native(native: Mapping[str, object]) -> CoreDomainMap:
+    """Build a ``CoreDomainMap`` from ``_C.core_domain_map``, failing closed.
+
+    The distinct home domains and each core's copy must follow from
+    ``core_to_domain``, so a malformed record cannot name a copy that no core
+    reads.
+    """
+
+    core_to_domain = tuple(
+        _require_int_list("core_to_domain", native["core_to_domain"])
+    )
+    domains = tuple(_require_int_list("domains", native["domains"]))
+    core_to_group = tuple(_require_int_list("core_to_group", native["core_to_group"]))
+    if not core_to_domain:
+        raise ValueError("a core-to-domain map needs at least one core")
+    if domains != tuple(sorted(set(core_to_domain))):
+        raise ValueError("map domains must be the distinct home domains, ascending")
+    if core_to_group != tuple(domains.index(d) for d in core_to_domain):
+        raise ValueError("map core_to_group must index each core's home domain")
+    return CoreDomainMap(core_to_domain, domains, core_to_group)
+
+
+def core_domain_map(
+    num_cores: int, core_affinity: Sequence[Sequence[int]] | None = None
+) -> CoreDomainMap:
+    """The core -> memory domain map for ``num_cores`` active cores.
+
+    ``core_affinity`` (memory domain id -> the cores local to it, as Flex's
+    ``MemoryDomain::core_affinity``) defaults to the table torch-spyre places by
+    (``_C.core_affinity()``). Needs no runtime. Raises ``ValueError`` if a core
+    has no domain listing it.
+    """
+
+    from torch_spyre import _C
+
+    affinity = None if core_affinity is None else [list(d) for d in core_affinity]
+    return core_domain_map_from_native(_C.core_domain_map(num_cores, affinity))
+
+
+def fold_domain(logical_domain: int, num_domains: int) -> int:
+    """The Flex memory domain a logical domain is bound to.
+
+    Mirrors ``flex_domain`` in csrc/core_domain_map.h: change both. The identity
+    when Flex has as many domains as the table (native 1p5). Flex cannot bind
+    to a domain the device lacks, so on emulation (4) and VF (1) the logical
+    domains are folded onto the ones it has. Part of the temporary bridge for
+    those devices.
+    """
+
+    return logical_domain % num_domains
+
+
+def expected_replica_domains(
+    locality: ReplicaLocality, domain_map: CoreDomainMap | None
+) -> tuple[int, ...] | None:
+    """The logical memory domain of each copy of a ``locality`` replica.
+
+    ``CORE`` copy ``c`` is in core ``c``'s home domain; ``HBM_GROUP`` copy
+    ``j`` is in the ``j``-th home domain. ``None`` for ``UNIFIED``, whose one
+    copy is wherever Flex places it.
     """
 
     if locality is ReplicaLocality.UNIFIED:
         return None
+    assert domain_map is not None
     if locality is ReplicaLocality.CORE:
-        return tuple(range(num_cores))
-    return tuple(c % num_domains for c in range(num_cores))
+        return domain_map.core_to_domain
+    return domain_map.domains
+
+
+def expected_core_to_replica(
+    locality: ReplicaLocality, domain_map: CoreDomainMap | None
+) -> tuple[int, ...] | None:
+    """The core -> copy map the current backend binds for ``locality``.
+
+    ``CORE`` is the identity: core ``c`` reads copy ``c``. ``HBM_GROUP`` reads
+    the copy of its home domain, ``domain_map.core_to_group``. A non-identity
+    binding policy (#5829) would be a different map here.
+    """
+
+    if locality is ReplicaLocality.UNIFIED:
+        return None
+    assert domain_map is not None
+    if locality is ReplicaLocality.CORE:
+        return tuple(range(domain_map.num_cores))
+    return domain_map.core_to_group
 
 
 def validate_replicated_receipt(
-    receipt: ReplicatedReceipt, num_cores: int | None, num_domains: int
+    receipt: ReplicatedReceipt, domain_map: CoreDomainMap | None
 ) -> None:
     """Check the neutral placement invariants of a replica receipt.
 
     One entry per copy with ordinals 0..K-1, equal device-addressable copies,
     a total that covers them, and the copy count and core map that the
-    locality implies. ``num_cores`` is the core count a localized replica was
-    allocated for; it is ``None`` (and ignored) for a ``UNIFIED`` replica.
+    locality implies. ``domain_map`` is the map of the core count a localized
+    replica was allocated for; it is ``None`` (and ignored) for a ``UNIFIED``
+    replica.
     """
 
     if type(receipt.locality) is not ReplicaLocality:
         raise TypeError("replica locality must be a ReplicaLocality")
     count = _require_exact_int("num_copies", receipt.num_copies)
-    num_domains = _require_exact_int("num_domains", num_domains)
-    if num_domains <= 0:
-        raise ValueError("num_domains must be positive")
     if count <= 0:
         raise ValueError("replica receipt must describe at least one copy")
     if len(receipt.entries) != count:
@@ -259,25 +348,30 @@ def validate_replicated_receipt(
         if count != 1 or receipt.core_to_replica is not None:
             raise ValueError("a unified replica is one copy that every core reads")
         return
-    num_cores = _require_exact_int("num_cores", num_cores)
+    if not isinstance(domain_map, CoreDomainMap):
+        raise TypeError("a localized replica is validated against a CoreDomainMap")
+    num_cores = domain_map.num_cores
     if num_cores not in SUPPORTED_SHARD_COUNTS:
         raise ValueError("a localized replica is read by 8 or 16 cores")
-    expected_count = (
-        num_cores if receipt.locality is ReplicaLocality.CORE else num_domains
-    )
+    expected_domains = expected_replica_domains(receipt.locality, domain_map)
+    assert expected_domains is not None
+    expected_count = len(expected_domains)
     if count != expected_count:
         raise ValueError(
-            f"a {receipt.locality.value} replica over {num_cores} cores and "
-            f"{num_domains} memory domains has {expected_count} copies, "
-            f"not {count}"
+            f"a {receipt.locality.value} replica over {num_cores} cores has "
+            f"{expected_count} copies, not {count}"
         )
-    expected_map = expected_core_to_replica(receipt.locality, num_cores, num_domains)
+    expected_map = expected_core_to_replica(receipt.locality, domain_map)
     assert expected_map is not None
     if receipt.core_to_replica != expected_map:
+        binding = (
+            "copy c"
+            if receipt.locality is ReplicaLocality.CORE
+            else f"the copy of its home memory domain {expected_map}"
+        )
         raise ValueError(
-            f"a {receipt.locality.value} replica binds core c to copy "
-            f"{'c' if receipt.locality is ReplicaLocality.CORE else 'c % domains'}"
-            f"; got {receipt.core_to_replica}"
+            f"a {receipt.locality.value} replica binds core c to {binding}; "
+            f"got {receipt.core_to_replica}"
         )
     if set(expected_map) != set(range(count)):
         raise ValueError("every copy of a localized replica must have a reader")

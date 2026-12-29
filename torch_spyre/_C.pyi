@@ -28,6 +28,8 @@ __all__: list[str] = [
     "_spyre_replication_info",
     "_spyre_replication_signature",
     "_spyre_sharding_info",
+    "core_affinity",
+    "core_domain_map",
     "current_stream",
     "default_stream",
     "get_device_state",
@@ -124,6 +126,10 @@ def _spyre_layout_guard(tensor: torch.Tensor) -> _SpyreLayoutGuard | None:
     """
 
 def num_memory_domains() -> int: ...
+def core_affinity() -> list[list[int]]: ...
+def core_domain_map(
+    num_cores: int, core_affinity: list[list[int]] | None = None
+) -> dict[str, list[int]]: ...
 def extract_kernel_provenance_key(event_name: str) -> str | None: ...
 def kernel_provenance_registry_stats() -> dict[str, int]: ...
 def lookup_kernel_provenance(key: str) -> list[str] | None: ...

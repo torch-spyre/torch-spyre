@@ -42,6 +42,7 @@
 #include <variant>
 #include <vector>
 
+#include "core_domain_map.h"
 #include "job_plan.h"
 #include "kernel_provenance_registry.h"
 #include "layout_guard.h"
@@ -1416,6 +1417,34 @@ PYBIND11_MODULE(_C, m) {
         return allocator->topology().numDomains();
       },
       "Number of memory domains in the Flex device topology.");
+  m.def(
+      "core_affinity", []() { return spyre::core_affinity(); },
+      "The core-to-domain table shards and localized replicas are placed by: "
+      "memory domain id -> the cores local to it (the shape of Flex's "
+      "MemoryDomain::core_affinity). A temporary copy of Flex's real 1p5 "
+      "table, used because Flex cannot report it on emulated and VF devices. "
+      "Needs no runtime.");
+  m.def(
+      "core_domain_map",
+      [](uint32_t num_cores,
+         const std::optional<spyre::CoreAffinity>& affinity) {
+        // An unusable table or core count throws std::invalid_argument,
+        // which pybind11 raises as ValueError.
+        const spyre::CoreDomainMap map =
+            affinity ? spyre::build_core_domain_map(*affinity, num_cores)
+                     : spyre::core_domain_map(num_cores);
+        py::dict result;
+        result["core_to_domain"] = map.core_to_domain;
+        result["domains"] = map.domains;
+        result["core_to_group"] = map.core_to_group;
+        return result;
+      },
+      py::arg("num_cores"), py::arg("core_affinity") = std::nullopt,
+      "Where shards and localized replicas of num_cores cores are placed: the "
+      "home (logical) memory domain of each core, the distinct home domains "
+      "(one 'hbm_group' copy each) and the copy each core reads. Derived from "
+      "core_affinity, or from the table of core_affinity() when omitted. "
+      "Needs no runtime.");
 
   // Allocator statistics functions
   m.def(

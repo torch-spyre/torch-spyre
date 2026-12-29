@@ -90,7 +90,7 @@ struct ShardedStorageInfo {
 // ReplicaLocality strings returned by _spyre_replication_info.
 enum class ReplicaLocality : uint8_t {
   kUnified = 0,   // one copy that every core reads (ordinary unified storage)
-  kHbmGroup = 1,  // one copy per memory domain
+  kHbmGroup = 1,  // one copy per home memory domain of the active cores
   kCore = 2,      // one copy per core
 };
 
@@ -189,19 +189,20 @@ struct SpyreAllocator final : public c10::DeviceAllocator {
                         const flex::AllocationDirective& directive);
 
   // Allocate sharded storage: num_shards plain per-shard allocations of
-  // shard_device_bytes, shard i bound to Flex memory domain
-  // i % num_memory_domains, tagged with the sharding record. The returned
-  // DataPtr owns them through a SharedOwnerCtx.
+  // shard_device_bytes, shard i bound to core i's home domain from the
+  // core-to-domain map (core_domain_map.h), tagged with the sharding record.
+  // The returned DataPtr owns them through a SharedOwnerCtx.
   static c10::DataPtr allocateShardedStorage(int64_t shard_dim,
                                              uint32_t logical_chunks,
                                              uint64_t shard_device_bytes);
 
   // Allocate localized replica storage: one plain allocation of
   // copy_device_bytes per copy, tagged with the replication record. kCore
-  // keeps num_cores copies, copy c bound to memory domain c % num_domains
-  // (the domain of shard c); kHbmGroup keeps one copy per domain, copy g
-  // bound to domain g, and core c reads copy c % num_domains. The returned
-  // DataPtr owns the copies through a SharedOwnerCtx.
+  // keeps num_cores copies, copy c bound to core c's home domain (the domain
+  // of shard c); kHbmGroup keeps one copy per home domain, copy j bound to
+  // the j-th of them, and core c reads the copy in its own home domain. Home
+  // domains come from the core-to-domain map (core_domain_map.h). The
+  // returned DataPtr owns the copies through a SharedOwnerCtx.
   static c10::DataPtr allocateReplicatedStorage(ReplicaLocality locality,
                                                 uint32_t num_cores,
                                                 uint64_t copy_device_bytes);

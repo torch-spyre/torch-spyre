@@ -36,6 +36,7 @@ from itertools import pairwise
 
 from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.sharding import (
+    CoreDomainMap,
     ReplicaLocality,
     ReplicaPlacementEntry,
     ReplicatedReceipt,
@@ -44,6 +45,9 @@ from torch_spyre.sharding import (
     _require_exact_int,
     _require_int_list,
     _require_replica_locality,
+    core_domain_map,
+    expected_replica_domains,
+    fold_domain,
     validate_replicated_receipt,
     validate_sharded_receipt,
 )
@@ -234,16 +238,21 @@ def sharded_receipt_from_native(
 
 
 def replicated_receipt_from_native(
-    native: Mapping[str, object], num_domains: int
+    native: Mapping[str, object],
+    num_domains: int,
+    domain_map: CoreDomainMap | None = None,
 ) -> ReplicatedReceipt:
     """Validate the native replica record and build the neutral receipt.
 
     ``native`` is ``_C._spyre_replication_info(tensor)``. A unified replica
     is one ordinary allocation (possibly several chunks; only its total is
     checked). A localized replica is a table of plain single-chunk copies,
-    validated like shard chunks, and copy *g* of an ``HBM_GROUP`` replica
-    must sit in memory domain *g*. Fails closed on any malformed or
-    inconsistent record.
+    validated like shard chunks. Each copy must sit in the Flex memory domain
+    its logical domain folds onto (``num_domains`` is the number of Flex
+    domains): copy *c* of a ``CORE`` replica in core *c*'s home domain, copy
+    *j* of an ``HBM_GROUP`` replica in the *j*-th home domain, per
+    ``domain_map`` (default: the map of the replica's core count). Fails
+    closed on any malformed or inconsistent record.
     """
 
     if not isinstance(native, Mapping):
@@ -292,10 +301,21 @@ def replicated_receipt_from_native(
                     physical=types.MappingProxyType({}),
                 )
             )
-        num_cores = None
     else:
         core_to_replica = tuple(_require_int_list("core_to_replica", native_map))
         num_cores = len(core_to_replica)
+        if num_cores not in SUPPORTED_LOGICAL_CHUNK_COUNTS:
+            raise ValueError("a localized replica is read by 8 or 16 cores")
+        if domain_map is None:
+            domain_map = core_domain_map(num_cores)
+        elif domain_map.num_cores != num_cores:
+            raise ValueError(
+                f"the core map covers {num_cores} cores, the domain map "
+                f"{domain_map.num_cores}"
+            )
+        # Copies past the expected count are left to validate_replicated_receipt.
+        copy_domains = expected_replica_domains(locality, domain_map)
+        assert copy_domains is not None
         extents_by_segment: dict[int, list[tuple[int, int]]] = {}
         for position, record in enumerate(copies):
             copy_where = f"replica copy at position {position}"
@@ -312,25 +332,21 @@ def replicated_receipt_from_native(
                 "replica copies must be equal-sized",
                 extents_by_segment,
             )
-            if (
-                locality is ReplicaLocality.HBM_GROUP
-                and physical["physical_domain_id"] != ordinal
-            ):
-                raise ValueError(
-                    f"copy {ordinal} of a per-HBM-group replica is in memory "
-                    f"domain {physical['physical_domain_id']}, not {ordinal}"
-                )
-            # Core c's copy sits in the domain of its own shard, c % D (the
-            # shard numbering convention, not Flex's core_affinity).
-            if (
-                locality is ReplicaLocality.CORE
-                and physical["physical_domain_id"] != ordinal % num_domains
-            ):
-                raise ValueError(
-                    f"copy {ordinal} of a per-core replica is in memory "
-                    f"domain {physical['physical_domain_id']}, not "
-                    f"{ordinal % num_domains}"
-                )
+            # A copy sits in its logical domain from the core-to-domain map,
+            # folded onto the Flex domains.
+            if 0 <= ordinal < len(copy_domains):
+                expected_domain = fold_domain(copy_domains[ordinal], num_domains)
+                if physical["physical_domain_id"] != expected_domain:
+                    kind = (
+                        "per-core"
+                        if locality is ReplicaLocality.CORE
+                        else "per-HBM-group"
+                    )
+                    raise ValueError(
+                        f"copy {ordinal} of a {kind} replica is in memory "
+                        f"domain {physical['physical_domain_id']}, not "
+                        f"{expected_domain}"
+                    )
             entries.append(
                 ReplicaPlacementEntry(
                     replica_ordinal=ordinal,
@@ -349,5 +365,5 @@ def replicated_receipt_from_native(
         core_to_replica=core_to_replica,
         entries=tuple(entries),
     )
-    validate_replicated_receipt(neutral, num_cores, num_domains)
+    validate_replicated_receipt(neutral, domain_map)
     return neutral

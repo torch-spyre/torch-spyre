@@ -414,10 +414,12 @@ def test_device_gather_forms(gather):
 
 @_requires_spyre
 @pytest.mark.parametrize("num_shards", [8, 16])
-def test_device_shards_spread_round_robin_across_domains(active_cores, num_shards):
-    """Each shard names its Flex memory domain: shard i lands in i % N."""
+def test_device_shards_follow_the_core_domain_map(active_cores, num_shards):
+    """Each shard names its Flex memory domain: shard i lands in the home domain
+    of core i, folded onto the domains Flex has."""
 
     from torch_spyre import _C
+    from torch_spyre.sharding import core_domain_map, fold_domain
 
     active_cores["cores"] = num_shards
     source = torch.randn(num_shards * 4, 64, dtype=torch.float32)
@@ -428,7 +430,10 @@ def test_device_shards_spread_round_robin_across_domains(active_cores, num_shard
     num_domains = _C.num_memory_domains()
 
     info = torch.spyre.sharding_info(result)
-    expected = [i % num_domains for i in range(num_shards)]
+    expected = [
+        fold_domain(domain, num_domains)
+        for domain in core_domain_map(num_shards).core_to_domain
+    ]
     assert [e.physical["physical_domain_id"] for e in info.receipt.entries] == (
         expected
     )
@@ -669,8 +674,11 @@ def test_device_replicated_signature_differs_from_plain_and_sharded():
 # ---------------------------------------------------------------------------
 
 
-def _expected_copies(locality: str, cores: int, domains: int) -> int:
-    return cores if locality == "core" else domains
+def _expected_copies(locality: str, cores: int) -> int:
+    from torch_spyre.sharding import core_domain_map
+
+    # One copy per core, or one per distinct home domain of the active cores.
+    return cores if locality == "core" else len(core_domain_map(cores).domains)
 
 
 def _copies_on_host(replicated: torch.Tensor) -> list[torch.Tensor]:
@@ -684,23 +692,25 @@ def _copies_on_host(replicated: torch.Tensor) -> list[torch.Tensor]:
 @pytest.mark.parametrize("num_shards", [8, 16])
 @pytest.mark.parametrize("locality", ["hbm_group", "core"])
 def test_device_localized_replica_writes_every_copy(active_cores, locality, num_shards):
-    from torch_spyre import _C
-    from torch_spyre.sharding import ReplicaLocality, expected_core_to_replica
+    from torch_spyre.sharding import (
+        ReplicaLocality,
+        core_domain_map,
+        expected_core_to_replica,
+    )
 
     active_cores["cores"] = num_shards
     source = _source((4, 64), torch.float16)
 
     result = torch.spyre.to_sharded(source, Replicate(), locality=locality)
-    domains = _C.num_memory_domains()
     info = torch.spyre.replication_info(result)
 
     assert type(result) is torch.Tensor
     assert torch.spyre.is_replicated(result)
     assert not torch.spyre.is_sharded(result)
     assert info.locality is ReplicaLocality(locality)
-    assert info.num_copies == _expected_copies(locality, num_shards, domains)
+    assert info.num_copies == _expected_copies(locality, num_shards)
     assert info.receipt.core_to_replica == expected_core_to_replica(
-        info.locality, num_shards, domains
+        info.locality, core_domain_map(num_shards)
     )
     expected = _expected_round_trip(source)
     # Reads go through copy 0; every copy holds the whole tensor.
@@ -712,25 +722,33 @@ def test_device_localized_replica_writes_every_copy(active_cores, locality, num_
 @_requires_spyre
 @pytest.mark.parametrize("locality", ["hbm_group", "core"])
 def test_device_replica_copies_bind_their_domains(active_cores, locality):
-    """Copy k is bound to domain k % N, the domain of shard k, so core c reads
-    a copy in the domain of its own shard (the shard numbering convention, not
-    Flex's core_affinity)."""
+    """Each copy sits in its logical domain from the core-to-domain map, folded
+    onto Flex's domains, so core c reads a copy in the home domain of its own
+    shard."""
     from torch_spyre import _C
+    from torch_spyre.sharding import (
+        ReplicaLocality,
+        core_domain_map,
+        expected_replica_domains,
+        fold_domain,
+    )
 
     n = 8
     active_cores["cores"] = n
     result = torch.spyre.to_sharded(
         _source((2, 64), torch.float16), Replicate(), locality=locality
     )
-    domains = _C.num_memory_domains()
+    flex_domains = _C.num_memory_domains()
+    domain_map = core_domain_map(n)
     receipt = torch.spyre.replication_info(result).receipt
 
     assert [e.physical["physical_domain_id"] for e in receipt.entries] == [
-        k % domains for k in range(receipt.num_copies)
+        fold_domain(d, flex_domains)
+        for d in expected_replica_domains(ReplicaLocality(locality), domain_map)
     ]
     for c in range(n):
         assert receipt.replica_for_core(c).physical["physical_domain_id"] == (
-            c % domains
+            fold_domain(domain_map.core_to_domain[c], flex_domains)
         )
 
 
@@ -912,8 +930,8 @@ def test_device_mark_replicated_rejects_a_localized_replica(active_cores):
 
 @_requires_spyre
 def test_device_replica_signatures_differ_by_copy_topology(active_cores):
-    from torch_spyre import _C
     from torch_spyre._monkey_patch import _sharding_key
+    from torch_spyre.sharding import core_domain_map
 
     active_cores["cores"] = 8
     source = _source((16, 64), torch.float16)
@@ -925,14 +943,14 @@ def test_device_replica_signatures_differ_by_copy_topology(active_cores):
         "sharded": torch.spyre.to_sharded(source, Shard(0)),
     }
     keys = {name: _sharding_key(t) for name, t in tensors.items()}
-    domains = _C.num_memory_domains()
+    domain_map = core_domain_map(8)
 
     assert keys["core"] == ("replicate", "core", 8, tuple(range(8)))
     assert keys["hbm_group"] == (
         "replicate",
         "hbm_group",
-        domains,
-        tuple(c % domains for c in range(8)),
+        len(domain_map.domains),
+        domain_map.core_to_group,
     )
     # Even on a one-domain backend, a per-group replica keeps its own key.
     assert len({repr(key) for key in keys.values()}) == 5
