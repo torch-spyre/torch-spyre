@@ -1,0 +1,208 @@
+{
+  "benchmarks": [
+    {
+      "backend": "spyre",
+      "iterations": 200,
+      "measurements": {
+        "mean_e2el_ms": [
+          8101.977198620442
+        ],
+        "mean_itl_ms": [
+          120.67321705004784
+        ],
+        "mean_tpot_ms": [
+          120.79233958083118
+        ],
+        "mean_ttft_ms": [
+          379.4946735026315
+        ],
+        "median_ttft_ms": [
+          341.3314924691804
+        ],
+        "output_throughput": [
+          39.48564235365452
+        ],
+        "p99_ttft_ms": [
+          1608.0126674799228
+        ],
+        "request_throughput": [
+          0.6075181529910689
+        ],
+        "total_token_throughput": [
+          792.6167838443878
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
+      "props": {
+        "concurrency": 5,
+        "dataset": "trace-aiops",
+        "input_len": 200,
+        "kv_cache_dtype": "fp8",
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "num_prompts": 200,
+        "quantization": "w8a8",
+        "run_mode": "serve",
+        "tensor_parallel": 4,
+        "x-aiops.trace_window": "2026-11-peak"
+      },
+      "run_props": {
+        "arch": "s390x",
+        "machine": "spyre-node7",
+        "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
+      },
+      "tags": []
+    },
+    {
+      "backend": "spyre",
+      "iterations": 200,
+      "measurements": {
+        "mean_e2el_ms": [
+          9122.6
+        ],
+        "mean_itl_ms": [
+          138.2
+        ],
+        "mean_tpot_ms": [
+          138.9
+        ],
+        "mean_ttft_ms": [
+          812.03
+        ],
+        "median_ttft_ms": [
+          744.1
+        ],
+        "output_throughput": [
+          112.77
+        ],
+        "p99_ttft_ms": [
+          3380.7
+        ],
+        "request_throughput": [
+          1.8124
+        ],
+        "total_token_throughput": [
+          2261.4
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c16_n200_len32768_seqs32_in200",
+      "props": {
+        "concurrency": 16,
+        "dataset": "trace-aiops",
+        "input_len": 200,
+        "kv_cache_dtype": "fp8",
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "num_prompts": 200,
+        "quantization": "w8a8",
+        "run_mode": "serve",
+        "tensor_parallel": 4,
+        "x-aiops.trace_window": "2026-11-peak"
+      },
+      "run_props": {
+        "arch": "s390x",
+        "machine": "spyre-node7",
+        "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
+      },
+      "tags": []
+    },
+    {
+      "backend": "spyre",
+      "iterations": 200,
+      "measurements": {
+        "mean_e2el_ms": [
+          10944.1
+        ],
+        "mean_itl_ms": [
+          165.7
+        ],
+        "mean_tpot_ms": [
+          166.3
+        ],
+        "mean_ttft_ms": [
+          1640.4
+        ],
+        "median_ttft_ms": [
+          1502.9
+        ],
+        "output_throughput": [
+          180.1
+        ],
+        "p99_ttft_ms": [
+          6104.5
+        ],
+        "request_throughput": [
+          2.904
+        ],
+        "total_token_throughput": [
+          3610.2
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-aiops_mc-spyre-4card_tp4_c32_n200_len32768_seqs32_in200",
+      "props": {
+        "concurrency": 32,
+        "dataset": "trace-aiops",
+        "input_len": 200,
+        "kv_cache_dtype": "fp8",
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "num_prompts": 200,
+        "quantization": "w8a8",
+        "run_mode": "serve",
+        "tensor_parallel": 4,
+        "x-aiops.trace_window": "2026-11-peak"
+      },
+      "run_props": {
+        "arch": "s390x",
+        "machine": "spyre-node7",
+        "machine_notes": "warm cache, exclusive node",
+        "producer.tool": "vllm",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.total_token_throughput": "tok/s"
+      },
+      "tags": []
+    }
+  ]
+}

@@ -90,6 +90,7 @@ def test_seed_covers_every_base_table_in_schema():
     }
     filled_by_mv = {
         "run_case_counters",
+        "test_executed_monthly",
         "oss_ci_benchmark_v3",
         "oss_ci_benchmark_metadata",
         "oss_ci_benchmark_v3_by_tag",

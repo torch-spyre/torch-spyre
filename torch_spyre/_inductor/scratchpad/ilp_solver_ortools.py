@@ -152,6 +152,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     lower_cost_with_tables,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
+from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
@@ -160,7 +161,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     SolveError,
     BufferType,
-    TileSpec,
     _check_in_place_relationships,
 )
 from torch_spyre._inductor import config, timing_recorder

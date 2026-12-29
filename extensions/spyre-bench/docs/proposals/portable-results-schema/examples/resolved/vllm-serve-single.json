@@ -1,0 +1,123 @@
+{
+  "benchmarks": [
+    {
+      "backend": "spyre",
+      "iterations": 200,
+      "measurements": {
+        "mean_e2el_ms": [
+          58128.20325359198
+        ],
+        "mean_itl_ms": [
+          124.21170255134678
+        ],
+        "mean_tpot_ms": [
+          125.0481796971156
+        ],
+        "mean_ttft_ms": [
+          1718.0795984105982
+        ],
+        "median_e2el_ms": [
+          23932.54860768017
+        ],
+        "median_itl_ms": [
+          119.23903300582121
+        ],
+        "median_tpot_ms": [
+          122.11903726242444
+        ],
+        "median_ttft_ms": [
+          448.3103193536711
+        ],
+        "output_throughput": [
+          37.22098271434131
+        ],
+        "p100_e2el_ms": [
+          528553.6313633589
+        ],
+        "p100_itl_ms": [
+          933.4235409429917
+        ],
+        "p100_tpot_ms": [
+          233.10428069164163
+        ],
+        "p100_ttft_ms": [
+          23398.6105156752
+        ],
+        "p99_e2el_ms": [
+          509009.98140513425
+        ],
+        "p99_itl_ms": [
+          274.4784504252796
+        ],
+        "p99_tpot_ms": [
+          176.82988649825134
+        ],
+        "p99_ttft_ms": [
+          19875.47388168864
+        ],
+        "request_throughput": [
+          0.08177829639860112
+        ],
+        "std_e2el_ms": [
+          116035.59000324695
+        ],
+        "std_itl_ms": [
+          29.90368217954155
+        ],
+        "std_tpot_ms": [
+          12.463685813550034
+        ],
+        "std_ttft_ms": [
+          3361.837985897873
+        ],
+        "total_token_throughput": [
+          1423.5736857838567
+        ]
+      },
+      "name": "serve_gpt-oss-20b-bf16_ds-trace-db2-32k_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200",
+      "props": {
+        "concurrency": 5,
+        "dataset": "trace-db2-32k",
+        "input_len": 200,
+        "machine_config": "spyre-4card",
+        "max_model_len": 32768,
+        "max_num_seqs": 32,
+        "model": "unsloth/gpt-oss-20b-BF16",
+        "num_prompts": 200,
+        "run_mode": "serve",
+        "tensor_parallel": 4
+      },
+      "run_props": {
+        "arch": "s390x",
+        "producer.tool": "vllm",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.validity": "external",
+        "unit.mean_e2el_ms": "ms",
+        "unit.mean_itl_ms": "ms",
+        "unit.mean_tpot_ms": "ms",
+        "unit.mean_ttft_ms": "ms",
+        "unit.median_e2el_ms": "ms",
+        "unit.median_itl_ms": "ms",
+        "unit.median_tpot_ms": "ms",
+        "unit.median_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.p100_e2el_ms": "ms",
+        "unit.p100_itl_ms": "ms",
+        "unit.p100_tpot_ms": "ms",
+        "unit.p100_ttft_ms": "ms",
+        "unit.p99_e2el_ms": "ms",
+        "unit.p99_itl_ms": "ms",
+        "unit.p99_tpot_ms": "ms",
+        "unit.p99_ttft_ms": "ms",
+        "unit.request_throughput": "req/s",
+        "unit.std_e2el_ms": "ms",
+        "unit.std_itl_ms": "ms",
+        "unit.std_tpot_ms": "ms",
+        "unit.std_ttft_ms": "ms",
+        "unit.total_token_throughput": "tok/s"
+      },
+      "tags": []
+    }
+  ]
+}

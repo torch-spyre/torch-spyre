@@ -1,0 +1,55 @@
+{
+  "benchmarks": [
+    {
+      "backend": "spyre",
+      "iterations": 600,
+      "measurements": {
+        "mean_ttft_ms": [
+          402.1,
+          417.8,
+          395.0
+        ],
+        "output_throughput": [
+          88.4,
+          86.9,
+          90.2
+        ],
+        "request_throughput": [
+          1.21,
+          1.18,
+          1.24
+        ]
+      },
+      "name": "serve_llama-3.1-8b-instruct_ds-sharegpt_mc-spyre-2card_tp2_c8_n200_len8192",
+      "props": {
+        "concurrency": 8,
+        "dataset": "sharegpt",
+        "engine": "sglang",
+        "machine_config": "spyre-2card",
+        "max_model_len": 8192,
+        "model": "meta-llama/Llama-3.1-8B-Instruct",
+        "num_prompts": 200,
+        "prefill_chunk_size": 2048,
+        "run_mode": "serve",
+        "speculative_tokens": 3,
+        "tensor_parallel": 2
+      },
+      "run_props": {
+        "arch": "s390x",
+        "machine": "spyre-node3",
+        "native.sglang.--chunked-prefill-size": "2048",
+        "native.sglang.--schedule-policy": "lpm",
+        "producer.tool": "sglang",
+        "producer.tool_version": "0.4.6",
+        "registry_version": "2026.12",
+        "run.purpose": "upload",
+        "run.repeat_count": "3",
+        "run.validity": "external",
+        "unit.mean_ttft_ms": "ms",
+        "unit.output_throughput": "tok/s",
+        "unit.request_throughput": "req/s"
+      },
+      "tags": []
+    }
+  ]
+}

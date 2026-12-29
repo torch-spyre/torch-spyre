@@ -74,12 +74,14 @@ from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 from cooptimization_capture_loader import load_captures
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCharge,
+    cost_expr_record,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-    cost_expr_record,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (

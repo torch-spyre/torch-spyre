@@ -25,6 +25,7 @@ from torch_spyre._inductor.constants import (
     DLFLOAT16_MAX,
     FP8_2D_STICK_OPS,
     POOL_OPS,
+    SPYRE_SHIFT_OPS,
     STAGGERED_EAS,
 )
 from torch_spyre._inductor.errors import Unsupported
@@ -203,6 +204,19 @@ def num_bytes(df: DataFormats) -> int:
     if num_elems > 128:
         raise RuntimeError(f"sub-byte dataformat {df}")
     return 128 // num_elems
+
+
+# The back end reads a shift's shiftAmount as a float of the lane width.
+_SHIFT_AMOUNT_FORMATS = {DataFormats.IEEE_INT32: DataFormats.IEEE_FP32}
+
+
+def _constant_format(opfunc: str, data_format: DataFormats) -> DataFormats:
+    """The format an op's SDSC constants are encoded in."""
+    if opfunc in SPYRE_SHIFT_OPS:
+        if data_format not in _SHIFT_AMOUNT_FORMATS:
+            raise Unsupported(f"{opfunc} on {data_format}")
+        return _SHIFT_AMOUNT_FORMATS[data_format]
+    return data_format
 
 
 def generate_constant_info(
@@ -1677,7 +1691,9 @@ def generate_sdsc(
                                 for i, tensor in enumerate(sdsc_spec.args)
                             ],
                             "constantInfo_": generate_constant_info(
-                                sdsc_spec.data_format,
+                                _constant_format(
+                                    sdsc_spec.opfunc, sdsc_spec.data_format
+                                ),
                                 sdsc_spec.constants,
                                 sdsc_spec.num_cores,
                             ),

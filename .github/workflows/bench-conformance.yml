@@ -52,4 +52,4 @@ jobs:
           make bench-validate BENCH_REQUIRED=1
           make bench-check-ids BENCH_REQUIRED=1
           python -m pytest -q -p no:cacheprovider benchmarks/tests
-          python -m pytest -q -p no:cacheprovider extensions/spyre-bench/tests/test_docs_examples.py extensions/spyre-bench/tests/test_docs_snippets.py
+          python -m pytest -q -p no:cacheprovider extensions/spyre-bench/tests/test_docs_examples.py extensions/spyre-bench/tests/test_docs_snippets.py extensions/spyre-bench/tests/test_docs_proposal_results.py extensions/spyre-bench/tests/test_resolve_results.py
