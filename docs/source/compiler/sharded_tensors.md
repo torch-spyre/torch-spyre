@@ -423,7 +423,7 @@ everything above it stay.
 Whether `locality="core"` is worth keeping next to `"hbm_group"` is not
 settled: it only wins if cores of one domain collide on the same bytes. The
 emulator cannot show that, so it is verified in testing, from a timing run on a
-real device (`tests/sharding/bench_replica_locality.py timing`, #7361). Both
+real device (`tests/sharding/bench_replica_locality.py compare`, #7361). Both
 stay until that run shows whether `"core"` beats `"hbm_group"`.
 
 ### `is_replicated`
