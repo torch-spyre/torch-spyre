@@ -20313,6 +20313,41 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.assertIs(result, view)
         torch.testing.assert_close(x.cpu(), expected)
 
+    @pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_index_fill_views(self):
+        """Eager index_fill / index_fill_ on views with their base's layout, #4414.
+
+        An offset-0 reshape view was filled through the base's tiling, which
+        wrote the wrong rows. Under inference_mode such a view has no ``_base``.
+        """
+        cases = {
+            "reshape_dim1": ((16, 256), lambda t: t.view(4, 4, 256), 1),
+            "reshape_dim0": ((16, 256), lambda t: t.view(4, 4, 256), 0),
+            "kv_cache_dim1": ((64, 8, 128), lambda t: t.view(4, 16, 8, 128), 1),
+            "transpose": ((8, 16, 128), lambda t: t.transpose(0, 1), 1),
+            "narrow_stick_dim": ((16, 256), lambda t: t[:, :128], 0),
+        }
+        index = torch.tensor([0, 3])
+        for mode in (torch.no_grad, torch.inference_mode):
+            for name, (shape, make_view, dim) in cases.items():
+                with self.subTest(mode=mode.__name__, case=name), mode():
+                    # Integers below 512 are exact in the device's 16-bit float.
+                    base = torch.arange(math.prod(shape)).remainder(509)
+                    base = base.to(torch.float16).reshape(shape)
+                    x = base.to("spyre")
+                    view, expected_view = make_view(x), make_view(base)
+
+                    result = torch.index_fill(view, dim, index.to("spyre"), -7.0)
+                    expected = torch.index_fill(expected_view, dim, index, -7.0)
+                    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+                    # The functional op leaves its input alone.
+                    torch.testing.assert_close(x.cpu(), base, rtol=0, atol=0)
+
+                    result = view.index_fill_(dim, index.to("spyre"), -7.0)
+                    expected_view.index_fill_(dim, index, -7.0)
+                    self.assertIs(result, view)
+                    torch.testing.assert_close(x.cpu(), base, rtol=0, atol=0)
+
     def test_index_fill_compiled_cpu(self):
         """torch.compile'd index_fill / index_fill_ match CPU, #4414."""
 
