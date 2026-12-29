@@ -274,6 +274,7 @@ def test_coverage_guard_passes_on_collect_only_and_subsets():
 
 
 def test_vf_mode_is_promoted_to_emulation_before_the_runtime_loads(monkeypatch):
+    import device_env
     from device_env import promote_vf_mode_to_emulation
     from torch_spyre._inductor import config as spyre_config
 
@@ -287,6 +288,10 @@ def test_vf_mode_is_promoted_to_emulation_before_the_runtime_loads(monkeypatch):
     # fixed then). Earlier tests in a combined run may have opened it, so
     # pin the state this test reasons about instead of inheriting it.
     monkeypatch.setattr(torch.spyre, "is_initialized", lambda: False)
+    # promote() also sets the process-global promotion flag. Restore it on
+    # exit, or a direct EMUL1p5 run would be judged as a promoted session
+    # by the later session guard.
+    monkeypatch.setattr(device_env, "_promoted_to_emulation", False)
 
     # promote() rewrites torch_spyre._inductor.config.sencores directly
     # when that module is already imported, and monkeypatch.setenv does
