@@ -23,32 +23,30 @@ The config (YAML or JSON) names the hosts, the repos and the classification rule
 `examples/gh_prs.example.yaml`. Tokens are read from the environment variables the config NAMES
 (`token_env`), never from the config or the command line, and are never printed.
 
-poll       GraphQL search `repo:R is:pr updated:A..B sort:updated-asc`, B = now and A = the newest window end
-           (B) of an earlier poll that finished ok or truncated, minus --overlap-days; a gap longer than a
-           month is read in month windows. Failed (partial, error) and skipped runs never advance A, so
+poll       the repository's pullRequests connection, newest update first, read page by page down to A (cursor
+           pagination, so no result cap), B = now and A = the newest window end (B) of an earlier poll that
+           finished ok (or truncated, in rows of earlier versions), minus --overlap-days. Failed (partial, error) and skipped runs never advance A, so
            everything they missed is read again by the next poll, however many fail in a row. With no such
            poll yet (an empty table) A is --max-catchup-days back: the cap applies to the first run only.
-reconcile  the last --days days re-read whole, except seconds still open in v_gh_pr_open_truncations (cut out
-           like a poll does, and kept open), so a known burst does not fail every run; every other PR GitHub
-           counts must be delivered (a PR updated mid-run may appear in two windows and is kept once), and the drift against what was stored
-           is reported. A mismatch is a status row (state error) and exit 2. Reconcile and backfill never
-           advance the poll watermark (they may cover only part of the time since the last poll).
-backfill   every PR updated since --from, in month windows.
+reconcile  the last --days days re-read whole; the drift against what was stored is reported. Reconcile and
+           backfill never advance the poll watermark (they may cover only part of the time since the last poll).
+backfill   every PR updated since --from.
 
-A window GitHub would truncate (search lists at most 1000) is split in halves until it fits. A single
-second that still exceeds it cannot be listed: it is skipped, recorded in props.truncated_seconds, and the
-run ends state truncated (needs_reconcile=1, exit 2). A truncated poll does advance the watermark, and later
-polls cut the remembered second out of their windows, so they do not fail on it again. The PRs of that second
-are not collected; v_gh_pr_open_truncations lists such seconds until a backfill that covers one finishes ok.
-A reconcile cuts the still-open seconds out of its windows like a poll and ends ok with them unread (the
-[ok] line says how many, props.cut_seconds names them), so it never closes one; the collector login needs
-SELECT on that view. Each leaf window is recounted after paging, and the run is an error (count_mismatch) when the PRs
-delivered differ from that recount. A PR updated while paging leaves the window and is read by the next poll.
-Rows are keyed by (host, repo_id, number), repo_id being the repository's immutable node id, and read as the
-newest updatedAt per PR. The readability probe runs first, because GitHub search answers 0 for a repo the
-token cannot see: a failed probe is state unreadable, a failure after it is state partial (rate
-limit, 5xx, network), and neither writes a count. A repo renamed on the host (probe's nameWithOwner
-differs from the config) is written under its current name and logged; its history stays under its repo_id.
+The walk stops at the first PR updated before A (the order is by updatedAt, descending) and skips PRs updated
+after B. A page boundary where the last PR of one page and the first of the next share an updatedAt
+second is counted in props.page_ties (the run stays ok): the order of PRs inside one second is not documented by
+GitHub, so such a tie is unverified against real GitHub; if it shows up, run a reconcile or backfill over the
+window and compare the stored counts. A PR updated while the walk runs moves to the top of the list, and cursors are positions: the walk may
+read a PR twice (kept once, newest updatedAt) or miss one. A miss is always a PR updated after B (the run's
+start), and the next poll starts --overlap-days before B, so it reads that PR then. issue_count is the number
+of distinct PRs read in the window: the connection offers no count for a window, so there is nothing to
+reconcile it against; a page without pageInfo or a usable cursor, or a null node, is a failure (partial), never
+a short read. Rows are keyed by (host, repo_id, number), repo_id being the repository's immutable node id, and
+read as the newest updatedAt per PR. The readability probe runs first: a failed probe is state unreadable, a
+failure after it is state partial (rate limit, 5xx, network), and neither writes a count. A repo renamed on the
+host (probe's nameWithOwner differs from the config) is written under its current name and logged; its history
+stays under its repo_id. Runs of earlier versions could end truncated (a second over the search cap) and are
+listed in v_gh_pr_open_truncations until a reconcile or backfill that covers the second finishes ok.
 
 Authors: a PR with no author (deleted account) is `ghost`, never `human`. author_key is an
 HMAC-SHA256 keyed by the salt over host and login, so it is host-scoped (the same login on two hosts
@@ -65,7 +63,7 @@ RATE_LIMITED error are retried after the Retry-After or reset time; a wait longe
 stops the run (exit 4), as does reaching --reserve without --wait-for-reset. The rows already read
 are written as a partial status, and each repo of the same host not yet run gets a skipped_rate_stop status row.
 
-Exit status: 0 done, 2 a repo unreadable, partial, truncated or a count mismatch, 4 stopped by the
+Exit status: 0 done, 2 a repo unreadable or partial, 4 stopped by the
 rate limit, 3 ClickHouse unreachable at start (connect or clock query; a failure mid-run is 2), 64 a usage
 or config error (bad flags, config or config file, an unset token or salt variable, no database, a --repo
 that matches nothing, a collector clock off the server's; this writes no status row).
@@ -96,14 +94,13 @@ EXIT_BUDGET = 4
 EXIT_STORE = 3
 EXIT_USAGE = 64
 CLOCK_TOLERANCE = 300.0
-SEARCH_CAP = 1000
 PAGE = 100
-WINDOW_RETRIES = 3
 RETRIES = 5
 INSERT_ROWS = 500
 REVIEWS_FETCHED = 20
 CLOSING_FETCHED = 10
 REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
+# count_mismatch and truncated are no longer produced; rows of earlier versions keep them valid.
 ERROR_CLASSES = frozenset(
     {
         "",
@@ -129,13 +126,14 @@ author {{ __typename login }}
 reviews(first: {REVIEWS_FETCHED}) {{ totalCount nodes {{ state submittedAt author {{ __typename login }} }} }}
 closingIssuesReferences(first: {CLOSING_FETCHED}) {{ totalCount nodes {{ number repository {{ id }} }} }}
 """
-SEARCH_QUERY = f"""
-query($q: String!, $after: String) {{
+PULLS_QUERY = f"""
+query($owner: String!, $name: String!, $after: String) {{
   rateLimit {{ remaining resetAt }}
-  search(query: $q, type: ISSUE, first: {PAGE}, after: $after) {{
-    issueCount
-    pageInfo {{ hasNextPage endCursor }}
-    nodes {{ ... on PullRequest {{ {_FIELDS} }} }}
+  repository(owner: $owner, name: $name) {{
+    pullRequests(first: {PAGE}, orderBy: {{field: UPDATED_AT, direction: DESC}}, after: $after) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {_FIELDS} }}
+    }}
   }}
 }}
 """
@@ -250,14 +248,6 @@ class RateStop(Exception):
     """The rate-limit reserve was reached and the run was told not to wait for the reset."""
 
 
-class Truncated(Exception):
-    """One second of updates that GitHub search would still cap."""
-
-    def __init__(self, count: int):
-        super().__init__(f"{count} PRs in one second")
-        self.count = count
-
-
 class Client(Protocol):
     def query(self, text: str, variables: dict[str, Any]) -> dict[str, Any]:
         """The response's `data` object; raises GraphQLError."""
@@ -341,7 +331,7 @@ class GraphQL:
             self.remaining = int(limit["remaining"])
             reset = _ts(limit.get("resetAt"))
             self.reset_at = reset.timestamp() if reset else 0.0
-        if body.get("errors") and not data.get("repository", data.get("search")):
+        if body.get("errors") and not data.get("repository"):
             types = {e.get("type") for e in body["errors"]}
             raise GraphQLError("not_found" if "NOT_FOUND" in types else "server", 200)
         return data
@@ -664,66 +654,55 @@ def probe(client: Client, repo: str) -> tuple[str, str]:
     return found["id"], found.get("nameWithOwner") or repo
 
 
-def search(
+def pull_requests(
     client: Client,
     repo: str,
     lo: datetime,
     hi: datetime,
-    capped: list | None = None,
-) -> Iterator[tuple[int, list[dict[str, Any]]]]:
-    """(issueCount, PR nodes) of every PR updated in [lo, hi], splitting a window GitHub would cap.
+    ties: list | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """PR nodes updated in [lo, hi] (whole seconds), one list per page, newest first.
 
-    Halves are disjoint ([lo, mid] and [mid + 1 s, hi]). One second still over the cap cannot be listed:
-    it is appended to `capped` as (second, count) and skipped, or raises Truncated when `capped` is None.
+    The list is ordered by updatedAt descending, so the first node older than lo ends the walk and nodes newer
+    than hi are skipped. A page boundary inside one updatedAt second appends to `ties`. A page the walk cannot trust raises GraphQLError rather than ending it short.
     """
     lo, hi = lo.replace(microsecond=0), hi.replace(microsecond=0)
-    q = f"repo:{repo} is:pr updated:{_stamp(lo)}..{_stamp(hi)} sort:updated-asc"
-    first = client.query(SEARCH_QUERY, {"q": q, "after": None})["search"]
-    count = first["issueCount"]
-    if count > SEARCH_CAP:
-        span = int((hi - lo).total_seconds())
-        if span < 1:
-            if capped is None:
-                raise Truncated(count)
-            capped.append((lo, count))
-            return
-        mid = lo + timedelta(seconds=span // 2)
-        yield from search(client, repo, lo, mid, capped)
-        yield from search(client, repo, mid + timedelta(seconds=1), hi, capped)
-        return
-    for attempt in range(WINDOW_RETRIES):
-        nodes, page = [], first
-        while True:
-            nodes += [n for n in page["nodes"] if n]
-            info = page["pageInfo"]
-            if not info["hasNextPage"]:
+    owner, _, name = repo.partition("/")
+    after, cursors, last = None, set(), None
+    while True:
+        data = client.query(PULLS_QUERY, {"owner": owner, "name": name, "after": after})
+        page = (data.get("repository") or {}).get("pullRequests")
+        if not page:
+            raise GraphQLError("not_found", 200, "no pullRequests connection")
+        nodes, info = page.get("nodes"), page.get("pageInfo")
+        if nodes is None or not info or any(n is None for n in nodes):
+            raise GraphQLError("server", 200, "incomplete page")
+        if ties is not None and nodes and last == nodes[0]["updatedAt"]:
+            ties.append(last)
+        last = nodes[-1]["updatedAt"] if nodes else last
+        keep, done = [], False
+        for node in nodes:
+            when = _ts(node["updatedAt"])
+            if when < lo:
+                done = True
                 break
-            page = client.query(SEARCH_QUERY, {"q": q, "after": info["endCursor"]})[
-                "search"
-            ]
-        if len(nodes) == count:
-            break
-        # a PR updated while paging leaves the window and shifts later pages: count again, and read the
-        # window afresh whenever the count moved
-        again = client.query(SEARCH_QUERY, {"q": q, "after": None})
-        if again["search"]["issueCount"] == count:
-            break  # stable, yet short: a real shortfall, left for the caller's count check
-        if attempt == WINDOW_RETRIES - 1:
-            raise GraphQLError("server", 200, "window kept changing while paged")
-        first = again["search"]
-        count = first["issueCount"]
-    yield count, nodes
+            if when <= hi:
+                keep.append(node)
+        yield keep
+        if done or not info.get("hasNextPage"):
+            return
+        after = info.get("endCursor")
+        if not after or not nodes or after in cursors:
+            raise GraphQLError("server", 200, "pagination did not advance")
+        cursors.add(after)
 
 
 @dataclass
 class Plan:
-    """What one repo's run reads: the search windows, their overall span and the seconds left out of them."""
+    """What one repo's run reads: the (from, to) window and, for a reconcile, the PRs already stored in it."""
 
-    windows: list
     span: tuple
     stored: int | None = None
-    skipped: int = 0
-    cut: tuple = ()
 
 
 @dataclass
@@ -747,7 +726,7 @@ class Outcome:
         readable = self.state not in ("unreadable", "skipped_rate_stop")
         if readable and not self.repo_id:
             raise ValueError(f"{self.host}/{self.repo}: a readable repo has a repo_id")
-        counted = self.state in ("ok", "error", "truncated")
+        counted = self.state in ("ok", "error")
         return {
             "host": self.host,
             "repo_id": self.repo_id,
@@ -763,7 +742,7 @@ class Outcome:
             "window_from": self.window_from,
             "window_to": self.window_to,
             "error_class": self.error_class,
-            "needs_reconcile": int(self.state in ("partial", "error", "truncated")),
+            "needs_reconcile": int(self.state in ("partial", "error")),
             "props": {k: str(v) for k, v in self.props.items()},
         }
 
@@ -778,7 +757,7 @@ def collect(
     salt: str,
     fetched: datetime,
 ) -> Outcome:
-    """Probe, then read every window of the repo that plan(repo_id) returns."""
+    """Probe, then read the window of the repo that plan(repo_id) returns."""
     out = Outcome(host, configured, mode)
     try:
         repo_id, current = probe(client, configured)
@@ -806,29 +785,20 @@ def collect(
         _internal(out, err, "partial")
         return out
     out.window_from, out.window_to = pl.span
-    if pl.skipped:
-        out.props["skipped_truncated"] = pl.skipped
-    if pl.cut:
-        out.props["cut_seconds"] = ",".join(_stamp(sec) for sec in pl.cut)
     seen: dict[int, dict[str, Any]] = {}
-    total = read = 0
-    skipped: list = []
+    read = 0
+    ties: list = []
     number = None
     try:
-        for lo, hi in pl.windows:
-            for count, nodes in search(client, current, lo, hi, skipped):
-                total += count
-                read += len(nodes)
-                for node in nodes:
-                    number = node.get("number")
-                    row = build_row(
-                        node, host, repo_id, current, cfg.rules, salt, fetched
-                    )
-                    number = None
-                    prev = seen.get(row["number"])
-                    if prev is None or row["updated_at"] >= prev["updated_at"]:
-                        seen[row["number"]] = row
-        number = None
+        for nodes in pull_requests(client, current, *pl.span, ties):
+            read += len(nodes)
+            for node in nodes:
+                number = node.get("number")
+                row = build_row(node, host, repo_id, current, cfg.rules, salt, fetched)
+                number = None
+                prev = seen.get(row["number"])
+                if prev is None or row["updated_at"] >= prev["updated_at"]:
+                    seen[row["number"]] = row
     except RateStop:
         out.state, out.error_class, out.stopped = "partial", "rate_limit", True
     except GraphQLError as err:
@@ -840,26 +810,15 @@ def collect(
     except Exception as err:  # noqa: BLE001 -- keep what was read, flag the window
         _internal(out, err, "partial", number)
     out.rows = sorted(seen.values(), key=lambda r: (r["updated_at"], r["number"]))
-    if skipped:
-        out.props["truncated_seconds"] = ",".join(
-            f"{_stamp(when)}:{n}" for when, n in skipped
-        )
     if out.state != "ok":
         return out
-    try:
-        out.issue_count = total
-        if read > len(seen):
-            out.props["dup_prs"] = read - len(seen)
-        if pl.stored is not None:
-            out.props["stored_drift"] = len(seen) - pl.stored
-        if read != total:
-            out.state, out.error_class = "error", "count_mismatch"
-        elif skipped:
-            out.state, out.error_class = "truncated", "truncated"
-            out.issue_count = total + sum(n for _, n in skipped)
-    except Exception as err:  # noqa: BLE001 -- the window is read but not accounted for
-        out.issue_count = None
-        _internal(out, err, "partial")
+    out.issue_count = len(seen)
+    if read > len(seen):
+        out.props["dup_prs"] = read - len(seen)
+    if ties:
+        out.props["page_ties"] = len(ties)
+    if pl.stored is not None:
+        out.props["stored_drift"] = len(seen) - pl.stored
     return out
 
 
@@ -883,16 +842,6 @@ def _internal(out: "Outcome", err: Exception, state: str, number=None) -> None:
     traceback.print_exception(err, file=sys.stderr)
 
 
-def month_windows(start: datetime, end: datetime) -> list:
-    """Inclusive [lo, hi] second windows, one per calendar month from start to end."""
-    out, lo = [], start
-    while lo < end:
-        nxt = (lo.replace(day=1) + timedelta(days=32)).replace(day=1)
-        out.append((lo, min(nxt - timedelta(seconds=1), end)))
-        lo = nxt
-    return out
-
-
 def _aware(value) -> datetime | None:
     if not value or value.year <= 1970:
         return None
@@ -900,7 +849,7 @@ def _aware(value) -> datetime | None:
 
 
 def watermark(client, db: str, host: str, repo_id: str) -> datetime | None:
-    """Where the next poll's window ends its coverage: the newest window_to of a poll that ended ok or truncated.
+    """Where the next poll's window ends its coverage: the newest window_to of a poll that ended ok (or, in an earlier version, truncated).
 
     Failed (partial, error) and skipped runs never advance it, so whatever they missed is read again; a reconcile
     or backfill never advances it either, because it may cover only part of the time since the last poll.
@@ -916,71 +865,13 @@ def watermark(client, db: str, host: str, repo_id: str) -> datetime | None:
     return _aware(row)
 
 
-def remembered_seconds(
-    client, db: str, host: str, repo_id: str, lo: datetime
-) -> list[datetime]:
-    """Seconds an earlier run recorded as holding more PRs than search can list, from `lo` on."""
-    rows = client.query(
-        f"SELECT props['truncated_seconds'] FROM {GhFetchStatus.qualified(db)} "
-        "WHERE host = {h:String} AND repo_id = {r:String} AND entity = 'pr' AND state = 'truncated' "
-        "AND window_to >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')",
-        parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
-    ).result_rows
-    found = set()
-    for (text,) in rows:
-        for item in (text or "").split(","):
-            if item:
-                when = _ts(item.rpartition(":")[0])
-                if when and when >= lo.replace(microsecond=0):
-                    found.add(when)
-    return sorted(found)
-
-
-def open_truncated_seconds(
-    client, db: str, host: str, repo_id: str, lo: datetime
-) -> list[datetime]:
-    """Seconds still open in v_gh_pr_open_truncations from `lo` (floored to the second) on."""
-    lo = lo.replace(microsecond=0)
-    view = f"{db}.v_gh_pr_open_truncations" if db else "v_gh_pr_open_truncations"
-    rows = client.query(
-        f"SELECT toDateTime64(sec, 3, 'UTC') FROM {view} "
-        "WHERE host = {h:String} AND repo_id = {r:String} "
-        "AND sec >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC') ORDER BY sec",
-        parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
-    ).result_rows
-    return [_aware(sec) for (sec,) in rows]
-
-
-def without_seconds(windows: list, seconds: list) -> list:
-    """The windows with each listed second cut out (inclusive one-second bounds)."""
-    one = timedelta(seconds=1)
-    for sec in seconds:
-        cut = []
-        for lo, hi in windows:
-            if not lo <= sec <= hi:
-                cut.append((lo, hi))
-                continue
-            if lo <= sec - one:
-                cut.append((lo, sec - one))
-            if sec + one <= hi:
-                cut.append((sec + one, hi))
-        windows = cut
-    return windows
-
-
-def stored_in_window(
-    client, db: str, host: str, repo_id: str, lo: datetime, cut: tuple = ()
-) -> int:
-    """Stored PRs updated since `lo`, leaving out those in the `cut` seconds (never read, so no drift)."""
-    skip = "".join(
-        f" AND toUnixTimestamp(updated_at, 'UTC') != {int(sec.timestamp())}"
-        for sec in cut
-    )
+def stored_in_window(client, db: str, host: str, repo_id: str, lo: datetime) -> int:
+    """Stored PRs updated since `lo`."""
     return int(
         client.query(
             f"SELECT uniqExact(number) FROM {GhPullRequests.qualified(db)} "
             "WHERE host = {h:String} AND repo_id = {r:String} "
-            "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')" + skip,
+            "AND updated_at >= fromUnixTimestamp64Milli({lo:Int64}, 'UTC')",
             parameters={"h": host, "r": repo_id, "lo": int(lo.timestamp() * 1000)},
         ).result_rows[0][0]
     )
@@ -1034,26 +925,15 @@ def run(
 
         def plan(repo_id: str, host=host) -> Plan:
             if mode == "backfill":
-                return Plan(month_windows(since, now), (since, now))
+                return Plan((since, now))
             if mode == "reconcile":
                 lo = now - timedelta(days=days)
-                known = (
-                    open_truncated_seconds(store, db, host, repo_id, lo)
-                    if store is not None
-                    else []
-                )
                 stored = (
-                    stored_in_window(store, db, host, repo_id, lo, tuple(known))
+                    stored_in_window(store, db, host, repo_id, lo)
                     if store is not None
                     else None
                 )
-                return Plan(
-                    without_seconds([(lo, now)], known),
-                    (lo, now),
-                    stored,
-                    len(known),
-                    tuple(known),
-                )
+                return Plan((lo, now), stored)
             mark = watermark(store, db, host, repo_id) if store is not None else None
             if mark is None:  # the cap applies to the first run only
                 lo = now - timedelta(days=max_catchup_days)
@@ -1062,15 +942,7 @@ def run(
                     mark - timedelta(days=overlap_days),
                     now - timedelta(days=overlap_days),
                 )
-            windows = (
-                month_windows(lo, now) if now - lo > timedelta(days=31) else [(lo, now)]
-            )
-            known = (
-                remembered_seconds(store, db, host, repo_id, lo)
-                if store is not None
-                else []
-            )
-            return Plan(without_seconds(windows, known), (lo, now), None, len(known))
+            return Plan((lo, now))
 
         res = collect(clients[host], cfg, host, repo, mode, plan, salt, now)
         if not write(store, db, res, now, dry_run, out):
@@ -1081,13 +953,10 @@ def run(
         if res.state == "ok":
             drift = res.props.get("stored_drift")
             tail = "" if drift is None else f", drift vs stored {drift:+d}"
-            if res.props.get("cut_seconds"):
-                tail += (
-                    f", cut {res.props['skipped_truncated']} open truncated seconds"
-                    " (unread, see v_gh_pr_open_truncations)"
-                )
+            if res.props.get("page_ties"):
+                tail += f", {res.props['page_ties']} page-boundary ties"
             print(
-                f"[ok] {label}: {len(res.rows)} PRs of {res.issue_count}{tail}",
+                f"[ok] {label}: {len(res.rows)} PRs{tail}",
                 file=sys.stderr,
             )
         else:
@@ -1208,11 +1077,26 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
     p = sub.add_parser("poll")
     _common(p, False)
-    p.add_argument("--overlap-days", type=float, default=1.0)
-    p.add_argument("--max-catchup-days", type=float, default=35.0)
+    p.add_argument(
+        "--overlap-days",
+        type=float,
+        default=1.0,
+        help="re-read this many days before the last poll's end (covers a PR updated mid-walk)",
+    )
+    p.add_argument(
+        "--max-catchup-days",
+        type=float,
+        default=35.0,
+        help="how far back the first poll on an empty table reads",
+    )
     r = sub.add_parser("reconcile")
     _common(r, False)
-    r.add_argument("--days", type=float, default=35.0)
+    r.add_argument(
+        "--days",
+        type=float,
+        default=35.0,
+        help="re-read PRs updated this many days back",
+    )
     b = sub.add_parser("backfill")
     _common(b, False)
     b.add_argument(

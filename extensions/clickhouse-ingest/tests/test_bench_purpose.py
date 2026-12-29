@@ -92,9 +92,53 @@ def test_a_malformed_purpose_is_refused(bad):
 
 @pytest.mark.parametrize(
     "flags",
-    [["--sendnn-report", "x.txt"], ["--vllm-results-dir", "d"], ["--kind", "vllm"]],
+    [["--sendnn-report", "x.txt"], ["--kind", "vllm"], ["--tables-dir", "d"]],
 )
 def test_a_purpose_is_refused_for_inputs_that_cannot_record_it(flags):
     with pytest.raises(SystemExit) as err:
         results.main(["--purpose", "nightly", *flags])
     assert "--purpose" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "flags", [["--vllm-results-dir", "d"], ["--benchmarks-dir", "d"]]
+)
+def test_a_purpose_is_accepted_for_the_bundle_kinds_that_can_carry_it(
+    flags, monkeypatch
+):
+    """Refusing it here is what left every vLLM and benchmarks row with no cadence, nightly legs
+    dispatched with BENCH_PURPOSE=nightly included."""
+    monkeypatch.setattr(results, "_ingest_kind", lambda argv, args: 0)
+    assert results.main(["--purpose", "nightly", *flags]) == 0
+
+
+def test_the_bundle_kinds_carry_the_cadence_as_a_run_level_bundle_prop():
+    """These rows have no Result to merge run props into, so the purpose rides the same channel the
+    subject's attrs already use -- and alongside them, not instead of them."""
+    args = Namespace(subject_attr=[("subject.dep.vllm", "abc123")], purpose="nightly")
+    assert results._bundle_run_props(args) == {
+        "subject.dep.vllm": "abc123",
+        "run.purpose": "nightly",
+    }
+    # A run with no cadence records none, rather than an empty marker: the verdict views test the
+    # key's value, and '' is what "absent" already reads as.
+    assert "run.purpose" not in results._bundle_run_props(
+        Namespace(subject_attr=[], purpose="")
+    )
+
+
+def test_the_cadence_rides_beside_the_upload_tags_rather_than_among_them():
+    """Both reach a bundle kind's rows through row_props, but they are different things: an upload
+    tag marks one upload and is never part of a row's identity, while the cadence describes the run
+    and the verdict views read it."""
+    from spyre_clickhouse_ingest.writer import run_level_bundle_props, upload_row_props
+
+    props = {
+        "run.purpose": "nightly",
+        "upload_id": "u1",
+        "round": "1",
+        "source": "bundle",
+    }
+    assert run_level_bundle_props(props) == {"run.purpose": "nightly"}
+    assert upload_row_props(props) == {"upload_id": "u1", "round": "1"}
+    assert run_level_bundle_props({"source": "bundle"}) == {}

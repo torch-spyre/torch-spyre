@@ -132,7 +132,9 @@ def test_a_poll_into_an_empty_table_then_the_views(store):
     fake = FakeGitHub({"org/a": prs}, page=4)
     # An empty table: max(updated_at) is the 1970 epoch, so the poll catches up from the limit.
     assert _run(store, fake, max_catchup_days=60) == 0
-    assert fake.searches[0][1] == "2025-12-31T12:00:00Z"
+    assert store.rows("SELECT toString(window_from) AS f FROM gh_fetch_status") == [
+        {"f": "2025-12-31 12:00:00.000"}
+    ]
     got = store.rows(
         "SELECT number, author_kind, state, toString(created_at) AS c, merged_at IS NULL AS no_merge, "
         "length(author_key) AS k, review_count, toString(first_review_at) AS fr "
@@ -178,9 +180,9 @@ def test_the_watermark_comes_back_tz_aware_and_the_second_poll_starts_from_it(st
     assert gh_prs.watermark(store, None, "h1", "R_org/a") == NOW
     fake = FakeGitHub({"org/a": [_pr(1, "2026-02-20T08:30:00Z")]})
     _run(store, fake, now=NOW + timedelta(hours=1))
-    assert (
-        fake.searches[0][1] == "2026-02-28T12:00:00Z"
-    )  # the first run's end minus one day
+    assert store.rows(
+        "SELECT toString(window_from) AS f FROM gh_fetch_status WHERE fetched_at > '2026-03-01 12:30:00' ORDER BY fetched_at"
+    ) == [{"f": "2026-02-28 12:00:00.000"}]  # the first run's end minus one day
     assert gh_prs.watermark(store, None, "h1", "other/repo") is None
 
 
@@ -219,14 +221,6 @@ def test_reconcile_reads_the_stored_count_through_the_epoch_ms_parameter(store):
         for r in store.rows("SELECT props FROM gh_fetch_status")
     )
     assert last
-
-
-def test_stored_count_leaves_the_cut_seconds_out(store):
-    prs = [_pr(n, f"2026-02-{10 + n:02d}T00:00:00Z") for n in (1, 2, 3)]
-    _run(store, FakeGitHub({"org/a": prs}), max_catchup_days=60)
-    lo = NOW - timedelta(days=30)
-    cut = (datetime(2026, 2, 12, tzinfo=UTC),)
-    assert gh_prs.stored_in_window(store, None, "h1", "R_org/a", lo, cut) == 2
 
 
 def test_equal_updated_at_and_a_new_rules_version_reach_the_views(store):
