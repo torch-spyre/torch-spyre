@@ -44,7 +44,9 @@ jobs:
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       - name: Unit tests
         working-directory: extensions/clickhouse-ingest
-        run: uv run --with pytest --with chdb python -m pytest -q tests
+        # chdb-core 26.12 cannot resolve another table inside an ALTER ... DELETE/UPDATE
+        # subquery (UNKNOWN_TABLE on its session namespace); prod is 26.3.
+        run: uv run --with pytest --with chdb --with 'chdb-core<26.12' python -m pytest -q tests
       - name: Apply to an empty database, then prove it converged
         working-directory: extensions/clickhouse-ingest
         # Scoped to this step: the unit tests assert on these variables being unset.

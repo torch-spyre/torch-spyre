@@ -347,9 +347,9 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
@@ -745,9 +745,9 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     p = CostParams()
     model = cp_model.CpModel()
@@ -846,9 +846,9 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))

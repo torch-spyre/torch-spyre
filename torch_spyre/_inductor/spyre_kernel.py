@@ -161,6 +161,7 @@ class TensorAccess(RValue):
     name: str
     index: sympy.Expr
     layout: FixedTiledLayout
+    mask_value: float | None
 
 
 @dataclass
@@ -261,7 +262,6 @@ _RAW_BITS_FORMATS = {
 # TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
 # backend compiler's SENINT16 restickify and identity; until then they raise.
 _LANE_BITS = {
-    DataFormats.IEEE_FP32: 32,
     DataFormats.IEEE_INT32: 32,
 }
 
@@ -272,10 +272,13 @@ def _i16_to_fp32_format(is_input: bool) -> DataFormats:
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
-    """Refuse a bitwise op unless its operands are 32-bit tensors.
+    """Refuse a bitwise op unless every operand is held as int32 on the device.
 
-    A bitwise op only sees bits, so int32 and fp32 operands (through an int32
-    view) mix freely. bool takes the logical ops in the decompositions.
+    The back end binds every operand in the op's own format. fp32 data reaches a
+    bitwise op through an int32 view, which reads it as ``IEEE_INT32``; an
+    fp32-held int32 index (``is_fp32_held_index``) is int32 on the host but fp32
+    on the device, so its bits are a float's and it is refused. bool takes the
+    logical ops in the decompositions.
     """
     # A Python scalar operand (x & 0x7FFFFFFF) arrives as a TensorAccess too:
     # split_multi_ops materializes the constant as a 0-dim buffer before codegen.
@@ -283,6 +286,13 @@ def _require_bitwise_operands(op: str, *operands: RValue) -> None:
         x.layout.device_layout.device_dtype if isinstance(x, TensorAccess) else None
         for x in operands
     ]
+    if any(is_fp32_held_index(None, k) for k in kinds if k is not None):
+        # TODO: convert an fp32-held index to int32 (fp32toint32, exact below
+        # FLOAT32_EXACT_LIMIT) once a caller needs bitwise ops on one.
+        raise Unsupported(
+            f"{op} on an fp32-held int32 index (topkvalue(host_int32=True), "
+            "non_zero_pos_to_idx): its device bits are a float's"
+        )
     widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
     if None in widths or len(widths) != 1:
         # TODO: 8-bit integers and mixed formats have no device bitwise op;
@@ -1638,6 +1648,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 name, tensor.layout, tensor.index
             ),
             stride_map=list(stl.stride_map),
+            mask_value=tensor.mask_value,
         )
         if is_partial_lx_read:
             if self.local_read_contract_factory is None:
@@ -2049,13 +2060,27 @@ class SpyreKernel(Kernel[CSEVariable]):
         if "lx" not in layout.allocation and "hbm_pool" not in layout.allocation:
             _ = self.args.input(name)
 
+        # For now assume that the mask value will be the same for all
+        # arguments of an op. This works around two issues:
+        # - mapping the buffer names to argument positions (it's not 1 to 1, ex: x * x)
+        # - inputs that have been renamed
+        mask_value = None
+        ir_node = self.current_node.node
+        if input_pad_values := getattr(ir_node, "input_mask_values", None):
+            mask_values = set(input_pad_values.values())
+            # In SDCS the mask is applied to a dimension name, which
+            # is shared between operands, so all arguments must have
+            # the same mask value.
+            assert len(mask_values) <= 1
+            mask_value = next(iter(mask_values), None)
+
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 f"kernel_load: {name}, shape={[concretize_expr(s) for s in layout.size]}, "
                 f"device_size={list(layout.device_layout.device_size)}"
             )
 
-        return TensorAccess(name, index, layout)
+        return TensorAccess(name, index, layout, mask_value)
 
     def store(
         self,
@@ -2092,7 +2117,7 @@ class SpyreKernel(Kernel[CSEVariable]):
             # name to args.input, which does not resolve.)
             _ = self.args.output(name)
         index = sympy_subs(index, V.graph.sizevars.precomputed_replacements)
-        dst = TensorAccess(name, index, layout)
+        dst = TensorAccess(name, index, layout, None)
         if real_dst_name != name:
             # Skip allocating an output buffer; this name is an alias to another buffer
             V.graph.removed_buffers.add(name)
@@ -2225,7 +2250,7 @@ class SpyreKernel(Kernel[CSEVariable]):
         if "hbm_pool" not in layout.allocation:
             _ = self.args.output(name)
         index = sympy_subs(index, V.graph.sizevars.precomputed_replacements)
-        dst = TensorAccess(name, index, layout)
+        dst = TensorAccess(name, index, layout, None)
         real_dst_name = V.graph.scheduler.mutation_real_name.get(name, name)
         if real_dst_name != name:
             # Skip allocating an output buffer; this name is an alias to another buffer
@@ -2821,6 +2846,10 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
+                                )
+                            if arg.mask_value is not None:
+                                buf.writeline(
+                                    f"mask_value=float({str(arg.mask_value)!r}),"
                                 )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(

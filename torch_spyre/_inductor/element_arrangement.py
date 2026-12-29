@@ -205,6 +205,10 @@ def _log_ea_decision(
         )
 
 
+def _no_log(*args, **kwargs) -> None:
+    pass
+
+
 def _insert_shuffle_op(
     graph: GraphLowering,
     src_name: str,
@@ -583,12 +587,15 @@ def _without_constants(
 
 
 def _mark_mismatched_ea(
-    graph: GraphLowering,
+    graph: GraphLowering, log: bool = True
 ) -> list[tuple[ComputedBuffer, dict[str, ElementArrangement]]]:
     """Mark ops with operands whose EA must be shuffled to the output EA.
 
-    Returns ``(op, {operand name: target EA})`` for each such op.
+    Returns ``(op, {operand name: target EA})`` for each such op. ``log=False``
+    skips the decision logs, for a caller that only reads the plan (see
+    ``shuffle_plan``).
     """
+    log_decision = _log_ea_decision if log else _no_log
     from .padding import is_restickify_op
 
     marked = []
@@ -627,16 +634,14 @@ def _mark_mismatched_ea(
             reason = (
                 f"{kind}_requires_STANDARD" if targets else f"{kind}_already_STANDARD"
             )
-            _log_ea_decision(
-                op_name, op_type, out_shape, out_ea, in_str, targets, reason
-            )
+            log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
             if targets:
                 marked.append((op, targets))
             continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:
             targets = {name: EA.STANDARD for name in staggered_reduced}
-            _log_ea_decision(
+            log_decision(
                 op_name,
                 op_type,
                 out_shape,
@@ -656,7 +661,7 @@ def _mark_mismatched_ea(
                 if s.element_arrangement in STAGGERED_EAS
             }
             if targets:
-                _log_ea_decision(
+                log_decision(
                     op_name,
                     op_type,
                     out_shape,
@@ -669,7 +674,7 @@ def _mark_mismatched_ea(
                 continue
         if _copies_into_partial_stick_pair(graph, op, stls_no_const):
             targets = {name: EA.STANDARD for name in stls_no_const}
-            _log_ea_decision(
+            log_decision(
                 op_name,
                 op_type,
                 out_shape,
@@ -685,16 +690,14 @@ def _mark_mismatched_ea(
                 op, stls_no_const, out_stl.element_arrangement
             )
             reason = "matmul_needs_STANDARD" if targets else "matmul_no_shuffle"
-            _log_ea_decision(
-                op_name, op_type, out_shape, out_ea, in_str, targets, reason
-            )
+            log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
             if targets:
                 marked.append((op, targets))
             continue
         targets = _staggered_index_targets(graph, indirect_names)
         if targets:
             _check_indirect_op(op, stls)
-            _log_ea_decision(
+            log_decision(
                 op_name,
                 op_type,
                 out_shape,
@@ -708,7 +711,7 @@ def _mark_mismatched_ea(
         if len(stls) < 2:
             targets = _stick_moving_pointwise_targets(op, out_stl, stls_no_const)
             if targets:
-                _log_ea_decision(
+                log_decision(
                     op_name,
                     op_type,
                     out_shape,
@@ -721,7 +724,7 @@ def _mark_mismatched_ea(
             continue
         if _has_indirect_access(op, indirect_names):
             _check_indirect_op(op, stls)
-            _log_ea_decision(
+            log_decision(
                 op_name, op_type, out_shape, out_ea, in_str, {}, "indirect_access_skip"
             )
             continue
@@ -729,11 +732,22 @@ def _mark_mismatched_ea(
         targets, reason = _shuffle_targets_with_reason(
             stls_no_const, out_stl.element_arrangement
         )
-        _log_ea_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
+        log_decision(op_name, op_type, out_shape, out_ea, in_str, targets, reason)
         if not targets:
             continue
         marked.append((op, targets))
     return marked
+
+
+def shuffle_plan(graph: GraphLowering) -> dict[str, dict[str, ElementArrangement]]:
+    """The EA each operand of each op is shuffled to by ``insert_ea_shuffle``.
+
+    Maps op name -> {operand name: target EA}. For a pass that runs before the
+    shuffles are inserted and needs the arrangement an op will read.
+    """
+    return {
+        op.get_name(): targets for op, targets in _mark_mismatched_ea(graph, log=False)
+    }
 
 
 # ---------------------------------------------------------------------------

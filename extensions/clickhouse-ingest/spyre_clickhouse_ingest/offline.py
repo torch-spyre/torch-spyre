@@ -100,17 +100,28 @@ RESERVED_PREFIXES = ("claim.",)
 BENCH_API = "bench/"
 MAX_REPEAT = 65535
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# A benchmarks bundle's tiers: perf numbers, accuracy evals, or spyre-bench's own two legs
-# (schema.BENCH_TYPE_VALUES), which the DDL's chk_test_type and bundle.schema.json already admit.
-BENCHMARK_TEST_TYPES = ("perf", "quality", "bench", "bench-quality")
-# Those tiers as prose, derived so the two cannot drift: "perf, quality, bench or bench-quality".
+# schema.SUITE_STAGE_VALUES, repeated: this module imports no package.
+SUITE_STAGE_TIERS = (
+    "fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic",
+)  # fmt: skip
+# A benchmarks bundle's tiers: perf numbers, accuracy evals, spyre-bench's
+# own two legs (schema.BENCH_TYPE_VALUES), or a suite stage that measures
+# rather than asserts -- an SVT leg reporting TTFT keeps its tier instead
+# of being flattened into perf, its verdict still result_kind
+# 'performance', so a reader facets perf by tier (torch-spyre#7437). The
+# DDL's chk_test_type and bundle.schema.json admit every one of them.
+BENCHMARK_TEST_TYPES = ("perf", "quality", "bench", "bench-quality") + SUITE_STAGE_TIERS
+# Those tiers as prose, derived so the two cannot drift. The six stages
+# collapse to one phrase: naming each makes it a ten-item list.
 BENCHMARK_TIERS = (
-    f"{', '.join(BENCHMARK_TEST_TYPES[:-1])} or {BENCHMARK_TEST_TYPES[-1]}"
+    f"{', '.join(t for t in BENCHMARK_TEST_TYPES if t not in SUITE_STAGE_TIERS)} "
+    "or an fvt*/svt* stage"
 )
 # The tiers that carry benchmark rows INSTEAD of functional ones. Not the same set: a bench leg
 # times a selection and reports it as JUnit too (bench-on-demand.yml ingests that XML with
 # --trigger-type bench, landing test_case_runs at this tier), so a bench bundle may carry either
-# and the exclusion below must not reject it for carrying both.
+# and the exclusion below must not reject it for carrying both. So does a
+# suite stage: a functional tier first, benchmark rows only when it measures.
 FUNCTIONAL_EXCLUSIVE_TEST_TYPES = ("perf", "quality")
 VLLM_COMPONENT = "spyre-inference"
 # serving: a concurrency sweep (serving_<model>_c<N>_n<N>_..._len<N>_seqs<N>).
@@ -123,6 +134,9 @@ SHAPE_PREFIXES = (
 )  # fmt: skip
 # The host resource sampler's file: records of {test_name, metric, value[, model]}.
 HOST_RESOURCES_SUFFIX = ".host_resources.json"
+# The serve runner's per-start timings, written beside the result. The result carries
+# server_startup_sec itself, so this companion holds no metric and the live path skips it.
+STARTUP_SUFFIX = "_startup.json"
 # A record carrying any of these is a vLLM bench result (native) or vLLM's pytorch format.
 VLLM_SIGNATURES = (
     "avg_latency", "requests_per_second", "tokens_per_second", "request_throughput",
@@ -381,6 +395,14 @@ def _repeat_prefix(path: Path) -> str:
     return parent if parent.startswith(REPEAT_DIR_PREFIX) and stem.isdigit() else ""
 
 
+def _results_path_ok(path: str) -> bool:
+    """`results/x.json`, or one repeat level as the staging keeps it: `results/repeat-003/x.json`."""
+    rest = path.removeprefix("results/")
+    return "/" not in rest or (
+        bool(_repeat_prefix(Path(path))) and rest.count("/") == 1
+    )
+
+
 def bundle_files(root: Path) -> list:
     """Every file under `root` but bundle.json and macOS tar litter, as relative posix paths."""
     return sorted(
@@ -461,6 +483,8 @@ def check_vllm(root: Path, meta: dict, results: list) -> None:
         )
         if name.split("_")[0] not in RUN_MODES:
             raise BundleError(f"{p}: the name must start with one of {RUN_MODES}_")
+        if Path(p).name.endswith(STARTUP_SUFFIX):
+            continue
         records = [r for r in read_records(root / p) if isinstance(r, dict)]
         if host:
             # The host resource sampler's records: {test_name, metric, value[, model]}.
@@ -1016,10 +1040,11 @@ def check(root: Path) -> dict:
     present = bundle_files(root)
     stray = [p for p in present if not p.startswith(("results/", "attachments/"))]
     if stray or any(
-        "/" in p.removeprefix("results/") for p in present if p.startswith("results/")
+        not _results_path_ok(p) for p in present if p.startswith("results/")
     ):
         errors.append(
-            f"files belong in results/ (flat) or attachments/: {stray or present}"
+            "files belong in results/ (flat, or one repeat-NNN level) or "
+            f"attachments/: {stray or present}"
         )
     if "files" in meta:
         listed = [f["path"] for f in meta["files"]]
@@ -1221,6 +1246,45 @@ def _unreserved(bag, dropped: list) -> None:
         del bag[k]
 
 
+def _plan_facts(src: Path) -> dict:
+    """What the leg was asked to run, from the engine's run.json; {} when there is none to read.
+
+    A Result says what one case measured, so the Results alone can only ever say what landed. The
+    planned total is the one thing that distinguishes a case that failed or never ingested from one
+    that was never selected, and the engine already counts it (run.py counts.planned) beside them.
+
+    Read leniently: sealing a single Result, or a hand-assembled folder, is a supported way in and
+    has no run.json. A malformed or partial manifest omits the fact rather than failing the seal --
+    nothing is hashed from it, and a bundle without it stays exactly as valid as it is today.
+    """
+    if src.is_file():
+        return {}
+    found = next(
+        (p for p in (src / "run.json", *sorted(src.rglob("run.json"))) if p.is_file()),
+        None,
+    )
+    if not found:
+        return {}
+    try:
+        doc = json.loads(found.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        print(
+            f"[warn] {found}: unreadable, so the bundle declares no plan",
+            file=sys.stderr,
+        )
+        return {}
+    counts = doc.get("counts") if isinstance(doc.get("counts"), dict) else {}
+    plan = {}
+    for key, source in (("cases", "planned"), ("not_selected", "not_selected")):
+        value = counts.get(source)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            plan[key] = value
+    name = doc.get("selection") or (doc.get("plan") or {}).get("selection")
+    if isinstance(name, str) and name:
+        plan["selection"] = name
+    return plan
+
+
 def bench_inputs(src: Path, stage: Path) -> tuple:
     """(staged Result files, attachments, facts) from a run directory, a folder of Results or one
     Result. The engine writes channel-owned keys (run.trust) into its Results; a sealed copy drops
@@ -1277,7 +1341,11 @@ def bench_inputs(src: Path, stage: Path) -> tuple:
         if len(runs) == 1 and UUID_RE.match(one)
         else ""
     )
-    return paths, [], {"artifact_id": next(iter(subjects)), "run_key": key}
+    return (
+        paths,
+        [],
+        {"artifact_id": next(iter(subjects)), "run_key": key, "plan": _plan_facts(src)},
+    )
 
 
 def _arch(value: str) -> str:
@@ -1377,6 +1445,9 @@ def write(args, validate_times: bool = True) -> Path:
         meta["tags"] = list(args.tags)
     if args.perf:
         meta["perf"] = dict(args.perf)
+    # What the leg was asked to run, when its run.json said; absent rather than guessed at.
+    if kind == "bench" and bench.get("plan"):
+        meta["plan"] = dict(bench["plan"])
     first, last, naive = _suite_window(results) if kind == "junit" else ("", "", 0)
     if naive and not (args.triggered_at and getattr(args, "ended_at", "")):
         print(
@@ -1713,6 +1784,12 @@ def add_offline_options(parser) -> None:
         default="",
         help="--kind bench: an engine results directory (its result.json files), a folder of "
         "Results or one Result file (implies --kind bench)",
+    )
+    g.add_argument(
+        "--bench-env-only",
+        action="store_true",
+        help="--kind bench: write the environment alone (fingerprints and placements; no benchmarks, "
+        "no benchmark_runs, no verdict), for a leg whose measurements land as report.xml",
     )
     g.add_argument(
         "--records-file",

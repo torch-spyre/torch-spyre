@@ -57,7 +57,7 @@ def rec(metric="llm.output_throughput", **over):
 
 
 def test_vocabulary_size_and_lint():
-    assert (len(V.facets), len(V.classes)) == (95, 17)
+    assert (len(V.facets), len(V.classes)) == (98, 17)
     assert V.lint() == []
     assert {f["group"] for f in V.facets.values()} == {
         "workload",
@@ -67,6 +67,20 @@ def test_vocabulary_size_and_lint():
         "method",
         "judgement",
     }
+
+
+def test_lint_rejects_malformed_facets():
+    ok = {"id": "x", "type": "enum", "values": ["a"], "ident": "prop", "auto": "ingest"}
+    bad = [
+        {**ok, "type": "string"},
+        {**ok, "ident": "hashed"},
+        {**ok, "auto": "declare"},
+        {**ok, "values": []},
+        {**ok, "none_ok": "yes"},
+        {**ok, "when": "backend"},
+    ]
+    assert nc.Vocab([ok], []).lint() == []
+    assert all(len(nc.Vocab([f], []).lint()) == 1 for f in bad)
 
 
 def test_classify_engine_and_legacy_names():
@@ -704,3 +718,17 @@ def test_hostile_length_of_another_type_is_not_a_container_and_core_dir_resolves
     for path in (link, Path(os.path.relpath(engine.CORE_DIR))):
         monkeypatch.setattr(engine, "CORE_DIR", path)
         assert "core.duration" in engine.Registry().builtin_metrics, path
+
+
+def test_serve_shape_facets_are_recorded_not_identity():
+    for fid in ("prefix_caching_enabled", "speculative_decoding", "spyre_devices"):
+        assert V.facets[fid]["ident"] == "prop"
+    assert V.facets["prefix_caching_enabled"]["values"] == ["true", "false"]
+    assert V.facets["actual_input_len"]["ident"] == "n/a"
+    assert V.facets["actual_output_len"]["ident"] == "n/a"
+    for fid in ("prefix_caching_enabled", "speculative_decoding", "spyre_devices"):
+        assert V.facets[fid]["auto"] == "ingest", fid
+    assert V.facets["speculative_decoding"]["none_ok"] is True
+    assert V.facets["spyre_devices"]["when"] == "backend=spyre"
+    assert "speculative_decoding" not in nc.missing(rec(ctx={"speculative_decoding": "none"}), V)
+    assert nc.resolve(rec(ctx={"speculative_decoding": "none"}), V)[0]["speculative_decoding"] == "none"

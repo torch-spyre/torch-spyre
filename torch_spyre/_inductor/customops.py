@@ -2120,6 +2120,9 @@ def _(
 # wrong numerics (its nested compile can clobber a buffer already pinned
 # here); leaving a safe op unmarked only pays a performance tax (needless
 # dump/restore bracketing). When in doubt, don't mark it.
+# A view between dtypes of different widths runs as its eager op (see
+# lower_view_dtype), ATen's metadata-only view of the same device bytes.
+mark_lx_safe(torch.ops.aten.view.dtype)
 mark_lx_safe(torch.ops.spyre.to_dtype_cpu.default)
 mark_lx_safe(torch.ops.spyre.unfold.default)
 mark_lx_safe(torch.ops.spyre.causal_mask.default)

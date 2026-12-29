@@ -79,7 +79,7 @@ from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.propagate_hints import spyre_hint
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor.loop_node import flat_view
 
