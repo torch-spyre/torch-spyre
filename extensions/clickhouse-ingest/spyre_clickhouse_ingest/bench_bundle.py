@@ -312,6 +312,15 @@ def ingest(
         report["downgrades"] = (
             "purpose, validity, clean.exclusive and environment labels are stored as claims"
         )
+    # env_id is the fingerprint map's own hash, so a probe that read nothing hands every host the one
+    # id. The rows are still written -- placement references them, and a leg must not lose its numbers
+    # to a dead probe -- but an ingest that says nothing lets a shared id pass for an identified host.
+    hollow = sorted(e for e, v in plan["envs"].items() if not v["fingerprint"])
+    if hollow:
+        report["empty_fingerprints"] = (
+            f"{len(hollow)} environment(s) carry no fingerprint keys, so each "
+            f"env_id is the hash of an empty map, naming no host: {', '.join(hollow)}"
+        )
     if dry_run:
         pending = (
             (new_envs or new_places) if env_only else (fresh or new_places or not prior)
