@@ -73,8 +73,10 @@ test_suite_config:
           mode: skip  # skip: moved to TestTorchDeviceType by beta e1217971; device variants hit unimplemented ops
 
         # ---------------------------------------------------------------------------
-        # A later upstream beta (4ec71710) also moved test_index_add_correctness
-        # from TestTorch into TestTorchDeviceType. Its Spyre device variant
+        # Upstream pytorch/pytorch#209729 (892bd970, "[Testcase Refactoring]
+        # Classify test/test_torch.py ... [7/10]") also moved
+        # test_index_add_correctness from TestTorch into TestTorchDeviceType; CRCR
+        # runs fail from PyTorch 896f17bf onward. Its Spyre device variant
         # (test_index_add_correctness_spyre) now compiles index_add on the device
         # and fails in insert_restickify_padding with InductorError "Unsupported:
         # ... restickify written into a slice of another buffer on buf9 (for example
