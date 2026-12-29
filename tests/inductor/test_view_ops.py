@@ -2826,3 +2826,250 @@ def test_slice_then_reshape_is_unaffected_6795(shape, view, index):
         return t[index].reshape(view) * 2
 
     compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+def _rows(shape, dtype, modulus=1021, shift=510):
+    """Distinct integers, exact in float16, so a misread element shows."""
+    n = math.prod(shape)
+    return ((torch.arange(n) % modulus) - shift).reshape(shape).to(dtype)
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "fn"),
+    [
+        # The view splits the slice into parts that do not divide the buffer's
+        # rows (272 is not a multiple of 64), and a float32 row is two sticks:
+        # the second stick was read 16 rows early.
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).clone(),
+            id="rows_272_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64) * 2,
+            id="rows_272_f32_mul",
+        ),
+        pytest.param(
+            (272, 128),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 128).clone(),
+            id="rows_272_f16_two_sticks",
+        ),
+        # The slice also starts inside a group of 64 rows.
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[16:].view(4, 64, 64).clone(),
+            id="rows_272_f32_start_16",
+        ),
+        # Only the start is off: every element was read 16 rows early.
+        pytest.param(
+            (320, 64),
+            torch.float32,
+            lambda t: t[16:272].view(4, 64, 64).clone(),
+            id="start_16_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float16,
+            lambda t: t[16:].view(4, 64, 64).clone(),
+            id="start_16_f16",
+        ),
+        # Already right: the parts divide the rows, or nothing is jumped over.
+        pytest.param(
+            (320, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).clone(),
+            id="rows_320_f32",
+        ),
+        pytest.param(
+            (320, 64),
+            torch.float32,
+            lambda t: t[64:].view(4, 64, 64).clone(),
+            id="start_64_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 64).clone(),
+            id="rows_272_f16_one_stick",
+        ),
+    ],
+)
+def test_reshape_of_slice_6738(shape, dtype, fn):
+    """A view of a slice that splits the sliced dim reads the right rows (#6738)."""
+    compare_with_cpu(
+        fn, _rows(shape, dtype), atol=0, rtol=0, run_compile=True, run_eager=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "h", "c"),
+    [
+        # A stick-dim slice of a merged view, reshaped into chunks of c: the
+        # stick count (5, 5 and 33) is not a multiple of the chunk's.
+        pytest.param((2, 4, 320), torch.float16, 256, 128, id="f16_5_sticks"),
+        pytest.param((2, 4, 160), torch.float32, 128, 64, id="f32_5_sticks"),
+        pytest.param((2, 32, 2100), torch.float16, 2048, 1024, id="f16_33_sticks"),
+        # Already right: the chunks divide the stick count.
+        pytest.param((2, 4, 384), torch.float16, 256, 128, id="f16_6_sticks"),
+        pytest.param((2, 4, 192), torch.float32, 128, 64, id="f32_6_sticks"),
+        pytest.param((2, 4, 192), torch.float16, 128, 64, id="f16_one_stick_chunks"),
+    ],
+)
+def test_reshape_of_stick_slice_of_merged_view_6738(shape, dtype, h, c):
+    """``x.view(-1, v)[:, :h].view(b * n, h // c, c)`` reads the right sticks.
+
+    Issue #6738.
+    """
+    b, n, v = shape
+
+    def fn(t):
+        return t.view(-1, v)[:, :h].view(b * n, h // c, c).clone()
+
+    compare_with_cpu(
+        fn,
+        _rows(shape, dtype, modulus=257, shift=0),
+        atol=0,
+        rtol=0,
+        run_compile=True,
+        run_eager=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "fn"),
+    [
+        # Reductions over each dim of the split view: work division keeps one
+        # device column per core, so a reduced dim still reads the right rows.
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).sum(-1),
+            id="sum_last_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).sum(1),
+            id="sum_rows_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).sum(0),
+            id="sum_groups_f32",
+        ),
+        pytest.param(
+            (272, 256),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 256).amax(-1),
+            id="amax_last_f16",
+        ),
+        # A batch dim outside the split rows.
+        pytest.param(
+            (3, 272, 64),
+            torch.float32,
+            lambda t: t[:, :256].reshape(3, 4, 64, 64) * 2,
+            id="batch_f32",
+        ),
+        # Three, 32 and 33 sticks per row: 33 is more than the cores there are
+        # to give each one a stick, so the slice is copied first instead.
+        pytest.param(
+            (272, 96),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 96) * 3,
+            id="three_sticks_f32",
+        ),
+        pytest.param(
+            (272, 32 * 64),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 32 * 64) + 1,
+            id="32_sticks_f16",
+        ),
+        pytest.param(
+            (272, 33 * 64),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 33 * 64) + 1,
+            id="33_sticks_f16",
+        ),
+        # A partly filled last stick (80, 40 and 100 columns): copied first.
+        pytest.param(
+            (272, 80),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 80) * 2,
+            id="partial_stick_80_f32",
+        ),
+        pytest.param(
+            (272, 40),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 40) * 2,
+            id="partial_stick_40_f32",
+        ),
+        pytest.param(
+            (272, 100),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 100) * 2,
+            id="partial_stick_100_f16",
+        ),
+        # Two split views of the same buffer, and a permute after the split.
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64) + t[16:].view(4, 64, 64),
+            id="two_views_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).transpose(0, 1).contiguous(),
+            id="transpose_after_f32",
+        ),
+    ],
+)
+def test_consumers_of_reshape_of_slice_6738(shape, dtype, fn):
+    """Ops reading an uneven split of a slice read the right rows (#6738)."""
+    compare_with_cpu(
+        fn, _rows(shape, dtype), atol=0, rtol=0, run_compile=True, run_eager=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("S", "L", "V"),
+    [
+        # Wrong before the fix: V does not divide the buffer length S.
+        pytest.param(160, 144, 6, id="S160_L144_V6"),
+        pytest.param(160, 150, 6, id="S160_L150_V6"),
+        pytest.param(64, 36, 6, id="S64_L36_V6"),
+        # Already right: V divides S.
+        pytest.param(162, 144, 6, id="S162_L144_V6"),
+        pytest.param(160, 144, 4, id="S160_L144_V4"),
+    ],
+)
+@pytest.mark.parametrize("gather", [False, True], ids=["slice", "gather"])
+def test_reshape_permute_of_slice_6738(S, L, V, gather):
+    """Speculative-verification fold: ``x[:L].reshape(L // V, V, H, D)``, permuted.
+
+    From spyre-inference attention (issue #6738): the V query rows of each
+    entry are folded into the row axis, with the source sliced from a longer
+    (possibly gathered) buffer.
+    """
+    H, D = 32, 128
+
+    def fn(t):
+        if gather:
+            idx = torch.arange(S - 1, -1, -1, device=t.device)
+            t = t.index_select(0, idx)
+        return t[:L].reshape(L // V, V, H, D).permute(0, 2, 1, 3).contiguous()
+
+    compare_with_cpu(
+        fn,
+        _rows((S, H, D), torch.float16),
+        atol=0,
+        rtol=0,
+        run_compile=True,
+        run_eager=False,
+    )

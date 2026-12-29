@@ -14,7 +14,7 @@
 
 # Helper methods to handle views
 
-from dataclasses import dataclass, astuple
+from dataclasses import dataclass, astuple, field
 import functools
 import math
 import sympy
@@ -881,6 +881,16 @@ class Term:
     mod: sympy.Expr | None  # modulo
     dim_size: sympy.Expr
     offset: sympy.Expr = sympy.S.Zero  # offset
+    # ``(true, covered)`` when this term is the outer part of a split dim whose
+    # extent the split does not divide: the parts cover ``covered`` elements of
+    # a device dim that holds ``true``, so every stride outside it must be
+    # scaled by ``true / covered`` (issue #6738).
+    pitch: "tuple[int, int] | None" = field(default=None, compare=False)
+    # True when this term is an inner part of a split dim and the slice start
+    # landed on it (x[16:272].view(4, 64, 64): row ``c1 + 16`` of a 64-row
+    # group).  Its device dim is then read whole from a nonzero start, which
+    # codegen must keep as an address offset (issue #6738).
+    split_start: bool = field(default=False, compare=False)
 
     @staticmethod
     def from_coordinate(term, var, var_range, dim_size):
@@ -1088,6 +1098,9 @@ def normalize_coordinates(
         for dim_term in dim_terms[::-1]:
             dim_term.offset = offset // dim_term.num
             offset %= dim_term.num
+        for dim_term in dim_terms[:-1]:
+            if dim_term.offset != 0:
+                dim_term.split_start = True
         # Whatever is left is smaller than the smallest stride; it is placed
         # inside the gap dim realized for that term below.
         residual_offset = offset
@@ -1177,6 +1190,19 @@ def normalize_coordinates(
                 # floor alone rather than emit an unresolvable Max().
                 pass
         dim_terms[-1].dim_size = residual
+        # The residual is a floor: when the parts do not divide the dim (a
+        # [272, ...] dim read as 4 x 64), they cover fewer elements than the
+        # dim holds, and every stride outside it, which is built from the
+        # sizes inside, comes out short (issue #6738).  Record the true and
+        # covered extents so codegen can scale those strides.
+        if len(dim_terms) > 1:
+            try:
+                true_extent, covered = int(dim_size), int(residual * cum_size)
+            except (TypeError, ValueError):
+                pass  # symbolic sizes: leave the floor alone
+            else:
+                if 0 < covered < true_extent:
+                    dim_terms[-1].pitch = (true_extent, covered)
         split_dim_terms.append(dim_terms[-1])
 
         # accumulate terms in reverse order to ensure non-increasing device strides
@@ -1283,6 +1309,10 @@ def normalize_coordinates(
             continue
         if (
             fused_term.num == 1
+            # A term whose dim is wider than its parts cover keeps its own
+            # device dim, so the strides outside it can be scaled (#6738).
+            and fused_term.pitch is None
+            and term.pitch is None
             and fused_term.var == term.var
             and fused_term.den == term.mod
             # Fusing *across* a placeholder must not change the address that
@@ -1788,12 +1818,21 @@ def align_tensors_pure(
     # create new tensors with new sizes and coordinate expressions matching new vars
     new_tensors = []
     for j, terms in enumerate(all_terms):
-        size = []
+        size: list[sympy.Expr] = []
         coordinates = []
+        # (number of device dims outside the term, true, covered) for each term
+        # whose split does not cover its dim (Term.pitch).
+        pitches: list[tuple[int, int, int]] = []
+        # Device dims read from a start a split handed to them (Term.split_start).
+        split_starts: list[int] = []
         n_stick = stick_counts[j]
-        for num, den, var, mod, dim_size, offset in [
-            astuple(term) for term in terms[:-n_stick]
-        ]:
+        for term in terms[:-n_stick]:
+            if term.pitch is not None:
+                pitches.append((len(size), *term.pitch))
+            if term.split_start:
+                split_starts.append(len(size))
+            # Term.pitch is not part of the coordinate.
+            num, den, var, mod, dim_size, offset = astuple(term)[:6]
             # for each term except last one (stick dim)
             if var is None:
                 # offset holds either 0 (broadcast/scalar dim) or an IndirectAccess
@@ -1848,13 +1887,18 @@ def align_tensors_pure(
         # multi-dim run was checked to have den == 1 per term, so ``var % dim_size``
         # is the whole coordinate.
         for num, den, var, mod, dim_size, offset in [
-            astuple(term) for term in terms[-n_stick:]
+            astuple(term)[:6] for term in terms[-n_stick:]
         ]:
             size.append(dim_size)
             coordinates.append(
                 (var % dim_size if var is not None else sympy.S.Zero) + offset
             )
-        new_tensors.append({"size": size, "coordinates": coordinates})
+        new_tensor: dict = {"size": size, "coordinates": coordinates}
+        if pitches:
+            new_tensor["pitches"] = pitches
+        if split_starts:
+            new_tensor["split_starts"] = split_starts
+        new_tensors.append(new_tensor)
 
     # decide the desired rank for all tensors
     rank = 0
@@ -1881,6 +1925,19 @@ def align_tensors_pure(
         gap = rank - len(t["size"])
         t["size"] = [sympy.S.One] * gap + t["size"]
         t["coordinates"] = [sympy.S.Zero] * gap + t["coordinates"]
+        # Every device dim outside a split that does not cover its dim gets its
+        # stride scaled by true / covered (issue #6738); see Term.pitch.
+        pitches = t.pop("pitches", None)
+        if pitches:
+            pitch_scale: dict[int, tuple[int, int]] = {}
+            for n_outer, true_extent, covered in pitches:
+                for axis in range(gap + n_outer):
+                    num, den = pitch_scale.get(axis, (1, 1))
+                    pitch_scale[axis] = (num * true_extent, den * covered)
+            t["pitch_scale"] = pitch_scale
+        split_starts = t.pop("split_starts", None)
+        if split_starts:
+            t["split_start_axes"] = frozenset(gap + axis for axis in split_starts)
 
     # ensure stick dim var occurs twice if it occurs once using a dim of size 1
     for t in new_tensors:

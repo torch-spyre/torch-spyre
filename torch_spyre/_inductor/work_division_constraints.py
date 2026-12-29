@@ -177,6 +177,7 @@ def collect_work_division_constraints(
         indirect_access_split_domains,
         plain_reduction_k_split_domains,
         overlapping_window_split_domains,
+        pitched_split_domains,
     ):
         result = constraint(ctx)
 
@@ -1479,4 +1480,86 @@ def overlapping_window_split_domains(
     }
     for var in pinned:
         allowed[var] = allowed.get(var, frozenset({ranges[var]})) & {ranges[var]}
+    return ConstraintResult(allowed_splits=allowed)
+
+
+def pitched_axes(
+    coords: list[Expr], device_size: list[int], ranges: dict[Symbol, int]
+) -> list[int]:
+    """Device axes whose stride a view's uneven split leaves short.
+
+    ``x[:256].view(4, 64, 64)`` of a ``[272, 64]`` fp32 tensor reads device
+    row ``64*g + h`` of a 272-row axis.  ``normalize_coordinates`` splits
+    that axis into ``g`` (4) and ``h`` (64), which cover 256 of its 272 rows,
+    and the backend builds every stride outside it from those sizes: the next
+    stick column is addressed 256 rows on instead of 272 (issue #6738).  No
+    in-core layout can say otherwise: 272 is not a whole number of 64-row
+    groups.  Returns the axes outside each such split, outermost first.
+    """
+    pitched: set[int] = set()
+    for axis, coordinate in enumerate(coords[:-1]):
+        terms = _ordered_affine_coordinate_terms(coordinate, ranges)
+        if not terms or len(terms) < 2 or terms[0][0] != 1:
+            continue
+        # Only a dense split, each part exactly tiling the next: a window
+        # (``2*i + k``, k in [0, 3)) overlaps instead, and is handled by
+        # overlapping_window_split_domains.
+        if any(
+            outer != inner * extent
+            for (inner, extent, _), (outer, _, _) in zip(terms, terms[1:])
+        ):
+            continue
+        if int(device_size[axis]) % terms[-1][0]:
+            pitched.update(range(axis))
+    return sorted(pitched)
+
+
+def _single_value_splits(coordinate: Expr, var: Symbol, extent: int) -> frozenset[int]:
+    """Splits of ``var`` that leave ``coordinate`` constant on every core."""
+    others = {v: 0 for v in coordinate.free_symbols if v != var}
+    values = [int(coordinate.xreplace({**others, var: i})) for i in range(extent)]
+    return frozenset(
+        s
+        for s in divisors(extent)
+        if all(
+            len(set(values[c * (extent // s) : (c + 1) * (extent // s)])) == 1
+            for c in range(s)
+        )
+    )
+
+
+def pitched_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
+    """Give each core one value of every axis a view's uneven split leaves short.
+
+    See ``pitched_axes``.  The backend builds in-core strides from the dim
+    sizes, so a core that steps across such an axis lands short of the real
+    data.  The per-core start addresses are emitted by SuperDSC from the true
+    strides (``TensorArg.pitch_scale``), so a division that keeps each of those
+    axes at a single value per core reads exactly, with no copy.  Convolution
+    and pooling describe their windows through dedicated SDSC fields.
+    """
+    if isinstance(ctx.op.data, Reduction) and ctx.op.data.reduction_type in {
+        CONV2D_FWD_OP,
+        DEPTHWISE_CONV2D_OP,
+        *POOL_OPS,
+    }:
+        return ConstraintResult()
+    ranges = {
+        v: int(concretize_expr(e))
+        for v, e in ctx.it_space.items()
+        if not getattr(e, "free_symbols", None)
+    }
+    allowed: dict[Symbol, frozenset[int]] = {}
+    for td in ctx.input_tds:
+        coords = td.device_coords
+        device_size = td.layout.device_layout.device_size
+        for axis in pitched_axes(coords, device_size, ranges):
+            coordinate = coords[axis]
+            for var in coordinate.free_symbols:
+                if var not in ranges or not _moves_coordinate(
+                    coordinate, var, ranges[var]
+                ):
+                    continue
+                splits = _single_value_splits(coordinate, var, ranges[var])
+                allowed[var] = allowed.get(var, splits) & splits
     return ConstraintResult(allowed_splits=allowed)

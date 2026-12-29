@@ -361,6 +361,14 @@ class TensorArg:
     non_unified_offset_bytes: int = 0
     stride_map: list[int] | None = None
     mask_value: float | None = None
+    # ``{device axis: (num, den)}``: scale that axis's stride by ``num / den``.
+    # Set by alignment where a view splits a device dim into parts that do not
+    # cover it (``x[:256].view(4, 64, 64)`` of a 272-row dim), so the strides
+    # built from the parts' sizes come out short (issue #6738).
+    pitch_scale: dict[int, tuple[int, int]] | None = None
+    # Device axes read whole from a start that a view's split handed them
+    # (``x[16:272].view(4, 64, 64)``); codegen keeps that start (issue #6738).
+    split_start_axes: frozenset[int] | None = None
 
 
 def is_lx_relayout_identity(
