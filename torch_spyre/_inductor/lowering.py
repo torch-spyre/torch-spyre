@@ -1989,11 +1989,12 @@ def lower_mask_by_index(values, indices, dim, fill_value):
 
 
 def _view_groups(
-    in_size: list[int], out_size: list[int]
+    in_size: list, out_size: list
 ) -> "list[tuple[list[int], list[int]]] | None":
     """The (input dims, output dims) groups that a view maps onto each other,
     size-1 dims left out: ``[272, 64] -> [4, 64, 64]`` is ``([0], [0, 1])`` and
-    ``([1], [2])``.  ``None`` when the sizes do not pair up."""
+    ``([1], [2])``.  A symbolic dim pairs only with an equal one.  ``None``
+    when the sizes do not pair up."""
     ins = [d for d, s in enumerate(in_size) if s != 1]
     outs = [d for d, s in enumerate(out_size) if s != 1]
     groups = []
@@ -2001,8 +2002,11 @@ def _view_groups(
     while i < len(ins) and k < len(outs):
         group_in, group_out = [ins[i]], [outs[k]]
         p_in, p_out = in_size[ins[i]], out_size[outs[k]]
-        while p_in != p_out:
-            if p_in < p_out:
+        while sympy.simplify(p_in - p_out) != 0:
+            a, b = _as_int(p_in), _as_int(p_out)
+            if a is None or b is None:
+                return None  # symbolic and unequal: no exact pairing
+            if a < b:
                 i += 1
                 if i == len(ins):
                     return None
@@ -2022,9 +2026,10 @@ def _view_groups(
     return groups
 
 
-def _view_splits_slice_unevenly(x, sizes) -> int | None:
-    """Whether viewing ``x`` as ``sizes`` splits a dim that ``x`` slices out of
-    its buffer into parts that do not divide the buffer's extent of that dim.
+def _cores_to_read_view_in_place(x, sizes) -> float:
+    """Cores needed to read ``x`` viewed as ``sizes`` in place, when the view
+    splits a dim ``x`` slices out of its buffer into parts that do not divide
+    the buffer's extent of that dim; 0 when the view has no such split.
 
     ``x[:256].view(4, 64, 64)`` of a ``[272, 64]`` buffer splits the 272-row dim
     into 4 groups of 64 rows.  The device layout keeps all 272 rows, and the
@@ -2033,36 +2038,39 @@ def _view_splits_slice_unevenly(x, sizes) -> int | None:
     only the parts' sizes, 4 x 64 = 256, so the backend jumps 16 rows short and
     reads those dims from the wrong rows (issue #6738).  A slice that starts
     inside a group (``x[16:272]`` of ``[320, 64]``) is read in place; only the
-    extent matters here.
+    extent matters here.  A one-stick row with nothing outside it (float16
+    ``[272, 64]``) has no jump to get wrong.
 
-    Returns the buffer dim that is split, or None.  Only a dim whose jump
-    matters is reported: another dim outside it, or a
-    row wider than one stick.  A one-stick row with nothing outside it
-    (float16 ``[272, 64]``) is read correctly as is.
+    Work division gives each core a single value of every device dim outside
+    the split (``pitched_split_domains``), and SuperDSC writes each core's
+    start address from the dim's true extent.  Every other dim of the buffer
+    counts at most once per value (a row once per stick), which bounds the
+    cores that division can need.  ``math.inf`` when no division can: the
+    split is of the stick dim, the last stick is partly filled, or a dim the
+    bound needs is symbolic.
     """
-    if not isinstance(x, ir.TensorBox):
-        return None
+    if not isinstance(x, ir.TensorBox) or not isinstance(x.data, ir.ReinterpretView):
+        return 0
     view = x.data
-    if not isinstance(view, ir.ReinterpretView):
-        return None
     try:
         base_layout = view.data.get_layout()
-        view_layout = view.get_layout()
-        base_size = [int(s) for s in base_layout.size]
-        base_stride = [int(s) for s in base_layout.stride]
-        in_size = [int(s) for s in view_layout.size]
-        in_stride = [int(s) for s in view_layout.stride]
-        out_size = [int(s) for s in sizes]
-    except (TypeError, NotImplementedError, AttributeError):
-        return None  # symbolic sizes, or no base layout
+    except (NotImplementedError, AttributeError):
+        return 0  # no base layout
+    view_layout = view.get_layout()
+    base_size, base_stride = list(base_layout.size), list(base_layout.stride)
+    in_size, in_stride = list(view_layout.size), list(view_layout.stride)
+    out_size = list(sizes)
     if out_size.count(-1) == 1:
-        known = math.prod(s for s in out_size if s != -1)
+        known = torch._inductor.utils.sympy_product(s for s in out_size if s != -1)
         if known == 0:
-            return None
-        out_size[out_size.index(-1)] = math.prod(in_size) // known
+            return 0
+        out_size[out_size.index(-1)] = (
+            torch._inductor.utils.sympy_product(in_size) // known
+        )
     groups = _view_groups(in_size, out_size)
     if groups is None:
-        return None
+        return 0
+    sizevars = V.graph.sizevars
     eps = get_elem_in_stick(base_layout.dtype)
     for group_in, group_out in groups:
         if len(group_in) != 1 or len(group_out) < 2:
@@ -2071,83 +2079,147 @@ def _view_splits_slice_unevenly(x, sizes) -> int | None:
         owners = [
             j
             for j in range(len(base_size))
-            if base_size[j] > 1 and base_stride[j] == in_stride[d]
+            if base_size[j] != 1 and sympy.simplify(base_stride[j] - in_stride[d]) == 0
         ]
         if len(owners) != 1:
-            continue  # a dim merged from several buffer dims, or ambiguous
+            continue  # ambiguous
         j = owners[0]
-        extent = base_size[j]
-        if in_size[d] == extent:
-            continue  # the whole dim: the parts cover it
-        inner = math.prod(out_size[k] for k in group_out[1:])
-        if extent % inner == 0:
-            continue  # the parts divide the dim; only the start can be off
-        for m in range(len(base_size)):
-            if m == j or base_size[m] <= 1:
-                continue
-            outside = base_stride[m] > base_stride[j]
-            wide_row = base_stride[m] == 1 and base_size[m] > eps
-            if outside or wide_row:
-                return j
-    return None
-
-
-def _cores_to_read_slice_split(x, split_dim: int) -> float:
-    """Cores needed to read an uneven split of ``x``'s buffer dim
-    ``split_dim`` (see ``_view_splits_slice_unevenly``) in place.
-
-    Work division gives each core a single value of every device dim outside
-    the split (``pitched_split_domains``), and SuperDSC writes each core's
-    start address from the dim's true extent.  Every other dim of the buffer
-    counts at most once per value (a row once per stick), which bounds the
-    cores that division can need.
-    """
-    base_layout = x.data.data.get_layout()
-    if int(base_layout.stride[split_dim]) == 1:
-        # A split of the stick dim itself: its parts are whole sticks of one
-        # device dim, which no division gives a per-core start for.
-        return math.inf
-    eps = get_elem_in_stick(base_layout.dtype)
-    cores = 1
-    for m, (size, stride) in enumerate(zip(base_layout.size, base_layout.stride)):
-        if m == split_dim:
+        size, extent = _as_int(in_size[d]), _as_int(base_size[j])
+        inner = _as_int(
+            torch._inductor.utils.sympy_product(out_size[k] for k in group_out[1:])
+        )
+        if size is None or extent is None or inner is None:
+            continue  # a symbolic split: no stride is built from a floor of it
+        if size == extent or extent % inner == 0:
+            continue  # the parts cover or divide the dim; only the start can be off
+        if size > extent:
+            # The view's dim is merged from this buffer dim and the ones
+            # outside it (x.view(270, 64)[:256] of [3, 90, 64]): not a split
+            # of one buffer dim.  Left as upstream reads it; a copy would read
+            # the merged slice wrong too.
             continue
-        if int(stride) == 1:
-            if int(size) % eps:
-                # A partly filled last stick: its per-core start is not
-                # placed from the true extent, so copy instead.
+
+        def outside(m, j=j):
+            return not sizevars.statically_known_leq(base_stride[m], base_stride[j])
+
+        others = [m for m in range(len(base_size)) if m != j and base_size[m] != 1]
+        if not any(
+            outside(m)
+            or (
+                base_stride[m] == 1
+                and not sizevars.statically_known_leq(base_size[m], eps)
+            )
+            for m in others
+        ):
+            continue  # nothing is reached by a jump over the split dim
+        if base_stride[j] == 1:
+            # A split of the stick dim itself: its parts are whole sticks of
+            # one device dim, which no division gives a per-core start for.
+            return math.inf
+        cores = 1
+        for m in others:
+            other = _as_int(base_size[m])
+            if other is None:
                 return math.inf
-            cores *= int(size) // eps
-        else:
-            cores *= int(size)
-    return cores
+            if base_stride[m] == 1:
+                if other % eps:
+                    # A partly filled last stick: its per-core start is not
+                    # placed from the true extent.
+                    return math.inf
+                other //= eps
+            cores *= other
+        return cores
+    return 0
 
 
-@register_spyre_lowering(torch.ops.aten.view.default, type_promotion_kind=None)
-def view(x, sizes):
-    # Upstream reads the view in place.  When it splits a sliced dim into parts
-    # that do not divide the buffer's extent of it, copy the slice into a
-    # buffer of its own first: there the parts cover the dim exactly
-    # (issue #6738).
-    # Enough cores read it in place, one device column per core
-    # (pitched_split_domains); otherwise copy.
-    split_dim = _view_splits_slice_unevenly(x, sizes)
-    if (
-        split_dim is not None
-        and _cores_to_read_slice_split(x, split_dim) > config.sencores
-    ):
-        x = _dense_copy(x)
-    return lowering.view(x, sizes)
+# Views that a read of an uneven slice split may pass through on its way to
+# the op that reads it.
+_VIEW_OPS = {
+    torch.ops.aten.view.default,
+    torch.ops.aten._unsafe_view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.alias.default,
+    torch.ops.aten.permute.default,
+    torch.ops.aten.transpose.int,
+    torch.ops.aten.t.default,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+}
+# Reductions and scans that keep a single-axis form: one split reduction var,
+# which pitched_split_domains may split.
+_ONE_AXIS_REDUCTIONS = {
+    torch.ops.aten.sum.dim_IntList,
+    torch.ops.aten.mean.dim,
+    torch.ops.aten.amax.default,
+    torch.ops.aten.amin.default,
+    torch.ops.aten.prod.dim_int,
+    torch.ops.aten.cumsum.default,
+    torch.ops.aten.max.dim,
+    torch.ops.aten.min.dim,
+}
+
+
+def _reads_split_in_place(node) -> bool:
+    """Whether every op that reads ``node`` can keep one value of each dim
+    outside an uneven split per core (``pitched_split_domains``).
+
+    Pointwise ops, copies and single-axis reductions can.  A multi-axis
+    reduction pins all its reduction vars to one core, a convolution or pool
+    describes its window through fields of its own, and a mutation writes
+    through the view: those, and any op not listed here, get a copy.
+    """
+    for user in node.users:
+        if user.op == "output":
+            continue
+        target = user.target
+        if user.op != "call_function":
+            return False
+        if target in _VIEW_OPS:
+            if not _reads_split_in_place(user):
+                return False
+            continue
+        if torch.Tag.pointwise in getattr(target, "tags", ()):
+            schema = getattr(target, "_schema", None)
+            if schema is not None and schema.is_mutable:
+                return False
+            continue
+        if target in (
+            torch.ops.aten.clone.default,
+            torch.ops.aten._to_copy.default,
+        ):
+            continue
+        if target in _ONE_AXIS_REDUCTIONS:
+            dims = user.args[1] if len(user.args) > 1 else user.kwargs.get("dim")
+            if isinstance(dims, int) or (
+                isinstance(dims, (list, tuple)) and len(dims) == 1
+            ):
+                continue
+        return False
+    return True
 
 
 @register_spyre_lowering(torch.ops.aten._unsafe_view.default, type_promotion_kind=None)
-def _unsafe_view(x, sizes):
-    return view(x, sizes)
-
-
 @register_spyre_lowering(torch.ops.aten.reshape.default, type_promotion_kind=None)
-def reshape(x, sizes):
-    return view(x, sizes)
+@register_spyre_lowering(torch.ops.aten.view.default, type_promotion_kind=None)
+def view(x, sizes):
+    # Upstream reads the view in place.  When it splits a sliced dim into parts
+    # that do not divide the buffer's extent of it, read it in place only when
+    # enough cores can each take one device column (pitched_split_domains) and
+    # every reader can be divided that way; otherwise copy the slice into a
+    # buffer of its own first, where the parts cover the dim (issue #6738).
+    cores = _cores_to_read_view_in_place(x, sizes)
+    if cores:
+        node = V.graph.current_node
+        if (
+            cores > config.sencores
+            or node is None
+            or node.target not in _VIEW_OPS
+            or not _reads_split_in_place(node)
+        ):
+            x = _dense_copy(x)
+    return lowering.view(x, sizes)
 
 
 @register_spyre_lowering(torch.ops.aten.clone.default, type_promotion_kind=None)

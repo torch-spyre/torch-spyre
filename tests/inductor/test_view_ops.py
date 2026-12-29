@@ -3015,6 +3015,26 @@ def test_reshape_of_stick_slice_of_merged_view_6738(shape, dtype, h, c):
             lambda t: t[:256].view(4, 64, 100) * 2,
             id="partial_stick_100_f16",
         ),
+        # A reduction over several axes, or a scan, cannot give each core one
+        # device column: the slice is copied first.
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).sum((1, 2)),
+            id="sum_two_axes_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).sum((0, 2)),
+            id="sum_outer_axes_f32",
+        ),
+        pytest.param(
+            (272, 64),
+            torch.float32,
+            lambda t: t[:256].view(4, 64, 64).cumsum(-1),
+            id="cumsum_last_f32",
+        ),
         # Two split views of the same buffer, and a permute after the split.
         pytest.param(
             (272, 64),
@@ -3035,6 +3055,18 @@ def test_consumers_of_reshape_of_slice_6738(shape, dtype, fn):
     compare_with_cpu(
         fn, _rows(shape, dtype), atol=0, rtol=0, run_compile=True, run_eager=False
     )
+
+
+def test_conv_of_reshape_of_slice_6738():
+    """A convolution reading an uneven split of a slice is given a copy (#6738)."""
+    x = torch.randint(-2, 3, (272, 128)).to(torch.float16)
+    w = torch.randint(-1, 2, (4, 4, 3, 3)).to(torch.float16)
+
+    def fn(t, w):
+        return torch.nn.functional.conv2d(t[:256].view(1, 4, 64, 128), w)
+
+    # Small integers: every product and sum is exact in float16.
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
 
 
 @pytest.mark.parametrize(

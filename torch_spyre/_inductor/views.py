@@ -1933,7 +1933,10 @@ def align_tensors_pure(
             for n_outer, true_extent, covered in pitches:
                 for axis in range(gap + n_outer):
                     num, den = pitch_scale.get(axis, (1, 1))
-                    pitch_scale[axis] = (num * true_extent, den * covered)
+                    num, den = num * true_extent, den * covered
+                    # Lowest terms: the scale is part of the kernel identity.
+                    g = math.gcd(num, den)
+                    pitch_scale[axis] = (num // g, den // g)
             t["pitch_scale"] = pitch_scale
         split_starts = t.pop("split_starts", None)
         if split_starts:

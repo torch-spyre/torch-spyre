@@ -443,12 +443,21 @@ whole number of 64-row groups (issue #6738). Each core's start address is
 exact, though, and SuperDSC writes it from the axis's true extent
 (`TensorArg.pitch_scale`). So the planner gives each core a single value of
 every device dimension outside such a split. Here that is one stick column
-per core, and no core steps across the short stride. When the core budget
-cannot cover that (a single core, or more stick columns than cores), the last
-stick column is only partly filled, or the split is of the stick dimension
-itself, the `view`/`reshape` lowering copies
-the slice into a buffer of its own first, where the parts cover the
-dimension exactly.
+per core, and no core steps across the short stride. The rule covers the
+op's output as well as its inputs. The `view`/`reshape` lowering copies the
+slice into a buffer of its own first, where the parts cover the dimension
+exactly, when:
+
+- the core budget cannot cover that (a single core, or more stick columns
+  than cores);
+- the last stick column is only partly filled;
+- the split is of the stick dimension itself, or a dimension the core count
+  depends on is symbolic;
+- a reader of the view cannot be divided that way. Pointwise ops, copies and
+  single-axis reductions or scans can. A reduction over several axes cannot,
+  because `plain_reduction_k_split_domains` keeps all its reduction variables
+  on one core, and neither can a convolution or pool, which describe their
+  windows through fields of their own.
 
 :::{admonition} What gets written to `iteration_space_ownership`
 :class: note

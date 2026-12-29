@@ -27,6 +27,7 @@ every rule.
 """
 
 import dataclasses
+import functools
 import math
 import typing
 
@@ -1514,17 +1515,19 @@ def pitched_axes(
     return sorted(pitched)
 
 
+@functools.lru_cache(maxsize=1024)
 def _single_value_splits(coordinate: Expr, var: Symbol, extent: int) -> frozenset[int]:
-    """Splits of ``var`` that leave ``coordinate`` constant on every core."""
+    """Splits of ``var`` that leave ``coordinate`` constant on every core.
+
+    Cached: work division collects constraints many times per op.
+    """
     others = {v: 0 for v in coordinate.free_symbols if v != var}
     values = [int(coordinate.xreplace({**others, var: i})) for i in range(extent)]
+    # Positions where the coordinate changes; a split keeps it constant on
+    # every core when each change falls on a core boundary.
+    changes = [i for i in range(1, extent) if values[i] != values[i - 1]]
     return frozenset(
-        s
-        for s in divisors(extent)
-        if all(
-            len(set(values[c * (extent // s) : (c + 1) * (extent // s)])) == 1
-            for c in range(s)
-        )
+        s for s in divisors(extent) if all(i % (extent // s) == 0 for i in changes)
     )
 
 
@@ -1536,7 +1539,8 @@ def pitched_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
     data.  The per-core start addresses are emitted by SuperDSC from the true
     strides (``TensorArg.pitch_scale``), so a division that keeps each of those
     axes at a single value per core reads exactly, with no copy.  Convolution
-    and pooling describe their windows through dedicated SDSC fields.
+    and pooling describe their windows through dedicated SDSC fields; the
+    view lowering copies the slice for them.
     """
     if isinstance(ctx.op.data, Reduction) and ctx.op.data.reduction_type in {
         CONV2D_FWD_OP,
@@ -1550,7 +1554,9 @@ def pitched_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
         if not getattr(e, "free_symbols", None)
     }
     allowed: dict[Symbol, frozenset[int]] = {}
-    for td in ctx.input_tds:
+    # The output too: a write through an uneven split (the slice_scatter of an
+    # in-place op on the view) steps across the same short stride.
+    for td in [ctx.output_td, *ctx.input_tds]:
         coords = td.device_coords
         device_size = td.layout.device_layout.device_size
         for axis in pitched_axes(coords, device_size, ranges):
