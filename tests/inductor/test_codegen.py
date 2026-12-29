@@ -15,6 +15,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import sympy
 import torch
 from torch._inductor.exc import InductorError
@@ -49,7 +50,7 @@ from torch_spyre._inductor.op_spec_validation import (
     OpSpecValidationError,
     check_staggered_stick_reduction,
 )
-from utils_inductor import mock_backend_compiler, total_core_split
+from utils_inductor import expects_raise, mock_backend_compiler, total_core_split
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 
 
@@ -442,6 +443,51 @@ class TestOverlappingWindowCoreOffsets(InductorTestCase):
                         ),
                         8 * 64,
                     )
+
+
+class TestSubStickSliceStart(InductorTestCase):
+    """Per-core start of a stick dim split below one stick (core_idx_to_slice_offset)."""
+
+    @staticmethod
+    def _offset(size, slices, slice_idx, span, is_index, stick=32):
+        dim = sympy.Symbol("e")
+        arg = SimpleNamespace(
+            offsets={},
+            strides={dim: span},
+            scales={dim: 1},
+            layout="index",
+            is_index_tensor=is_index,
+        )
+        sdsc = SimpleNamespace(
+            work_slices={dim: slices},
+            iteration_space={dim: size},
+            layouts={"index": {"stick_dim_order": [dim], "stick_size": [stick]}},
+        )
+        return core_idx_to_slice_offset(arg, {str(dim): slice_idx}, sdsc)
+
+    def test_index_split_below_one_stick_starts_at_its_first_entry(self):
+        """136 entries in five sticks 256 apart, 8 per core: core 5 starts at
+        entry 40, element 8 of the second stick."""
+        self.assertEqual(self._offset(136, 17, 5, 5 * 256, is_index=True), 264)
+
+    @expects_raise
+    def test_sub_stick_split_of_another_tensor_raises(self):
+        for size, slices in ((64, 4), (100, 3)):
+            with self.subTest(size=size, slices=slices):
+                with pytest.raises(
+                    NotImplementedError, match="sub-stick split of non-index dim"
+                ):
+                    self._offset(size, slices, 1, 4 * 64, is_index=False)
+
+    @expects_raise
+    def test_index_split_into_uneven_slices_raises(self):
+        with pytest.raises(NotImplementedError, match="in 3 uneven slices"):
+            self._offset(136, 3, 1, 5 * 256, is_index=True)
+
+    @expects_raise
+    def test_index_sticks_not_evenly_spaced_raise(self):
+        with pytest.raises(NotImplementedError, match="span 1001 over 5 sticks"):
+            self._offset(136, 17, 1, 1001, is_index=True)
 
 
 class TestTiledAwayPhysicalAxis(InductorTestCase):

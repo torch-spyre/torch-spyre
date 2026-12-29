@@ -229,7 +229,7 @@ def _sub_stick_slice_start(
     per_core, uneven = divmod(size, num_slices)
     sub_stick = per_core % stick != 0
     if not arg.is_index_tensor:
-        if sub_stick and not uneven:
+        if sub_stick:
             # TODO: only an indirect index is split below one stick today; check
             # that the backend reads such a slice of another tensor the same way.
             raise NotImplementedError(f"sub-stick split of non-index dim {dim}")
