@@ -812,6 +812,9 @@ def _rows_to_tiles(rows: torch.Tensor, tile_shape: tuple[int, ...]) -> torch.Ten
     symbolic leading extent `reshape` and `view` add `Ne(count, 1)`. The strides
     are the contiguous ones of `tile_shape`, which hold because `rows` is
     contiguous, checked without installing a guard.
+
+    The result is a view, so a second compiled function cannot loop over it yet
+    (#7279), and a second loop over its tile axis in the same graph fails (#7284).
     """
     strides = [1] * len(tile_shape)
     for d in range(len(tile_shape) - 2, -1, -1):
@@ -1152,6 +1155,8 @@ def for_each_tile(
         )
     )
 
+    # TODO(#7535): remove this path if the stacked output is laid out with the
+    # tile axis outermost.
     def _as_rows(t):
         if (
             t.ndim < 3
