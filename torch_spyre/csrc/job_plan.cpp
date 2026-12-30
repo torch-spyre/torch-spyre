@@ -154,7 +154,6 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
                                    const SpyreStream& stream) const {
   std::vector<const flex::CompositeAddress*> tensor_allocs;
   if (bind_io_addresses_) {
-    tensor_allocs.reserve(ctx.inputs_outputs.size());
     for (auto& tensor : ctx.inputs_outputs) {
       tensor_allocs.push_back(get_composite_address(tensor));
     }
