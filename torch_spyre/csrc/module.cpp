@@ -1116,10 +1116,13 @@ PYBIND11_MODULE(_C, m) {
   m.def(
       "launch_jobplan",
       [](const spyre::JobPlan& job_plan, const std::vector<at::Tensor>& args,
-         const spyre::SymbolicArgPayload& symbolic_args) {
+         const std::shared_ptr<spyre::SymbolicArgPayload>& symbolic_args) {
         spyre::launchJobPlan(job_plan, args, symbolic_args);
       },
-      py::arg("job_plan"), py::arg("args"), py::arg("symbolic_args"),
+      py::arg("job_plan"), py::arg("args"),
+      // none(false): None must not reach C++ as a null payload; it falls
+      // through to the list overload, which rejects it as before.
+      py::arg("symbolic_args").none(false),
       "Launch a prepared JobPlan with a payload bound once by "
       "SymbolicArgPayload(...). Same semantics as the list form.");
   // Bind the current-stream overload (resolves the current stream internally).

@@ -325,13 +325,17 @@ class SymbolicArgPayload {
   }
 
   /// The shared empty payload (legacy address loop), for callers with none.
-  static const SymbolicArgPayload& none();
+  static const std::shared_ptr<const SymbolicArgPayload>& none();
 
  private:
   std::vector<SymbolicArg> args_;
   std::optional<size_t> loop_slot_;
   int64_t loop_max_count_ = 0;
 };
+
+/// Shared, read-only ownership of a bound payload. The runner's Python object
+/// holds one reference; a launch holds another for as long as it needs it.
+using SymbolicArgPayloadPtr = std::shared_ptr<const SymbolicArgPayload>;
 
 /**
  * @brief Context passed to JobPlanStep::construct() at launch time
@@ -347,23 +351,23 @@ struct LaunchContext {
   const std::vector<at::Tensor>& inputs_outputs;
 
   /**
-   * @brief Per-argument typed symbolic payload (may be empty), bound by the
-   * caller and borrowed for this launch only.
+   * @brief Per-argument typed symbolic payload (may be empty, never null),
+   * bound by the caller and shared with this launch.
    *
    * When non-empty, JobPlanStepHostCompute::construct uses its args() to
    * drive Case 3 resolution instead of the legacy tensor-iteration loop.
    * Each entry maps one correction-vector slot to a tensor and a resolution
    * kind.  The vector is consumed positionally: slot i ↔ symbolic.args()[i].
    *
-   * Steps read it synchronously inside construct(); nothing may keep a
-   * pointer or reference to it past SpyreStream::launch (it is the caller's,
-   * and may be freed afterwards).
+   * Steps read it synchronously inside construct() today. The launch shares
+   * ownership, so a step that must use the payload after construct() returns
+   * (an async closure) copies this pointer instead of keeping a reference.
    *
    * Empty means "use today's behavior" — the legacy loop over all context
    * tensors, treating each as an address source.  This preserves back-compat
    * for existing callers that pass no payload.
    */
-  const SymbolicArgPayload& symbolic;
+  SymbolicArgPayloadPtr symbolic;
   bool batch_program_corrections = false;
   std::vector<flex::ProgramCorrection> program_corrections;
 

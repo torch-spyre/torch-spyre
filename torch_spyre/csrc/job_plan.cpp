@@ -296,8 +296,9 @@ SymbolicArgPayload::SymbolicArgPayload(std::vector<SymbolicArg> args)
   }
 }
 
-const SymbolicArgPayload& SymbolicArgPayload::none() {
-  static const SymbolicArgPayload kNone{std::vector<SymbolicArg>{}};
+const std::shared_ptr<const SymbolicArgPayload>& SymbolicArgPayload::none() {
+  static const std::shared_ptr<const SymbolicArgPayload> kNone =
+      std::make_shared<SymbolicArgPayload>(std::vector<SymbolicArg>{});
   return kNone;
 }
 
@@ -323,12 +324,12 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // loops the backend keeps is its own choice, so the compiler marks the
   // argument only when no loop at all encloses the dimension's loops
   // (outermost_loop), and an argument without the mark stays whole.
-  const std::optional<size_t> slot_opt = ctx.symbolic.loop_slot();
+  const std::optional<size_t> slot_opt = ctx.symbolic->loop_slot();
   if (!slot_opt) {
     return false;
   }
   const size_t slot = *slot_opt;
-  const SymbolicArg& arg = ctx.symbolic.args()[slot];
+  const SymbolicArg& arg = ctx.symbolic->args()[slot];
   if (static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
     return false;
   }
@@ -341,7 +342,7 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // launch, so this equals dim / G. Using the device's own formula keeps the
   // two from drifting: an upload that rounded down while the device rounded
   // up would leave the last trip reading a copy this launch did not send.
-  const int64_t max_count = ctx.symbolic.loop_max_count();
+  const int64_t max_count = ctx.symbolic->loop_max_count();
   const int64_t count = std::min(
       (tensor.size(arg.dim_index) + arg.granularity - 1) / arg.granularity,
       max_count);
@@ -453,9 +454,9 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // Cases 1 and 2 need no address args, input_buffer_ and ishape_ carry
   // the distinction into HostComputeParams directly.
   if (input_buffer_ == nullptr && !(ishape_.size() == 1 && ishape_[0] == 0)) {
-    if (!ctx.symbolic.empty()) {
+    if (!ctx.symbolic->empty()) {
       // Case 3a: typed symbolic args — delegate to resolveSymbolicArgs.
-      args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic.args());
+      args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic->args());
       symbolic = true;
     } else {
       // Case 3b: legacy: one Address arg per context tensor in order.
