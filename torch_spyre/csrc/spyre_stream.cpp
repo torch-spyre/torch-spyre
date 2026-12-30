@@ -404,6 +404,12 @@ SpyreStreamError SpyreStream::getError() const {
                                                  : SpyreStreamError::Success;
 }
 
+void SpyreStream::copyRawToHost(void* host,
+                                const flex::CompositeAddress& range) const {
+  copyAsyncImpl(host, range.total_size(), &range, /*dci=*/nullptr,
+                /*host2device=*/false);
+}
+
 void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                                 const flex::CompositeAddress* device_address,
                                 const DataConversionInfo* dci, bool host2device,
