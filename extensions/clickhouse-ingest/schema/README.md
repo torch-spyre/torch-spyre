@@ -53,6 +53,7 @@ Applying them in filename order works from an empty database.
 | `90-bench-span-values.sql` | OPTIONAL: `bench_span_values`, `mv_bench_span_values`, `v_bench_spans_fast` (an insert-triggered copy of the unnested spans) | 30, 83, 87 |
 | `92-gh-pull-requests.sql` | `gh_pull_requests`, `gh_fetch_status`, `v_gh_pr_merged_monthly`, `v_gh_pr_velocity_monthly`, `v_gh_pr_open_truncations` (PR facts of the tracked component repos, written by `gh_prs`) | — |
 | `93-gh-pr-views.sql` | `v_gh_pr_created_monthly`, `v_gh_pr_first_review_monthly` (PRs by creation month; hours from creation to first review, human cut and all) | 92 |
+| `94-ci-relay-events.sql` | `ci_relay_events` (append-only cross-repo CI relay events: dispatches, gate rejections, build stages, results; joins `pipeline_runs` on `run_key`), `v_ci_relay_state`, `v_crcr_dispatch_weekly`, `v_crcr_results_weekly`, `v_crcr_merged_to_main_monthly`, `v_crcr_pr_latest` | — |
 
 ### Tests executed per month (10)
 
