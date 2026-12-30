@@ -961,7 +961,9 @@ def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(
     )
 
 
-def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_drop(tmp_path, db):
+def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_drop(
+    tmp_path, db
+):
     """Throttling, the cgroup budget and pinning are in each repeat's props, and props reach
     ClickHouse through benchmark_runs alone -- which env_only does not write. Read from prod
     spyre_v2 on 30 Dec 2026: of 14 torch-spyre and 12 hf-adapters x86_64 bench runs on the xml
@@ -975,7 +977,9 @@ def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_
              "run.exec.pinning_violations": "0", "run.exec.cpu_set_source": "",
              "run.clean.exclusive": "enforced"}  # fmt: skip
     res = result(run_props={"run.purpose": "nightly", **probe})
-    rep = ingest(seal(tmp_path, run_dir(tmp_path, res)), trust="ci", bench_env_only=True)
+    rep = ingest(
+        seal(tmp_path, run_dir(tmp_path, res)), trust="ci", bench_env_only=True
+    )
     assert rep["status"] == "environment" and rep["benchmark_runs"] == 0
     (row,) = db.rows("SELECT clean FROM run_placements ORDER BY repeat LIMIT 1")
     got = row[0]
@@ -985,8 +989,12 @@ def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_
     assert "cpu_set_source" not in got, "an empty reading is not a reading"
     # The bundle's own clean object is the direct reading, so it wins where both name a key: the
     # repeat declares `observed` (stored as the trust allows) against the prop's `enforced`.
-    assert got["exclusive"] != "enforced", "the clean object outranks the same reading as a prop"
-    assert "purpose" not in got and "trust" not in got, "only the probe block is carried"
+    assert got["exclusive"] != "enforced", (
+        "the clean object outranks the same reading as a prop"
+    )
+    assert "purpose" not in got and "trust" not in got, (
+        "only the probe block is carried"
+    )
 
 
 def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_path, db):
