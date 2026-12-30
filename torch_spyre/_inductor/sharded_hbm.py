@@ -78,16 +78,69 @@ from torch._inductor.ir import (
     ReinterpretView,
 )
 from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from . import config
 from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .loop_node import all_ops
-from .pass_utils import op_read_writes
+from .pass_utils import concretize_expr, declared_dims_in, op_read_writes
 from .views import compute_coordinates
 from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
+
+
+def _concretize_size_expr(expr: object) -> int:
+    """Concrete extent for one planning or codegen boundary.
+
+    A dimension made symbolic by ``mark_dynamic`` or auto-dynamic (no declared
+    range) resolves to this compile's hint, as layout propagation and SDSC
+    codegen already resolve it; the Spyre layout guard in the compile guard
+    (including the sharding key's shard byte size) recompiles every size, so a
+    binary built for one size is never reused for another. Declared dynamic
+    dimensions are rejected by the planner before reaching here. An unbacked
+    symbol (data-dependent shape) has no compile-time size: ``concretize_expr``
+    would silently resolve it to ``unbacked_symint_fallback`` (8192), so it
+    fails closed here instead.
+    """
+    unbacked = free_unbacked_symbols(expr)
+    if unbacked:
+        raise Unsupported(
+            f"non-unified kernels cannot resolve unbacked symbol(s) "
+            f"{sorted(map(str, unbacked))} in {expr}; a non-shard dynamic "
+            "dimension must be a backed size from mark_dynamic or auto-dynamic"
+        )
+    return concretize_expr(expr)
+
+
+def _concrete_size(size: Sequence) -> list[int]:
+    """Concrete extents for a planning or codegen boundary (see the helper)."""
+    return [_concretize_size_expr(s) for s in size]
+
+
+def _same_extent(a: object, b: object) -> bool:
+    """Whether two extents (int or sympy expression) denote the same size.
+
+    The same dynamic size symbol reaches the planner with different sympy
+    assumptions from different sources (``op.get_size()``, a dependency range,
+    a layout), so an undeclared symbol is compared at the value it resolves to
+    (the compile's size hint) after direct symbolic equality. An unbacked
+    symbol has no resolved size and raises (see ``_concretize_size_expr``).
+    """
+    a, b = sympy.sympify(a), sympy.sympify(b)
+    if free_unbacked_symbols(a) or free_unbacked_symbols(b):
+        raise Unsupported(
+            f"non-unified kernels cannot compare extents depending on unbacked "
+            f"symbol(s): {a} vs {b}"
+        )
+    if a == b:
+        return True
+    try:
+        return _concretize_size_expr(a) == _concretize_size_expr(b)
+    except (TypeError, ValueError):
+        # Not a resolvable extent (no hint in this context): not equal.
+        return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -216,7 +269,7 @@ def combine_placements(
 def _local_layout(size: list[int], dtype: torch.dtype, placement: ShardedPlacement):
     from torch_spyre._C import SpyreTensorLayout
 
-    local = list(size)
+    local = _concrete_size(size)
     local[placement.shard_dim] //= placement.num_shards
     return SpyreTensorLayout(local, dtype)
 
@@ -315,8 +368,18 @@ def shard_box_offset_bytes(
 
     0 for a read without a constant term (every whole-operand read).
     """
-    symbols = sorted(index.free_symbols, key=str)
-    const = sympy.expand(index - sum(index.coeff(sym) * sym for sym in symbols))
+    # Size symbols can appear in the index's coefficients (a dynamic non-shard
+    # dim); only the iteration symbols' linear terms are removed to read the
+    # start offset, so a start that depends on a size symbol stays symbolic and
+    # is rejected, as does any non-affine term.
+    size_names = {
+        str(s) for n in size for s in getattr(sympy.sympify(n), "free_symbols", ())
+    }
+    loop_syms = [s for s in index.free_symbols if str(s) not in size_names]
+    size = _concrete_size(size)
+    const = sympy.expand(
+        index - sum(index.coeff(sym) * sym for sym in sorted(loop_syms, key=str))
+    )
     if not const.is_Integer or const.free_symbols:
         raise Unsupported(
             f"{name}: non-unified kernels need an affine read of sharded "
@@ -411,6 +474,7 @@ def _check_shard_layout(
     """
     from torch_spyre._C import SpyreTensorLayout
 
+    size = _concrete_size(size)
     local_size = list(size)
     local_size[placement.shard_dim] //= placement.num_shards
     global_dev = list(SpyreTensorLayout(size, dtype).device_size)
@@ -618,7 +682,8 @@ def _reduced_input_dims(
         matches = [
             sym
             for sym, rng in read.ranges.items()
-            if read.index.coeff(sym) == strides[d] and int(rng) == extent
+            if _same_extent(read.index.coeff(sym), strides[d])
+            and _same_extent(rng, extent)
         ]
         if len(matches) != 1:
             raise Unsupported(
@@ -804,15 +869,15 @@ def _plan_row_parallel_matmul(
     n = placements[0].num_shards
     per_read = []
     contraction_syms: set[sympy.Symbol] = set()
-    contraction_extents: set[int] = set()
+    contraction_extents: set = set()
     for read, placement in zip(reads, placements):
-        in_size = [int(s) for s in graph.get_buffer(read.name).get_size()]
+        in_size = list(graph.get_buffer(read.name).get_size())
         s = placement.shard_dim
         reduced, _, dim_symbol = _reduced_input_dims(name, read, write, in_size, True)
         if reduced != [s]:
             return False
         contraction_syms.add(dim_symbol[s])
-        contraction_extents.add(in_size[s])
+        contraction_extents.add(sympy.sympify(in_size[s]))
         per_read.append((read, in_size, placement))
     # Defense in depth on the extents, currently unreachable through the
     # symbols check: the symbol match requires each contraction symbol's
@@ -828,7 +893,7 @@ def _plan_row_parallel_matmul(
                 f"dtype; got {graph.get_buffer(read.name).get_dtype()} -> "
                 f"{op.get_dtype()}"
             )
-        if in_size[placement.shard_dim] % placement.num_shards:
+        if _concrete_size(in_size)[placement.shard_dim] % placement.num_shards:
             raise Unsupported(
                 f"{name}: non-unified kernels need the shard dim to divide evenly"
             )
@@ -959,7 +1024,9 @@ def _plan_shard_local_reduction(
     name = op.get_name()
     _check_reduction_family(name, op.data, len(reads), unsharded_reads)
     s = placement.shard_dim
-    out_size = [int(s) for s in op.get_size()]
+    # Sizes stay symbolic for the stride/extent identification below and are
+    # concretized only where a layout or byte count is built.
+    out_size = list(op.get_size())
     # Per-read dim/symbol analysis over the shared iteration space: the write
     # index carries the kept symbols of every read, so each read's dims are
     # identified against it separately. TODO(#7023): share one symbol finder
@@ -967,13 +1034,13 @@ def _plan_shard_local_reduction(
     per_read = []
     for read in reads:
         in_buf = graph.get_buffer(read.name)
-        in_size = [int(s) for s in in_buf.get_size()]
+        in_size = list(in_buf.get_size())
         if in_buf.get_dtype() != op.get_dtype():
             raise Unsupported(
                 f"{name}: non-unified kernels need operands and result of one "
                 f"dtype; got {in_buf.get_dtype()} -> {op.get_dtype()}"
             )
-        if in_size[s] % placement.num_shards:
+        if _concrete_size(in_size)[s] % placement.num_shards:
             raise Unsupported(
                 f"{name}: non-unified kernels need the shard dim to divide evenly"
             )
@@ -1000,11 +1067,11 @@ def _plan_shard_local_reduction(
                 f"{name}: non-unified kernels need operands and result of one "
                 f"dtype; got {buf.get_dtype()} -> {op.get_dtype()}"
             )
-    shard_extents = {in_size[s] for _, in_size, _, _, _ in per_read}
+    shard_extents = {sympy.sympify(in_size[s]) for _, in_size, _, _, _ in per_read}
     if len(shard_extents) != 1:
         raise Unsupported(
             f"{name}: non-unified kernels need every operand's shard dim to "
-            f"have the same extent; got {sorted(shard_extents)}"
+            f"have the same extent; got {sorted(map(str, shard_extents))}"
         )
     if any(s not in kept for _, _, _, kept, _ in per_read):
         if unsharded_reads and _mm_family(op.data):
@@ -1087,12 +1154,31 @@ def _plan_shard_local_reduction(
                 )
         # Defense in depth (no known failing case): an indirect read's
         # index can carry symbols from outside the iteration space; the
-        # pointwise path's replica check rejects those, so does this.
-        if not dep.index.free_symbols <= set(dep.ranges):
+        # pointwise path's replica check rejects those, so does this. Size
+        # symbols appear in the index as stride coefficients when a
+        # non-shard dim is dynamic, so they are not foreign symbols.
+        size_names = {
+            str(s)
+            for rng in dep.ranges.values()
+            for s in getattr(sympy.sympify(rng), "free_symbols", ())
+        }
+        replica_buf = graph.get_buffer(dep.name)
+        if replica_buf is not None:
+            size_names |= {
+                str(s)
+                for extent in replica_buf.get_size()
+                for s in getattr(sympy.sympify(extent), "free_symbols", ())
+            }
+        foreign = [
+            s
+            for s in dep.index.free_symbols
+            if s not in dep.ranges and str(s) not in size_names
+        ]
+        if foreign:
             raise Unsupported(
                 f"{name}: non-unified reductions read an unsharded operand "
                 f"({dep.name}) only through the kernel's own iteration "
-                "variables (no indirect reads)"
+                f"variables (no indirect reads; got {sorted(map(str, foreign))})"
             )
     _, in_size, reduced, _, _ = per_read[0]
     # Output position of the shard dim: kept dims appear in the write index
@@ -1102,7 +1188,7 @@ def _plan_shard_local_reduction(
     out_dims = [
         d
         for d, extent in enumerate(out_size)
-        if out_strides[d] == coeff and extent == in_size[s]
+        if _same_extent(out_strides[d], coeff) and _same_extent(extent, in_size[s])
     ]
     if len(out_dims) != 1:
         raise Unsupported(
@@ -1204,12 +1290,12 @@ def _require_replica_read(
     in the graph (test_permuted_unsharded_operand_fails_at_compile).
     """
     buf = graph.get_buffer(dep.name)
-    shape = [int(s) for s in buf.get_size()] if buf is not None else None
+    shape = list(buf.get_size()) if buf is not None else None
     if (
         shape is None
         or len(shape) > len(size)
         or any(
-            got not in (1, want)
+            not _same_extent(got, 1) and not _same_extent(got, want)
             for got, want in zip(shape, size[len(size) - len(shape) :])
         )
         or not dep.index.free_symbols <= write.index.free_symbols
@@ -1245,12 +1331,12 @@ def _plain_pointwise_index(
     strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
     dim_symbol: dict[int, sympy.Symbol] = {}
     for d, extent in enumerate(size):
-        if extent == 1:
+        if _same_extent(extent, 1):
             continue
         matches = [
             sym
             for sym, rng in ranges.items()
-            if index.coeff(sym) == strides[d] and int(rng) == extent
+            if _same_extent(index.coeff(sym), strides[d]) and _same_extent(rng, extent)
         ]
         if len(matches) != 1:
             raise Unsupported(
@@ -1262,7 +1348,16 @@ def _plain_pointwise_index(
     expected = sympy.Integer(0)
     for d, sym in dim_symbol.items():
         expected = expected + strides[d] * sym
-    if index != expected or index.free_symbols != set(dim_symbol.values()):
+    walked = sorted(set(index.free_symbols) & set(ranges), key=str)
+    residual = sympy.expand(index - sum(index.coeff(sym) * sym for sym in walked))
+    if (
+        residual != 0
+        or set(walked) != set(dim_symbol.values())
+        or len(set(dim_symbol.values())) != len(dim_symbol)
+        or not all(
+            _same_extent(index.coeff(sym), strides[d]) for d, sym in dim_symbol.items()
+        )
+    ):
         raise Unsupported(
             f"{name}: non-unified kernels need the {what} of a pointwise op "
             f"to be the plain contiguous walk of its own shape {size}, not a "
@@ -1293,12 +1388,12 @@ def _box_pointwise_index(
     strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
     dim_symbol: dict[int, sympy.Symbol] = {}
     for d, extent in enumerate(box):
-        if extent == 1:
+        if _same_extent(extent, 1):
             continue
         matches = [
             sym
             for sym, rng in ranges.items()
-            if index.coeff(sym) == strides[d] and int(rng) == extent
+            if _same_extent(index.coeff(sym), strides[d]) and _same_extent(rng, extent)
         ]
         if len(matches) != 1:
             raise Unsupported(
@@ -1310,14 +1405,19 @@ def _box_pointwise_index(
     walk = sympy.Integer(0)
     for d, sym in dim_symbol.items():
         walk = walk + strides[d] * sym
-    offset = sympy.expand(index - walk)
+    walked = sorted(set(index.free_symbols) & set(ranges), key=str)
+    offset = sympy.expand(index - sum(index.coeff(sym) * sym for sym in walked))
+    concrete_size = _concrete_size(size)
     starts: list[int] = []
     if offset.is_Integer and int(offset) >= 0:
-        starts = _split_start(int(offset), size)
+        starts = _split_start(int(offset), concrete_size)
     if (
         not starts
-        or index.free_symbols != set(dim_symbol.values())
-        or any(st + e > n for st, e, n in zip(starts, box, size))
+        or set(walked) != set(dim_symbol.values())
+        or len(set(dim_symbol.values())) != len(dim_symbol)
+        or any(
+            st + e > n for st, e, n in zip(starts, _concrete_size(box), concrete_size)
+        )
     ):
         raise Unsupported(
             f"{name}: non-unified kernels need the {what} of a pointwise op "
@@ -1345,8 +1445,10 @@ def _require_whole_stick_box(
     from torch_spyre._C import SpyreTensorLayout
 
     last = len(size) - 1
-    if box[last] == size[last]:
+    if _same_extent(box[last], size[last]):
         return
+    size = _concrete_size(size)
+    box = _concrete_size(box)
     elems_per_stick = SpyreTensorLayout(size, dtype).device_size[-1]
     if starts[last] % elems_per_stick or box[last] % elems_per_stick:
         raise Unsupported(
@@ -1384,11 +1486,13 @@ def _pointwise_shard_dim(
     """
     if len(in_size) == len(size):
         return shard_dim
-    in_dims = [d for d, extent in enumerate(in_size) if extent != 1]
-    op_dims = [d for d, extent in enumerate(size) if extent != 1]
-    if shard_dim not in in_dims or [in_size[d] for d in in_dims] != [
-        size[d] for d in op_dims
-    ]:
+    in_dims = [d for d, extent in enumerate(in_size) if not _same_extent(extent, 1)]
+    op_dims = [d for d, extent in enumerate(size) if not _same_extent(extent, 1)]
+    if (
+        shard_dim not in in_dims
+        or not all(_same_extent(in_size[a], size[b]) for a, b in zip(in_dims, op_dims))
+        or len(in_dims) != len(op_dims)
+    ):
         raise Unsupported(
             f"{name}: non-unified kernels need every sharded operand to have "
             f"the op's shape or broadcast to it, or to differ from it only by "
@@ -1400,7 +1504,8 @@ def _pointwise_shard_dim(
     from .spyre_kernel import _layout_addresses_same_bytes
 
     if not _layout_addresses_same_bytes(
-        SpyreTensorLayout(in_size, dtype), SpyreTensorLayout(size, dtype)
+        SpyreTensorLayout(_concrete_size(in_size), dtype),
+        SpyreTensorLayout(_concrete_size(size), dtype),
     ):
         raise Unsupported(
             f"{name}: non-unified kernels admit a size-1 dim view of a sharded "
@@ -1428,7 +1533,7 @@ def _op_dim_placements(
     for dep, p in zip(reads, operand_placements):
         if isinstance(p, ShardedPlacement):
             buf = graph.get_buffer(dep.name)
-            in_size = [int(s) for s in buf.get_size()]
+            in_size = list(buf.get_size())
             p = dataclasses.replace(
                 p,
                 shard_dim=_pointwise_shard_dim(
@@ -1489,20 +1594,25 @@ def _require_sharded_pointwise_read(
     extent > 1 stays rejected; broadcast it explicitly with a size-1 dim.
     """
     buf = graph.get_buffer(dep.name)
-    in_size = [int(s) for s in buf.get_size()] if buf is not None else None
+    in_size = list(buf.get_size()) if buf is not None else None
+    if in_size is None:
+        raise Unsupported(
+            f"{name}: non-unified kernels need every sharded operand to have "
+            f"the op's shape or broadcast to it, or to be read as a box inside "
+            f"its own shape (operand {dep.name} has no buffer; the op's shape "
+            f"is {size})"
+        )
     s = placement.shard_dim
-    if in_size is not None and len(in_size) != len(size):
+    concrete_in = _concrete_size(in_size)
+    concrete_size = _concrete_size(size)
+    if len(in_size) != len(size):
         op_s = _pointwise_shard_dim(name, dep.name, in_size, size, s, buf.get_dtype())
         if op_shard_dim is not None and op_s != op_shard_dim:
             raise Unsupported(
                 f"{name}: sharded operand {dep.name}'s shard dim {s} lands on "
                 f"op dim {op_s}, but the op is sharded on {op_shard_dim}"
             )
-    elif (
-        in_size is None
-        or len(in_size) != len(size)
-        or any(got != 1 and got < want for got, want in zip(in_size, size))
-    ):
+    elif any(got != 1 and got < want for got, want in zip(concrete_in, concrete_size)):
         raise Unsupported(
             f"{name}: non-unified kernels need every sharded operand to have "
             f"the op's shape or broadcast to it, or to be read as a box inside "
@@ -1516,14 +1626,14 @@ def _require_sharded_pointwise_read(
                 f"{name}: sharded operand {dep.name} is sharded on dim {s}, "
                 f"but the op is sharded on {op_shard_dim}"
             )
-    if in_size[s] > size[op_s]:
+    if concrete_in[s] > concrete_size[op_s]:
         raise Unsupported(
             f"{name}: non-unified kernels read a box of a sharded operand only "
             f"on non-shard dims; {dep.name} {in_size} is read with extent "
             f"{size[op_s]} on shard dim {s}, which would move data between "
             "cores"
         )
-    if in_size[s] != size[op_s]:
+    if not _same_extent(in_size[s], size[op_s]):
         # The checks above leave only extent 1 here.
         raise Unsupported(
             f"{name}: non-unified kernels do not broadcast a sharded operand "
@@ -1534,7 +1644,7 @@ def _require_sharded_pointwise_read(
         )
     what = f"read of sharded {dep.name}"
     if len(in_size) == len(size):
-        box = [1 if got == 1 else want for got, want in zip(in_size, size)]
+        box = [1 if _same_extent(got, 1) else want for got, want in zip(in_size, size)]
         dim_symbol, starts = _box_pointwise_index(
             name, dep.index, dep.ranges, in_size, box, what
         )
@@ -1556,6 +1666,82 @@ def _require_sharded_pointwise_read(
     _check_shard_layout(
         f"{name} (operand {dep.name})", in_size, buf.get_dtype(), placement
     )
+
+
+def _reject_declared_dynamic_dims(
+    name: str, graph: GraphLowering, op_size: Sequence, reads: Sequence[MemoryDep]
+) -> None:
+    """Reject a ``to("spyre", dynamic=...)`` declaration on a sharded op.
+
+    A declared dimension is sized at its maximum and advanced only by a
+    ``for_each_tile`` loop's runtime trip count; sharded storage has no
+    per-shard reservation and non-unified kernels do not run inside such a
+    loop, so the geometry would be built for the maximum while the shard
+    holds the call's size. Keep it fail-closed.
+    """
+    declared: dict[str, tuple[int, int, int]] = {}
+    for expr in op_size:
+        declared.update(declared_dims_in(expr))
+    for dep in reads:
+        buf = graph.get_buffer(dep.name)
+        if buf is not None:
+            for expr in buf.get_size():
+                declared.update(declared_dims_in(expr))
+    if declared:
+        raise Unsupported(
+            f"{name}: non-unified kernels do not support a declared dynamic "
+            f'range over {sorted(declared)} (tensor.to("spyre", dynamic=...)) '
+            f"on sharded operands: a declared size is a for_each_tile trip "
+            "count, and sharded storage is not reserved at a maximum. Keep the "
+            "dimension undeclared so it recompiles per size, or compile with "
+            "dynamic=False"
+        )
+
+
+def _reject_symbolic_shard_dim(
+    name: str,
+    graph: GraphLowering,
+    placement: ShardedPlacement,
+    reads: Sequence[MemoryDep],
+    placements: dict[str, ShardedPlacement],
+    op_size: Sequence | None,
+) -> None:
+    """Reject a symbolic extent on the shard dim (a non-shard dim is fine).
+
+    A symbolic non-shard dim only changes the shard-local shape, so the
+    planner concretizes it to the compile's size and the layout guard
+    recompiles every size. A symbolic shard dim is the extent every core's
+    chunk and the pinned work split divide, which would need to be a runtime
+    argument to the backend; non-unified kernels do not pass one, so fail
+    closed.
+
+    ``op_size`` is the op's own shape for a pointwise op, whose placement's
+    shard dim is already remapped to the op dim; reductions check the sharded
+    reads' own dims.
+    """
+
+    def check(where: str, shape: Sequence, dim: int) -> None:
+        if not 0 <= dim < len(shape):
+            return
+        extent = sympy.sympify(shape[dim])
+        if extent.free_symbols:
+            raise Unsupported(
+                f"{name}: non-unified kernels need the shard dim to have a "
+                f"static extent; {where} is sharded on dim {dim} with extent "
+                f"{extent}. A symbolic shard extent needs the per-shard size "
+                "as a runtime argument, which is not supported yet. Keep the "
+                "dynamic dimension on a non-shard dim, or compile with "
+                "dynamic=False"
+            )
+
+    if op_size is not None:
+        check("the op", op_size, placement.shard_dim)
+    for dep in reads:
+        p = placements.get(dep.name)
+        if p is None:
+            continue
+        buf = graph.get_buffer(dep.name)
+        check(f"operand {dep.name}", buf.get_size(), p.shard_dim)
 
 
 def plan_sharded_hbm(graph: GraphLowering) -> None:
@@ -1604,15 +1790,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         operand_placements: list[Placement] = [
             placements.get(d.name) or replicas.get(d.name) for d in reads
         ]
-        if isinstance(op.data, Pointwise) and all(
-            isinstance(s, (int, sympy.Integer)) for s in op.get_size()
-        ):
+        if isinstance(op.data, Pointwise):
             # Compare sharded operands by the op dim they land on (an in-graph
-            # unsqueeze moves it); dynamic shapes are rejected below.
+            # unsqueeze moves it). Symbolic non-shard dims are resolved to the
+            # compile's size by _pointwise_shard_dim's concrete boundaries.
             operand_placements = _op_dim_placements(
                 graph,
                 op.get_name(),
-                [int(s) for s in op.get_size()],
+                list(op.get_size()),
                 reads,
                 operand_placements,
             )
@@ -1666,11 +1851,15 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 f"{name}: non-unified kernels support pointwise ops and "
                 "shard-local reductions only"
             )
-        if not all(isinstance(s, (int, sympy.Integer)) for s in op.get_size()):
-            raise Unsupported(
-                f"{name}: non-unified kernels need static shapes; compile with "
-                "dynamic=False"
-            )
+        _reject_declared_dynamic_dims(name, graph, op.get_size(), reads)
+        _reject_symbolic_shard_dim(
+            name,
+            graph,
+            placement,
+            reads,
+            placements,
+            list(op.get_size()) if isinstance(op.data, Pointwise) else None,
+        )
         unsharded = [dep for dep in reads if dep.name not in placements]
         # Unsharded reads (pointwise replicas, or a mixed matmul's plain
         # operand)
@@ -1738,7 +1927,8 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 ring_reductions.add(name)
             continue
         sharded_reads = [dep for dep in reads if dep.name in placements]
-        size = [int(s) for s in op.get_size()]
+        op_size = list(op.get_size())
+        size = _concrete_size(op_size)
         # The op's shard dim: where the operands' shard dim lands, moved by
         # an in-graph unsqueeze/squeeze of a non-shard dim if there is one.
         # combine_placements already compared the operands in op dims.
@@ -1766,7 +1956,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         # relayout (a padded or transposed copy) is not chunk-addressable,
         # and the shard symbol the split is pinned to is identified from it.
         write_dims = _plain_pointwise_index(
-            name, write.index, write.ranges, size, "write"
+            name, write.index, write.ranges, op_size, "write"
         )
         sym = write_dims.get(op_shard_dim)
         if sym is None:
@@ -1780,7 +1970,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 name,
                 dep,
                 write,
-                size,
+                op_size,
                 placements[dep.name],
                 sym,
                 op_shard_dim,
@@ -1793,7 +1983,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             )
         _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
-            _require_replica_read(graph, name, dep, write, size)
+            _require_replica_read(graph, name, dep, write, op_size)
         op.shard_pinned_splits = {sym: placement.num_shards}
         placements[name] = out_placement
     # Only pinned non-unified ops may read sharded storage. Any other
