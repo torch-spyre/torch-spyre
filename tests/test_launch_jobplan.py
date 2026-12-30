@@ -464,10 +464,14 @@ class TestSymbolicArg(TestCase):
                     torch_spyre._C.launch_jobplan(job_plan, [t], payload)
 
     def test_kdimension_entry_through_bound_payload(self):
-        """test_kdimension_entry_is_no_longer_refused, with a bound payload.
+        """A kDimension entry gives the same outcome bound as in a list.
 
-        Same tolerance as that test: success or an environment failure are
-        both fine; only the old refusal is a regression.
+        Launches the same entry once as a list and once as a bound
+        SymbolicArgPayload, and requires the two outcomes to match: both
+        succeed, or both raise the same RuntimeError. An environment failure
+        on its own no longer passes this test unless the list form fails the
+        same way. As in test_kdimension_entry_is_no_longer_refused, the old
+        refusal is a regression on either path.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             spyrecode_dir = tpk().create_mock_spyrecode(
@@ -476,22 +480,31 @@ class TestSymbolicArg(TestCase):
             job_plan = torch_spyre._C.prepare_kernel(spyrecode_dir)
 
             t = torch.zeros(64, dtype=torch.float16, device="spyre")
-            payload = torch_spyre._C.SymbolicArgPayload(
-                [
-                    torch_spyre._C.SymbolicArg(
-                        kind=torch_spyre._C.SymbolicArgKind.kDimension,
-                        tensor_id=0,
-                        dim_index=0,
+
+            def entry():
+                return torch_spyre._C.SymbolicArg(
+                    kind=torch_spyre._C.SymbolicArgKind.kDimension,
+                    tensor_id=0,
+                    dim_index=0,
+                )
+
+            def outcome(symbolic_args):
+                try:
+                    torch_spyre._C.launch_jobplan(
+                        job_plan, [t], symbolic_args=symbolic_args
                     )
-                ]
-            )
+                except RuntimeError as exc:
+                    return str(exc)
+                return None
 
             stream = torch.Stream("spyre")
             with stream:
-                try:
-                    torch_spyre._C.launch_jobplan(job_plan, [t], symbolic_args=payload)
-                except RuntimeError as exc:
-                    self.assertNotIn("kDimension is not yet implemented", str(exc))
+                from_list = outcome([entry()])
+                bound = outcome(torch_spyre._C.SymbolicArgPayload([entry()]))
+
+            self.assertEqual(bound, from_list)
+            if bound is not None:
+                self.assertNotIn("kDimension is not yet implemented", bound)
 
     def test_kaddress_ordering_forward_and_reversed_differ(self):
         """Forward and reversed payloads over two tensors produce different

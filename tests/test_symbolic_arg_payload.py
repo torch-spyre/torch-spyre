@@ -26,6 +26,7 @@ import collections.abc
 import unittest
 from unittest import mock
 
+import regex
 import torch
 
 from torch_spyre._C import (
@@ -117,14 +118,19 @@ class TestSymbolicArgPayload(unittest.TestCase):
         self.assertNotIsInstance(bound, collections.abc.Sequence)
 
     def test_payload_overload_is_registered_first(self):
-        signatures = [
-            line
-            for line in launch_jobplan.__doc__.splitlines()
-            if line.startswith("1. ") or line.startswith("2. ")
-        ]
-        self.assertEqual(len(signatures), 2, launch_jobplan.__doc__)
-        self.assertIn("SymbolicArgPayload", signatures[0])
-        self.assertNotIn("SymbolicArgPayload", signatures[1])
+        # pybind tries overloads in registration order and lists their
+        # signatures in that order. Match the signatures themselves
+        # ("launch_jobplan(...) -> ..."), not pybind's "1. " / "2. " numbering,
+        # so a change in how pybind formats the docstring doesn't break this.
+        signatures = regex.findall(
+            r"^\s*(?:\d+\.\s*)?launch_jobplan\(([^\n]*)\)\s*->",
+            launch_jobplan.__doc__ or "",
+            flags=regex.MULTILINE,
+        )
+        with_payload_arg = [s for s in signatures if "symbolic_args" in s]
+        self.assertEqual(len(with_payload_arg), 2, launch_jobplan.__doc__)
+        self.assertIn("SymbolicArgPayload", with_payload_arg[0])
+        self.assertNotIn("SymbolicArgPayload", with_payload_arg[1])
 
     def test_repr_reports_the_loop_slot(self):
         usable = SymbolicArgPayload([_addr(0), _addr(1), _dim(), _addr(2)])
