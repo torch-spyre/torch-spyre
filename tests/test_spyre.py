@@ -2600,6 +2600,27 @@ class TestSpyre(TestCase):
         self.assertTrue(torch.equal(d.cpu(), expected))
 
     @parametrize(
+        "host_shape",
+        [
+            subtest((2,), name="1d_2"),
+            subtest((64,), name="1d_64"),
+            subtest((2, 32), name="2x32"),
+            subtest((4, 64), name="4x64"),
+            subtest((1, 2, 64), name="1x2x64"),
+        ],
+    )
+    def test_copy_into_whole_row_view_from_wrong_shape_rejected(self, host_shape):
+        # A host source whose sizes are not the view's raises, as for any copy,
+        # and leaves the tensor unchanged: the row pieces of d[::40] (2, 64)
+        # must not skip that check.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        new = torch.full(host_shape, -1.0, dtype=torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "Invalid device sizes"):
+            d[::40].copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize(
         "shape",
         [
             subtest((64, 96), name="64x96"),

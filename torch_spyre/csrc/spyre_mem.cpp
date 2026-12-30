@@ -1824,6 +1824,8 @@ std::optional<OuterPieces> outer_pieces(const at::Tensor& cpu,
                                         c10::IntArrayRef dma_sizes,
                                         c10::IntArrayRef dma_strides) {
   const auto sizes = dev.sizes();
+  // A host tensor of other sizes has no pieces: generate_dci_one rejects it.
+  if (cpu.sizes() != sizes) return std::nullopt;
   const auto dev_strides = dev.strides();
   const auto cpu_strides = cpu.strides();
   const int rank = dev.dim();
