@@ -301,6 +301,37 @@ def test_cross_shard_reduction_matches_cpu(launched, fn):
 
 @requires_emulation
 @pytest.mark.parametrize(
+    "fn, expected_ops",
+    [
+        (lambda x: x.sum(0).float(), ["sumnonstick", "shuffle", "dl16tofp32"]),
+        (lambda x: x.float().sum(0), ["dl16tofp32", "sumnonstick"]),
+    ],
+    ids=["sum_then_float", "float_then_sum"],
+)
+def test_cross_shard_output_cast_adds_no_output_shuffle(launched, fn, expected_ops):
+    """A cast after a ring reduction writes an UNSHARDED graph output; the
+    device D2H copy already restores its staggered arrangement, so no EA
+    shuffle may be inserted before it (review: this path had one extra
+    shuffle when the sharding projection marked ring outputs sharded)."""
+    n = num_shards()
+    src = _small_ints((4 * n, 64))
+    x = _sharded(src, 0, n)
+
+    y = torch.compile(fn, dynamic=False)(x).to("cpu")
+
+    assert torch.equal(y, fn(src))
+    assert len(launched) == 1, launched
+    ops = []
+    for path in sorted(glob.glob(os.path.join(launched[0], "sdsc_*.json"))):
+        with open(path) as f:
+            sdsc = json.load(f)
+        op = sdsc[next(iter(sdsc))]
+        ops.append(next(iter(op["dscs_"][0])))
+    assert ops == expected_ops
+
+
+@requires_emulation
+@pytest.mark.parametrize(
     "dtype, width",
     # One and two sticks per row: a two-stick row (fp16 or fp32) has
     # shard-local strides different from the global ones — admitted since

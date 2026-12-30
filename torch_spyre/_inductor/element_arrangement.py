@@ -53,7 +53,7 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped
-from .loop_node import all_ops, flat_view, move_before
+from .loop_node import all_ops, flat_view, move_after, move_before
 from .pass_utils import (
     concretize_expr,
     drop_loop_terms,
@@ -213,17 +213,19 @@ def _insert_shuffle_op(
     graph: GraphLowering,
     src_name: str,
     target_ea: ElementArrangement,
-    before_op,
+    before_op=None,
+    after_op=None,
 ) -> ComputedBuffer:
-    """Insert, just before ``before_op``, a copy of ``src_name`` in ``target_ea``.
+    """Insert a copy of ``src_name`` in ``target_ea`` next to its anchor.
 
-    The copy is an ``aten.clone`` lowered from the buffer itself (one FX node
-    can lower to several buffers, so the FX node is not a reliable source). Its
-    layout is the committed input layout with the EA changed, because a shuffle
-    only reorders elements within sticks. Codegen emits a ``shuffle`` because
-    input and output arrangements differ. The copy is tagged ``ea_shuffle``.
-    ``insert_staggered_ea_padding`` pads it to whole write groups, like any copy
-    out of ``DL16_TO_FP32``.
+    The copy goes just before ``before_op``, or just after ``after_op`` when
+    given (a graph output's shuffle). It is an ``aten.clone`` lowered from the
+    buffer itself (one FX node can lower to several buffers, so the FX node is
+    not a reliable source). Its layout is the committed input layout with the
+    EA changed, because a shuffle only reorders elements within sticks. Codegen
+    emits a ``shuffle`` because input and output arrangements differ. The copy
+    is tagged ``ea_shuffle``. ``insert_staggered_ea_padding`` pads it to whole
+    write groups, like any copy out of ``DL16_TO_FP32``.
     """
     from .lowering import clone as lower_clone
 
@@ -259,19 +261,136 @@ def _insert_shuffle_op(
             reason="insert EA shuffle",
             inherit_origins=False,
         )
-    # Move the copy to just before ``before_op``.
-    move_before(graph.operations, before_op, shuffle_buf)
+    anchor = after_op if after_op is not None else before_op
+    if after_op is not None:
+        move_after(graph.operations, after_op, shuffle_buf)
+    else:
+        move_before(graph.operations, before_op, shuffle_buf)
 
     logger.debug(
-        "[EA-SHUFFLE] INSERT_OP | buf=%s src=%s shape=%s %s->%s before=%s",
+        "[EA-SHUFFLE] INSERT_OP | buf=%s src=%s shape=%s %s->%s anchor=%s",
         shuffle_buf.get_name(),
         src_name,
         list(src_layout.size),
         src_layout.device_layout.element_arrangement.name,
         target_ea.name,
-        before_op.get_name(),
+        anchor.get_name(),
     )
     return shuffle_buf
+
+
+def _projected_sharded_placements(graph: GraphLowering) -> dict:
+    """Projected shard placement of buffers, conservatively.
+
+    ``plan_sharded_hbm`` runs after this pass, so intermediate placements are
+    not recorded yet. The projection propagates the graph inputs' placements
+    through pointwise ops and shard-local reductions only. A cross-shard (ring)
+    reduction or a row-parallel matmul reduces the shard dim and writes an
+    unsharded result, so it does not propagate: shuffling such an output to
+    STANDARD would add an avoidable device read+write pass. Anything the
+    projection cannot classify stays unmarked; a staggered sharded output it
+    misses then fails closed at the codegen layout gate.
+    """
+    from .sharded_hbm import (
+        ShardedPlacement,
+        _reduced_input_dims,
+        graph_placements,
+    )
+
+    placements: dict[str, ShardedPlacement] = dict(graph_placements(graph))
+    if not placements:
+        return placements
+    for op in all_ops(graph.operations):
+        rw = op.get_read_writes()
+        reads = [d for d in rw.reads if isinstance(d, MemoryDep)]
+        writes = [d for d in rw.writes if isinstance(d, MemoryDep)]
+        sharded_reads = [(d, placements[d.name]) for d in reads if d.name in placements]
+        if not sharded_reads or not writes:
+            continue
+        first = sharded_reads[0][1]
+        if any(
+            (p.shard_dim, p.num_shards) != (first.shard_dim, first.num_shards)
+            for _, p in sharded_reads
+        ):
+            continue
+        if isinstance(op.data, Pointwise):
+            for w in writes:
+                placements[w.name] = first
+        elif isinstance(op.data, Reduction):
+            out_dims: set[int] = set()
+            for read, p in sharded_reads:
+                in_buf = graph.get_buffer(read.name)
+                try:
+                    in_size = [int(s) for s in in_buf.get_size()]
+                    out_size = [int(s) for s in op.get_size()]
+                    reduced, _, _ = _reduced_input_dims(
+                        op.get_name(), read, writes[0], in_size, len(reads) > 1
+                    )
+                except (Unsupported, TypeError, ValueError):
+                    out_dims.clear()
+                    break
+                s = p.shard_dim
+                if s in reduced:
+                    out_dims.clear()
+                    break
+                out_dims.add(
+                    s
+                    if len(out_size) == len(in_size)
+                    else s - sum(r < s for r in reduced)
+                )
+            if len(out_dims) == 1:
+                (out_dim,) = out_dims
+                for w in writes:
+                    placements[w.name] = ShardedPlacement(
+                        shard_dim=out_dim,
+                        num_shards=first.num_shards,
+                        shard_device_bytes=first.shard_device_bytes,
+                    )
+    return placements
+
+
+def _shuffle_staggered_sharded_outputs(graph: GraphLowering, shuffles) -> int:
+    """Shuffle a sharded staggered graph output back to STANDARD.
+
+    The wrapper allocates a sharded output with the default shard layout and
+    the host readback copies each shard through it, so a sharded output cannot
+    leave a staggered arrangement (``DL16_TO_FP32`` / ``FP32_TO_DL16``) as its
+    bytes. A dtype conversion writes its output staggered; restoring STANDARD
+    gives the output the default layout the readback expects. Unsharded outputs
+    keep the device D2H shuffle and are left alone.
+    """
+    sharded = _projected_sharded_placements(graph)
+    if not sharded:
+        return 0
+    inserted = 0
+    replacements: dict[str, StorageBox] = {}
+    for i, out in enumerate(graph.graph_outputs):
+        if not isinstance(out, StorageBox) or not isinstance(out.data, ComputedBuffer):
+            continue
+        name = out.data.get_name()
+        stl = _committed_stl(graph, name)
+        if (
+            stl is None
+            or stl.element_arrangement not in STAGGERED_EAS
+            or name not in sharded
+        ):
+            continue
+        if name not in replacements:
+            key = (name, EA.STANDARD, None)
+            shuffle_name = shuffles.get(key)
+            if shuffle_name is None:
+                producer = graph.get_buffer(name)
+                if is_looped(producer):
+                    continue
+                shuffle_buf = _insert_shuffle_op(
+                    graph, name, EA.STANDARD, after_op=producer
+                )
+                shuffle_name = shuffle_buf.get_name()
+                shuffles[key] = shuffle_name
+                inserted += 1
+            replacements[name] = StorageBox(graph.get_buffer(shuffle_name))
+        graph.graph_outputs[i] = replacements[name]
+    return inserted
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +930,7 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
             new_op,
             {src: (name_map[src], ea) for src, ea in targets.items()},
         )
+    _shuffle_staggered_sharded_outputs(graph, shuffles)
     if shuffles:
         logger.info(
             "[EA-SHUFFLE] SUMMARY | ops_marked=%d shuffles_inserted=%d",
