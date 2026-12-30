@@ -88,6 +88,15 @@ class Store:
         """Raw verdict rows (dicts) of one run."""
         raise StoreError(f"store {self.name!r} holds no verdicts")
 
+    def verdict_context(self, run_id):
+        """The evidence behind a run's verdicts, for spyre_bench.verdict_caps, or None when unknown.
+
+        `{"noise": {(benchmark_key, backend, metric): {n_repeats, cv_pct, is_suspect}}, "validity": [...],
+        "trust": str, "purpose": str, "suspect_data": bool}`. None means the store cannot tell, and the
+        reader then applies no evidence cap -- it never means "the evidence is fine".
+        """
+        return None
+
     def latest_run(self, artifact_id):
         """The run id of the artifact's newest run that has measurement rows, or None."""
         raise StoreError(f"store {self.name!r} holds no runs")
@@ -151,6 +160,7 @@ class MemoryStore(Store):
         invalidated=None,
         targets=(),
         events=(),
+        context=None,
     ):
         self.cases = cases if cases is not None else []
         self.windows = windows if windows is not None else []
@@ -165,6 +175,7 @@ class MemoryStore(Store):
         self.events = list(events)
         self.landed_ids = landed if landed is not None else {}
         self.verdicts = verdicts if verdicts is not None else {}
+        self.context = context
         self.runs = runs if runs is not None else {}
         self.fail = fail
         self.calls = []
@@ -209,6 +220,10 @@ class MemoryStore(Store):
     def verdict_rows(self, run_id):
         self._check("verdict_rows")
         return list(self.verdicts.get(run_id, []))
+
+    def verdict_context(self, run_id):
+        self._check("verdict_context")
+        return None if self.context is None else self.context.get(run_id)
 
     def latest_run(self, artifact_id):
         self._check("latest_run")
@@ -537,6 +552,57 @@ class ClickHouseStore(Store):
             "FROM {db}.v_benchmark_metric_verdicts WHERE run_id = {run:UUID} ORDER BY name, metric",
             {"run": run},
         )
+
+    def verdict_context(self, run_id):
+        """Repeats and noise per (benchmark, backend, metric), the run's validity/trust/purpose, and whether
+        any repeat is invalidation-suspect. None when the database lacks schema 81-84, so an older store
+        degrades to the view's own verdict rather than failing.
+
+        v_bench_results keys on subject_id as well, so a run measured against two subjects has two rows per
+        metric; they are folded here to the conservative read (fewest repeats, any suspect, widest CV) so the
+        answer does not depend on row order.
+        """
+        run = _uuid_or_none(run_id)
+        if not run:
+            raise StoreError(f"run id {run_id!r} is not a UUID")
+        try:
+            rows = self._rows(
+                "SELECT toString(benchmark_id) AS benchmark_key, backend, metric, min(n_repeats) AS n_repeats, "
+                "max(cv_pct) AS cv_pct, max(is_suspect) AS is_suspect FROM {db}.v_bench_results "
+                "WHERE run_id = {run:UUID} GROUP BY benchmark_id, backend, metric",
+                {"run": run},
+            )
+        except StoreError as e:
+            if missing_object(e, "v_bench_results"):
+                return None
+            raise
+        props = self._rows(
+            "SELECT groupUniqArray(props['run.validity']) AS validity, groupUniqArray(props['run.trust']) AS trust, "
+            "groupUniqArray(props['run.purpose']) AS purpose FROM {db}.benchmark_runs WHERE run_id = {run:UUID}",
+            {"run": run},
+        )
+        p = props[0] if props else {}
+        validity = list(p.get("validity") or [])
+        trust = (
+            "external" if "external" in (p.get("trust") or []) else next((t for t in (p.get("trust") or []) if t), "")
+        )
+        try:
+            suspect = self._rows(
+                "SELECT count() AS n FROM {db}.v_invalidated_runs WHERE run_id = {run:UUID} AND state = 'suspect'",
+                {"run": run},
+            )
+            suspect_data = bool(suspect and int(suspect[0]["n"] or 0))
+        except StoreError as e:
+            if not missing_object(e, "v_invalidated_runs"):
+                raise
+            suspect_data = False
+        return {
+            "noise": {(r["benchmark_key"], r["backend"], r["metric"]): r for r in rows},
+            "validity": validity,
+            "trust": trust,
+            "purpose": next((x for x in (p.get("purpose") or []) if x), ""),
+            "suspect_data": suspect_data,
+        }
 
     def anchored_rows(self, run_id):
         run = _uuid_or_none(run_id)

@@ -77,6 +77,7 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.loop_node import top_level
 
 from for_each_tile_fixtures import (
     D,
@@ -546,14 +547,14 @@ def test_lx_input_clone_hoisted_before_a_loop_runs_once():
     def hand_off(graph):
         seen["edge_non_members"] = [
             op.get_name()
-            for node in graph.operations
+            for node in top_level(graph.operations)
             if isinstance(node, LoopNode) and node.body
             for op in (node.body[0], node.body[-1])
             if isinstance(op, ComputedBuffer) and not is_looped(op)
         ]
         # The clones hoisted in this compile, each in the unbroken run of hoisted
         # clones that ends right before a node (several are hoisted to one loop).
-        ops = list(graph.operations)
+        ops = list(top_level(graph.operations))
         hoisted = set(seen["hoisted_now"])
         placed: set[str] = set()
         for i, op in enumerate(ops):
@@ -597,10 +598,10 @@ def test_lx_input_clone_hoisted_before_a_loop_runs_once():
     assert seen["misplaced"] == [], seen["misplaced"]
     _assert_compiled_with_nodes(nodes)
     # The clones are kernels outside every loop, so each runs once.
-    top_level = {e[1] for e in nodes["pre_fusion"] if not _is_loop(e)}
+    top_level_names = {e[1] for e in nodes["pre_fusion"] if not _is_loop(e)}
     inside = {leaf[1] for e in nodes["pre_fusion"] if _is_loop(e) for leaf in e[1]}
     for name in seen["hoisted_ops"]:
-        assert _mask(name) in top_level, (name, nodes["pre_fusion"])
+        assert _mask(name) in top_level_names, (name, nodes["pre_fusion"])
         assert _mask(name) not in inside, (name, nodes["pre_fusion"])
 
 
@@ -738,14 +739,14 @@ def test_constant_written_in_a_body_runs_once_before_the_loop():
         real(graph)
         seen["body_externs"] = [
             op.get_name()
-            for node in graph.operations
+            for node in top_level(graph.operations)
             if isinstance(node, LoopNode)
             for op in all_ops(node.body)
             if not isinstance(op, ComputedBuffer)
         ]
         seen["top_constants"] = [
             op.get_name()
-            for op in graph.operations
+            for op in top_level(graph.operations)
             if isinstance(op, SpyreConstantFallback)
         ]
 
@@ -778,12 +779,14 @@ def test_extern_inside_a_loop_node_trips_the_scheduler_assertion_on_a_real_compi
     real = ts_passes._hand_off_loop_nodes
 
     def hand_off(graph):
-        node = next(op for op in graph.operations if isinstance(op, LoopNode))
+        node = next(
+            op for op in top_level(graph.operations) if isinstance(op, LoopNode)
+        )
         # The body's ``torch.full((M, N), 0.5)`` (``_scaled_split_k_fn``); the graph's
         # other constants are not from the loop body.
         constant = next(
             op
-            for op in graph.operations
+            for op in top_level(graph.operations)
             if isinstance(op, SpyreConstantFallback) and op.constant_args[0] == 0.5
         )
         remove_op(graph.operations, constant)
@@ -816,7 +819,7 @@ def test_no_extern_kernel_is_in_a_loop_body_at_the_hand_off():
     real = ts_passes._hand_off_loop_nodes
 
     def hand_off(graph):
-        ops = list(graph.operations)
+        ops = list(top_level(graph.operations))
         loops = [op for op in ops if isinstance(op, LoopNode)]
         seen["loops"] = len(loops)
         seen["body_externs"] = [

@@ -72,16 +72,29 @@ BUNDLE_TAIL = [
     "--schema",
     "v2",
 ]
-INGEST_DEFAULTS = {
-    "perf-kernel": INGEST_BASE
+_KERNEL_INGEST = (
+    INGEST_BASE
     + ["--xml-dir", "{raw_dir}", "--run-id", "{run_id}", "--artifact-id", "{subject_id}", "--arch", "{arch}"]
-    + ["--trigger-type", "perf", "--schema", "v2"],
-    # a vLLM bundle's component is fixed by the ingest; a generic benchmarks bundle names its own
-    "vllm": INGEST_BASE + ["--vllm-results-dir", "{raw_dir}"] + BUNDLE_TAIL,
-    "vllm-sweep": INGEST_BASE + ["--vllm-results-dir", "{raw_dir}"] + BUNDLE_TAIL,
-    "generic": INGEST_BASE + ["--benchmarks-dir", "{raw_dir}", "--component", "{component}"] + BUNDLE_TAIL,
+    + ["--trigger-type", "perf", "--schema", "v2"]
+)  # fmt: skip
+# a vLLM bundle's component is fixed by the ingest; a generic benchmarks bundle names its own
+_VLLM_INGEST = INGEST_BASE + ["--vllm-results-dir", "{raw_dir}"] + BUNDLE_TAIL
+_GENERIC_INGEST = INGEST_BASE + ["--benchmarks-dir", "{raw_dir}", "--component", "{component}"] + BUNDLE_TAIL
+# The canonical profile names and the older product-named spellings resolve to one argv each
+# (engine.ID_PROFILES aliases the same way), so a catalog can be renamed in its own time.
+INGEST_DEFAULTS = {
+    "kernel": _KERNEL_INGEST,
+    "perf-kernel": _KERNEL_INGEST,
+    "serve": _VLLM_INGEST,
+    "vllm": _VLLM_INGEST,
+    "serve-sweep": _VLLM_INGEST,
+    "vllm-sweep": _VLLM_INGEST,
+    "generic": _GENERIC_INGEST,
 }
-THREADS_RUN_ID = ("perf-kernel",)
+# Profiles whose rows take the case's dataset and environment as unhashed props. A vLLM producer
+# learns them from the bundle, not from the raw JSON, so the engine passes them to the ingest.
+CASE_PROP_PROFILES = ("serve", "vllm", "serve-sweep", "vllm-sweep")
+THREADS_RUN_ID = ("kernel", "perf-kernel")
 ACCEPTED = ("ingested", "duplicate", "would-ingest")  # report statuses that mean the rows are (or already were) in
 MIB = 1 << 20
 DEFAULT_LOG_BYTES = 16 * MIB
@@ -501,6 +514,31 @@ def bandwidth_notes(rec, bw, ctx):
     return out
 
 
+# The probe file spells these unprefixed; `node` is placement, not cleanliness.
+CLEAN_PROPS = {
+    "exclusive": "run.clean.exclusive",
+    "access": "run.clean.access",
+    "wait_s": "run.clean.wait_s",
+    "hold_s": "run.clean.hold_s",
+    "co_tenants": "run.clean.other_load",
+    "other_load": "run.clean.other_load",
+    "devices_exclusive": "run.clean.devices_exclusive",
+    "load_clean": "run.clean.load_clean",
+}
+
+
+def clean_props(clean):
+    """The probe file's clean facts as run.clean.* props, as stored (strings);
+    undeclared keys and empty values are dropped."""
+    out = {}
+    for key, prop in CLEAN_PROPS.items():
+        value = (clean or {}).get(key)
+        if value is None or value == "":
+            continue
+        out[prop] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    return out
+
+
 def run_case(rec, ctx, popen):
     """Execute every repeat of one case; returns the case outcome (see run.json)."""
     out = ctx["out"]
@@ -548,6 +586,7 @@ def run_case(rec, ctx, popen):
     uses_wrapper = any("{" + pinning_run.WRAPPER_TOKEN + "}" in str(w) for w in rec["command"])
     # Only for a command that asks for it: raw/ stays untouched for every other case.
     uses_raw_repeat = any("{raw_repeat_dir}" in str(w) for w in rec["command"])
+    clean = clean_props(ctx["env_file"].get("clean"))
     sidecar_seen = False
     for repeat, cache in schedule:
         rdir = case_dir / repeat_subdir(repeat)
@@ -621,6 +660,7 @@ def run_case(rec, ctx, popen):
                     "run.profile_level": vals["profile_level"],
                     **(pinning or {}),
                     **bw,
+                    **clean,
                 },
                 "warmup_discarded": warm,
             }
@@ -745,6 +785,15 @@ def resolve_ingest(rec, override, ctx=None):
     return argv
 
 
+def case_identity_props(rec):
+    """(dataset, machine_config) the case records as unhashed props: the dataset(s) its workload reads
+    and the environment it needs (e.g. spyre-4card). Both are labels a reader filters on; the case
+    name and the hashed tensor_parallel stay what separates one series from another."""
+    props = rec.get("case_props") or {}
+    datasets = sorted({str(v) for k, v in props.items() if k.startswith("input.") and k.endswith(".dataset") and v})
+    return ",".join(datasets), str(rec.get("environment") or "")
+
+
 def ingest_commands(outcomes, recs, ctx):
     """Distinct ingest argvs (token-resolved) with the case names each covers; only for cases that are ok.
 
@@ -758,6 +807,7 @@ def ingest_commands(outcomes, recs, ctx):
             continue
         rec = recs[o["name"]]
         profile = rec.get("id_profile") or "generic"
+        dataset, machine_config = case_identity_props(rec)
         vals = {
             "python": ctx.get("ingest_python") or sys.executable,
             "run_id": ctx["run_id"],
@@ -770,6 +820,9 @@ def ingest_commands(outcomes, recs, ctx):
             "case": rec["name"],
             "profile": profile,
             "test_type": rec.get("test_type") or "perf",
+            "purpose": (ctx.get("plan") or {}).get("purpose") or "",
+            "dataset": dataset,
+            "machine_config": machine_config,
         }
         custom = bool(ctx["ingest_cmd"] or rec.get("ingest"))
         try:
@@ -778,6 +831,22 @@ def ingest_commands(outcomes, recs, ctx):
             )
         except ValueError as e:
             raise UsageError(str(e)) from None
+        if not custom and profile in CASE_PROP_PROFILES:
+            for key in ("dataset", "machine_config"):
+                if vals[key]:
+                    argv += ["--bundle-prop", f"{key}={vals[key]}"]
+        # Which commit each component was at. The engine records this itself only on a `bench`
+        # bundle, built from the Results; a measurement ingest (perf XML, or a vLLM/benchmarks
+        # bundle) has no Result, so without this its rows name the artifact and nothing that rode
+        # on it. The ingest routes the flag to run props or bundle props by input kind.
+        if not custom:
+            for key, value in sorted((ctx.get("subject_attrs") or {}).items()):
+                if value:
+                    argv += ["--subject-attr", f"{key}={value}"]
+            # Same reason: a measurement ingest has no Result to read the plan's purpose from, so
+            # without the flag its rows reach the warehouse with no cadence and join no baseline.
+            if vals["purpose"]:
+                argv += ["--purpose", vals["purpose"]]
         entry = seen.setdefault(
             tuple(argv), {"cases": [], "default": not custom, "threads": custom or profile in THREADS_RUN_ID}
         )

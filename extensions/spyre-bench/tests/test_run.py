@@ -145,6 +145,34 @@ class PlanTests(unittest.TestCase):
         want = json.loads((GOLDEN / "plan-run-demo.json").read_text())
         self.assertEqual(doc, want)
 
+    def test_subject_attrs_reach_the_request(self):
+        """What the subject WAS, for the store: the id alone does not say which versions were in it."""
+        doc = plan_doc(
+            "--purpose",
+            "nightly",
+            "--subject-id",
+            SUBJECT,
+            "--subject-attr",
+            "subject.dep.torch-spyre=main@b92d15f",
+            "--subject-attr",
+            "subject.lineage=main",
+        )
+        subject = doc["request"]["subject"]
+        self.assertEqual(subject["artifact_id"], SUBJECT)
+        self.assertEqual(subject["attrs"], {"subject.dep.torch-spyre": "main@b92d15f", "subject.lineage": "main"})
+
+    def test_a_subject_attr_outside_its_class_root_is_refused(self):
+        """`subject.` is the class's root; another prefix lands in another class's namespace."""
+        for bad in ("dep.torch-spyre=1", "run.purpose=nightly", "subject.dep.a"):
+            code, _, err = plan_main("--purpose", "nightly", "--subject-id", SUBJECT, "--subject-attr", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--subject-attr", err, bad)
+
+    def test_subject_attrs_come_from_the_env_twin_too(self):
+        with clean_env(BENCH_SUBJECT_ATTRS="subject.lineage=main"):
+            doc = plan_doc("--purpose", "nightly", "--subject-id", SUBJECT)
+        self.assertEqual(doc["request"]["subject"]["attrs"], {"subject.lineage": "main"})
+
     def test_table_and_counts(self):
         code, out, _ = plan_main("--purpose", "nightly", "--subject-id", SUBJECT)
         self.assertEqual(code, 0)
@@ -677,6 +705,45 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("qualification_not_current", res["validity"]["reasons"])
         self.assertTrue(any("env.fp.bogus" in n for n in m["result_notes"]["op_add_fp16"]))
         self.assertEqual(m["result_checks"]["op_add_fp16"], [])
+
+    def test_clean_facts_reach_both_the_props_and_the_placement(self):
+        probe = {
+            "exclusive": "observed",
+            "co_tenants": "0/2",
+            "load_clean": False,
+            "devices_exclusive": "enforced",
+            "wait_s": 900.0,
+            "access": "",
+            "lease": "L1",
+            "node": "node-a",
+        }
+        f = TMP / "env-clean.json"
+        f.write_text(json.dumps({"node": "node-a", "qualified": True, "clean": probe}))
+        run_main(self.plan, self.out, "--env-file", str(f))
+        m = manifest(self.out)
+        doc = json.loads((self.out / m["cases"][0]["result"]).read_text())
+        res = doc["status"]
+        props = res["repeats"][0]["props"]
+        self.assertEqual(
+            {k: v for k, v in props.items() if k.startswith("run.clean.") and "throttl" not in k},
+            {
+                "run.clean.exclusive": "observed",
+                "run.clean.other_load": "0/2",
+                "run.clean.load_clean": "false",
+                "run.clean.devices_exclusive": "enforced",
+                "run.clean.wait_s": "900.0",
+            },
+        )
+        self.assertEqual(res["repeats"][0]["clean"], probe)  # the run_placements channel is unchanged
+        self.assertEqual(engine.shape_schema("result").errors(doc), [])
+        self.assertEqual(m["result_checks"]["op_add_fp16"], [])
+
+    def test_every_clean_prop_is_declared_and_stored_on_the_run(self):
+        reg = cliutil.open_catalog(str(DEMO), [str(CENTRAL)], None, implicit=False).reg
+        for prop in set(run_cmd.CLEAN_PROPS.values()):
+            attr = reg.lookup(prop)
+            self.assertIsNotNone(attr, prop)
+            self.assertEqual(attr.get("stored_in"), "benchmark_runs.props", prop)
 
     def test_some_failed_exits_1_and_keeps_going(self):
         with mock.patch.dict(os.environ, {"STUB_FAIL": "add"}):
@@ -1308,8 +1375,11 @@ class IngestHandoffTests(unittest.TestCase):
 
     def test_default_commands_per_profile(self):
         recs = {
+            "kernel": ("--xml-dir", "--trigger-type"),
             "perf-kernel": ("--xml-dir", "--trigger-type"),
+            "serve": ("--vllm-results-dir", None),
             "vllm": ("--vllm-results-dir", None),
+            "serve-sweep": ("--vllm-results-dir", None),
             "vllm-sweep": ("--vllm-results-dir", None),
             "generic": ("--benchmarks-dir", None),
             None: ("--benchmarks-dir", None),
@@ -1323,7 +1393,7 @@ class IngestHandoffTests(unittest.TestCase):
                 argv = cmd["argv"]
                 self.assertEqual(argv[:5], [sys.executable, "-I", "-m", "spyre_clickhouse_ingest", "results"])
                 self.assertIn(flag, argv)
-                if profile == "perf-kernel":
+                if profile in ("kernel", "perf-kernel"):
                     self.assertEqual(argv[argv.index("--run-id") + 1], RUN)
                 else:
                     self.assertNotIn("--run-id", argv)
@@ -1340,6 +1410,69 @@ class IngestHandoffTests(unittest.TestCase):
                 if extra:
                     self.assertIn(extra, argv)
                 self.assertEqual(argv[-2:], ["--schema", "v2"])
+
+    def test_case_identity_props_reads_the_dataset_and_environment(self):
+        rec = {"environment": "spyre-1card",
+               "case_props": {"input.a.dataset": "trace-db2", "input.b.dataset": "trace-cics",
+                              "input.a.subset": "x", "system.tp": "1"}}  # fmt: skip
+        self.assertEqual(run_cmd.case_identity_props(rec), ("trace-cics,trace-db2", "spyre-1card"))
+        self.assertEqual(run_cmd.case_identity_props({}), ("", ""))
+
+    def test_vllm_ingest_carries_the_cases_dataset_and_environment(self):
+        """The vLLM producer never sees these in the raw JSON, so the engine passes them to the ingest
+        as bundle props; they are labels, not hash inputs (see the ingest's CASE_PROPS)."""
+        ctx = ingest_ctx()
+        rec = {"name": "c", "id_profile": "serve", "ingest": None, "environment": "spyre-4card",
+               "case_props": {"input.prompts.dataset": "trace-cics", "system.tp": "4"}}  # fmt: skip
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+        props = [argv[i + 1] for i, a in enumerate(argv) if a == "--bundle-prop"]
+        self.assertEqual(props, ["dataset=trace-cics", "machine_config=spyre-4card"])
+
+    def test_a_generic_or_custom_ingest_carries_no_case_props(self):
+        ctx = ingest_ctx()
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        for rec in (
+            {"name": "c", "id_profile": "generic", "ingest": None, "environment": "spyre-4card"},
+            {"name": "c", "id_profile": "serve", "ingest": ["tool", "{case}"], "environment": "spyre-4card"},
+        ):
+            with self.subTest(rec=rec):
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+                self.assertNotIn("--bundle-prop", argv)
+
+    def test_a_custom_ingest_can_take_the_case_props_as_tokens(self):
+        ctx = ingest_ctx()
+        rec = {"name": "c", "id_profile": "serve", "ingest": ["tool", "{dataset}", "{machine_config}"],
+               "environment": "spyre-4card", "case_props": {"input.prompts.dataset": "trace-cics"}}  # fmt: skip
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        self.assertEqual(run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"],
+                         ["tool", "trace-cics", "spyre-4card"])  # fmt: skip
+
+    def test_the_plans_purpose_reaches_a_default_ingest(self):
+        # A measurement ingest has no Result to read it from, so without the flag the rows land
+        # with no cadence and join no baseline window.
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        for profile in ("serve", "vllm", "generic", "kernel", "perf-kernel"):
+            with self.subTest(profile=profile):
+                ctx = ingest_ctx(plan={"purpose": "nightly"})
+                rec = {"name": "c", "id_profile": profile, "ingest": None}
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+                self.assertEqual(argv[argv.index("--purpose") + 1], "nightly")
+
+    def test_no_purpose_passes_no_flag(self):
+        # An empty --purpose is not the same as none: the ingest refuses one it cannot record.
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        rec = {"name": "c", "id_profile": "serve", "ingest": None}
+        for plan in ({}, {"purpose": ""}):
+            with self.subTest(plan=plan):
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ingest_ctx(plan=plan))[0]["argv"]
+                self.assertNotIn("--purpose", argv)
+
+    def test_a_custom_ingest_takes_the_purpose_as_a_token_not_a_flag(self):
+        ctx = ingest_ctx(plan={"purpose": "weekly"})
+        rec = {"name": "c", "id_profile": "serve", "ingest": ["tool", "{purpose}"]}
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        self.assertEqual(run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"], ["tool", "weekly"])
 
     def test_case_ingest_override_and_cli_override_order(self):
         ctx = ingest_ctx()
@@ -1479,10 +1612,9 @@ class IngestFlagTests(unittest.TestCase):
                 )
                 args = parser.parse_args(cmd["argv"][5:])
                 self.assertEqual((args.artifact_id, args.arch, args.schema), (SUBJECT, "x86_64", "v2"))
-                self.assertEqual(args.run_id, RUN if profile == "perf-kernel" else "")
-                self.assertEqual(
-                    args.jenkins_run_key.startswith(f"manual:spyre-bench:{RUN}-"), profile != "perf-kernel"
-                )
+                kernel = profile in ("kernel", "perf-kernel")
+                self.assertEqual(args.run_id, RUN if kernel else "")
+                self.assertEqual(args.jenkins_run_key.startswith(f"manual:spyre-bench:{RUN}-"), not kernel)
 
 
 class PinningTests(unittest.TestCase):
@@ -1690,13 +1822,15 @@ class VerdictTests(unittest.TestCase):
                 "suspected": 1,
                 "no_baseline": 1,
                 "worst": "regressed",
+                "reasons": {"single_run": 1},
             },
         )
         self.assertEqual(
             [v["status"] for v in doc["verdicts"]], ["pass", "regressed", "improved", "suspected", "no_baseline"]
         )
         self.assertEqual({b["name"]: b["status"] for b in doc["benchmarks"]}["op_b"], "regressed")
-        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored"})
+        # view_status is always present; the evidence fields only when the store reported any (it has none here).
+        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored", "view_status"})
 
     def test_per_benchmark_status_is_the_worst_metric(self):
         rows = [verdict_row(metric="m1"), verdict_row(metric="m2", status="suspected")]

@@ -46,6 +46,7 @@ from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.utils import liveness
+from torch_spyre._inductor.loop_node import flat_view
 
 
 try:
@@ -2083,7 +2084,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
             divisions = division_map.divisions
             offset_writes = [
                 i
-                for i, op in enumerate(graph.operations)
+                for i, op in enumerate(flat_view(graph.operations))
                 if _writes_at_constant_offset(op)
             ]
             if offset_writes:
@@ -2092,7 +2093,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                 captured.append(
                     any(
                         len(divisions[op.name]) > 1
-                        for op in graph.operations[: min(offset_writes)]
+                        for op in flat_view(graph.operations)[: min(offset_writes)]
                         if _is_matmul_op(op)
                     )
                 )
@@ -2150,7 +2151,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         def spy(self, graph, **kwargs):
             result = orig(self, graph, **kwargs)
             called[0] = True
-            op_by_name = {op.name: op for op in graph.operations}
+            op_by_name = {op.name: op for op in flat_view(graph.operations)}
             for buf_name, parents in result.items():
                 op = op_by_name.get(buf_name)
                 if op is None:
@@ -2293,6 +2294,97 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             torch.allclose(fn(x.to("cpu")), result, atol=1e-2, rtol=1e-3),
             "co-opt input clone in-place reuse changed the numerical result",
         )
+
+    @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
+    def test_input_clone_owns_a_long_flat_dim_its_readers_see_chunked(self):
+        """An input read twice through a chunked view is cloned into LX under
+        the view its readers accept. The clone itself loops over the input's
+        own shape, where one loop of 262144 points drives the split stick dim;
+        that ownership is proved from partition endpoints, so the length of the
+        loop is no obstacle (issue #7013)."""
+        x = (torch.arange(8 * 262144) % 257).to(torch.float32).view(8, 262144)
+
+        def fn(t):
+            v = t.view(8, 256, 1024)
+            return torch.topk(torch.where(v != v, float("inf"), v), 1, dim=1)
+
+        input_clones: list[str] = []
+        orig = GraphEditor.push_allocation_with_clone
+
+        def spy(self, buffer, buffer_users, *, input, **kwargs):
+            clone = orig(self, buffer, buffer_users, input=input, **kwargs)
+            if input:
+                input_clones.append(clone.get_name())
+            return clone
+
+        with patch.object(GraphEditor, "push_allocation_with_clone", spy):
+            with ts_inductor_config.patch(
+                lx_planning=True,
+                layout_solver="cpsat",
+                co_optimizing_lx_planning=True,
+                _cpsat_warn_on_cost_expr=False,
+            ):
+                values, indices = torch.compile(fn, fullgraph=True)(x.to("spyre"))
+
+        self.assertTrue(input_clones, "the input was not cloned into LX")
+        # Integers below 257 are exact in every format, so compare exactly.
+        expected_values, expected_indices = fn(x)
+        self.assertTrue(torch.equal(values.to("cpu"), expected_values))
+        self.assertTrue(torch.equal(indices.to("cpu"), expected_indices))
+
+    def _compile_with_unownable_input_clone(self, **config):
+        """Compile a graph whose input is read twice while its clone can own no
+        view; return ``(names of input clones pushed, result, expected)``."""
+        from torch_spyre._inductor.scratchpad import graph_editor
+
+        x = self.rand_device((64, 1024))
+
+        def fn(x):
+            return x * 2.0 + x * 3.0
+
+        input_clones: list[str] = []
+        orig = GraphEditor.push_allocation_with_clone
+
+        def spy(self, buffer, buffer_users, *, input, **kwargs):
+            clone = orig(self, buffer, buffer_users, input=input, **kwargs)
+            if input:
+                input_clones.append(clone.get_name())
+            return clone
+
+        with (
+            patch.object(GraphEditor, "push_allocation_with_clone", spy),
+            patch.object(
+                graph_editor,
+                "input_clone_ownership",
+                side_effect=ValueError("proof limit: for the test"),
+            ) as ownership,
+            ts_inductor_config.patch(
+                lx_planning=True, _cpsat_warn_on_cost_expr=False, **config
+            ),
+        ):
+            result = torch.compile(fn, fullgraph=True)(x).to("cpu")
+        self.assertTrue(ownership.called, "the clone was never asked about a view")
+        return input_clones, result, fn(x.to("cpu"))
+
+    @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
+    def test_input_whose_clone_owns_no_view_stays_in_hbm_in_cooptimizing_path(self):
+        """A view is accepted from the input's readers, but the clone writes it
+        through a loop of its own. When that loop cannot own the view, the
+        solver is never offered the clone: the push would otherwise fail after
+        the solve and abort the compile (issue #7013)."""
+        input_clones, result, expected = self._compile_with_unownable_input_clone(
+            layout_solver="cpsat", co_optimizing_lx_planning=True
+        )
+        self.assertEqual(input_clones, [])
+        self.assertTrue(torch.allclose(expected, result, atol=1e-2, rtol=1e-3))
+
+    def test_input_whose_clone_owns_no_view_stays_in_hbm_in_placement_path(self):
+        """The fixed-division path bars the same input with a residency reason."""
+        input_clones, result, expected = self._compile_with_unownable_input_clone(
+            layout_solver="bestfit", co_optimizing_lx_planning=False
+        )
+        self.assertEqual(input_clones, [])
+        self.assertTrue(torch.allclose(expected, result, atol=1e-2, rtol=1e-3))
 
     def test_input_clone_matches_visible_to_relayout_candidate_capping(self):
         """Clone-supplied free divisions are merged into cd_parent_matches

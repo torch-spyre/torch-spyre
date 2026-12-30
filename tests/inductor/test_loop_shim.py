@@ -31,6 +31,8 @@ from torch._inductor.utils import sympy_index_symbol
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import (
     enclosing_loops,
+    loop_term,
+    loop_variables,
     output_advance,
     output_advances_anywhere,
     read_advance,
@@ -133,6 +135,37 @@ def test_two_levels_use_the_loop_variables_outermost_first():
     op2 = _op(_shim(levels=2), [only_inner], [], [_hint(u0, 2), _hint(u1, 4)])
     assert read_advance(op2, only_inner) == (0, 100)
     assert read_advances_anywhere(op2, only_inner) is True
+
+
+def test_the_loop_term_is_each_levels_step_times_its_variable():
+    dep = _dep("arg0_1", 4 * u0 + 100 * u1 + d0)
+    op = _op(_shim(levels=2), [dep], [], [_hint(u0, 2), _hint(u1, 4)])
+    assert loop_variables(op) == [u0, u1]
+    assert loop_term(op, dep) == 4 * u0 + 100 * u1
+
+
+def test_a_read_that_does_not_advance_has_no_loop_term():
+    dep = _dep("arg0_1", 1024 * d0 + d1)
+    assert loop_term(_op(_shim(), [dep], [], [_hint(u0, 8)]), dep) == 0
+
+
+def test_the_loop_term_of_an_op_in_no_loop_is_zero():
+    dep = _dep("arg0_1", 512 * u0 + d1)
+    assert loop_term(_op(None, [dep], [], [_hint(u0, 8)]), dep) == 0
+
+
+def test_the_loop_term_ignores_a_symbol_that_is_not_a_loop_variable():
+    """A data-dependent offset (an unbacked symbol from ``.item()``) does not move
+    with the loop."""
+    offset = sympy.Symbol("u7", integer=True)
+    dep = _dep("arg0_1", 512 * u0 + 64 * offset + d1)
+    assert loop_term(_op(_shim(), [dep], [], [_hint(u0, 8)]), dep) == 512 * u0
+
+
+def test_a_non_affine_loop_term_is_refused():
+    dep = _dep("arg0_1", 64 * sympy.floor(u0 / 2) + d1)
+    with pytest.raises(Unsupported):
+        loop_term(_op(_shim(), [dep], [], [_hint(u0, 8)]), dep)
 
 
 def test_the_advancing_levels_of_a_shim_op_are_the_levels_any_access_moves_on():

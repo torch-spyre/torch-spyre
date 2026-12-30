@@ -34,7 +34,10 @@ import sys
 from spyre_bench import engine
 
 # The discriminators a perf report's rows carry, in the order the derivation hashes them.
-DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode")
+# `tensor_parallel` is the vLLM profile's own, and it is how a second stack knows whether a case
+# fits the cards its replica holds. Additive: the comprehension below keeps only the keys a case
+# actually has, so an op or a granite case still carries exactly what it carried before.
+DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode", "tensor_parallel")
 
 
 def case_disc(cat, c):

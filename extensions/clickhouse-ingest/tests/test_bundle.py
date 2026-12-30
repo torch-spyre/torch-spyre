@@ -208,6 +208,47 @@ def test_files_outside_results_and_attachments_are_rejected(tmp_path):
     assert "belong in results/" in _rejected(root)
 
 
+def _vllm_bundle(tmp_path, name, subdir=""):
+    """The vLLM fixture, optionally with its results moved under `subdir` as a repeat stages them."""
+    root = tmp_path / name
+    shutil.copytree(VLLM_DATA, root)
+    (root / "bundle.json").write_text(json.dumps({"kind": "vllm", "artifact_id": AID}))
+    if subdir:
+        (root / "results" / subdir).mkdir(parents=True)
+        for f in sorted((root / "results").glob("*.json")):
+            f.rename(root / "results" / subdir / f.name)
+    return root
+
+
+def test_results_take_a_flat_file_or_one_repeat_level(tmp_path):
+    assert offline.check(_vllm_bundle(tmp_path, "flat"))["test_type"] == "perf"
+    repeated = _vllm_bundle(tmp_path, "repeated", "repeat-001")
+    assert offline.check(repeated)["test_type"] == "perf"
+
+
+@pytest.mark.parametrize("bad", ["sub", "repeat-abc", "repeat-001/sub"])
+def test_results_reject_any_other_nesting(tmp_path, bad):
+    root = _vllm_bundle(tmp_path, bad.replace("/", "_"), bad)
+    assert "belong in results/" in _rejected(root)
+
+
+@pytest.mark.parametrize("subdir", ["", "repeat-001"])
+def test_the_startup_companion_carries_no_metric_and_is_let_through(tmp_path, subdir):
+    root = _vllm_bundle(tmp_path, f"startup-{subdir or 'flat'}", subdir)
+    (root / "results" / subdir / "serve_granite33-8b_tp1_cics_startup.json").write_text(
+        json.dumps({"mode": "default", "starts": {"1": {"server_startup_sec": 42.0}}})
+    )
+    assert offline.check(root)["test_type"] == "perf"
+
+
+def test_a_result_that_is_not_the_companion_still_needs_a_metric(tmp_path):
+    root = _vllm_bundle(tmp_path, "nometric")
+    (root / "results" / "serve_granite33-8b_tp1_cics.json").write_text(
+        json.dumps({"mode": "default"})
+    )
+    assert "no vLLM latency/throughput/serve metric" in _rejected(root)
+
+
 def test_a_bundle_with_no_cases_records_nothing(tmp_path):
     root = _minimal(tmp_path)
     (root / "results" / "junit.xml").write_text(

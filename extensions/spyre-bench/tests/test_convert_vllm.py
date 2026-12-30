@@ -45,6 +45,10 @@ LATENCY = {"model_id": "org/qwen", "avg_latency": 2.5, "latencies": [2.4, 2.5, 2
            "percentiles": {"50": 2.5, "99": 2.6}}  # fmt: skip
 THROUGHPUT = {"model_id": "org/qwen", "elapsed_time": 12.0, "num_requests": 64,
               "requests_per_second": 5.3, "tokens_per_second": 1200.0}  # fmt: skip
+# The trust chain every converted row carries: a run we did not orchestrate builds no baseline and
+# supports no regression. Spelled out here rather than read off the module, so a change to the
+# defaults has to be made twice on purpose. run.trust is absent by design -- the channel assigns it.
+CONTEXT = {"run.validity": "external", "run.purpose": "upload"}
 
 
 def args(**over):
@@ -52,7 +56,8 @@ def args(**over):
     base = {"model": None, "run_mode": None, "backend": "spyre", "arch": None, "name": None,
             "tensor_parallel": None, "max_model_len": None, "max_num_seqs": None,
             "input_len": None, "output_len": None, "dataset": None, "machine": None,
-            "machine_config": None, "machine_notes": None}  # fmt: skip
+            "machine_config": None, "machine_notes": None, "repeats": False,
+            "repeat_metrics": None, "purpose": None}  # fmt: skip
     return SimpleNamespace(**{**base, **over})
 
 
@@ -160,11 +165,12 @@ def test_the_model_token_is_the_name_after_the_org(model, slug):
 
 
 def test_a_sweep_name_matches_the_catalogs_own():
-    """examples/real-vllm-bench/decoder/serving-qwen05b-tp1-c16.yaml names this case exactly; the
-    converted row must land on the same name so a converted upload joins that series."""
+    """examples/real-vllm-bench/decoder/serving-qwen05b-tp1-c16.yaml names the same sweep point with
+    the legacy `serving` token; the converted row carries the same tokens after the run-mode one,
+    which is now `serve` -- the only spelling the DimensionRegistry's enum names."""
     got = row(model="qwen05b", tensor_parallel=1, max_model_len=4096, max_num_seqs=4,
               record={**SERVE, "max_concurrency": 16, "num_prompts": 100})  # fmt: skip
-    assert got["name"] == "serving_qwen05b_tp1_c16_n100_len4096_seqs4"
+    assert got["name"] == "serve_qwen05b_tp1_c16_n100_len4096_seqs4"
 
 
 @pytest.mark.parametrize("record,mode,name", [
@@ -189,7 +195,7 @@ def test_every_dimension_is_a_prop_even_when_the_name_is_overridden():
     the name stops separating two runs the moment --name is reused across a sweep."""
     got = row(name="whatever", tensor_parallel=4)
     assert got["name"] == "whatever"
-    assert got["props"] == {"model": "unsloth/gpt-oss-20b-BF16", "run_mode": "serving",
+    assert got["props"] == {"model": "unsloth/gpt-oss-20b-BF16", "run_mode": "serve",
                             "concurrency": 5, "num_prompts": 200, "tensor_parallel": 4}  # fmt: skip
 
 
@@ -198,24 +204,63 @@ def test_throughput_records_its_own_count_field():
 
 
 def test_the_arch_is_recorded_only_when_given():
-    assert row()["run_props"] == {}
-    assert row(arch="s390x")["run_props"] == {"arch": "s390x"}
+    assert row()["run_props"] == CONTEXT
+    assert row(arch="s390x")["run_props"] == {"arch": "s390x", **CONTEXT}
 
 
 def test_the_dataset_and_hardware_config_key_the_benchmark_and_the_name():
     """One model on two datasets (or two card counts) is two series, so both are identity props and
     both name-token: the ingest hashes sorted(props) into benchmark_id."""
     got = row(dataset="trace-cics", machine_config="spyre-4card")
-    assert got["name"] == "serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200"
+    assert got["name"] == "serve_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200"
     assert got["props"]["dataset"] == "trace-cics"
     assert got["props"]["machine_config"] == "spyre-4card"
 
 
 def test_the_machine_and_notes_are_run_context_not_identity():
     got = row(machine="spyre-node7", machine_notes="warm cache")
-    assert got["run_props"] == {"machine": "spyre-node7", "machine_notes": "warm cache"}
+    assert got["run_props"] == {"machine": "spyre-node7", "machine_notes": "warm cache", **CONTEXT}
     assert not {"machine", "machine_notes"} & set(got["props"])
     assert "node7" not in got["name"]
+
+
+def test_a_converted_run_is_external_and_builds_no_baseline():
+    """The whole point of the converter: these results were not orchestrated, so they must not become
+    the baseline later runs are judged against, and must not support a regression on their own."""
+    got = row()["run_props"]
+    assert got["run.validity"] == "external"
+    assert got["run.purpose"] == convert_vllm.DEFAULT_PURPOSE == "upload"
+    # benchmark_baseline_purposes (schema 62) is ('nightly', 'weekly', 'merge'); the default is in none.
+    assert got["run.purpose"] not in ("nightly", "weekly", "merge")
+
+
+def test_run_trust_is_never_written_because_the_channel_assigns_it():
+    """spyre_clickhouse_ingest.offline refuses a results file carrying run.trust (RESERVED_RUN_KEYS),
+    so writing one here would make every converted upload unloadable."""
+    assert "run.trust" not in row()["run_props"]
+    assert "run.trust" not in convert_vllm.EXTERNAL_RUN_PROPS
+
+
+def test_purpose_can_be_declared_and_then_builds_baselines():
+    """An uploader who really did orchestrate the run says so explicitly; validity stays external."""
+    got = row(purpose="nightly")["run_props"]
+    assert got["run.purpose"] == "nightly"
+    assert got["run.validity"] == "external"
+
+
+def test_a_blank_purpose_falls_back_to_the_off_baseline_default():
+    for given in ("", "   ", None):
+        assert row(purpose=given)["run_props"]["run.purpose"] == convert_vllm.DEFAULT_PURPOSE
+
+
+def test_the_purpose_flag_reaches_the_written_file(tmp_path):
+    src = write(tmp_path, SERVE)
+    out = tmp_path / "results.json"
+    code, _, err = run_cli(str(src), "--purpose", "weekly", "--out", str(out))
+    assert code == 0, err
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["run_props"]["run.purpose"] == "weekly"
+    assert got["run_props"]["run.validity"] == "external"
 
 
 def test_a_blank_metadata_flag_is_not_recorded_at_all():
@@ -225,7 +270,7 @@ def test_a_blank_metadata_flag_is_not_recorded_at_all():
 def test_a_free_text_dataset_is_kept_verbatim_and_slugged_in_the_name():
     got = row(dataset="aiops_200 prompts")
     assert got["props"]["dataset"] == "aiops_200 prompts"
-    assert got["name"] == "serving_gpt-oss-20b-bf16_ds-aiops-200-prompts_c5_n200"
+    assert got["name"] == "serve_gpt-oss-20b-bf16_ds-aiops-200-prompts_c5_n200"
 
 
 def test_a_name_override_keeps_the_metadata_props():
@@ -261,7 +306,7 @@ def test_the_ingest_validator_accepts_what_this_writes(tmp_path):
     code, _, _ = run_cli(str(write(tmp_path, SERVE)), "--arch", "s390x", "--out", str(out))
     assert code == 0
     (entry,) = offline.benchmark_entries(out)
-    assert entry["name"] == "serving_gpt-oss-20b-bf16_c5_n200"
+    assert entry["name"] == "serve_gpt-oss-20b-bf16_c5_n200"
 
 
 def test_the_ingest_validator_accepts_the_dataset_and_machine_metadata(tmp_path):
@@ -274,7 +319,7 @@ def test_the_ingest_validator_accepts_the_dataset_and_machine_metadata(tmp_path)
     (entry,) = offline.benchmark_entries(out)
     assert entry["props"]["dataset"] == "trace-cics"
     assert entry["props"]["machine_config"] == "spyre-4card"
-    assert entry["run_props"] == {"arch": "s390x", "machine": "spyre-node7", "machine_notes": "warm cache"}
+    assert entry["run_props"] == {"arch": "s390x", "machine": "spyre-node7", "machine_notes": "warm cache", **CONTEXT}
 
 
 def test_two_datasets_are_two_benchmarks():
@@ -305,6 +350,99 @@ def test_two_models_under_one_reused_name_are_two_benchmarks():
     assert len(ids) == 2
 
 
+# -- repeats of one run ---------------------------------------------------------------------------
+
+
+def repeats(*throughputs, **over):
+    """Rows of the same configuration measured once per `throughputs` value."""
+    return [row(record={**SERVE, "request_throughput": t}, **over) for t in throughputs]
+
+
+def test_repeats_of_one_run_are_one_identity():
+    """What makes three files repeats: not their name (the engine's own repeats and the dashboard's
+    renamed uploads share none), but converting to the same benchmark."""
+    a, b = repeats(1.0, 2.0)
+    assert convert_vllm.identity(a) == convert_vllm.identity(b)
+
+
+def test_runs_differing_in_any_dimension_are_not_repeats():
+    a = row(record={**SERVE, "max_concurrency": 5})
+    b = row(record={**SERVE, "max_concurrency": 16})
+    assert convert_vllm.identity(a) != convert_vllm.identity(b)
+    assert convert_vllm.group_repeats([(["a.json"], [a]), (["b.json"], [b])]) == [
+        (["a.json"], [a]), (["b.json"], [b]),
+    ]  # fmt: skip
+
+
+def test_folding_means_the_metrics_and_sums_the_iterations():
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0), "mean")
+    assert got["measurements"]["request_throughput"] == [3.0]
+    assert got["iterations"] == 600  # three runs of 200 completed requests
+    assert got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
+def test_folding_keeps_every_repeats_value_as_samples():
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0), "samples")
+    assert got["measurements"]["request_throughput"] == [1.0, 2.0, 6.0]
+    assert got["iterations"] == 600
+
+
+def test_folding_keeps_the_samples_by_default():
+    """The default is `samples`, matching the envelope's own `fold`, so one configuration lands the
+    same whether it arrived through this converter or through `resolve-results`. A mean would show
+    the same headline number but throw the spread away, which is what `cv_pct` is computed from."""
+    assert convert_vllm.DEFAULT_REPEAT_METRICS == "samples"
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0))
+    assert got["measurements"]["request_throughput"] == [1.0, 2.0, 6.0]
+
+
+def test_a_lone_run_is_not_folded_and_claims_no_repeat_count():
+    (one,) = repeats(1.0)
+    assert convert_vllm.fold_repeats([one]) is one
+    assert convert_vllm.REPEAT_COUNT_PROP not in one["run_props"]
+
+
+def test_the_repeat_count_is_run_context_so_it_never_splits_a_series():
+    """Three repeats today and four next week are one trend line: the count rides in run_props,
+    which `generic_entries` does not hash, so it stays out of disc_keys."""
+    bundle = pytest.importorskip("spyre_clickhouse_ingest.bundle")
+    three = convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0))
+    four = convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0, 4.0))
+    assert convert_vllm.REPEAT_COUNT_PROP not in three["props"]
+    ea, eb = bundle.generic_entries([three, four])
+    assert ea["disc_keys"] == eb["disc_keys"]
+    assert convert_vllm.REPEAT_COUNT_PROP not in ea["disc_keys"]
+    assert ea["disc"] == eb["disc"]
+
+
+def test_a_metric_only_some_repeats_measured_says_so():
+    """A run's --metric-percentiles decide which percentiles it has, so a mean over 2 of 3 repeats
+    is not the mean the metric name suggests. It is still folded, but never silently."""
+    batch = repeats(1.0, 2.0)
+    del batch[1]["measurements"]["p99_ttft_ms"]
+    warn = []
+    got = convert_vllm.fold_repeats(batch, "mean", warn)
+    assert got["measurements"]["p99_ttft_ms"] == [SERVE["p99_ttft_ms"]]
+    assert any("p99_ttft_ms was measured by 1 of 2 repeats" in w for w in warn)
+
+
+def test_folding_carries_the_identity_fields_through_unchanged():
+    batch = repeats(1.0, 2.0, 3.0, dataset="trace-aiops", machine_config="spyre-4card",
+                    tensor_parallel=4, arch="s390x")  # fmt: skip
+    got = convert_vllm.fold_repeats(batch)
+    assert got["name"] == batch[0]["name"] and got["props"] == batch[0]["props"]
+    assert got["backend"] == "spyre" and got["run_props"]["arch"] == "s390x"
+
+
+def test_the_ingest_validator_accepts_a_folded_row(tmp_path):
+    offline = pytest.importorskip("spyre_clickhouse_ingest.offline")
+    out = tmp_path / "results.json"
+    out.write_text(json.dumps({"benchmarks": [convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0), "samples")]}))
+    (entry,) = offline.benchmark_entries(out)
+    assert entry["measurements"]["request_throughput"] == [1.0, 2.0, 3.0]
+    assert entry["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
 # -- the command ----------------------------------------------------------------------------------
 
 
@@ -316,7 +454,7 @@ def test_one_file_prints_what_it_would_write(tmp_path):
     code, out, _ = run_cli(str(write(tmp_path, SERVE)))
     assert code == 0
     (got,) = json.loads(out)["benchmarks"]
-    assert got["name"] == "serving_gpt-oss-20b-bf16_c5_n200"
+    assert got["name"] == "serve_gpt-oss-20b-bf16_c5_n200"
 
 
 def test_a_directory_gets_one_results_file_per_input(tmp_path):
@@ -325,7 +463,7 @@ def test_a_directory_gets_one_results_file_per_input(tmp_path):
     code, _, err = run_cli(*inputs, "--out", str(tmp_path / "out") + "/")
     assert code == 0 and err.count("wrote") == 2
     assert sorted(p.name for p in (tmp_path / "out").glob("*.json")) == [
-        "serving_gpt-oss-20b-bf16_c16_n200.json", "serving_gpt-oss-20b-bf16_c5_n200.json",
+        "serve_gpt-oss-20b-bf16_c16_n200.json", "serve_gpt-oss-20b-bf16_c5_n200.json",
     ]  # fmt: skip
 
 
@@ -345,8 +483,8 @@ def test_the_same_model_on_two_datasets_writes_two_results_files(tmp_path):
     codes = [run_cli(source, "--dataset", dataset, "--out", str(out) + "/")[0] for dataset in ("trace-cics", "trace-db2")]  # fmt: skip
     assert codes == [0, 0]
     assert sorted(p.name for p in out.glob("*.json")) == [
-        "serving_gpt-oss-20b-bf16_ds-trace-cics_c5_n200.json",
-        "serving_gpt-oss-20b-bf16_ds-trace-db2_c5_n200.json",
+        "serve_gpt-oss-20b-bf16_ds-trace-cics_c5_n200.json",
+        "serve_gpt-oss-20b-bf16_ds-trace-db2_c5_n200.json",
     ]  # fmt: skip
 
 
@@ -371,6 +509,83 @@ def test_two_inputs_converging_on_one_filename_are_refused(tmp_path):
     assert code == 2 and "both convert to" in err
 
 
+def _three_runs(tmp_path):
+    """One script run three times writes bench_all_seq_c5.json three times, so the three uploads
+    differ in nothing but their directory. The reported case behind --repeats."""
+    inputs = []
+    for i, throughput in enumerate((0.6, 0.7, 0.8), 1):
+        run = tmp_path / f"run{i}"
+        run.mkdir()
+        inputs.append(str(write(run, {**SERVE, "request_throughput": throughput}, "bench_all_seq_c5.json")))
+    return inputs
+
+
+def test_repeats_fold_identical_filenames_into_one_row(tmp_path):
+    out = tmp_path / "results.json"
+    inputs = _three_runs(tmp_path)
+    code, _, _ = run_cli(*inputs, "--repeats", "--tensor-parallel", "4", "--arch", "s390x", "--out", str(out))
+    assert code == 0
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["measurements"]["request_throughput"] == [0.6, 0.7, 0.8]
+    assert got["iterations"] == 600
+    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3", **CONTEXT}
+    assert got["props"]["tensor_parallel"] == 4
+
+
+def test_repeat_metrics_mean_still_averages_in_the_file(tmp_path):
+    """`mean` is no longer the default, so the flag is the only way to get it: a row whose metric
+    is the one number the file states rather than the three the runs measured."""
+    out = tmp_path / "results.json"
+    code, _, _ = run_cli(*_three_runs(tmp_path), "--repeats", "--repeat-metrics", "mean", "--out", str(out))
+    assert code == 0
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["measurements"]["request_throughput"] == [pytest.approx(0.7)]
+    assert got["iterations"] == 600
+
+
+def test_repeats_fan_out_to_one_results_file_not_three(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, _, err = run_cli(*inputs, "--repeats", "--out", str(tmp_path / "out") + "/")
+    assert code == 0 and err.count("wrote") == 1
+    assert [p.name for p in (tmp_path / "out").glob("*.json")] == ["serve_gpt-oss-20b-bf16_c5_n200.json"]
+
+
+def test_repeats_print_to_stdout_since_they_are_one_row(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, out, _ = run_cli(*inputs, "--repeats")
+    assert code == 0
+    (got,) = json.loads(out)["benchmarks"]
+    assert got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
+def test_the_same_benchmark_converted_twice_is_refused_without_repeats(tmp_path):
+    """Written as two rows the store would merge them with their samples concatenated and say
+    nothing, which is --repeats without the arithmetic."""
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2)]
+    code, _, err = run_cli(*inputs, "--out", str(tmp_path / "merged.json"))
+    assert code == 2 and "converted more than once" in err and "--repeats" in err
+
+
+def test_a_metric_missing_from_some_repeats_is_reported_on_stderr(tmp_path):
+    thin = {k: v for k, v in SERVE.items() if k != "p99_ttft_ms"}
+    inputs = [str(write(tmp_path, SERVE, "a.json")), str(write(tmp_path, thin, "b.json"))]
+    code, _, err = run_cli(*inputs, "--repeats", "--out", str(tmp_path / "r.json"))
+    assert code == 0 and "p99_ttft_ms was measured by 1 of 2 repeats" in err
+
+
+def test_repeat_metrics_without_repeats_is_refused(tmp_path):
+    code, _, err = run_cli(str(write(tmp_path, SERVE)), "--repeat-metrics", "mean")
+    assert code == 2 and "needs --repeats" in err
+
+
+def test_repeats_let_name_rename_the_one_folded_row(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, out, _ = run_cli(*inputs, "--repeats", "--name", "serving_mycase")
+    assert code == 0
+    (got,) = json.loads(out)["benchmarks"]
+    assert got["name"] == "serving_mycase" and got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
 def test_a_file_that_is_not_json_says_so(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text("{not json")
@@ -385,7 +600,7 @@ def test_it_converts_without_the_ingest_installed():
         ("spyre_clickhouse_ingest", "spyre_clickhouse_ingest.vllm", "spyre_clickhouse_ingest.bundle")
     )
     with mock.patch.dict(sys.modules, blocked):
-        assert row()["name"] == "serving_gpt-oss-20b-bf16_c5_n200"
+        assert row()["name"] == "serve_gpt-oss-20b-bf16_c5_n200"
 
 
 def test_the_module_never_imports_the_ingest():

@@ -1,7 +1,7 @@
 # Package-wide Inductor cache key (torch_spyre_key, torch-spyre#5149):
-# stability across processes, sensitivity to non-pass file edits, uuid()
-# coverage of every pipeline, and the pool_unsafe config setting reaching
-# the key. All device-free: the tests hash and monkeypatch, never compile.
+# stability across processes, sensitivity to non-pass file edits, and uuid()
+# coverage of every pipeline. All device-free: the tests hash and
+# monkeypatch, never compile.
 test_suite_config:
   labels: [unit, regression, trunk]
   files:

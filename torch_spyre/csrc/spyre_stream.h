@@ -54,6 +54,10 @@ class SpyreStream {
                  bool stage_pageable_h2d = false) const;
   void copyProgramAsync(void* prog_cpu_ptr,
                         const flex::CompositeAddress* device_address) const;
+  // DMAs the device bytes of `range` into `host`, which holds at least
+  // range.total_size() bytes, without a data conversion. Asynchronous: `host`
+  // must stay valid until the stream is synchronized.
+  void copyRawToHost(void* host, const flex::CompositeAddress& range) const;
 
   void launch(const JobPlan& plan, const std::vector<at::Tensor>& args,
               std::vector<SymbolicArg> symbolic_args = {}) const;

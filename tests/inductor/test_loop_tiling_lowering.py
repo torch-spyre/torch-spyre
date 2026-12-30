@@ -33,6 +33,7 @@ from torch_spyre._inductor import config, passes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_node import flat_view, top_level
 from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     LoopTilingGroup,
     LoopTilingPlan,
@@ -85,7 +86,7 @@ def _before_tile_groups(before):
     original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
-        before(graph.operations, groups, group_idx_offset)
+        before(flat_view(graph.operations), groups, group_idx_offset)
         return original(graph, groups, group_idx_offset)
 
     with (
@@ -418,7 +419,7 @@ def test_no_for_each_tile_op_has_strict_loop_vars():
     def spy(graph):
         kinds.extend(
             {loop_member_view(op).strict_loop_vars for op in all_ops(node.body)}
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         )
         return original(graph)
 

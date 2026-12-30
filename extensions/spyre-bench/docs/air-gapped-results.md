@@ -197,7 +197,7 @@ Nothing here is a secret.
 | Setting | Where | Notes |
 |---|---|---|
 | Architecture | `--arch` on every seal | pass it explicitly; the default is the sealing machine's own and a host that reports an unsupported name (for example `arm64`) is rejected |
-| Test type (tier) | `--trigger-type` | `perf` or `quality` for benchmark rows, otherwise the tier of the tests (`smoke`, `regression`, ...) |
+| Test type (tier) | `--trigger-type` | a benchmark tier for benchmark rows (`perf`, `quality`, `bench`, `bench-quality`, or an `fvt*`/`svt*` stage whose leg measures), otherwise the tier of the tests (`smoke`, `regression`, ...) |
 | Suite owner | `--component` | for `benchmarks` and `tables` kinds |
 | Site identifier | see below | free text such as `site-a` |
 | Trust label | `--seal-trust lab\|external` (default `external`) | a claim only; the connected side decides the level recorded, see [Trust](#trust-and-what-a-site-cannot-claim) |
@@ -219,7 +219,7 @@ today:
 | JUnit XML (pytest or any producer) | `--xml-dir <dir>` or `--xml-file <file>` | `junit` (default) |
 | `vllm bench` output: every `*.json` in the directory is taken (keep the `.pytorch.json` files); `.cmd` and `.log` files go to `attachments/` | `--vllm-results-dir <dir>` | `vllm` |
 | a perf-suite text report | `--kind sendnn --sendnn-report <file> --triggered-at <ISO time>` | `sendnn` |
-| rows of generic benchmark records (evals, harnesses) | `--benchmarks-dir <dir> --trigger-type perf\|quality --component <owner>` | `benchmarks` |
+| rows of generic benchmark records (evals, harnesses, a measuring SVT/FVT leg) | `--benchmarks-dir <dir> --trigger-type <benchmark tier> --component <owner>` | `benchmarks` |
 | your own rows, one JSON file per results table | `--tables-dir <dir> --trigger-type <tier> --component <owner>` | `tables` |
 
 Collect, in addition to the results themselves:

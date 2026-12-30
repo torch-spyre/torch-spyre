@@ -620,10 +620,11 @@ class TestSpyre(TestCase):
         ],
     )
     def test_non_blocking_staged_d2h(self, view):
-        # These views are copied out through a full-allocation CPU staging
-        # buffer and then viewed into dst on the host. A non-blocking copy
-        # must still wait for the DMA before that host step, or dst receives
-        # the staging buffer's stale contents and nothing fixes it later.
+        # These views are not copied directly: the DMA lands in a host buffer
+        # and the view's elements are converted into dst on the host. A
+        # non-blocking copy must still wait for the DMA before that host step,
+        # or dst receives the buffer's stale contents and nothing fixes it
+        # later.
         src = ((torch.arange(8192, dtype=torch.int64) % 31) + 1).to(torch.float16)
         dev = src.to("spyre")
         expected = view(src)
@@ -1303,6 +1304,142 @@ class TestSpyre(TestCase):
         x = torch.tensor([1.0, 2.0, 0.5, -7.25] * 16, dtype=dtype)
         out = (x.to("spyre") + 1.0).cpu()
         torch.testing.assert_close(out, x + 1.0, atol=0, rtol=0)
+
+    # A device-to-device copy of a torch.bool tensor emitted no kernel and left
+    # the destination as it was (#6043). Destinations that start all False and
+    # all True catch a dropped copy whichever way the source leans.
+    @parametrize("shape", [(64,), (256,), (67, 256)])
+    @parametrize("source", ["host", "fp16_compare"])
+    def test_d2d_copy_bool(self, shape, source):
+        g = torch.Generator().manual_seed(6043)
+        if source == "host":
+            ref = torch.randn(shape, generator=g) > 0
+            src = ref.to("spyre")
+        else:
+            x = torch.randn(shape, generator=g, dtype=torch.float16)
+            ref = x > 0
+            src = x.to("spyre") > 0
+        for make_dst in (torch.zeros_like, torch.ones_like):
+            dst = make_dst(src)
+            dst.copy_(src)
+            torch.testing.assert_close(dst.cpu(), ref, atol=0, rtol=0)
+        torch.testing.assert_close(src.clone().cpu(), ref, atol=0, rtol=0)
+
+    # A bool source broadcast into a larger destination goes through the
+    # broadcast branch of the copy_from_d2d lowering: expand(...).clone() is the
+    # repro of #6043, and copy_ of one row broadcasts the same way.
+    @parametrize("n", [64, 256])
+    def test_d2d_copy_bool_broadcast(self, n):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(3, n, generator=g) > 0
+        src = ref.to("spyre")
+        expected = ref[:1].expand(4, n)
+        torch.testing.assert_close(
+            src[:1].expand(4, n).clone().cpu(), expected, atol=0, rtol=0
+        )
+        for make_dst in (torch.zeros, torch.ones):
+            dst = make_dst(4, n, dtype=torch.bool).to("spyre")
+            dst.copy_(src[:1])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # A stick-aligned slice of a bool tensor reaches the lowering with its
+    # offset dropped, and _reoffset puts it back on the raw bool inputs. The
+    # elements outside the slice must keep their values.
+    def test_d2d_copy_bool_slice(self):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(256, generator=g) > 0
+        src = ref.to("spyre")
+        for fill in (False, True):
+            expected = torch.full((256,), fill)
+            expected[64:128] = ref[64:128]
+            dst = torch.full((256,), fill).to("spyre")
+            dst[64:128].copy_(src[64:128])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # copy_ between dtypes converts to the destination's dtype, as .to() does.
+    # Float sources get non-integer values, negative ones included, so a float ->
+    # int copy that floors instead of truncating fails (#5126); fp16 -> bool gets
+    # zeros and non-zero fractions. fp16 -> int32 and bool -> int32 change the
+    # elements per stick, which the lowering converts in a buffer of its own.
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.bool),
+            (torch.float16, torch.int32),
+            (torch.float32, torch.int32),
+            (torch.int32, torch.float32),
+            (torch.bool, torch.float16),
+            (torch.bool, torch.int32),
+        ],
+    )
+    def test_d2d_copy_converts_dtype(self, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        values = torch.randint(-4, 5, (256,), generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
+        dst = torch.zeros(256, dtype=dst_dtype).to("spyre")
+        dst.copy_(src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
+    # A float conversion that changes the elements per stick staggers its output on
+    # the device. The cast in copy_from_d2d's lowering must be laid out as a
+    # conversion, tagged with that arrangement, so that the copy into dst restores
+    # the order. Laid out as a plain pointwise op it was tagged STANDARD, and dst
+    # read back permuted: 192 of 256 wrong for fp16 -> fp32 at (4, 64) (#7288).
+    # The values are small integers, exact in every dtype, so only the order is
+    # tested. The shapes cover a sub-stick row, one fp16 stick per row, whole
+    # stick pairs, a row that ends inside a stick pair, and a 1-d tensor.
+    @parametrize("shape", [(4, 8), (4, 64), (2, 128), (3, 96), (256,)])
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float16),
+            (torch.float32, torch.bfloat16),
+            (torch.int32, torch.float16),
+            (torch.int32, torch.bfloat16),
+        ],
+    )
+    def test_d2d_copy_converts_dtype_in_order(self, shape, src_dtype, dst_dtype):
+        values = (torch.arange(math.prod(shape)) % 7 + 1).reshape(shape)
+        src = values.to(src_dtype)
+        dst = torch.full(shape, 77, dtype=dst_dtype).to("spyre")
+        dst.copy_(src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
+    # A compiled copy_ into a graph input is functionalized into aten.copy, which
+    # converts the dtype, and a same-dtype copy_ write-back. Upstream's aten.copy
+    # lowering emitted one conversion op, which the device lacks for the pairs that
+    # go through float32 (fp16/bf16/bool -> int32, int32 -> fp16/bf16), so they
+    # raised Unsupported, and its fp32 -> int32 floored the negative fractions
+    # (#5126). The shapes cover a sub-stick row, one fp16 stick per row, whole
+    # stick pairs, and a row that ends inside a stick pair.
+    @parametrize("shape", [(4, 8), (4, 64), (2, 128), (3, 96)])
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.int32),
+            (torch.bfloat16, torch.int32),
+            (torch.bool, torch.int32),
+            (torch.int32, torch.float16),
+            (torch.int32, torch.bfloat16),
+            (torch.float32, torch.int32),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.float16),
+        ],
+    )
+    def test_compiled_copy_converts_dtype(self, shape, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        values = torch.randint(-4, 5, shape, generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values.view(-1)[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
+        dst = torch.full(shape, 7, dtype=dst_dtype).to("spyre")
+        torch._dynamo.reset()
+        torch.compile(lambda d, s: d.copy_(s), dynamic=False)(dst, src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
 
     def test_cross_device_copy_dtypes(self):
         dtype_configs = {
@@ -2344,9 +2481,8 @@ class TestSpyre(TestCase):
 
     def test_flattened_slice_not_at_a_row_boundary(self):
         # [32:160] spans three rows of a [64, 64] tensor but starts mid-row:
-        # the copy to the CPU stages the allocation and is right; a copy into
-        # it cannot be written row by row, so it raises instead of writing
-        # wrong values.
+        # the copy to the CPU is right; a copy into it cannot be written row by
+        # row, so it raises instead of writing wrong values.
         base = self._flattened_source((64, 64), torch.float16)
         d = base.to("spyre")
         self.assertTrue(torch.equal(d.view(-1)[32:160].cpu(), base.view(-1)[32:160]))
@@ -2365,29 +2501,37 @@ class TestSpyre(TestCase):
     def test_flattened_slice_not_whole_rows_rejected(self, span):
         # A slice that starts at a row boundary but does not cover whole rows
         # (100 elements over rows of 64) cannot be split into rows. It used to
-        # drop the partial row silently (36 of 100 wrong for [0:100]); now both
-        # directions raise and leave the tensor unchanged.
+        # drop the partial row silently (36 of 100 wrong for [0:100]). A copy
+        # into it raises and leaves the tensor unchanged; its copy to the CPU
+        # is right.
         start, stop = span
         base = self._flattened_source((64, 64), torch.float16)
         d = base.to("spyre")
-        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
-            d.view(-1)[start:stop].cpu()
+        self.assertTrue(
+            torch.equal(d.view(-1)[start:stop].cpu(), base.view(-1)[start:stop])
+        )
         with self.assertRaisesRegex(RuntimeError, "spans several rows"):
             d.view(-1)[start:stop].copy_(torch.zeros(stop - start, dtype=torch.float16))
         self.assertTrue(torch.equal(d.cpu(), base))
 
-    @parametrize("shape", [(5, 5), (64, 64), (4, 128)])
-    def test_copy_of_diagonal_to_cpu_rejected(self, shape):
-        # A diagonal is one dim whose stride (a row plus one) crosses rows at
-        # an offset, so it cannot be split into rows. Its copy to the CPU used
-        # to return wrong values silently; now it raises.
-        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
-        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
-            x.to("spyre").diagonal().cpu()
-
-    @parametrize("shape,offset", [((128, 64), 0), ((64, 64), 1), ((5, 5), 1)])
+    @parametrize(
+        "shape,offset",
+        [
+            ((128, 64), 0),
+            ((64, 64), 1),
+            ((5, 5), 1),
+            ((5, 5), 0),
+            ((64, 64), 0),
+            ((4, 128), 0),
+            ((4, 128), 1),
+        ],
+    )
     def test_copy_of_diagonal_to_cpu(self, shape, offset):
-        # Other diagonals are still copied correctly, as they were before.
+        # A diagonal's stride (a row plus one) is not one of the layout's, so
+        # a direct copy cannot describe it; its copy to the CPU converts the
+        # diagonal's elements alone (#7463). The ones that cross rows at an
+        # offset reached the direct path before, returned wrong values
+        # silently, and then raised.
         x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
         self.assertTrue(
             torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
@@ -2406,7 +2550,7 @@ class TestSpyre(TestCase):
         # has fit == 1, so the split loop cannot split it into rows. A copy
         # into it used to spin in that loop until std::bad_alloc (#6981); now
         # it raises and leaves the tensor unchanged. These views' copies to
-        # the CPU take the staging path and stay correct.
+        # the CPU stay correct.
         # TODO(#7051): rows_step_40 covers whole rows; make it a positive test
         # once copies into whole-row views are supported.
         base = self._flattened_source((64, 64), torch.float16)
@@ -2419,41 +2563,244 @@ class TestSpyre(TestCase):
 
     @parametrize(
         "shape",
-        [subtest((64, 96), name="64x96"), subtest((64, 100), name="64x100")],
+        [
+            subtest((64, 96), name="64x96"),
+            subtest((64, 100), name="64x100"),
+            subtest((64, 128), name="64x128"),
+            subtest((64, 256), name="64x256"),
+            subtest((32, 192), name="32x192"),
+        ],
     )
-    def test_copy_of_view_not_splittable_into_rows_to_cpu_rejected(self, shape):
-        # A view whose stride is one of the layout's own strides passes the
-        # staging pre-check, so its copy to the CPU reaches the split loop
-        # too: d[:, ::64] of a [64, 96] tensor hit std::bad_alloc (#6981) and
-        # now raises, leaving the tensor unchanged.
-        # TODO(#7063): make this a positive test once these copies take the
-        # staging path.
+    def test_copy_of_tile_stride_view_to_cpu(self, shape):
+        # d[:, ::64] steps by the stick stride. Over [64, 96] it cannot be
+        # split into rows and raised (#7063); over [64, 128] it was copied
+        # directly and returned columns 0 and 1 (#7355). Both are now right.
         base = self._flattened_source(shape, torch.float16)
         d = base.to("spyre")
-        with self.assertRaisesRegex(RuntimeError, "cannot be split into rows"):
-            d[:, ::64].cpu()
+        self.assertTrue(torch.equal(d[:, ::64].cpu(), base[:, ::64]))
+
+    @parametrize(
+        "shape,view",
+        [
+            subtest(((64, 64), lambda t: t[::2]), name="64x64_rows_step_2"),
+            subtest(((64, 64), lambda t: t[::16]), name="64x64_rows_step_16"),
+            subtest(((64, 64), lambda t: t[::32]), name="64x64_rows_step_32"),
+            subtest(((64, 64), lambda t: t[:, ::2]), name="64x64_cols_step_2"),
+            subtest(((64, 128), lambda t: t[:, ::64]), name="64x128_cols_step_64"),
+            subtest(((8, 64, 64), lambda t: t[::2]), name="8x64x64_step_2"),
+            subtest(((8, 64, 64), lambda t: t[:, ::2]), name="8x64x64_rows_step_2"),
+        ],
+    )
+    def test_copy_into_stepped_view_rejected(self, shape, view):
+        # A direct copy moves one run of each dim of the allocation, so a copy
+        # into a stepped view wrote the first rows instead (d[::32] wrote rows
+        # 0 and 1, #7355). Now it raises and leaves the tensor unchanged; its
+        # copy to the CPU is right.
+        # TODO(#7051): copy into whole-row views exactly.
+        base = self._flattened_source(shape, torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = torch.full_like(view(base), -1.0)
+        with self.assertRaisesRegex(RuntimeError, "skips elements of the allocation"):
+            view(d).copy_(new)
         self.assertTrue(torch.equal(d.cpu(), base))
 
-    @pytest.mark.xfail(
-        strict=False,
-        raises=AssertionError,
-        reason=(
-            "H2D writes into part of a stick are not supported yet (#3976). "
-            "Non-strict: what such a write leaves in the rest of the stick "
-            "depends on how the DeepTools/flex build stages the DMA, as for "
-            "test_h2d_copy_to_substick_sliced_destination."
-        ),
+    @parametrize(
+        "shape,view",
+        [
+            subtest(
+                ((64, 128), lambda t: t.view(64, 2, 64)[:, :, :32]), name="half_sticks"
+            ),
+            subtest(((64, 128), lambda t: t.view(-1)[96:224]), name="flat_crosses_row"),
+            subtest(((64, 128), lambda t: t.view(-1)[::64]), name="flat_step_64"),
+            subtest(((64, 192), lambda t: t[:, 64::64]), name="cols_from_64_step_64"),
+        ],
     )
+    def test_copy_of_reshaped_view_to_cpu(self, shape, view):
+        # Views that are not one run of each dim of the allocation. A direct
+        # copy returned a block from the view's start instead (#7355); they are
+        # now right.
+        base = self._flattened_source(shape, torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+
+    _GATHERED_VIEWS = [
+        subtest(((64, 128), lambda t: t.diagonal()), name="diagonal"),
+        subtest(((100, 100), lambda t: t.diagonal(5)), name="diagonal_offset"),
+        subtest(((64, 128), lambda t: t[:, ::2]), name="cols_step_2"),
+        subtest(((64, 192), lambda t: t[:, 1::3]), name="cols_from_1_step_3"),
+        subtest(((64, 128), lambda t: t[::2]), name="rows_step_2"),
+        subtest(((64, 128), lambda t: t[3::3, 5::7]), name="box_steps"),
+        subtest(((256, 192), lambda t: t.reshape(-1)[::7]), name="flat_step_7"),
+        subtest(((64, 128), lambda t: t.t()[:, ::2]), name="transposed_step"),
+        subtest(((64, 128), lambda t: t[:, 5:6].expand(64, 7)), name="expanded"),
+        subtest(
+            ((3, 64, 128), lambda t: t.diagonal(dim1=1, dim2=2)), name="3d_diagonal"
+        ),
+        subtest(((3, 64, 128), lambda t: t[:, ::2, 1::3]), name="3d_steps"),
+    ]
+
+    @parametrize("shape,view", _GATHERED_VIEWS)
+    def test_copy_to_cpu_of_view_a_direct_copy_cannot_describe(self, shape, view):
+        # A step, a diagonal or a slice of a reshaped dim is not one run of each
+        # dim of the allocation. Its copy to the CPU used to stage the whole
+        # allocation and take the view on the CPU, costing a copy of the whole
+        # tensor; it now DMAs the sticks from the view's first element to its
+        # last and converts only the view's elements (#7463). Into a fresh
+        # tensor, into a slice of a larger one (whose other elements must stay
+        # as they were), and into a transposed one.
+        base = self._flattened_source(shape, torch.float16)
+        d = base.to("spyre")
+        expected = view(base)
+        self.assertTrue(torch.equal(view(d).cpu(), expected))
+        n = expected.numel()
+        big = torch.full((3 * n,), -7.0, dtype=torch.float16)
+        big[n : 2 * n].view(expected.shape).copy_(view(d))
+        self.assertTrue(torch.equal(big[n : 2 * n].view(expected.shape), expected))
+        self.assertTrue(bool((big[:n] == -7).all() and (big[2 * n :] == -7).all()))
+        if expected.dim() == 2:
+            transposed = torch.empty(expected.shape[::-1], dtype=torch.float16).t()
+            transposed.copy_(view(d))
+            self.assertTrue(torch.equal(transposed, expected))
+
+    @parametrize(
+        "dtype,host_dtype",
+        [
+            subtest((torch.bool, torch.bool), name="bool"),
+            subtest((torch.int64, torch.int64), name="int64"),
+            subtest((torch.int32, torch.int32), name="int32"),
+            subtest((torch.bfloat16, torch.bfloat16), name="bfloat16"),
+            subtest((torch.float32, torch.float32), name="float32"),
+            subtest((torch.float16, torch.float32), name="float16_to_float32"),
+        ],
+    )
+    def test_copy_to_cpu_of_diagonal_dtypes(self, dtype, host_dtype):
+        # The view's elements are converted from the device format into the
+        # host tensor's dtype, as a direct copy converts them.
+        source = self._flattened_source((64, 128), torch.float16)
+        base = (
+            (source.to(torch.int64) % 3 == 0)
+            if dtype == torch.bool
+            else source.to(dtype)
+        )
+        d = base.to("spyre")
+        for view in (lambda t: t.diagonal(), lambda t: t[1::2, ::3]):
+            out = torch.empty(view(base).shape, dtype=host_dtype)
+            out.copy_(view(d))
+            self.assertTrue(torch.equal(out, view(base).to(host_dtype)))
+
+    def test_copy_to_cpu_of_view_over_the_piece_limit(self):
+        # A copy that would take more than 1024 pieces stages the allocation
+        # instead, and is right. Steps of 1023 in a [2048, 2048] tensor fall at
+        # a new position in the stick nearly every time.
+        base = self._flattened_source((2048, 2048), torch.float16)
+        d = base.to("spyre")
+        view = lambda t: t.reshape(-1)[::1023]  # noqa: E731
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t.view(64, 2, 64)[:32], name="rows"),
+            subtest(lambda t: t.view(64, 2, 64)[:32].permute(0, 2, 1), name="permuted"),
+            subtest(lambda t: t[16:48, 64:], name="box"),
+        ],
+    )
+    def test_copy_of_dense_view(self, view):
+        # Views that are one run of each dim of the allocation, in any order,
+        # are copied directly in both directions when the host tensor has the
+        # view's strides (as .cpu() gives it).
+        base = self._flattened_source((64, 128), torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = torch.empty_strided(view(d).shape, view(d).stride(), dtype=torch.float16)
+        new.copy_(-1 - self._flattened_source(new.shape, torch.float16))
+        view(d).copy_(new)
+        expected = base.clone()
+        view(expected).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t[1], name="row_1"),
+            subtest(lambda t: t[1:3], name="rows_1_3"),
+            subtest(lambda t: t[5:9], name="rows_5_9"),
+            subtest(lambda t: t[0:4, :64], name="box"),
+        ],
+    )
+    def test_copy_of_view_of_padded_allocation(self, view):
+        # Rows of an allocation with a gap after each row (stride 128 for 100
+        # columns) are one run of each dim: the view's start in each dim comes
+        # from the strides, not from the sizes. Copied directly both ways.
+        base = self._flattened_source((64, 100), torch.float16)
+        d = torch.empty_strided(
+            (64, 100), (128, 1), dtype=torch.float16, device="spyre"
+        )
+        d.copy_(base)
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = -1 - self._flattened_source(view(base).shape, torch.float16)
+        view(d).copy_(new)
+        expected = base.clone()
+        view(expected).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "strides,view",
+        [
+            subtest(((128, 1), lambda t: t[5:9, :64]), name="padded_box"),
+            subtest(((128, 1), lambda t: t[1:2, :64]), name="padded_box_row_1"),
+            subtest(((128, 1), lambda t: t[:, 60:70]), name="padded_cols_cross_stick"),
+            subtest(((128, 1), lambda t: t[:, ::2]), name="padded_cols_step_2"),
+            subtest(((128, 1), lambda t: t[:, ::64]), name="padded_cols_step_64"),
+            subtest(((128, 1), lambda t: t[::2]), name="padded_rows_step_2"),
+            subtest(((128, 1), lambda t: t[::32]), name="padded_rows_step_32"),
+            subtest(((1, 64), lambda t: t[:, ::2]), name="col_major_cols_step_2"),
+            subtest(((1, 64), lambda t: t[::2]), name="col_major_rows_step_2"),
+        ],
+    )
+    def test_copy_of_view_of_non_dense_allocation_to_cpu(self, strides, view):
+        # Views of an allocation that is not dense (a gap after each row, or
+        # column-major) that take the staging path. It copied the allocation
+        # into a contiguous buffer and read that with the allocation's strides,
+        # so these returned wrong values or raised (#7378). The boxes also no
+        # longer stage: the pre-check finds their start from the strides.
+        base = self._flattened_source((64, 100), torch.float16)
+        d = torch.empty_strided((64, 100), strides, dtype=torch.float16, device="spyre")
+        d.copy_(base)
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+
+    def test_copy_of_permuted_view_with_contiguous_host(self):
+        # A permuted view whose host tensor is contiguous: within a dim of the
+        # allocation the host strides do not follow the device's, and a direct
+        # copy placed the elements wrongly in both directions (#7355). The copy
+        # to the CPU is now right; a copy into the view raises and leaves the
+        # tensor unchanged.
+        base = self._flattened_source((64, 128), torch.float16)
+        d = base.to("spyre")
+        view = lambda t: t.view(64, 2, 64)[:32].permute(0, 2, 1)  # noqa: E731
+        out = torch.empty(view(base).shape, dtype=torch.float16)
+        out.copy_(view(d))
+        self.assertTrue(torch.equal(out, view(base)))
+        new = -1 - self._flattened_source(view(base).shape, torch.float16)
+        with self.assertRaisesRegex(
+            RuntimeError, "do not follow the view's device strides"
+        ):
+            view(d).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), base))
+
     def test_copy_into_flattened_slice_inside_a_stick(self):
-        # [32:96] fits one row but starts mid-stick; the DMA writes whole
-        # sticks. The same limitation as test_h2d_copy_to_substick_sliced_destination.
+        # [32:96] is 64 elements from the middle of row 0 into row 1. A direct
+        # copy moves one run of a row, so a copy into it wrote 96 wrong values
+        # (#7355); now it raises and leaves the tensor unchanged. Its copy to
+        # the CPU is right.
         base = self._flattened_source((64, 64), torch.float16)
         d = base.to("spyre")
+        self.assertTrue(torch.equal(d.view(-1)[32:96].cpu(), base.view(-1)[32:96]))
         new = (base.view(-1)[32:96] + 1).to(torch.float16)
-        d.view(-1)[32:96].copy_(new)
-        expected = base.clone()
-        expected.view(-1)[32:96] = new
-        self.assertTrue(torch.equal(d.cpu(), expected))
+        with self.assertRaisesRegex(RuntimeError, "crosses the end of a row"):
+            d.view(-1)[32:96].copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), base))
 
     @parametrize(
         "sizes",

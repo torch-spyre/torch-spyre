@@ -108,7 +108,7 @@ from torch._inductor.virtualized import V
 from .. import timing_recorder
 from ..deadcode_elimination import deadcode_elimination
 from ..logging_utils import get_inductor_logger
-from ..loop_node import OpsView, flat_view, remove_op, walk_ops
+from ..loop_node import OpsView, flat_view, remove_op, storage_id, top_level, walk_ops
 from ..pass_utils import (
     format_operations,
     identity_load,
@@ -2040,7 +2040,7 @@ def _consume_tile_dim_markers(
                 group_ops.remove(marker_op)
             group_op_ids.discard(id(marker_op))
 
-    _MARKER_MAPS.setdefault(id(operations), {}).update(marker_map)
+    _MARKER_MAPS.setdefault(storage_id(operations), {}).update(marker_map)
     return marker_map
 
 
@@ -2138,10 +2138,9 @@ def lookup_marker_dim(
 
     rw = op.get_read_writes()
     op_name = op.get_name()
-    # During a pass run against loop_node.OpsView, V.graph.operations is the
-    # view; the map is keyed by the real list it wraps.
-    operations = V.graph.operations
-    marker_map = _MARKER_MAPS.get(id(getattr(operations, "real", operations)))
+    # Keyed by the real list, whichever view or container the writer and this
+    # reader were handed.
+    marker_map = _MARKER_MAPS.get(storage_id(V.graph.operations))
     if marker_map is not None:
         for dep in rw.reads:
             if not isinstance(dep, Dep):
@@ -2264,14 +2263,14 @@ def _stamp_direct_loop_info(
     left at their dataclass defaults and unread by any consumer on this
     path). It exists only to keep ``loop_var_ranges_from_dim_hints`` (see
     pass_utils.py) working: that helper -- and its callers
-    ``op_out_coords`` and ``_build_indirect_store_subs`` -- reads
+    ``op_out_coords`` and ``_indirect_store_side`` -- reads
     ``{h.loop_var: h.loop_var_range for h in op.dim_hints}`` to recognize a
     WhileLoop-splice loop_var that is deliberately not a ``dep.ranges`` key.
-    Without this, ``_build_indirect_store_subs`` misclassifies loop_var as
+    Without this, ``_indirect_store_side`` misclassifies loop_var as
     a runtime scatter-row symbol (its only signal is "not a loop range
     key"), which crashed as "indirect symbol not found in indirect_sizes
     {}" once this function stopped populating dim_hints. See
-    _build_indirect_store_subs's own docstring for the identical bug this
+    _indirect_store_side's own docstring for the identical bug this
     once already fixed for the old mechanism.
     """
     from torch._inductor.dependencies import MemoryDep
@@ -2812,6 +2811,22 @@ def _identity_chain_has_valid_loop_advances(
         *(graph.try_get_buffer(name) for name in chain_names[1:]),
         final_consumer,
     ]
+    root = graph.try_get_buffer(chain_names[0])
+    root_info = getattr(root, "loop_member", None)
+    if isinstance(root_info, LoopMember):
+        # An enclosing level's materialized tile (a nested for_each_tile keeps
+        # the outer marker as a buffer, since the inner WhileLoop consumed it
+        # as an operand). Its own read of the graph input carries the outer
+        # advance; prove that part of the edge like any other, from the input.
+        source_reads = [
+            dep
+            for dep in memory_reads(root)
+            if dep.name != chain_names[0] and graph.try_get_buffer(dep.name) is not None
+        ]
+        if len(source_reads) != 1:
+            return False
+        readers = [root, *readers]
+        previous_name = source_reads[0].name
     for reader in readers:
         reader_info = getattr(reader, "loop_member", None)
         # for_each_tile ops only: splice_while_loops runs before the loop-tiling
@@ -2936,8 +2951,11 @@ def _contract_cross_scope_input_materializations(
     from torch._inductor.dependencies import MemoryDep
     from torch._inductor.ir import FixedLayout
 
+    from torch_spyre._inductor import config
     from torch_spyre._inductor.constants import MATMUL_REDUCTION_OPS
+    from torch_spyre._inductor.loop_facts import loop_depth
     from torch_spyre._inductor.loop_node import LoopMember
+    from torch_spyre._inductor.loop_queries import LoopProgram
     from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
     from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
     from torch_spyre._inductor.wsr.loop_tiling_common import (
@@ -3002,8 +3020,46 @@ def _contract_cross_scope_input_materializations(
             return None
         return steps
 
+    def nested_tile_root(name, programs):
+        """An enclosing level's per-trip tile copy of a graph input.
+
+        A nested for_each_tile hands each outer tile to the inner WhileLoop as
+        an operand, so the outer marker stays a materialized copy (see
+        _consume_tile_dim_markers). Once the inner level is spliced, the copy's
+        readers are ordinary ComputedBuffers one level deeper; the copy is then
+        a candidate exactly like a loop-external one, and the post-layout proof
+        decides whether the reader may address the input directly.
+        """
+        if not config.read_copy_elision:
+            return False
+        root = graph.try_get_buffer(name)
+        if not isinstance(getattr(root, "loop_member", None), LoopMember):
+            return False
+        if not programs:
+            # Built once per pass over the graph, and only when a candidate needs it.
+            programs.append(LoopProgram(graph))
+        program = programs[0]
+        ops = program.ops()
+        readers = [
+            ops[slot]
+            for slot in program.uses(name)
+            if ops[slot] is not root
+            and any(
+                getattr(dep, "name", None) == name
+                for dep in ops[slot].get_read_writes().reads
+            )
+        ]
+        # Every reader runs in all of the copy's loops and in a deeper one.
+        depth = loop_depth(root)
+        return bool(readers) and all(
+            loop_depth(reader) > depth
+            and len(program.shared_loops(root, reader)) == depth
+            for reader in readers
+        )
+
     while True:
         operations = flat_view(graph.operations)
+        programs: list = []
         identities = {
             op.get_name(): identity
             for op in operations
@@ -3013,7 +3069,10 @@ def _contract_cross_scope_input_materializations(
             name
             for name, (source_name, _index, _indices) in identities.items()
             if source_name in graph.graph_input_names
-            and getattr(graph.try_get_buffer(name), "loop_member", None) is None
+            and (
+                getattr(graph.try_get_buffer(name), "loop_member", None) is None
+                or nested_tile_root(name, programs)
+            )
         ]
         transformed = False
 
@@ -3885,7 +3944,8 @@ def splice_while_loops(graph) -> None:
     if logger.isEnabledFor(logging.INFO):
         with timing_recorder.stage("stage:splice_while_loops:log_before"):
             logger.info(
-                "BEFORE SPLICE_WHILE_LOOPS\n%s", format_operations(graph.operations)
+                "BEFORE SPLICE_WHILE_LOOPS\n%s",
+                format_operations(top_level(graph.operations)),
             )
 
     group_idx = 0
@@ -4031,7 +4091,8 @@ def splice_while_loops(graph) -> None:
         if pending_levels:
             with timing_recorder.stage("stage:splice_while_loops:log_after"):
                 logger.info(
-                    "AFTER SPLICE_WHILE_LOOPS\n%s", format_operations(graph.operations)
+                    "AFTER SPLICE_WHILE_LOOPS\n%s",
+                    format_operations(top_level(graph.operations)),
                 )
         else:
             logger.info("SPLICE_WHILE_LOOPS: no while_loops spliced")

@@ -26,7 +26,9 @@ take, and asserts it behaves worse. Without the control a passing test says
 nothing, because the assertion would hold for both spellings.
 """
 
+import sys
 import unittest
+from unittest.mock import patch
 
 import sympy
 import torch
@@ -46,6 +48,10 @@ from torch_spyre._inductor.wsr.for_each_tile import (
     _xs_leaf,
 )
 from torch_spyre._inductor.wsr.for_each_tile import logger as fold_logger
+
+# The package re-exports the for_each_tile function under the module's own name,
+# so `from torch_spyre._inductor.wsr import for_each_tile` is the function.
+fet = sys.modules["torch_spyre._inductor.wsr.for_each_tile"]
 
 
 def _not_foldable_by_view():
@@ -170,6 +176,109 @@ class TestConcreteBehaviourUnchanged(unittest.TestCase):
         (ref.flatten(0, 1) * weight).sum().backward()
 
         torch.testing.assert_close(ys.grad, ref.grad)
+
+
+class TestHighRankFold(unittest.TestCase):
+    """A fold copy past six axes is merged down to fit Spyre (#6726).
+
+    Spyre's identity op, which the copy lowers to, takes at most six dimensions,
+    so a seventh fails with "Not enough dimensions". The merged spelling has to be
+    the same tensor, and a fold that already fits, or whose stack is not
+    contiguous, has to keep the spelling it always had.
+    """
+
+    def test_every_dim_of_a_rank_7_and_8_fold_matches_movedim_flatten(self):
+        # Rank 8 adds folds where both groups, before and after dim, merge several
+        # axes at once.
+        for shape in [(2, 2, 3, 4, 5, 3, 7), (3, 2, 3, 4, 5, 3, 2, 7)]:
+            ys = torch.arange(torch.Size(shape).numel(), dtype=torch.float32)
+            ys = ys.reshape(shape)
+            for dim in range(1, ys.ndim - 1):
+                with self.subTest(rank=ys.ndim, dim=dim):
+                    folded = _stacked_to_full(ys, dim)
+
+                    torch.testing.assert_close(
+                        folded,
+                        ys.movedim(0, dim).flatten(dim, dim + 1),
+                        rtol=0,
+                        atol=0,
+                    )
+
+    @staticmethod
+    def _symbolic_rank_7():
+        """A fake [2, 2, 3, s, 4, 5, WIDTH] stack; the trip count stays static."""
+        shape_env, mode, x = fake_symbolic_rows()
+        with mode:
+            ys = torch.empty(2, 2, 3, x.shape[0], 4, 5, WIDTH)
+        return shape_env, mode, ys
+
+    def test_the_merge_adds_no_guards_wherever_the_symbolic_axis_is(self):
+        # s is tile axis 2: dim 3 puts it before dim, dim 2 folds it, dim 1 after.
+        for dim in (3, 2, 1):
+            with self.subTest(dim=dim):
+                shape_env, mode, ys = self._symbolic_rank_7()
+                before = len(shape_env_attr(shape_env, "guards"))
+
+                with mode:
+                    folded = _stacked_to_full(ys, dim)
+                    plain = ys.movedim(0, dim).flatten(dim, dim + 1)
+
+                added = [str(g) for g in shape_env_attr(shape_env, "guards")[before:]]
+                self.assertEqual(added, [], f"the merge installed guards: {added}")
+                self.assertEqual(tuple(folded.shape), tuple(plain.shape))
+                self.assertTrue(any(is_symbolic(s) for s in folded.shape))
+
+    def test_control_specialising_the_symbolic_axis_adds_a_guard(self):
+        """The control for the test above: reading the size as an int is caught."""
+        shape_env, mode, ys = self._symbolic_rank_7()
+        before = len(shape_env_attr(shape_env, "guards"))
+
+        with mode:
+            int(ys.shape[3])
+
+        self.assertGreater(
+            len(shape_env_attr(shape_env, "guards")) - before,
+            0,
+            "specialising installed no guard, so the test above measures nothing",
+        )
+
+    def test_the_merged_copy_has_at_most_five_axes(self):
+        ys = torch.zeros(2, 2, 3, 4, 5, 3, 6, 7)
+        seen = []
+        real_movedim = torch.Tensor.movedim
+
+        def recording_movedim(t, *args):
+            seen.append(t.ndim)
+            return real_movedim(t, *args)
+
+        with patch.object(torch.Tensor, "movedim", recording_movedim):
+            fet._stacked_to_full(ys, 3)
+
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 5)
+
+    def test_a_non_contiguous_stack_keeps_the_plain_spelling(self):
+        # Merging would reshape, and so copy, the whole stack at full rank first.
+        ys = torch.arange(2 * 3 * 2 * 3 * 4 * 5 * 7, dtype=torch.float32)
+        ys = ys.reshape(3, 2, 2, 3, 4, 5, 7).transpose(0, 1)
+        self.assertFalse(ys.is_contiguous())
+
+        with patch.object(fet, "_fold_copy_low_rank") as merged:
+            folded = _stacked_to_full(ys, 3)
+
+        merged.assert_not_called()
+        torch.testing.assert_close(
+            folded, ys.movedim(0, 3).flatten(3, 4), rtol=0, atol=0
+        )
+
+    def test_a_fold_that_fits_keeps_the_plain_spelling(self):
+        ys = torch.zeros(2, 2, 3, 4, 5, 7)
+        self.assertEqual(ys.ndim, fet._MAX_FOLD_COPY_RANK)
+
+        with patch.object(fet, "_fold_copy_low_rank") as merged:
+            _stacked_to_full(ys, 2)
+
+        merged.assert_not_called()
 
 
 class TestFoldInsideACompile(unittest.TestCase):

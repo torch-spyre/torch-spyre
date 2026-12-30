@@ -73,7 +73,7 @@ from .loop_facts import (
     runs_once_outside_loops,
     strict_loop_vars,
 )
-from .loop_node import LoopNode, OpsView
+from .loop_node import LoopNode, OpsView, top_level
 from .pass_utils import op_read_writes, trip_count_estimate
 
 
@@ -208,9 +208,9 @@ class LoopProgram:
         )
         self._index: _BufferIndex | None = None
         if hasattr(source, "operations"):
-            source = source.operations
-        if isinstance(source, OpsView):
-            source = source.real
+            source = top_level(source.operations)
+        elif isinstance(source, OpsView):
+            source = top_level(source)
         self._leaves: list[_Leaf] = []
         self._by_id: dict[int, _Leaf] = {}
         self._node_loops: dict[int, Loop] = {}

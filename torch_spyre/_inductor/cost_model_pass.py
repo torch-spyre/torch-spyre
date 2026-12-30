@@ -344,12 +344,12 @@ def _per_iteration(f) -> dict:
       ``dump_cost_model._loop_features`` on HBM full-buffer vs LX per-tile extents.
 
     ``reread_bytes`` defers to ``cost_model._loop_reread_bytes`` rather than re-deriving
-    the excess from ``loop_factor``, so the figure shown can never drift from the one
-    charged. That function's scope is deliberately narrow -- an input of a matmul whose
-    loop tiles an OUTPUT dim -- because under REDUCTION tiling ``loop_factor > 1`` means
-    the opposite thing: each iteration consumes a fresh K-slice, so those inputs advance
-    and it is only the accumulator that is re-touched. Reporting those as re-fetched
-    would be wrong, not merely uncharged.
+    the excess from ``loop_factor``, so it follows the same rules as the charge. It is
+    the op's own figure, as the per-op effective-bandwidth path charges it; the bundle
+    path charges a graph input shared by several ops once, so there the ops' figures can
+    add up to more. That function counts only an input of a matmul whose loop tiles an
+    OUTPUT dim; under REDUCTION tiling an input that walks K has ``loop_factor`` 1 and
+    is not re-fetched.
     """
     trip = max(1, int(getattr(f, "loop_trip", 1) or 1))
     return {

@@ -164,8 +164,7 @@ _LX_KNOWN_FAILURES = (
         match="per-core tensor span",
     ),
     _LxKnownFailure(
-        r"test_flatten_3d_noncontig_(full_lx_planning_pointwise"
-        r"|partial_lx_planning_(pointwise|reduction))",
+        r"test_flatten_3d_noncontig_(full|partial)_lx_planning_(pointwise|reduction)",
         "TODO(#6940): flatten of a permuted tensor gives a sub-stick stick "
         "expression, Mod(d, 3)",
         match="Unexpected stick expression Mod(",
@@ -175,13 +174,6 @@ _LX_KNOWN_FAILURES = (
         "TODO(#6939): the 0-d results of unbind on a 1-D tensor have no supported "
         "output layout for the second op",
         match="no supported output layout found",
-    ),
-    _LxKnownFailure(
-        r"test_flatten_(2d_full|3d_full|3d_mixed_dims|3d_neg_full|3d_noncontig_full"
-        r"|4d_full|4d_large_full)_lx_planning_reduction",
-        "#6938: the sum over the flattened tensor splits more than one reduction dim "
-        "across cores, which dbo-opt rejects",
-        raises=InductorError,
     ),
     _LxKnownFailure(
         r"test_unbind_(2d_dim1|2d_dimneg1|3d_dim2|3d_dimneg1|4d_dim3)"

@@ -83,9 +83,19 @@ they don't. Any new pass that swaps a buffer name/identity under a
 consumer's `inner_fn` should check whether this applies — a bare rename
 is only safe when the swap is addressing-equivalent.
 
+## Reading `graph.operations`
+
+During the pre-scheduling pipeline `graph.operations` is a
+`loop_node.GuardedOperations`: it cannot be iterated or indexed, and a raw edit
+raises. A pass names the read with `flat_view` (leaf ops in program order, live),
+`walk_ops` (each op with its enclosing loops), `all_ops` (a generator over the
+leaves) or `top_level` (the real top-level entries, for code that reads the
+nesting), and edits through the `loop_node` helpers. `len`, `in`, `append` and a
+slice from a `len()` mark work, for Inductor. The Scheduler gets the real list.
+
 ## Asking loop questions
 
-The flat order (`graph.operations` in a pass, `all_ops`) is program order, not
+The flat order (`flat_view`, `all_ops`) is program order, not
 execution count or time. Ordering ("does A come before B") is fine; do not derive
 how often an op runs, which loops two ops share, or a buffer's lifetime from
 positions in it. Ask `loop_queries.LoopProgram` for those (`executions`,

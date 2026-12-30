@@ -119,6 +119,9 @@ called **stick variables**. Before planning, they are converted from
 element counts to stick counts so core splits always align to stick
 boundaries. When tensors of different dtypes share a stick variable,
 the conversion uses the largest `elems_per_stick` across those tensors.
+The one exception is an indirect index's entry dim, which keeps its element
+count so a core may own less than one stick; see
+[section 3 of indirect access work division](indirect_access_work_division.md#3-split-the-index-entry-dim-in-entries).
 
 ### Per-core memory span (256 MB)
 
@@ -570,7 +573,11 @@ range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
 Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
 exx2, absmax and quantscalepertokenfp8) get the same order unless
-`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`.
+`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`. So do direct conv2d and conv1d
+(`SPYRE_CONV2D_DIRECT=1`) when they split their in-channel loop, unless
+`SPYRE_K_FAST_CONV2D=0`. So do topk and the index-masking ops (keep_by_index,
+mask_by_index) when they split k, unless `SPYRE_K_FAST_TOPK=0`. topk's output
+indexes k, so for topk the loop is the split loop that no input indexes.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.

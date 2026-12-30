@@ -33,25 +33,26 @@ current view. The four views below each have one worked example.
 ### Operations
 
 :::{figure} ../_static/images/decomposition-chain.svg
-:alt: aten.bitwise_and has a decomposed_by edge to the bitwise_and decomposition, which has decomposes_into edges to aten.logical_and, aten.bitwise_not, and aten.bitwise_or.
+:alt: aten.ceil.default has a decomposed_by edge to the spyre_ceil decomposition, which has decomposes_into edges to aten.neg.default and aten.floor.default.
 :width: 100%
 :align: center
 
-The decomposition chain for `aten.bitwise_and`. The `decomposed_by` edge
+The decomposition chain for `aten.ceil.default`. The `decomposed_by` edge
 reaches the decomposition function, and the `decomposes_into` edges reach the
 ops it rewrites into.
 :::
 
-Start at the op node `aten.bitwise_and`, follow its `decomposed_by` edge to the
-decomposition `bitwise_and`, then follow the `decomposes_into` edges to see that
-it rewrites into `aten.logical_and`, `aten.bitwise_not`, and `aten.bitwise_or`.
+Start at the op node `aten.ceil.default`, follow its `decomposed_by` edge to the
+decomposition `spyre_ceil`, then follow the `decomposes_into` edges to see that
+it rewrites into `aten.neg.default` and `aten.floor.default`: Spyre computes
+`ceil(x)` as `-floor(-x)`.
 A different op might instead carry a `lowered_by` edge to a lowering, a
 `falls_back_to` edge (dashed) to a CPU fallback, or an `eager_via` edge to an
 eager kernel; the outgoing edge is how the backend handles that op. In the live
 graph the `decomposes_into` edges are drawn in green, so the expansion stands
 apart from the `decomposed_by` link.
 
-This answers two questions for a user at once: whether `bitwise_and` runs on the
+This answers two questions for a user at once: whether `ceil` runs on the
 accelerator and what it actually becomes, which matters when a result or a
 performance number is surprising. For a developer adding a related op, it shows
 the existing rewrite to follow.

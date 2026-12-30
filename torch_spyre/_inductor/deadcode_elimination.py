@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+
 from torch._inductor.ir import (
     ComputedBuffer,
     ExternKernel,
@@ -23,8 +25,24 @@ from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
 from .loop_node import LoopCarryRecord
-from .loop_node import LoopNode, all_ops, remove_op
+from .loop_node import LoopNode, OpsView, all_ops, flat_view, remove_op, top_level
 from .loop_node import _nodes_in as loop_nodes_in
+
+
+def _judged(graph: GraphLowering) -> Sequence[Operation]:
+    """The entries the pass judges, in program order.
+
+    In the pipeline (``graph.operations`` is a ``GuardedOperations``, or a
+    pass's ``OpsView``) the leaf ops: a dead op inside a loop body is removed
+    from that body. Both production callers are there: the pipeline's pass
+    list and ``splice_while_loops`` (which runs before any node is built). On
+    a plain list, which only direct calls in tests hand it, its top-level
+    entries: a ``LoopNode`` is judged by its body's summary, and a dead one
+    goes whole.
+    """
+    if isinstance(graph.operations, OpsView):
+        return flat_view(graph.operations)
+    return top_level(graph.operations)
 
 
 def live_operations(graph: GraphLowering) -> frozenset[str]:
@@ -35,7 +53,7 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     and keeps that target live in turn.  Liveness propagates backwards over
     ``graph.operations``, which is in topological order.
     """
-    operations = graph.operations
+    judged = _judged(graph)
     # A graph input or a constant counts as observable: an ``out=`` destination
     # or a frozen parameter is read again after the call while appearing in no
     # output list. ``mutated_buffers`` is deliberately not consulted -- it
@@ -44,16 +62,16 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     live_bufs: set[str] = set(graph.get_output_names())
     live_bufs |= set(graph.graph_inputs)
     live_bufs |= set(graph.constants)
-    # A pass's flat view (OpsView) shows no LoopNode, so a loop's read of its
-    # device-read trip count is in no op's reads: keep each count buffer.
-    for node in loop_nodes_in(getattr(operations, "real", operations)):
+    # A loop's read of its device-read trip count is in no op's reads: keep
+    # each count buffer.
+    for node in loop_nodes_in(top_level(graph.operations)):
         source = getattr(node, "count_source", None)
         if source is not None:
             live_bufs.add(source.buffer)
     live_ops: set[str] = set()
     # Nothing edits an op while liveness is computed, so trace each op once
     # rather than once per fixed-point iteration.
-    read_writes = [(op, op.get_read_writes()) for op in reversed(operations)]
+    read_writes = [(op, op.get_read_writes()) for op in reversed(judged)]
 
     # A mutation is judged by whether its target is live, and in a spliced
     # while-loop body list order is not execution order: a read at the top of
@@ -63,7 +81,7 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     # such a reader cannot see the write, and keeping it is merely
     # conservative.) Iterate to a fixed point; the sets only grow, so this
     # terminates.
-    for _ in range(len(operations) + 1):
+    for _ in range(len(judged) + 1):
         before = (len(live_bufs), len(live_ops))
         _walk_once(read_writes, live_bufs, live_ops)
         if (len(live_bufs), len(live_ops)) == before:
@@ -187,11 +205,10 @@ def deadcode_elimination(graph: GraphLowering) -> None:
     modified in-place; the relative order of surviving operations is
     preserved.
     """
-    operations = graph.operations
     live_ops = live_operations(graph)
 
     dead: list[Operation] = []
-    for op in operations:
+    for op in _judged(graph):
         if op.get_operation_name() in live_ops:
             continue
         dead.append(op)
@@ -206,7 +223,7 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             for dep in rw.writes:
                 graph.removed_buffers.add(dep.name)
                 deleted.add(dep.name)
-        remove_op(operations, op)
+        remove_op(graph.operations, op)
 
     _prune_dangling_ordering_deps(graph, deleted)
 

@@ -1468,6 +1468,165 @@ class TestScanInputAliasing(unittest.TestCase):
                     self._compile(fn)(self.x, self.kv)
 
 
+class TestRepeatedOperand(unittest.TestCase):
+    """One tensor passed as two operands reaches the loop once (#7198).
+
+    Two loop inputs on one buffer make torch copy one of them in full before the
+    loop. Under a trip count declared with dynamic= that copy is refused on Spyre.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()
+        self.x = torch.randn(8, 4)
+
+    @staticmethod
+    def _xs_leaves(fn, *args):
+        """How many xs leaves the top-level scan of `fn` takes."""
+        from torch._higher_order_ops.scan import scan_op
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        (node,) = [n for n in gm.graph.nodes if n.target is scan_op]
+        return len(node.args[2])
+
+    @staticmethod
+    def _tracers(fn):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        return {
+            "eager": fn,
+            "make_fx": lambda *a: make_fx(fn, tracing_mode="fake")(*a)(*a),
+            "torch.compile": torch.compile(fn, backend="inductor", fullgraph=True),
+        }
+
+    @staticmethod
+    def _gram(x):
+        def body(acc, tiles):
+            left, right = tiles
+            return acc + left.transpose(0, 1) @ right, None
+
+        acc, _ = for_each_tile(
+            body, (x, x), dims=(0, 0), tile_size=2, init=x.new_zeros((4, 4))
+        )
+        return acc
+
+    def test_same_tensor_sliced_twice_is_one_loop_input(self):
+        self.assertEqual(self._xs_leaves(self._gram, self.x), 1)
+        for name, run in self._tracers(self._gram).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(run(self.x), self.x.T @ self.x)
+
+    def test_the_body_sees_one_tile_at_both_positions(self):
+        def fn(x):
+            def body(acc, tiles):
+                same = 1.0 if tiles[0] is tiles[1] else 0.0
+                return acc + same * tiles[0].sum(), None
+
+            acc, _ = for_each_tile(
+                body, (x, x), dims=(0, 0), tile_size=2, init=torch.zeros(())
+            )
+            return acc
+
+        for name, run in self._tracers(fn).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(run(self.x), self.x.sum())
+
+    def test_same_tensor_between_other_operands(self):
+        """The repeat is not the first operand, and an invariant sits between."""
+        w = torch.randn(4, 4)
+        y = torch.randn(8, 4)
+
+        def fn(x, y, w):
+            def body(acc, tiles):
+                y_tile, x_tile, w_whole, x_again = tiles
+                return acc + (y_tile + x_tile).transpose(0, 1) @ x_again @ w_whole, None
+
+            acc, _ = for_each_tile(
+                body,
+                (y, x, w, x),
+                dims=(0, 0, None, 0),
+                tile_size=2,
+                init=x.new_zeros((4, 4)),
+            )
+            return acc
+
+        self.assertEqual(self._xs_leaves(fn, self.x, y, w), 2)
+        ref = (y + self.x).T @ self.x @ w
+        for name, run in self._tracers(fn).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(run(self.x, y, w), ref, rtol=1e-4, atol=1e-5)
+
+    def test_one_index_gathering_two_pools_is_one_loop_input(self):
+        keys, values = torch.randn(6, 4), torch.randn(6, 4)
+        index = torch.tensor([4, 0, 3])
+
+        def fn(keys, values, index):
+            def body(acc, tiles):
+                k_tile, v_tile = tiles
+                return acc + k_tile.transpose(0, 1) @ v_tile, None
+
+            acc, _ = for_each_tile(
+                body,
+                (keys, values),
+                dims=(Gather(0, index), Gather(0, index)),
+                tile_size=1,
+                init=keys.new_zeros((4, 4)),
+            )
+            return acc
+
+        self.assertEqual(self._xs_leaves(fn, keys, values, index), 1)
+        ref = keys[index].T @ values[index]
+        for name, run in self._tracers(fn).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(
+                    run(keys, values, index), ref, rtol=1e-4, atol=1e-5
+                )
+
+    def test_a_different_dim_stays_its_own_loop_input(self):
+        """Only the same tensor tiled the same way shares a leaf."""
+        square = torch.randn(4, 4)
+
+        def fn(x):
+            def body(acc, tiles):
+                rows, cols = tiles
+                return acc + (rows @ cols).sum(), None
+
+            acc, _ = for_each_tile(
+                body, (x, x), dims=(0, 1), tile_size=2, init=torch.zeros(())
+            )
+            return acc
+
+        self.assertEqual(self._xs_leaves(fn, square), 2)
+        ref = sum((r @ c).sum() for r, c in zip(square.split(2, 0), square.split(2, 1)))
+        for name, run in self._tracers(fn).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(run(square), ref, rtol=1e-4, atol=1e-5)
+
+    def test_reverse_visits_the_shared_tiles_backwards(self):
+        def fn(x):
+            def body(acc, tiles):
+                left, right = tiles
+                return acc * 0.5 + (left * right).sum(), None
+
+            acc, _ = for_each_tile(
+                body,
+                (x, x),
+                dims=(0, 0),
+                tile_size=2,
+                init=torch.zeros(()),
+                reverse=True,
+            )
+            return acc
+
+        ref = torch.zeros(())
+        for tile in reversed(self.x.split(2, dim=0)):
+            ref = ref * 0.5 + (tile * tile).sum()
+        self.assertEqual(self._xs_leaves(fn, self.x), 1)
+        for name, run in self._tracers(fn).items():
+            with self.subTest(tracer=name):
+                torch.testing.assert_close(run(self.x), ref)
+
+
 # The package re-exports the `for_each_tile` function under the submodule's name, so
 # the module itself is only reachable through `sys.modules`.
 _FET_MODULE = "torch_spyre._inductor.wsr.for_each_tile"

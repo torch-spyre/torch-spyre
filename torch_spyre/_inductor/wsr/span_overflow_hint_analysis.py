@@ -38,7 +38,6 @@ from ..pass_utils import (
     device_coordinates,
     _fixed_read_layout,
     host_coordinates,
-    indirect_access_subs_from_op,
     indirect_info_from_op,
     op_out_coords,
 )
@@ -2120,11 +2119,7 @@ def _search_output_only_tile_plan(
 
 def _gather_entry_host_dims(op: ComputedBuffer) -> set[int]:
     """The gather output's host dims that its index tensor is read over."""
-    index_names = {
-        access.args[0].name
-        for access in indirect_access_subs_from_op(op).values()
-        if access.args
-    }
+    index_names = indirect_info_from_op(op).load.names
     symbol_to_dim = _output_symbol_to_dim(op)
     return {
         symbol_to_dim[sym]
@@ -2175,10 +2170,9 @@ def _has_indirect_reads(op: ComputedBuffer) -> bool:
     alone.
     """
     try:
-        _, _, indirect_sizes = indirect_info_from_op(op)
+        return indirect_info_from_op(op).load.present
     except (AttributeError, RuntimeError, TypeError, Unsupported):
         return False
-    return indirect_sizes is not None
 
 
 def _is_indirect_access_related(op: ComputedBuffer) -> bool:

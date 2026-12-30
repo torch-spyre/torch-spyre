@@ -299,6 +299,7 @@ from torch._inductor.ir import Pointwise  # noqa: E402
 from torch_spyre._inductor import config, passes  # noqa: E402
 from torch_spyre._inductor.scratchpad import coarse_tiling  # noqa: E402
 from torch_spyre._inductor.wsr import loop_tiling_lowering as slt  # noqa: E402
+from torch_spyre._inductor.loop_node import flat_view, top_level  # noqa: E402
 
 from test_span_overflow_gate import (  # noqa: E402
     CASES,
@@ -353,7 +354,7 @@ def _recording(run):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         seen.extend(
             _Looped(op)
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if loop_member_view(op) is not None
             and hasattr(op, "data")
             and op.loop_member.loop_group_id[0] >= group_idx_offset
@@ -483,11 +484,11 @@ def test_the_memoized_read_writes_see_the_term():
     memoized: dict[str, str] = {}
 
     def fill_the_memo_then_tile(graph, groups, group_idx_offset=0):
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if loop_member_view(op) is not None and hasattr(op, "data"):
                 op_read_writes(op)
         result = original(graph, groups, group_idx_offset)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if loop_member_view(op) is not None and hasattr(op, "data"):
                 reads_writes = op_read_writes(op)
                 memoized[op.get_operation_name()] = " ".join(
@@ -512,7 +513,7 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             info = loop_member_view(op)
             if info is None:
                 continue
@@ -587,9 +588,9 @@ def _compile_seeing_nodes(fn, args, limit, *, in_solve=True):
                 node.trip_count,
                 [o.get_operation_name() for o in all_ops(node.body)],
             )
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         ]
-        seen["violations"] = find_violations(list(graph.operations))
+        seen["violations"] = find_violations(list(top_level(graph.operations)))
         return original(graph)
 
     with mock.patch.object(passes, "_hand_off_loop_nodes", spy):
@@ -643,7 +644,7 @@ def _compile_seeing_carries(fn, args, limit, *, in_solve=True):
                     for r in node.carries
                 ],
             )
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         ]
         return original(graph)
 

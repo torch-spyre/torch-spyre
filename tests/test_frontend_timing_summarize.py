@@ -15,16 +15,24 @@
 
 """Tests for tools/frontend_timing/summarize.py, loaded by path since it is a script.
 
-Outside tests/inductor/, whose session fixtures touch the Spyre device.
+Outside tests/inductor/, whose session fixtures touch the Spyre device. The tool
+imports the read from ``timing_recorder``, so this needs torch_spyre importable but
+never a card.
 """
 
 import csv
 import importlib.util
+import itertools
 import json
 import os
 import sys
+import threading
 
 import pytest
+
+# Two recorder names the tool itself has no use for, so it does not import them;
+# the tests take them from the recorder that defines them.
+from torch_spyre._inductor.timing_recorder import BACKEND_COMPILE_EVENT, FX_PIPELINE
 
 _SUMMARIZE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -35,13 +43,10 @@ _SUMMARIZE = os.path.join(
 
 
 def _load_module():
-    """Load the tool by path, deliberately.
+    """Load the tool by path: ``tools/`` is not a package, so it cannot be imported.
 
-    ``tools/`` is not a package and ``tools/frontend_timing/`` has no
-    ``__init__.py``, so an ordinary import would make it an implicit namespace
-    package whose name collides with anything else called ``summarize``. Loading
-    by path keeps the tool importable from a test without putting ``tools`` on
-    ``sys.path`` for the rest of the suite.
+    Loading it runs its own import of ``timing_recorder``, which is where the read
+    being tested actually lives.
     """
     spec = importlib.util.spec_from_file_location("fts_summarize", _SUMMARIZE)
     module = importlib.util.module_from_spec(spec)
@@ -538,7 +543,7 @@ class TestAbsentIsNotZero:
                     # CustomPreGradPasses returns first unless a node carries
                     # meta["val"] on a Spyre device, so reading it produced
                     # graph_nodes in 0 of 78 records of a real sweep.
-                    "name": summarize_mod.FX_PIPELINE,
+                    "name": FX_PIPELINE,
                     "ordinal": 30,
                     "parent_ordinal": 0,
                     "inclusive_ns": 5_000_000,
@@ -875,92 +880,262 @@ class TestIdentityConflicts:
         assert summarize_mod.main([str(tmp_path), "--allow-mixed"]) == 0
 
 
-def _recorder_source_path():
-    """Locate `timing_recorder.py` as text, wherever `torch_spyre` lives.
+_ORDINALS = itertools.count(1)
 
-    Read rather than imported: importing `torch_spyre` pulls in `_C`, and this
-    suite is labelled `unit, regression` so it runs on a runner with no built
-    extension. Importing would make the whole file need a card.
 
-    Two layouts, because CI and a dev checkout differ: the test runner installs
-    `torch_spyre` into site-packages and copies only `tests/` and `tools/` into
-    the workspace, so a path built from `__file__` finds the tool but not the
-    package. `find_spec` locates the installed copy without executing it; the
-    repo-relative path is the fallback for a source tree.
+def _event(name, inclusive=0, self_ns=None, parent=None, meta=None, open_=False):
+    """One recorder event, carrying only the fields a reader looks at."""
+    out = {
+        "name": name,
+        "ordinal": next(_ORDINALS),
+        "parent_ordinal": parent,
+        "inclusive_ns": inclusive,
+        "self_ns": inclusive if self_ns is None else self_ns,
+    }
+    if meta:
+        out["meta"] = meta
+    if open_:
+        out["open"] = True
+    return out
+
+
+class TestSummarizeEvents:
+    """The per-record read, called on events directly rather than through a file.
+
+    ``summarize_events`` is the single implementation behind every ``Record``
+    accessor, and the entry point for a consumer outside this tool. The cases here
+    are the ones three separate readers each had to get right on their own: a
+    nested compile, a backend region that may not be there, and a warm cache.
     """
-    spec = importlib.util.find_spec("torch_spyre")
-    if spec is not None and spec.origin:
-        installed = os.path.join(
-            os.path.dirname(spec.origin), "_inductor", "timing_recorder.py"
+
+    def test_nested_compiles_counted_once(self):
+        outer = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        inner = _event(
+            summarize_mod.COMPILE_EVENT, inclusive=40, parent=outer["ordinal"]
         )
-        if os.path.exists(installed):
-            return installed
-    in_tree = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "torch_spyre",
-        "_inductor",
-        "timing_recorder.py",
-    )
-    return in_tree if os.path.exists(in_tree) else None
+        assert summarize_mod.summarize_events([outer, inner])["total_ns"] == 100
+
+    def test_recursion_through_an_intervening_region(self):
+        outer = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        between = _event("stage:other", inclusive=80, parent=outer["ordinal"])
+        inner = _event(
+            summarize_mod.COMPILE_EVENT, inclusive=40, parent=between["ordinal"]
+        )
+        got = summarize_mod.summarize_events([outer, between, inner])
+        assert got["total_ns"] == 100
+
+    def test_absent_backend_is_none_not_zero(self):
+        got = summarize_mod.summarize_events(
+            [_event(summarize_mod.COMPILE_EVENT, inclusive=100)]
+        )
+        assert got["backend_ns"] is None
+        assert got["frontend_ns"] == 100
+
+    def test_backend_under_a_compile_is_subtracted(self):
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        backend = _event(
+            BACKEND_COMPILE_EVENT, inclusive=30, parent=compiled["ordinal"]
+        )
+        got = summarize_mod.summarize_events([compiled, backend])
+        assert got["backend_ns"] == 30
+        assert got["frontend_ns"] == 70
+
+    def test_backend_outside_a_compile_is_not_subtracted(self):
+        """Only time inside the total can come off it."""
+        events = [
+            _event(summarize_mod.COMPILE_EVENT, inclusive=100),
+            _event(BACKEND_COMPILE_EVENT, inclusive=30),
+        ]
+        got = summarize_mod.summarize_events(events)
+        assert got["backend_ns"] == 0
+        assert got["frontend_ns"] == 100
+
+    def test_open_regions_excluded_and_reported(self):
+        events = [
+            _event(summarize_mod.COMPILE_EVENT, inclusive=100),
+            _event(summarize_mod.COMPILE_EVENT, inclusive=999, open_=True),
+        ]
+        got = summarize_mod.summarize_events(events)
+        assert got["total_ns"] == 100
+        assert any("still open" in w for w in got["warnings"])
+
+    def test_pass_self_times_summed_and_regions_denested(self):
+        name = summarize_mod.GRAPH_PASS_PREFIX + "a"
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        first = _event(name, inclusive=30, self_ns=20, parent=compiled["ordinal"])
+        again = _event(name, inclusive=10, self_ns=10, parent=first["ordinal"])
+        got = summarize_mod.summarize_events([compiled, first, again])
+        assert got["self_ns"][name] == 30
+        assert got["regions"][name] == 30
+
+    def test_counters_sum_passes_and_key_stages_by_region(self):
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=10)
+        events = [
+            compiled,
+            _event(
+                summarize_mod.GRAPH_PASS_PREFIX + "a",
+                meta={"misses": 2},
+                parent=compiled["ordinal"],
+            ),
+            _event(
+                summarize_mod.GRAPH_PASS_PREFIX + "b",
+                meta={"misses": 3},
+                parent=compiled["ordinal"],
+            ),
+            _event(
+                "stage:Scratchpad:solve",
+                meta={"variables": 7},
+                parent=compiled["ordinal"],
+            ),
+            _event(
+                summarize_mod.GRAPH_PIPELINE,
+                meta={"input_operations": 5, "misses": 99},
+            ),
+        ]
+        got = summarize_mod.summarize_events(events)
+        assert got["counters"]["misses"] == 5
+        assert got["counters"]["Scratchpad.solve.variables"] == 7
+        assert "Scratchpad.solve.input_operations" not in got["counters"]
+
+    def test_size_keys_and_bools_are_not_counters(self):
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=10)
+        events = [
+            compiled,
+            _event(
+                summarize_mod.GRAPH_PASS_PREFIX + "a",
+                meta={"passes": 4, "bounded": True, "real": 1},
+                parent=compiled["ordinal"],
+            ),
+        ]
+        got = summarize_mod.summarize_events(events)
+        assert got["counters"] == {"real": 1}
+
+    def test_graph_sizes_from_their_named_pipelines(self):
+        events = [
+            _event(summarize_mod.COMPILE_EVENT, inclusive=10),
+            _event(summarize_mod.GRAPH_PIPELINE, meta={"input_operations": 11}),
+            _event(summarize_mod.GRAPH_PIPELINE, meta={"input_operations": 22}),
+            _event(FX_PIPELINE, meta={"input_nodes": 33}),
+        ]
+        got = summarize_mod.summarize_events(events)
+        assert got["graph_operations"] == 22
+        assert got["graph_nodes"] == 33
+        bare = summarize_mod.summarize_events([_event(summarize_mod.COMPILE_EVENT)])
+        assert bare["graph_operations"] is None
+
+    def test_warm_graph_cache_named_rather_than_blamed_on_timing(self):
+        got = summarize_mod.summarize_events(
+            [_event(summarize_mod.COMPILE_EVENT, inclusive=100)]
+        )
+        assert any("warm" in w and "FX graph cache" in w for w in got["warnings"])
+
+    def test_no_compile_region_is_said_plainly(self):
+        got = summarize_mod.summarize_events([_event("stage:x")])
+        assert any("no compile region" in w for w in got["warnings"])
+
+    def test_missing_backend_warns_only_when_not_frontend_only(self):
+        events = [
+            _event(summarize_mod.COMPILE_EVENT, inclusive=100),
+            _event(summarize_mod.GRAPH_PASS_PREFIX + "a"),
+        ]
+        quiet = summarize_mod.summarize_events(events, meta={"frontend_only": True})
+        assert not any("absorbed" in w for w in quiet["warnings"])
+
+        loud = summarize_mod.summarize_events(
+            events, meta={"frontend_only": False, "compile_threads": 12}
+        )
+        absorbed = [w for w in loud["warnings"] if "absorbed" in w]
+        assert absorbed and "compile_threads is 12" in absorbed[0]
+
+    def test_a_cyclic_parent_chain_does_not_hang(self):
+        """Records are read off disk, so the parent chain is not always sound.
+
+        Run with a deadline: unguarded this loops forever, and a test that hangs
+        CI is worse to debug than one that fails.
+        """
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        first = _event("stage:a", inclusive=5)
+        second = _event("stage:b", inclusive=5, parent=first["ordinal"])
+        first["parent_ordinal"] = second["ordinal"]
+        compiled["parent_ordinal"] = first["ordinal"]
+
+        done = []
+        events = [compiled, first, second]
+        worker = threading.Thread(
+            target=lambda: done.append(summarize_mod.summarize_events(events)),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=10)
+        assert done, "summarize_events did not return: the cyclic chain looped"
+        assert done[0]["total_ns"] == 100
+
+    def test_backend_larger_than_its_compile_is_reported_not_hidden(self):
+        """The clamp keeps the number sane; the warning keeps it honest."""
+        compiled = _event(summarize_mod.COMPILE_EVENT, inclusive=100)
+        backend = _event(
+            BACKEND_COMPILE_EVENT, inclusive=250, parent=compiled["ordinal"]
+        )
+        got = summarize_mod.summarize_events([compiled, backend])
+        assert got["frontend_ns"] == 0
+        assert any("a sound record cannot do" in w for w in got["warnings"])
+
+    def test_single_thread_omits_the_thread_clause(self):
+        got = summarize_mod.summarize_events(
+            [
+                _event(summarize_mod.COMPILE_EVENT, inclusive=100),
+                _event(summarize_mod.GRAPH_PASS_PREFIX + "a"),
+            ],
+            meta={"frontend_only": False, "compile_threads": 1},
+        )
+        absorbed = [w for w in got["warnings"] if "absorbed" in w]
+        assert absorbed and "compile_threads" not in absorbed[0]
 
 
 class TestRecorderSeam:
-    """The recorder names this tool hardcodes, checked against the recorder.
+    """What this tool still reaches into the recorder for, beyond the read itself.
 
-    `summarize.py` matches event names as string literals and `run_sweep.py`
-    reaches into the recorder's module surface. Neither coupling is visible to the
-    type checker, so a rename upstream would pass CI and surface as a silently
-    wrong number in a nightly sweep -- a frontend time that quietly absorbed the
-    backend, or a metric that stopped being produced at all.
+    The event names are imported now, so they cannot drift and are not checked
+    here. `run_sweep.py` still reaches into the recorder's module surface, and that
+    coupling is invisible to the type checker: a rename would pass CI and surface
+    as a sweep that records nothing.
     """
 
     @staticmethod
-    def _recorder_text():
-        path = _recorder_source_path()
-        assert path is not None, (
-            "timing_recorder.py not found next to the installed torch_spyre nor in "
-            "the source tree; this seam cannot be checked"
-        )
-        with open(path) as fh:
-            return fh.read()
+    def _recorder():
+        from torch_spyre._inductor import timing_recorder
+
+        return timing_recorder
 
     def test_driver_only_uses_recorder_names_that_exist(self):
-        text = self._recorder_text()
+        recorder = self._recorder()
         for name in (
-            "def set_run_meta",
-            "def append_run_meta",
-            "def stage",
-            "def dump_and_finalize",
-            "def is_enabled",
+            "set_run_meta",
+            "append_run_meta",
+            "stage",
+            "dump_and_finalize",
+            "is_enabled",
             "RECORDER",
             "RECORDER_VERSION",
-            "run_meta",
         ):
-            assert name in text, f"timing_recorder no longer provides {name!r}"
+            assert hasattr(recorder, name), f"timing_recorder no longer provides {name}"
+        assert hasattr(recorder.RECORDER, "run_meta")
 
-    def test_event_names_the_summarizer_matches_are_well_formed(self):
+    def test_event_names_are_well_formed(self):
         # The three shapes the recorder documents. A name that stopped matching one
         # of these would make the corresponding metric vanish rather than error.
-        assert summarize_mod.BACKEND_EVENT.startswith("stage:")
-        assert summarize_mod.GRAPH_PIPELINE.startswith("pipeline:")
-        assert summarize_mod.FX_PIPELINE.startswith("pipeline:")
+        recorder = self._recorder()
+        assert recorder.BACKEND_COMPILE_EVENT.startswith("stage:")
+        assert recorder.COMPILE_EVENT.startswith("stage:")
+        assert recorder.GRAPH_PIPELINE.startswith("pipeline:")
+        assert recorder.FX_PIPELINE.startswith("pipeline:")
         assert summarize_mod.GRAPH_PASS_PREFIX.startswith("pass:")
         assert summarize_mod.GRAPH_PASS_PREFIX.endswith(":")
         # Matched exactly, never by suffix: upstream has a `dynamo_timed` phase also
         # called backend_compile which *encloses* the Spyre region, so a suffix match
         # drives every frontend figure negative.
-        assert summarize_mod.BACKEND_EVENT.count(":") == 2
+        assert recorder.BACKEND_COMPILE_EVENT.count(":") == 2
 
-    def test_backend_event_is_the_name_the_recorder_emits(self):
-        """Pin the literal to the recorder's own spelling of it.
-
-        The recorder may carry this as a constant; where it does, that is the source
-        of truth. Where it does not, the name appears only in the `stage(...)` call
-        that emits it, and this assertion is the only thing tying the tool to it.
-        """
-        text = self._recorder_text()
-        name = summarize_mod.BACKEND_EVENT
-        assert name in text or "BACKEND_COMPILE_EVENT" in text, (
-            f"{name!r} appears nowhere in timing_recorder.py and no constant stands "
-            "in for it; the summarizer would silently stop finding the backend region"
-        )
+    def test_the_read_is_the_recorders_own(self):
+        """The point of the change: one function, not a copy that agrees today."""
+        assert summarize_mod.summarize_events is self._recorder().summarize_events

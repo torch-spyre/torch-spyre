@@ -379,10 +379,12 @@ the lowering's `loop_member`.
 | `strict_loop_vars(op)` | whether the loop-tiling lowering made the op's loops |
 | `read_advance(op, dep)`, `output_advance(op)` | the per-trip advance of a read or of the write, one entry per level, in host elements |
 | `read_advances_anywhere`, `output_advances_anywhere`, `advancing_levels` | whether and where an access moves with the loop |
+| `access_advance(op, dep)` | the per-trip advance of any one access of `op` (a read or its write), one entry per level; `()` for an op in no loop |
+| `access_transfers(op, dep)` | how many times `op` transfers what `dep` addresses over its nest: the product of the trip counts of the levels at which the access does not advance (`repeating_levels(op, advances)`); 1 for an op in no loop |
 
 `loop_facts` answers membership: what a loop tiles and how an access advances. It
 does not say how often an op runs or when a buffer is live. The flat order a pass
-sees (`graph.operations`, `all_ops`) is program order, not execution count or time,
+sees (`flat_view`, `all_ops`) is program order, not execution count or time,
 so do not derive those from positions (ordering itself, "does A come before B", is
 fine). `loop_queries.LoopProgram` answers them from one walk of the program, built
 as `LoopProgram(graph)`, or as
@@ -439,29 +441,49 @@ layout (`SpyreKernel._index_tile_advance`) to get each `TensorArg`'s
 `device_tile_advance_expr`. An op of a `for_each_tile` loop that lists no loop
 variable does not move with the loop: its advance is zero at every level. An op
 of the loop-tiling lowering always lists the variable of every level, so one that
-lists none is a compiler bug and raises (`strict_loop_vars`).
+lists none is a compiler bug and raises (`strict_loop_vars`). A variable count that
+differs from the loop depth raises too; both raise `LoopVariablePairingError`.
+
+In a committed loop the loop variable is the only thing that moves an address from
+trip to trip. A level's `tiled_dims` say which dims it tiles, but a looped op's
+ranges are already one tile, so the tiled dim's own symbol spans that tile and does
+not advance: a body temporary indexed by it alone is at the same addresses every
+trip, and `access_transfers` counts it once per trip. The cost features price each
+access of a looped op by `access_transfers`. A candidate tiling, which prices an op
+the solver has not put in a loop yet (its ranges still span the whole extent), reads
+the tiled symbols instead (`cost_features._candidate_loop_factor`).
 
 ## Editing a graph that holds loops
 
-Passes read a flat view and edit through helpers.
+Passes name how they read and edit through helpers.
 
-### The flat read view
+### Naming the read
 
-Pre-scheduling passes are handed `graph.operations` as an `OpsView`
-(`passes._flat_operations`), a read-only view that iterates the leaf ops in program
-order, as if the loops were not there. Its `insert`, `remove`, item assignment and
-`del` raise `TypeError`: "next to this flat neighbour" does not say whether an op
-belongs inside a loop body or beside the node. `append` (what
-`GraphLowering.register_operation` does with a newly lowered op) goes to the top
-level, and `hoist_to_front` moves ops to the head of the graph across node
-boundaries on purpose.
+From the start of the pre-scheduling pipeline until the Scheduler,
+`graph.operations` is a `loop_node.GuardedOperations` over the real nested list, on
+every graph, loop-free ones included. Plain iteration, indexing and `.index` raise
+`TypeError` naming the accessors, so a read that would miss a loop's body cannot
+be written by accident. A pass names the read:
 
-A pass names how it iterates. `flat_view(graph.operations)` is the flat view, for a
-pass that does not care which loops an op runs in; it returns the pass's own view, so
-an op a helper inserts while the pass iterates is seen. `walk_ops(graph.operations)`
-yields each leaf op with the `LoopNode`s around it, outermost first, for a pass that
-does care. Either order is program order: how often an op runs, and when, are
-questions for `LoopProgram` (see Reading loop facts).
+| Accessor | Reads |
+|---|---|
+| `flat_view(graph.operations)` | the leaf ops in program order, as if the loops were not there, for a pass that does not care which loops an op runs in; one live view, so an op a helper inserts while the pass iterates is seen |
+| `walk_ops(graph.operations)` | each leaf op with the `LoopNode`s around it, outermost first, for a pass that does care |
+| `all_ops(graph.operations)` | a generator over the leaf ops |
+| `top_level(graph.operations)` | the real top-level entries, `LoopNode`s included, as a tuple, for code that reads the nesting (the IR dump, the cost dump) |
+
+Every order is program order: how often an op runs, and when, are questions for
+`LoopProgram` (see Reading loop facts).
+
+What Inductor itself does still works: `len` (the leaf count, so a new op's
+`op{len}` name is fresh), `in`, `append` (what `GraphLowering.register_operation`
+does with a newly lowered op; it goes to the top level) and a slice from a `len()`
+mark (the leaf ops appended since). The container's `insert`, `remove`, item
+assignment and `del` raise `TypeError`: "next to this flat neighbour" does not say
+whether an op belongs inside a loop body or beside the node. `hoist_to_front` moves
+ops to the head of the graph across node boundaries on purpose. A pass that rebinds
+`graph.operations` to a new list is named in a `RuntimeError`. The Scheduler gets
+the real list.
 
 ### The edit helpers
 
@@ -476,14 +498,14 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
-| `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list or the view (`OpsView.hoist_to_front(ops)` is the same edit) |
+| `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list, the container or a view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
 **The placement rule:** an anchor that is a `LoopNode` puts the op outside the loop
 (before it runs once; after it runs once, after the last trip); an anchor that is a
 body op keeps the op in that body (it runs every trip). Each helper keeps the op's
-`_loop_chain` and the nodes' `tiling` right, and each accepts the `OpsView` or the
-real nested list.
+`_loop_chain` and the nodes' `tiling` right, and each accepts `graph.operations`
+(the container), a view, or the real nested list.
 
 A Spyre extern kernel (one that `runs_once_outside_loops`) never goes in a body;
 one on another device is placed like any op. `insert_before`, `insert_after`,
@@ -796,8 +818,8 @@ redirected by `_patch_consumers`: `NameSwapHandler` swaps the name,
 
 | File (under `torch_spyre/_inductor/`) | What it holds |
 |---|---|
-| `loop_node.py` | `LoopMember`, `LoopCarryRecord`, `LoopNode`, `OpsView`, the edit helpers, `request_loop_nodes` / `build_pending_loop_nodes` / `collapse` (build nodes), `expand` (flatten) |
-| `loop_facts.py` | the read API: `LoopLevel`, `enclosing_loops`, `counted_loop_path`, `is_looped`, `shared_loop_depth`, `loop_depth`, `strict_loop_vars`, `read_advance`, `output_advance`, `advancing_levels` |
+| `loop_node.py` | `LoopMember`, `LoopCarryRecord`, `LoopNode`, `OpsView`, `GuardedOperations`, the accessors, the edit helpers, `request_loop_nodes` / `build_pending_loop_nodes` / `collapse` (build nodes), `expand` (flatten) |
+| `loop_facts.py` | the read API: `LoopLevel`, `enclosing_loops`, `counted_loop_path`, `is_looped`, `shared_loop_depth`, `loop_depth`, `strict_loop_vars`, `read_advance`, `output_advance`, `advancing_levels`, `access_advance`, `access_transfers`, `repeating_levels` |
 | `loop_checker.py` | `check_loops`, `find_violations`, `LoopStructureError` |
 | `loop_carries.py` | `apply_loop_carries` |
 | `loop_scheduler.py` | `LoopSchedulerNode`, `_check_members`, the per-compile `Scheduler` patches, `SUPPORTED_RELEASES`, `loop_scheduler_supported`, `refuse_release` |

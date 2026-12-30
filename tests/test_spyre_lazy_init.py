@@ -299,6 +299,67 @@ class TestSpyre(TestCase):
         )
         assert out.endswith("OK"), f"unexpected stdout:\n{out}\nstderr:\n{err}"
 
+    def test_full_device_layout_first_op_initializes_runtime(self):
+        """``torch.full(..., device_layout=...)`` must initialize the Spyre
+        runtime even when it is the first Spyre device operation in a fresh
+        process (issue #6129).
+
+        ``spyre::full_with_layout`` calls ``empty_with_layout()`` directly via
+        pybind11 and takes no tensor argument, bypassing the ATen dispatcher path
+        that ordinarily self-inits the runtime. Without ``ensure_runtime_initialized()`` first, a fresh process
+        raises ``RuntimeError: RuntimeContext not created``.
+
+        Runs in a subprocess so an already-initialized runtime from another
+        test cannot mask the regression; a parent-process probe would itself
+        start the runtime (and take the VFIO device) before the child runs.
+        """
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import torch
+            import torch_spyre
+            from torch_spyre._C import SpyreTensorLayout
+
+            # This must be the first Spyre device operation: do not call
+            # anything that touches the runtime before this.
+            assert torch.spyre.is_initialized() is False, (
+                "runtime was initialized before torch.full(device_layout=)"
+            )
+
+            stl = SpyreTensorLayout([4, 64], torch.float16)
+            y = torch.full(
+                (4, 64),
+                0.5,
+                dtype=torch.float16,
+                device=torch.device("spyre"),
+                device_layout=stl,
+            )
+
+            assert y.device.type == "spyre", f"expected spyre device, got {y.device}"
+            assert tuple(y.shape) == (4, 64), f"unexpected shape {tuple(y.shape)}"
+            assert y.dtype == torch.float16, f"unexpected dtype {y.dtype}"
+            assert torch.spyre.is_initialized() is True, (
+                "torch.full(device_layout=) did not initialize the runtime"
+            )
+            print("OK")
+        """)
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=130,
+            text=True,
+        )
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        assert proc.returncode == 0, (
+            f"subprocess failed (rc={proc.returncode}).\nstdout:\n{out}\nstderr:\n{err}"
+        )
+        assert out.endswith("OK"), f"unexpected stdout:\n{out}\nstderr:\n{err}"
+
 
 if __name__ == "__main__":
     # run_tests() seeds every device before collecting (common_utils.

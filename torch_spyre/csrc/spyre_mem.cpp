@@ -41,12 +41,22 @@
 #include "module.h"
 #include "spyre_allocator.h"
 #include "spyre_composite_address.h"
+#include "spyre_pinned_allocator.h"
 #include "spyre_storage_impl.h"
 #include "spyre_stream.h"
 #include "spyre_tensor_impl.h"
 #include "types_mapping.h"
 
 namespace py = pybind11;
+
+namespace deeptools {
+// Exported by libdeeptools-host, which _C links; its header
+// (sendataconvert/sen_data_convert.h) is not installed. Converts with `ci`
+// from `in` into `out`, first checking that every write stays within
+// `out_capacity_bytes`.
+void ConvertData(void* out, size_t out_capacity_bytes, const void* in,
+                 const data_conversion_info& ci);
+}  // namespace deeptools
 
 namespace spyre {
 
@@ -937,6 +947,165 @@ auto to_host_stride_map(const SpyreTensorLayout& stl,
   return host_stride_map;
 }
 
+namespace {
+// The dims of a view of a sliced device tensor, each inside one dim of the
+// allocation (split_into_rows). cpu_strides holds the host strides.
+struct RowPieces {
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> dev_strides;
+  std::vector<int64_t> cpu_strides;
+};
+
+// One host dim can cover several rows of the allocation. A slice of a
+// flattened tensor, such as p.view(-1)[:128] of a [64, 64] tensor, is a
+// single host dim of 128 elements over the allocation's [64, 64]: two
+// rows. generate_dci matches each host dim to one dim of the allocation,
+// so first split such a dim into pieces that line up with them (128 ->
+// 2 x 64). Without the split, the fit cut it to one row and the rest of
+// the copy was silently dropped (#6900).
+//
+// Returns the reason a dim cannot be split, without advice, and leaves `out`
+// unspecified then.
+std::optional<std::string> split_into_rows(
+    c10::IntArrayRef sizes, c10::IntArrayRef dev_strides,
+    c10::IntArrayRef cpu_strides, int64_t view_offset,
+    c10::IntArrayRef dma_sizes, c10::IntArrayRef dma_strides, RowPieces& out) {
+  const int dma_rank = dma_strides.size();
+  out = RowPieces{};
+  for (size_t j = 0; j < sizes.size(); j++) {
+    int64_t size = sizes[j];
+    int64_t dev_stride = dev_strides[j];
+    int64_t cpu_stride = cpu_strides[j];
+    // Inner pieces, innermost last.
+    std::vector<std::array<int64_t, 3>> inner;
+    while (size > 1 && dev_stride > 0) {
+      int i = -1;
+      for (int k = 0; k < dma_rank; k++) {
+        if (dma_strides[k] <= dev_stride &&
+            dev_stride < dma_sizes[k] * dma_strides[k]) {
+          i = k;
+          break;
+        }
+      }
+      if (i < 0) break;
+      const int64_t boundary = dma_sizes[i] * dma_strides[i];
+      const int64_t fit = boundary / dev_stride;
+      if (size <= fit) break;
+      // A stride of more than half the row it falls in has fit == 1: a
+      // split would leave the dim as it is, and the loop would never end
+      // (#6981). Such a dim cannot be split into rows.
+      if (fit < 2) {
+        return c10::str(
+            "copies of this view of a Spyre tensor are not supported yet: a "
+            "dimension of ",
+            sizes[j], " elements with stride ", dev_strides[j],
+            " cannot be split into rows of the allocation (", dma_sizes.vec(),
+            "). ");
+      }
+      if (size % fit != 0 || view_offset % boundary >= dev_stride) {
+        return c10::str(
+            "copies of this view of a Spyre tensor are not supported yet: a "
+            "dimension of ",
+            sizes[j], " elements spans several rows of the allocation (",
+            dma_sizes.vec(),
+            ") but does not start at a row boundary or cover whole rows (view "
+            "offset ",
+            view_offset, "). ");
+      }
+      inner.push_back({fit, dev_stride, cpu_stride});
+      size /= fit;
+      dev_stride *= fit;
+      cpu_stride *= fit;
+    }
+    out.sizes.push_back(size);
+    out.dev_strides.push_back(dev_stride);
+    out.cpu_strides.push_back(cpu_stride);
+    for (auto it = inner.rbegin(); it != inner.rend(); ++it) {
+      out.sizes.push_back((*it)[0]);
+      out.dev_strides.push_back((*it)[1]);
+      out.cpu_strides.push_back((*it)[2]);
+    }
+  }
+  return std::nullopt;
+}
+
+// For a sliced device tensor, generate_dci copies one run per dim of the
+// allocation (DMA dim): consecutive positions in units of that dim's own
+// stride, from the view's start in that dim, with the host strides chained
+// the same way. That is the view only if the view's pieces (split_into_rows)
+// inside each DMA dim form a dense chain from the dim's stride, the run ends
+// inside the dim, and, when cpu_strides is given, the host strides of those
+// pieces follow the same chain. Returns why the view is not such a run,
+// without advice, or nullopt if it is.
+std::optional<std::string> direct_copy_mismatch(c10::IntArrayRef sizes,
+                                                c10::IntArrayRef dev_strides,
+                                                c10::IntArrayRef cpu_strides,
+                                                int64_t view_offset,
+                                                c10::IntArrayRef dma_sizes,
+                                                c10::IntArrayRef dma_strides) {
+  const char* prefix =
+      "copies of this view of a Spyre tensor are not supported yet: ";
+  const int dma_rank = dma_strides.size();
+  // The DMA dims a run can lie in, largest stride first. The view's start in
+  // each comes from splitting the offset over them in that order, since the
+  // strides may have gaps (a padded allocation).
+  std::vector<int> dims;
+  for (int i = 0; i < dma_rank; i++) {
+    if (dma_sizes[i] > 1 && dma_strides[i] > 0) dims.push_back(i);
+  }
+  std::sort(dims.begin(), dims.end(),
+            [&](int a, int b) { return dma_strides[a] > dma_strides[b]; });
+  std::vector<bool> matched(sizes.size(), false);
+  int64_t rem = view_offset;
+  for (const int i : dims) {
+    const int64_t lo = dma_strides[i];
+    const int64_t hi = dma_sizes[i] * lo;
+    const int64_t start = rem / lo;
+    rem %= lo;
+    std::vector<size_t> run;
+    for (size_t k = 0; k < sizes.size(); k++) {
+      if (sizes[k] > 1 && lo <= dev_strides[k] && dev_strides[k] < hi) {
+        run.push_back(k);
+        matched[k] = true;
+      }
+    }
+    std::sort(run.begin(), run.end(), [&](size_t a, size_t b) {
+      return dev_strides[a] < dev_strides[b];
+    });
+    int64_t expect = lo;
+    for (const size_t k : run) {
+      if (dev_strides[k] != expect) {
+        return c10::str(prefix, "a dimension of ", sizes[k],
+                        " elements with stride ", dev_strides[k],
+                        " skips elements of the allocation (", dma_sizes.vec(),
+                        "), which a direct copy cannot leave out. ");
+      }
+      if (!cpu_strides.empty() &&
+          cpu_strides[k] != cpu_strides[run.front()] * (expect / lo)) {
+        return c10::str(
+            prefix, "the host tensor's strides (", cpu_strides.vec(),
+            ") do not follow the view's device strides (", dev_strides.vec(),
+            ") within a dim of the allocation (", dma_sizes.vec(), "). ");
+      }
+      expect *= sizes[k];
+    }
+    if (start + expect / lo > dma_sizes[i]) {
+      return c10::str(prefix, "the view crosses the end of a row of the ",
+                      "allocation (", dma_sizes.vec(), ") (view offset ",
+                      view_offset, "). ");
+    }
+  }
+  for (size_t k = 0; k < sizes.size(); k++) {
+    if (sizes[k] > 1 && !matched[k]) {
+      return c10::str(prefix, "a dimension of ", sizes[k],
+                      " elements with stride ", dev_strides[k],
+                      " lies outside the allocation (", dma_sizes.vec(), "). ");
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
 /*
  * Generate description of data conversion for a tensor.
  *
@@ -1075,80 +1244,26 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // the dev_tensor is not modified.
     const int dma_rank = dma_strides.size();
 
-    // One host dim can cover several rows of the allocation. A slice of a
-    // flattened tensor, such as p.view(-1)[:128] of a [64, 64] tensor, is a
-    // single host dim of 128 elements over the allocation's [64, 64]: two
-    // rows. The fit below matches each host dim to one dim of the allocation,
-    // so first split such a dim into pieces that line up with them (128 ->
-    // 2 x 64). Without the split, the fit cut it to one row and the rest of
-    // the copy was silently dropped (#6900).
+    // Split each host dim into pieces that line up with the rows of the
+    // allocation (see split_into_rows).
+    const int64_t view_offset = dev_tensor->storage_offset();
+    const char* advice =
+        host2device
+            ? "Update the whole tensor on the CPU and copy it back instead."
+            : "Copy the whole tensor, and take the view on the CPU instead.";
+    // The pieces' host strides, for the check after the collapse below.
+    std::vector<int64_t> piece_cpu_strides;
     {
-      const int64_t view_offset = dev_tensor->storage_offset();
-      const char* advice =
-          host2device
-              ? "Update the whole tensor on the CPU and copy it back instead."
-              : "Copy the whole tensor, and take the view on the CPU instead.";
-      std::vector<int64_t> split_cpu_sizes, split_cpu_strides;
-      std::vector<int64_t> split_dev_sizes, split_dev_strides;
-      for (size_t j = 0; j < dev_sizes.size(); j++) {
-        int64_t size = dev_sizes[j];
-        int64_t dev_stride = dev_strides[j];
-        int64_t cpu_stride = cpu_strides[j];
-        // Inner pieces, innermost last.
-        std::vector<std::array<int64_t, 3>> inner;
-        while (size > 1 && dev_stride > 0) {
-          int i = -1;
-          for (int k = 0; k < dma_rank; k++) {
-            if (dma_strides[k] <= dev_stride &&
-                dev_stride < dma_sizes[k] * dma_strides[k]) {
-              i = k;
-              break;
-            }
-          }
-          if (i < 0) break;
-          const int64_t boundary = dma_sizes[i] * dma_strides[i];
-          const int64_t fit = boundary / dev_stride;
-          if (size <= fit) break;
-          // A stride of more than half the row it falls in has fit == 1: a
-          // split would leave the dim as it is, and the loop would never end
-          // (#6981). Such a dim cannot be split into rows. Copies in both
-          // directions get here: a view whose stride is one of the layout's
-          // own strides passes the D2H staging pre-check.
-          TORCH_CHECK(fit >= 2,
-                      "copies of this view of a Spyre tensor are not supported "
-                      "yet: a dimension of ",
-                      dev_sizes[j], " elements with stride ", dev_strides[j],
-                      " cannot be split into rows of the allocation (",
-                      dma_sizes, "). ", advice);
-          TORCH_CHECK(size % fit == 0 && view_offset % boundary < dev_stride,
-                      "copies of this view of a Spyre tensor are not supported "
-                      "yet: a dimension of ",
-                      dev_sizes[j],
-                      " elements spans several rows of the allocation (",
-                      dma_sizes,
-                      ") but does not start at a row boundary or "
-                      "cover whole rows (view offset ",
-                      view_offset, "). ", advice);
-          inner.push_back({fit, dev_stride, cpu_stride});
-          size /= fit;
-          dev_stride *= fit;
-          cpu_stride *= fit;
-        }
-        split_cpu_sizes.push_back(size);
-        split_cpu_strides.push_back(cpu_stride);
-        split_dev_sizes.push_back(size);
-        split_dev_strides.push_back(dev_stride);
-        for (auto it = inner.rbegin(); it != inner.rend(); ++it) {
-          split_cpu_sizes.push_back((*it)[0]);
-          split_cpu_strides.push_back((*it)[2]);
-          split_dev_sizes.push_back((*it)[0]);
-          split_dev_strides.push_back((*it)[1]);
-        }
-      }
-      cpu_sizes = std::move(split_cpu_sizes);
-      cpu_strides = std::move(split_cpu_strides);
-      dev_sizes = std::move(split_dev_sizes);
-      dev_strides = std::move(split_dev_strides);
+      RowPieces pieces;
+      const auto error =
+          split_into_rows(dev_sizes, dev_strides, cpu_strides, view_offset,
+                          dma_sizes, dma_strides, pieces);
+      TORCH_CHECK(!error, *error, advice);
+      cpu_sizes = pieces.sizes;
+      cpu_strides = pieces.cpu_strides;
+      piece_cpu_strides = std::move(pieces.cpu_strides);
+      dev_sizes = std::move(pieces.sizes);
+      dev_strides = std::move(pieces.dev_strides);
     }
     const int host_rank = dev_sizes.size();
 
@@ -1248,6 +1363,21 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
                     start, " to ", end, " touch sticks ", first_stick, " to ",
                     end_stick - 1, "); copy the whole tensor instead");
       }
+    }
+
+    // The collapse above keeps each DMA dim's own stride, so the DMA covers
+    // one run per DMA dim from the view's start, with host strides chained
+    // the same way. A view that is not such a run (a step, or a slice of a
+    // reshaped dim), or a host tensor whose strides do not follow it, would
+    // move a block from the view's start instead of the view's elements,
+    // without an error (#7355). spyre_copy_from stages such D2H copies, so
+    // this rejects H2D copies. A QFP8WT copy builds its strides from the view
+    // below.
+    if (stl.element_arrangement != ElementArrangement::QFP8WT) {
+      const auto mismatch =
+          direct_copy_mismatch(dev_sizes, dev_strides, piece_cpu_strides,
+                               view_offset, dma_sizes, dma_strides);
+      TORCH_CHECK(!mismatch, *mismatch, advice);
     }
 
     // Reorder cpu_sizes, cpu_strides, dev_sizes, and dev_strides to the same
@@ -2532,6 +2662,29 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
   return view;
 }
 
+namespace {
+// Whether a direct D2H copy of a view into a host tensor with strides
+// `host_strides` would return a block from the view's start instead of the
+// view's elements (see direct_copy_mismatch), so it should be staged instead.
+// A copy of the whole allocation, or of a QFP8WT tensor, is never staged for
+// this.
+bool d2h_direct_copy_mismatch(c10::IntArrayRef sizes, c10::IntArrayRef strides,
+                              c10::IntArrayRef host_strides,
+                              int64_t storage_offset,
+                              const SpyreTensorImpl& impl) {
+  if (impl.spyre_layout.element_arrangement == ElementArrangement::QFP8WT ||
+      c10::multiply_integers(impl.dma_sizes) <= c10::multiply_integers(sizes)) {
+    return false;
+  }
+  RowPieces pieces;
+  return split_into_rows(sizes, strides, host_strides, storage_offset,
+                         impl.dma_sizes, impl.dma_strides, pieces) ||
+         direct_copy_mismatch(pieces.sizes, pieces.dev_strides,
+                              pieces.cpu_strides, storage_offset,
+                              impl.dma_sizes, impl.dma_strides);
+}
+}  // namespace
+
 // Whether a D2H copy of the Spyre tensor `self` must DMA its whole physical
 // allocation into a CPU buffer and apply the view there, instead of copying
 // the view directly. That is the case when:
@@ -2543,6 +2696,7 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 //   (c) the tensor is sliced along a dimension not in the stride_map.
 //   (d) the tensor is a slice of a tensor with an element-arrangement
 //       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
+//   (e) a direct copy cannot describe the view (see direct_copy_mismatch).
 //
 // Takes the view's geometry, so a caller can ask before building the view.
 bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
@@ -2590,6 +2744,25 @@ bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
   const int dma_rank = impl.dma_strides.size();
   std::vector<bool> is_view(dma_rank, false);
   std::vector<int64_t> view_sizes(dma_rank, 1);
+  // The view's offset inside each DMA dim: split storage_offset over the dims
+  // by stride, largest first. For a dense allocation this is
+  // storage_offset % (dma_size * dma_stride); for a padded one (a row stride
+  // larger than the row) it is not (#7378).
+  std::vector<int64_t> dim_offsets(dma_rank, 0);
+  {
+    std::vector<int> order;
+    for (int j = 0; j < dma_rank; j++) {
+      if (impl.dma_sizes[j] > 1 && impl.dma_strides[j] > 0) order.push_back(j);
+    }
+    std::ranges::stable_sort(order, [&](int a, int b) {
+      return impl.dma_strides[a] > impl.dma_strides[b];
+    });
+    int64_t rem = storage_offset;
+    for (const int j : order) {
+      dim_offsets[j] = rem;
+      rem %= impl.dma_strides[j];
+    }
+  }
   for (int i = 0; i < self_rank; i++) {
     const int64_t stride = strides[i];
     const int64_t size = sizes[i];
@@ -2616,7 +2789,7 @@ bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
                   ? stl.stride_map[tile_map[j][index + 1]]
                   : next_stride;
           const int64_t tile_size = next_tile_stride / stride;
-          const int64_t offset = storage_offset % next_stride;
+          const int64_t offset = dim_offsets[j];
           const int64_t dim_offset = offset / stride;
           const int64_t tile_offset = dim_offset % tile_size;
           if (tile_offset != 0 && tile_offset + size > tile_size) {
@@ -2640,7 +2813,12 @@ bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
       return true;
     }
   }
-  return false;
+  // (e) A direct copy cannot describe the view: a dim cannot be split into
+  // rows of the allocation (#7063), or the view is not one run per DMA dim, so
+  // a direct copy would return a block from the view's start instead (#7355).
+  // See direct_copy_mismatch; generate_dci makes the same checks and raises.
+  return d2h_direct_copy_mismatch(sizes, strides, strides, storage_offset,
+                                  impl);
 }
 
 bool d2h_stages_whole_allocation(const at::Tensor& self,
@@ -2649,14 +2827,404 @@ bool d2h_stages_whole_allocation(const at::Tensor& self,
                                      self.storage_offset(), impl);
 }
 
+namespace {
+// A D2H copy of a view that a direct copy cannot describe (a step, a slice
+// of a reshaped dim, a diagonal) staged the whole allocation and took the
+// view on the CPU: every such copy cost a .cpu() of the whole tensor (#7463).
+// It now DMAs the sticks from the view's first element to its last, without
+// a data conversion, and converts only the view's elements on the host, with
+// a DCI whose device strides follow the view (copy_d2h_gathered).
+//
+// The device offset of a position in the allocation: each dim of the
+// allocation with more than one element is split into the dims of the device
+// layout that tile it (a dim of 192 elements into 3 sticks of 64 elements),
+// and each of those device dims takes a digit, the index along it. The
+// offset is the sum of the digits times the device dims' strides. Along a dim
+// of the view, the offset grows by a fixed amount per step as long as no
+// digit runs past its device dim (no carry), so the view is cut into pieces
+// that each stay inside every device dim (gather_pieces).
+struct DeviceDigits {
+  // Dims of the allocation with more than one element, largest stride first.
+  std::vector<int> alloc_dims;
+  // For each entry of alloc_dims, the device dims that tile it, largest
+  // place first: {place (in steps of the allocation dim), size, stride}.
+  std::vector<std::vector<std::array<int64_t, 3>>> digits;
+};
+
+std::optional<DeviceDigits> device_digits(const SpyreTensorImpl& impl) {
+  const SpyreTensorLayout& stl = impl.spyre_layout;
+  const std::vector<int64_t>& dma_sizes = impl.dma_sizes;
+  const std::vector<int64_t>& dma_strides = impl.dma_strides;
+  const int device_rank = static_cast<int>(stl.device_size.size());
+  if (static_cast<int>(stl.stride_map.size()) != device_rank ||
+      dma_sizes.size() != dma_strides.size()) {
+    return std::nullopt;
+  }
+  std::vector<int64_t> device_strides(device_rank, 1);
+  for (int64_t j = device_rank - 1, elements = 1; j >= 0; j--) {
+    device_strides[j] = elements;
+    elements *= stl.device_size[j];
+  }
+  DeviceDigits dd;
+  for (int i = 0; i < static_cast<int>(dma_sizes.size()); i++) {
+    if (dma_sizes[i] <= 1) continue;
+    if (dma_strides[i] <= 0) return std::nullopt;
+    dd.alloc_dims.push_back(i);
+  }
+  std::sort(dd.alloc_dims.begin(), dd.alloc_dims.end(),
+            [&](int a, int b) { return dma_strides[a] > dma_strides[b]; });
+  dd.digits.resize(dd.alloc_dims.size());
+  for (int j = 0; j < device_rank; j++) {
+    if (stl.device_size[j] <= 1) continue;
+    const int64_t s = stl.stride_map[j];
+    if (s <= 0) return std::nullopt;
+    size_t a = 0;
+    for (; a < dd.alloc_dims.size(); a++) {
+      const int i = dd.alloc_dims[a];
+      if (dma_strides[i] <= s && s < dma_strides[i] * dma_sizes[i] &&
+          s % dma_strides[i] == 0) {
+        break;
+      }
+    }
+    if (a == dd.alloc_dims.size()) return std::nullopt;
+    dd.digits[a].push_back({s / dma_strides[dd.alloc_dims[a]],
+                            stl.device_size[j], device_strides[j]});
+  }
+  for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+    auto& digits = dd.digits[a];
+    if (digits.empty()) return std::nullopt;
+    std::sort(digits.begin(), digits.end(),
+              [](const auto& x, const auto& y) { return x[0] > y[0]; });
+    // A mixed radix: the innermost place is 1, each place is the one below
+    // times that one's size, and the outermost covers the dim.
+    if (digits.back()[0] != 1) return std::nullopt;
+    for (size_t b = 0; b + 1 < digits.size(); b++) {
+      if (digits[b][0] != digits[b + 1][0] * digits[b + 1][1]) {
+        return std::nullopt;
+      }
+    }
+    if (digits.front()[0] * digits.front()[1] < dma_sizes[dd.alloc_dims[a]]) {
+      return std::nullopt;
+    }
+  }
+  return dd;
+}
+
+// A position (or a step) in elements of the allocation as the coordinates of
+// the allocation's dims and the digits of those. Fails for one that falls
+// into a gap between rows (a padded allocation) or past a dim's end.
+struct Digits {
+  std::vector<int64_t> coords;               // per DeviceDigits::alloc_dims
+  std::vector<std::vector<int64_t>> digits;  // per DeviceDigits::digits
+};
+
+std::optional<Digits> to_digits(int64_t position, const DeviceDigits& dd,
+                                const SpyreTensorImpl& impl) {
+  if (position < 0) return std::nullopt;
+  Digits d;
+  int64_t rem = position;
+  for (const int i : dd.alloc_dims) {
+    const int64_t coord = rem / impl.dma_strides[i];
+    if (coord >= impl.dma_sizes[i]) return std::nullopt;
+    rem -= coord * impl.dma_strides[i];
+    d.coords.push_back(coord);
+  }
+  if (rem != 0) return std::nullopt;
+  for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+    int64_t x = d.coords[a];
+    std::vector<int64_t> digits;
+    for (const auto& digit : dd.digits[a]) {
+      digits.push_back(x / digit[0]);
+      x %= digit[0];
+    }
+    d.digits.push_back(std::move(digits));
+  }
+  return d;
+}
+
+struct GatherDim {
+  int64_t size;
+  int64_t stride;       // in elements of the allocation
+  int64_t host_stride;  // in host elements
+};
+
+struct GatherPiece {
+  std::vector<GatherDim> dims;
+  int64_t offset;       // in elements of the allocation
+  int64_t host_offset;  // in host elements, from the view's first element
+};
+
+// Most pieces a gathered copy cuts a view into. Each piece is one entry of
+// the DCI, a host-side loop of its own; a view that needs more is staged.
+constexpr size_t kMaxGatherPieces = 1024;
+
+// Cuts the view into pieces along which every digit grows without a carry,
+// each as one DataConversionStrideInfo (sizes innermost first) with the
+// device strides in elements of the device layout and the host strides of
+// `host_strides`. Where a dim of the view runs past a device dim, it is first
+// split into whole periods of that device dim and the rest (d[:, ::2] steps
+// 32 times per stick, then by a stick), and then cut where the digit wraps.
+// Returns nullopt for a view that cannot be described this way, or needs
+// more than kMaxGatherPieces pieces.
+std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
+    c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t storage_offset,
+    c10::IntArrayRef host_strides, const SpyreTensorImpl& impl,
+    const DeviceDigits& dd) {
+  GatherPiece whole{{}, storage_offset, 0};
+  for (size_t k = 0; k < sizes.size(); k++) {
+    if (sizes[k] == 0) return std::vector<DataConversionStrideInfo>{};
+    if (sizes[k] == 1) continue;
+    if (strides[k] < 0 || host_strides[k] < 0) return std::nullopt;
+    whole.dims.push_back({sizes[k], strides[k], host_strides[k]});
+  }
+  std::vector<DataConversionStrideInfo> out;
+  std::vector<GatherPiece> work{std::move(whole)};
+  // Every iteration emits a piece, splits one, or shortens a dim, so this
+  // bound is never reached for a view within the piece limit.
+  for (size_t steps = 0; !work.empty(); steps++) {
+    if (steps > 64 * kMaxGatherPieces ||
+        out.size() + work.size() > kMaxGatherPieces) {
+      return std::nullopt;
+    }
+    GatherPiece piece = std::move(work.back());
+    work.pop_back();
+    const auto start = to_digits(piece.offset, dd, impl);
+    if (!start) return std::nullopt;
+    std::vector<Digits> steps_of;
+    for (const auto& dim : piece.dims) {
+      auto step = to_digits(dim.stride, dd, impl);
+      if (!step) return std::nullopt;
+      steps_of.push_back(std::move(*step));
+    }
+    // The first level, innermost first, at which the walk runs past the end:
+    // a device dim (digit b of allocation dim a) or, for a padded dim, the
+    // allocation dim itself (b == -1).
+    int level_a = -1;
+    int level_b = -1;
+    int64_t radix = 0;
+    const auto at = [&](const Digits& d) {
+      return level_b >= 0 ? d.digits[level_a][level_b] : d.coords[level_a];
+    };
+    for (int a = static_cast<int>(dd.alloc_dims.size()) - 1;
+         a >= 0 && radix == 0; a--) {
+      for (int b = static_cast<int>(dd.digits[a].size()) - 1; b >= -1; b--) {
+        level_a = a;
+        level_b = b;
+        const int64_t r =
+            b >= 0 ? dd.digits[a][b][1] : impl.dma_sizes[dd.alloc_dims[a]];
+        int64_t reach = at(*start);
+        for (size_t k = 0; k < piece.dims.size(); k++) {
+          reach += (piece.dims[k].size - 1) * at(steps_of[k]);
+        }
+        if (reach >= r) {
+          radix = r;
+          break;
+        }
+      }
+    }
+    if (radix == 0) {
+      // No carry: one strided walk.
+      const auto device_offset = [&](const Digits& d) {
+        int64_t offset = 0;
+        for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+          for (size_t b = 0; b < dd.digits[a].size(); b++) {
+            offset += d.digits[a][b] * dd.digits[a][b][2];
+          }
+        }
+        return offset;
+      };
+      DataConversionStrideInfo dcsi;
+      dcsi.offset_src_ = device_offset(*start);
+      dcsi.offset_dst_ = piece.host_offset;
+      // Innermost first; ConvertData orders the dims by device stride.
+      for (auto k = piece.dims.size(); k-- > 0;) {
+        dcsi.size_.push_back(piece.dims[k].size);
+        dcsi.stride_src_.push_back(device_offset(steps_of[k]));
+        dcsi.stride_dst_.push_back(piece.dims[k].host_stride);
+      }
+      if (dcsi.size_.empty()) {
+        dcsi.size_ = {1};
+        dcsi.stride_src_ = {1};
+        dcsi.stride_dst_ = {1};
+      }
+      out.push_back(std::move(dcsi));
+      continue;
+    }
+    // Split the dim that reaches furthest at that level.
+    size_t k = 0;
+    int64_t most = -1;
+    int64_t all = at(*start);
+    for (size_t j = 0; j < piece.dims.size(); j++) {
+      const int64_t reach = (piece.dims[j].size - 1) * at(steps_of[j]);
+      all += reach;
+      if (reach > most) {
+        most = reach;
+        k = j;
+      }
+    }
+    const GatherDim dim = piece.dims[k];
+    const int64_t step = at(steps_of[k]);
+    const int64_t before = all - (dim.size - 1) * step;  // start + the others
+    // Split the dim into whole periods of the level and the rest: after
+    // `period` steps the level is back where it started (d[:, ::3] steps 64
+    // times over 3 sticks), so the walk is the same in every period and the
+    // cuts below happen once per period instead of along the whole dim. For a
+    // step that divides the level's size, the period is one pass over it.
+    if (step > 0) {
+      const int64_t period = radix / std::gcd(radix, step);
+      if (period > 1 && period < dim.size) {
+        const int64_t periods = dim.size / period;
+        const int64_t rest_size = dim.size % period;
+        if (rest_size > 0) {
+          GatherPiece rest = piece;
+          rest.dims[k].size = rest_size;
+          rest.offset += periods * period * dim.stride;
+          rest.host_offset += periods * period * dim.host_stride;
+          if (rest_size == 1) {
+            rest.dims.erase(rest.dims.begin() + static_cast<int64_t>(k));
+          }
+          work.push_back(std::move(rest));
+        }
+        piece.dims[k] = {period, dim.stride, dim.host_stride};
+        if (periods > 1) {
+          piece.dims.insert(
+              piece.dims.begin() + static_cast<int64_t>(k),
+              {periods, dim.stride * period, dim.host_stride * period});
+        }
+        work.push_back(std::move(piece));
+        continue;
+      }
+    }
+    // Cut the dim where the level wraps (or after its first element, when
+    // the other dims alone run past the end).
+    int64_t head =
+        step > 0 && before < radix ? (radix - 1 - before) / step + 1 : 1;
+    head = std::clamp<int64_t>(head, 1, dim.size - 1);
+    GatherPiece rest = piece;
+    piece.dims[k].size = head;
+    rest.dims[k].size = dim.size - head;
+    rest.offset += head * dim.stride;
+    rest.host_offset += head * dim.host_stride;
+    for (GatherPiece* p : {&piece, &rest}) {
+      if (p->dims[k].size == 1) {
+        p->dims.erase(p->dims.begin() + static_cast<int64_t>(k));
+      }
+    }
+    work.push_back(std::move(rest));
+    work.push_back(std::move(piece));
+  }
+  return out;
+}
+}  // namespace
+
+namespace {
+// Copies the Spyre view `self` into the host tensor `dst` (same sizes) as
+// described above: a raw DMA of the sticks from the view's first element to
+// its last, then a host-side conversion of the view's elements straight into
+// `dst`. Returns false, having done nothing, for a copy it does not cover;
+// the caller stages those. Blocking, like the staging path.
+bool copy_d2h_gathered(const at::Tensor& self, const at::Tensor& dst,
+                       const SpyreTensorImpl& impl, const SpyreStream& stream) {
+  const SpyreTensorLayout& stl = impl.spyre_layout;
+  if (!dst.is_cpu() || dst.sizes() != self.sizes() ||
+      stl.element_arrangement != ElementArrangement::STANDARD ||
+      (stl.device_dtype != deeptools::DataFormats::SEN169_FP16 &&
+       stl.device_dtype != deeptools::DataFormats::IEEE_FP32 &&
+       stl.device_dtype != deeptools::DataFormats::IEEE_INT32)) {
+    return false;
+  }
+  const flex::CompositeAddress* allocation = get_composite_address(self);
+  if (allocation == nullptr || !allocation->is_single_chunk()) return false;
+
+  // The host format, with the checks generate_dci makes.
+  const deeptools::DataFormats host_format =
+      stringToDTDataFormatPair(torchScalarToString[dst.scalar_type()]).first;
+  if (host_format == deeptools::DataFormats::INVALID ||
+      !isDCIConversionSupported(stl.device_dtype, host_format)) {
+    return false;
+  }
+  const size_t host_bytes = hostFormatBytes(host_format);
+  if (host_bytes != 0 && host_bytes != dst.element_size()) return false;
+
+  const auto dd = device_digits(impl);
+  if (!dd) return false;
+  auto pieces = gather_pieces(self.sizes(), self.strides(),
+                              self.storage_offset(), dst.strides(), impl, *dd);
+  if (!pieces) return false;
+  if (pieces->empty()) return true;
+
+  // The sticks from the first element any piece reads to the last.
+  const int64_t stick_elements = stl.elems_per_stick();
+  const int64_t element_bytes = 128 / stick_elements;
+  const int64_t allocation_elements =
+      static_cast<int64_t>(allocation->total_size()) / element_bytes;
+  int64_t first = allocation_elements;
+  int64_t last = 0;
+  for (const auto& dcsi : *pieces) {
+    int64_t end = dcsi.offset_src_;
+    for (size_t d = 0; d < dcsi.size_.size(); d++) {
+      end += (dcsi.size_[d] - 1) * dcsi.stride_src_[d];
+    }
+    first = std::min(first, dcsi.offset_src_);
+    last = std::max(last, end + 1);
+  }
+  first = first / stick_elements * stick_elements;
+  last = (last + stick_elements - 1) / stick_elements * stick_elements;
+  if (first < 0 || last > allocation_elements || last <= first) return false;
+
+  auto chunk = allocation->chunks().front();
+  chunk.addr.offset += first * element_bytes;
+  chunk.size = (last - first) * element_bytes;
+  const flex::CompositeAddress range(chunk);
+  const size_t range_bytes = static_cast<size_t>(chunk.size);
+
+  c10::DataPtr raw;
+  try {
+    raw = GetSpyrePinnedAllocator()->allocate(range_bytes);
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+  stream.copyRawToHost(raw.get(), range);
+  stream.synchronize();
+
+  DataConversionInfo dci{};
+  dci.dci_dsName_ = "DCI-Gather-0";
+  dci.isHostToSen_ = false;
+  dci.dataformat_src_ = stl.device_dtype;
+  dci.dataformat_dst_ = host_format;
+  for (auto& dcsi : *pieces) dcsi.offset_src_ -= first;
+  dci.dcsi_ = std::move(*pieces);
+  dci.input_shape_ = {last - first};
+  // ConvertData first zero-fills output_shape_'s volume from `out`: one
+  // element, the view's first, which the conversion then writes. A larger
+  // shape would wipe host elements around a view of a larger host tensor.
+  dci.output_shape_ = {1};
+  char* out = static_cast<char*>(dst.data_ptr());
+  const size_t out_capacity =
+      dst.storage().nbytes() -
+      static_cast<size_t>(dst.storage_offset()) * dst.element_size();
+  if (SPYRE_LOG_ENABLED("spyre.runtime",
+                        torch_spyre::logging::LogLevel::DEBUG)) {
+    std::stringstream s;
+    dci.exportJson(s);
+    SPYRE_RUNTIME_DEBUG() << "Gathered D2H copy of " << range_bytes
+                          << " bytes, DataConversionInfo: " << s.str();
+  }
+  deeptools::ConvertData(out, out_capacity, raw.get(), dci);
+  return true;
+}
+}  // namespace
+
 // Copy between a CPU tensor and a sharded Spyre tensor one shard at a time:
 // each shard goes through the ordinary layout-aware copy into (or out of) a
 // single-chunk view of its own chunk. Whole-tensor copies use the fast path
 // below (H2D enqueues every DMA before one synchronize; D2H double-buffers
 // two shard-sized staging tensors so the write-back of shard i-1 overlaps
-// shard i's DMA); box views copy one shard at a time with a per-shard
-// synchronize. Either way the copy is blocking: the destination is valid
-// only after every shard copy has completed.
+// shard i's DMA); box views to the CPU enqueue the shards' parts with up to
+// two shards' worth of staging in flight (see the box loop below). Either way
+// the copy is blocking: the destination is valid only after every shard copy
+// has completed.
 //
 // A box view of a sharded tensor (see sharded_box) is copied to the CPU
 // from the shards it overlaps, and of each only the part inside the box,
@@ -2763,8 +3331,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // The shard views must outlive the DMAs: flex's RuntimeOperation keeps
     // the raw CompositeAddress pointer, which lives in the view's
     // ShardViewCtx and is freed when the view tensor is destroyed. Hold
-    // them until after the synchronize (the per-shard synchronize in the
-    // box path below provides the same guarantee one shard at a time).
+    // them until after the synchronize.
     // A host source whose layout the DCI cannot describe — an expanded
     // (stride-0) source drops the expanded dim (#6543 case 1) — is
     // materialized once up front; the narrow below then runs on the dense
@@ -2835,18 +3402,66 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     }
     return;
   }
-  for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
-    // The rows of shard i (along the shard dimension) inside the box.
-    const int64_t lo = std::max(box_lo, i * extent);
-    const int64_t hi = std::min(box_hi, (i + 1) * extent);
-    at::Tensor shard = spyre_shard_view(sharded, i);
-    at::Tensor host_slice = host_box.narrow(dim, lo - box_lo, hi - lo);
-    if (host2device) {
-      at::Tensor staging = host_slice.contiguous();
-      stream.copyAsync(staging, shard);
-      // staging must outlive the DMA; synchronize per shard.
-      stream.synchronize();
-    } else {
+  // D2H of a box: enqueue the shards' parts, synchronize, then write the parts
+  // into the host tensor, so the shards' DMAs overlap instead of each waiting
+  // for the previous one. A part's staging tensor must outlive its DMA, and the
+  // part is written into the host tensor only after a synchronize, so each
+  // in-flight part is held in `pending` until a synchronize retires it. What is
+  // in flight is bounded by two shards' worth (the fast path's bound) twice
+  // over: the host staging tensors below, and the device bytes the DMAs move (a
+  // narrowed part's DMA lands them in a flex-owned host buffer before
+  // converting them into its staging tensor). Before a part that would exceed
+  // either bound is enqueued, everything pending is synchronized and written
+  // back. A box whose parts add up to at most two shards on both sides (a
+  // column or a row a few sticks wide, one position's logits) therefore goes
+  // out before one synchronize, a larger box in windows of about two shards; a
+  // part staged as its whole shard takes half of each.
+  struct PendingPart {
+    at::Tensor src;         // the DMA source: the shard view, or the part
+    at::Tensor staging;     // the DMA destination
+    at::Tensor from;        // the part in staging (or staging itself)
+    at::Tensor host_slice;  // where the part goes on the host
+  };
+  std::vector<PendingPart> pending;
+  // One entry per shard the box overlaps, reserved so a push_back never
+  // reallocates (and cannot throw) while DMAs are in flight.
+  pending.reserve(static_cast<size_t>(
+      std::max<int64_t>(0, (box_hi - 1) / extent - box_lo / extent + 1)));
+  const int64_t host_elem_bytes = static_cast<int64_t>(host.element_size());
+  const int64_t shard_device_bytes =
+      static_cast<int64_t>(info.shard_device_bytes);
+  std::vector<int64_t> shard_shape = info.global_shape;
+  shard_shape[dim] = extent;
+  const int64_t host_budget =
+      2 * c10::multiply_integers(shard_shape) * host_elem_bytes;
+  const int64_t device_budget = 2 * shard_device_bytes;
+  int64_t host_in_flight = 0;
+  int64_t device_in_flight = 0;
+  const auto retire_pending = [&] {
+    stream.synchronize();
+    for (PendingPart& p : pending) p.host_slice.copy_(p.from);
+    pending.clear();
+    host_in_flight = 0;
+    device_in_flight = 0;
+  };
+  // If an enqueue throws, earlier parts are still in flight and reference
+  // the tensors in `pending`; synchronize before unwinding destroys them
+  // (see the fast path above). A throwing synchronize must not mask the
+  // original exception.
+  try {
+    for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
+      // The rows of shard i (along the shard dimension) inside the box.
+      const int64_t lo = std::max(box_lo, i * extent);
+      const int64_t hi = std::min(box_hi, (i + 1) * extent);
+      at::Tensor shard = spyre_shard_view(sharded, i);
+      at::Tensor host_slice = host_box.narrow(dim, lo - box_lo, hi - lo);
+      if (host2device) {
+        at::Tensor staging = host_slice.contiguous();
+        stream.copyAsync(staging, shard);
+        // staging must outlive the DMA; synchronize per shard.
+        stream.synchronize();
+        continue;
+      }
       // Copy only shard i's part of the box (issue #6890): a view of the
       // shard with the part's start, in shard-local elements, and sizes. A
       // direct copy of that view narrows the DMA to the sticks the part
@@ -2863,29 +3478,69 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
         const int64_t start = d == dim ? lo - i * extent : box->start[d];
         part_offset += start * shard.stride(d);
       }
-      if (d2h_stages_whole_allocation(
-              part_sizes, shard.strides(), part_offset,
-              *spyre_impl_or_reject(shard, "a copy", kCopyAdvice))) {
+      const SpyreTensorImpl& shard_impl =
+          *spyre_impl_or_reject(shard, "a copy", kCopyAdvice);
+      const bool stage_whole = d2h_stages_whole_allocation(
+          part_sizes, shard.strides(), part_offset, shard_impl);
+      int64_t host_bytes = shard.numel() * host_elem_bytes;
+      int64_t device_bytes = shard_device_bytes;
+      if (!stage_whole) {
+        host_bytes = c10::multiply_integers(part_sizes) * host_elem_bytes;
+        // The device bytes of the sticks the part touches, which is what its
+        // narrowed DMA moves (flex compacts the strided selection within the
+        // range narrowD2HRange bounds; test_box_view_of_sharded_copies_only_
+        // its_part pins the bytes). A shard view has the default layout
+        // (spyre_shard_view), whose sticks run along the last dimension.
+        const int64_t eps = shard_impl.spyre_layout.elems_per_stick();
+        const int64_t last = rank - 1;
+        const int64_t start_last =
+            last == dim ? lo - i * extent : box->start[last];
+        const int64_t part_sticks =
+            c10::multiply_integers(part_sizes.begin(), part_sizes.end() - 1) *
+            ((start_last % eps + part_sizes[last] + eps - 1) / eps);
+        const int64_t shard_sticks =
+            c10::multiply_integers(shard_shape.begin(), shard_shape.end() - 1) *
+            ((shard_shape[last] + eps - 1) / eps);
+        const int64_t stick_bytes = (shard_device_bytes + shard_sticks - 1) /
+                                    std::max<int64_t>(shard_sticks, 1);
+        device_bytes = std::min(shard_device_bytes, part_sticks * stick_bytes);
+      }
+      if (!pending.empty() &&
+          (host_in_flight + host_bytes > host_budget ||
+           device_in_flight + device_bytes > device_budget)) {
+        retire_pending();
+      }
+      host_in_flight += host_bytes;
+      device_in_flight += device_bytes;
+      // Each part is in `pending` before its DMA is enqueued, so an
+      // exception at any point leaves every in-flight DMA's tensors held.
+      if (stage_whole) {
         at::Tensor staging = at::empty(shard.sizes(), host.options());
-        stream.copyAsync(shard, staging);
-        // staging must outlive the DMA; synchronize per shard.
-        stream.synchronize();
-        at::Tensor whole = staging.narrow(dim, lo - i * extent, hi - lo);
+        at::Tensor from = staging.narrow(dim, lo - i * extent, hi - lo);
         for (int64_t d = 0; d < rank; ++d) {
-          if (d != dim) whole = whole.narrow(d, box->start[d], box->sizes[d]);
+          if (d != dim) from = from.narrow(d, box->start[d], box->sizes[d]);
         }
-        host_slice.copy_(whole);
+        pending.push_back({shard, staging, from, host_slice});
+        stream.copyAsync(shard, staging);
       } else {
         const at::Tensor part =
             shard.as_strided(part_sizes, shard.strides(), part_offset);
         at::Tensor staging = at::empty(part_sizes, host.options());
+        pending.push_back({part, staging, staging, host_slice});
         stream.copyAsync(part, staging);
-        // staging and the shard view must outlive the DMA; synchronize per
-        // shard.
-        stream.synchronize();
-        host_slice.copy_(staging);
       }
     }
+    // The copy is blocking by contract: return only after every part has
+    // landed.
+    retire_pending();
+  }
+  catch (...) {
+    try {
+      stream.synchronize();
+    }
+    catch (...) {
+    }
+    throw;
   }
 }
 
@@ -2924,14 +3579,30 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     // D2H staging path: DMA the full physical allocation into a CPU buffer
     // using dma_sizes/dma_strides/spyre_layout (the layout the data was
     // written with), then apply the logical view on the CPU side. See
-    // d2h_stages_whole_allocation for when this path is taken.
-    if (self_impl != nullptr && d2h_stages_whole_allocation(self, *self_impl)) {
+    // d2h_stages_whole_allocation for when this path is taken; a destination
+    // whose strides do not follow the view's is staged too (#7355).
+    if (self_impl != nullptr &&
+        (d2h_stages_whole_allocation(self, *self_impl) ||
+         (dst.sizes() == self.sizes() &&
+          d2h_direct_copy_mismatch(self.sizes(), self.strides(), dst.strides(),
+                                   self.storage_offset(), *self_impl)))) {
+      if (copy_d2h_gathered(self, dst, *self_impl, stream)) {
+        return dst;
+      }
       non_overlapping_and_dense = false;
       c10::IntArrayRef alloc_sizes(self_impl->dma_sizes);
       c10::IntArrayRef alloc_strides(self_impl->dma_strides);
       alloc_view = at::as_strided(self, alloc_sizes, alloc_strides,
                                   /*storage_offset=*/0);
-      cpu_alloc = at::empty(alloc_sizes, dst.options());
+      // With the allocation's strides, so the view's strides and offset index
+      // it below even when the allocation has gaps (a padded allocation,
+      // #7378). An expanded allocation (a stride below 1) keeps a contiguous
+      // buffer: the DMA fills its whole volume.
+      cpu_alloc =
+          std::ranges::all_of(alloc_strides,
+                              [](int64_t stride) { return stride >= 1; })
+              ? at::empty_strided(alloc_sizes, alloc_strides, dst.options())
+              : at::empty(alloc_sizes, dst.options());
       copy_from = &alloc_view;
       copy_to = &cpu_alloc;
     }

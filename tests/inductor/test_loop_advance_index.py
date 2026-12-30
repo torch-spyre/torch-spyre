@@ -38,6 +38,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor import spyre_kernel
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.pass_counters import TILE_ADVANCE_REFUSALS, counted_region
 from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.spyre_kernel import _loop_coefficient, _matching_read_deps
 from torch_spyre._inductor.wsr.for_each_tile_lowering import _split_loop_term
@@ -119,6 +120,7 @@ def _kernel(*, reads=(), writes=(), hints=(), levels=1, consumed=None):
     kernel._tile_advance_seen = dict(consumed or {})
     kernel._tile_advance_symbols = {}
     kernel._tile_advance_rw = None
+    kernel.indirect_vars = {}
     node = SimpleNamespace(
         dim_hints=[
             DimHint(
@@ -229,6 +231,57 @@ class TestIndexTileAdvance:
     def test_no_matching_read_means_no_index_value(self):
         kernel = _kernel(reads=[_dep("other", D1)], hints=[U0], consumed={"buf": 1})
         assert kernel._index_tile_advance(TENSOR, True, "buf") is None
+
+
+def _layout(device_size, stride_map):
+    return SimpleNamespace(device_size=device_size, stride_map=stride_map)
+
+
+# An fp16 [8, 256] tensor: two device dims hold its stick count and rows, the last
+# one the 64 elements of a stick.
+ROWS_256 = _layout([4, 8, 64], [64, 256, 1])
+# An fp16 [2, 4, 128] tensor, read as [8, 128] through a reshape that merges its
+# first two dims, which the device lays out apart (the stick count between them).
+MERGED_ROWS = _layout([4, 2, 2, 64], [128, 64, 512, 1])
+
+
+class TestTileAdvanceIsExpressible:
+    """Which per-trip steps ``_check_tile_advance_is_expressible`` refuses."""
+
+    @pytest.mark.parametrize(
+        "layout, step, trips",
+        [
+            pytest.param(ROWS_256, 64, 4, id="whole-stick step over the stick dim"),
+            pytest.param(ROWS_256, 128, 2, id="two-stick step over the stick dim"),
+            pytest.param(ROWS_256, 2 * 256, 4, id="step over the outer dim"),
+            pytest.param(MERGED_ROWS, 4 * 128, 2, id="step of a whole merged block"),
+            pytest.param(ROWS_256, 32, 1, id="one trip"),
+        ],
+    )
+    def test_an_addressable_step_is_accepted(self, layout, step, trips):
+        spyre_kernel._check_tile_advance_is_expressible(
+            layout, sympy.Integer(step), trips, "buf"
+        )
+
+    def test_a_step_inside_a_stick_is_refused(self):
+        with pytest.raises(Unsupported, match="lands inside the stick"):
+            spyre_kernel._check_tile_advance_is_expressible(
+                ROWS_256, sympy.Integer(32), 8, "buf"
+            )
+
+    def test_trips_that_overrun_a_merged_dim_are_refused(self):
+        with pytest.raises(Unsupported, match="overrun"):
+            spyre_kernel._check_tile_advance_is_expressible(
+                MERGED_ROWS, sympy.Integer(2 * 128), 4, "buf"
+            )
+
+    def test_a_refusal_is_counted(self):
+        with counted_region() as counts:
+            with pytest.raises(Unsupported):
+                spyre_kernel._check_tile_advance_is_expressible(
+                    ROWS_256, sympy.Integer(32), 8, "buf", "op0"
+                )
+        assert counts[TILE_ADVANCE_REFUSALS] == 1
 
 
 I0 = sympy.Symbol("_fet_identity_i0", integer=True)
