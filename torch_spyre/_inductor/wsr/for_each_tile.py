@@ -1156,6 +1156,8 @@ def for_each_tile(
         if (
             t.ndim < 3
             or utils.canonicalize_dim(t.ndim, out_dim, wrap_scalar=False) != 0
+            # Compared by value only: a leading extent that equals a tile size by
+            # coincidence keeps the old path and its refusal, never wrong values.
             or t.shape[0] in row_extents
             or not all(has_static_value(s) for s in t.shape)
         ):
@@ -1208,6 +1210,15 @@ def for_each_tile(
             next_carry = step + 1 if pad is None else (step + 1, pad + 1)
         elif count_mode:
             next_carry = (step + 1, next_carry)
+        # A body output that already looks like a stacked-rows marker would be
+        # reshaped after the loop as if this module had made it. scan takes only
+        # constant dict keys, so the marker cannot be a private key type; refuse
+        # the collision instead.
+        if emits_ys and any(_is_rows(v) for v in tree_leaves(y, is_leaf=_is_rows)):
+            raise ValueError(
+                "for_each_tile() body output has a one-entry dict whose key starts "
+                f"with {_ROWS_KEY_PREFIX!r}; that key is reserved, use another one"
+            )
         if stacks_rows:
             y = tree_map(_as_rows, y)
         return next_carry, (y if emits_ys else ())

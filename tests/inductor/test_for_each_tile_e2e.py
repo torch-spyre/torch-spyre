@@ -4386,22 +4386,30 @@ class TestForEachTileStackedViewUnderADeclaredCount(_DynamoResetTestCase):
         for trips in self.SIZES_IN_TILES:
             rows = trips * tile
             x.resize_((rows, self.COLS))
+            # Every case only moves data (the nested one doubles it, exact in
+            # fp16), so it matches exactly. The reference is the device copy of
+            # the input: the host to device copy itself rounds some fp16 values.
             torch.testing.assert_close(
                 compiled(x).cpu(),
-                ref_of_rows(x_cpu[:rows]),
-                atol=2e-2,
-                rtol=1e-2,
+                ref_of_rows(x.cpu()),
+                atol=0,
+                rtol=0,
                 msg=f"at {rows} rows",
             )
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
-    def _stacked(self, view, tile):
+    def _stacked(self, view, tile, contiguous=True):
         def fn(x):
             torch._check(x.shape[0] >= 2 * tile)
             torch._check(x.shape[0] <= 8 * tile)
             torch._check(x.shape[0] % tile == 0)
+
+            def body(_, tiles):
+                y = view(tiles[0])
+                return None, (y.contiguous() if contiguous else y)
+
             _, out = for_each_tile(
-                lambda _, tiles: (None, view(tiles[0]).contiguous()),
+                body,
                 (x,),
                 dims=(0,),
                 tile_size=tile,
@@ -4434,6 +4442,52 @@ class TestForEachTileStackedViewUnderADeclaredCount(_DynamoResetTestCase):
             return rows.reshape(-1, self.COLS // 64, 64)
 
         self._check_every_size(self._stacked(view, tile), tile, ref)
+
+    def test_view_without_contiguous_in_the_body(self):
+        """A transposed head split returned as is, without ``.contiguous()``."""
+        tile = 512
+        view = _views_of_a_row_tile(tile, self.COLS)["heads_transposed"]
+
+        def ref(rows):
+            return torch.cat([view(t) for t in rows.split(tile)], dim=0).contiguous()
+
+        self._check_every_size(self._stacked(view, tile, contiguous=False), tile, ref)
+
+    def test_body_output_with_the_reserved_key_is_refused(self):
+        """A body dict that looks like the stacked-rows marker is refused, not
+        reshaped, with a declared or a static trip count."""
+        tile = 512
+        key = "for_each_tile rows of a tile of shape 1x512x768"
+        for declared in (True, False):
+            with self.subTest(declared=declared):
+
+                def fn(x):
+                    if declared:
+                        torch._check(x.shape[0] >= 2 * tile)
+                        torch._check(x.shape[0] <= 8 * tile)
+                        torch._check(x.shape[0] % tile == 0)
+                    _, out = for_each_tile(
+                        lambda _, tiles: (None, {key: tiles[0] * 1}),
+                        (x,),
+                        dims=(0,),
+                        tile_size=tile,
+                        out_dim=0,
+                    )
+                    return out
+
+                torch._dynamo.reset()
+                x_cpu = cached_randn((4 * tile, self.COLS), dtype=torch.float16)
+                if declared:
+                    x = x_cpu.to(
+                        DEVICE_NAME,
+                        dynamic={
+                            0: {"min": 2 * tile, "max": 8 * tile, "granularity": tile}
+                        },
+                    )
+                else:
+                    x = x_cpu.to(DEVICE_NAME)
+                with self.assertRaisesRegex(Exception, "that key is reserved"):
+                    torch.compile(fn, fullgraph=True)(x)
 
     def test_nested_static_inner_loop(self):
         """The outer loop is declared and the inner one walks the columns."""
