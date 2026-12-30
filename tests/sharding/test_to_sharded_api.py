@@ -355,6 +355,67 @@ def test_device_result_is_a_sharded_tensor(active_cores, shape, dim, dtype, num_
     assert torch.equal(result.to("cpu"), _expected_round_trip(source))
 
 
+def _distinct_shard_source(shape, dim, num_shards, dtype):
+    """Exact values whose every shard differs from every other shard.
+
+    Each shard is built from its ordinal and within-shard offsets, so a shard
+    or chunk placed in the wrong slot changes the gathered values. Every
+    value is representable exactly in its dtype (bool spells the ordinal's
+    low bits in the first eight elements, then alternates).
+    """
+    shard_shape = list(shape)
+    shard_shape[dim] //= num_shards
+    per_shard = 1
+    for extent in shard_shape:
+        per_shard *= extent
+    offsets = torch.arange(per_shard)
+    shards = []
+    for shard in range(num_shards):
+        if dtype is torch.bool:
+            values = torch.where(
+                offsets < 8,
+                (torch.full_like(offsets, shard) >> (offsets % 8)) & 1,
+                offsets % 2,
+            ).to(dtype)
+        elif dtype is torch.uint8:
+            values = torch.remainder(offsets % 200 + 3 * shard, 256).to(dtype)
+        else:
+            values = (1000 * shard + offsets).to(dtype)
+        shards.append(values.reshape(shard_shape))
+    return torch.cat(shards, dim=dim)
+
+
+@_requires_spyre
+@pytest.mark.parametrize("num_shards", [8, 16])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.uint8, torch.bool])
+def test_device_integer_and_bool_round_trip(active_cores, dtype, dim, num_shards):
+    """int32, uint8 and bool sharded tensors round-trip exactly at 8 and 16
+    shards.
+
+    The unsharded round trip is exact for these dtypes too, so comparing with
+    the host source (rather than the unsharded device copy fp16 needs) pins
+    every value. Each shard's slice is distinct, so a permuted shard or chunk
+    cannot pass the comparison.
+    """
+    active_cores["cores"] = num_shards
+    shape = (4 * num_shards, 64) if dim == 0 else (4, 64 * num_shards)
+    source = _distinct_shard_source(shape, dim, num_shards, dtype)
+
+    result = torch.spyre.to_sharded(source, Shard(dim), num_shards=num_shards)
+
+    assert type(result) is torch.Tensor
+    assert result.device.type == "spyre"
+    assert result.dtype == dtype
+    assert result.shape == source.shape
+    assert torch.spyre.is_sharded(result)
+    info = torch.spyre.sharding_info(result)
+    assert info.placement == Shard(dim)
+    assert info.num_shards == num_shards
+    assert torch.equal(_expected_round_trip(source), source)
+    assert torch.equal(result.cpu(), source)
+
+
 @_requires_spyre
 @pytest.mark.parametrize(
     "gather",
