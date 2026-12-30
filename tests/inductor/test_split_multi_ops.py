@@ -37,6 +37,15 @@ class TestConstantKey:
     def test_other_values_are_kept(self):
         assert smo._constant_key(-1.0e4, torch.float16) == (-1.0e4, torch.float16)
 
+    def test_negative_zero_is_not_zero(self):
+        # -0.0 == 0.0 and they hash equal, so a (value, dtype) key handed a
+        # where(m, x, -0.0) fill the buffer of a 0.0 constant in the same body.
+        assert smo._constant_key(-0.0, torch.float16) != smo._constant_key(
+            0.0, torch.float16
+        )
+        constant_map = {smo._constant_key(0.0, torch.float16): "buf0"}
+        assert smo._constant_key(-0.0, torch.float16) not in constant_map
+
 
 class TestWorklist:
     def test_split_op_is_not_split_again(self, monkeypatch):

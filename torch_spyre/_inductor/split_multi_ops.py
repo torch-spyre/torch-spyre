@@ -14,7 +14,6 @@
 
 import collections
 import dataclasses
-import math
 import sympy
 import torch
 import torch.fx as fx
@@ -36,6 +35,7 @@ from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import flat_view, move_before
+from .op_spec import scalar_fill_key
 from .errors import Unsupported
 from .pass_utils import (
     replace_computed_buffer_body,
@@ -77,12 +77,11 @@ _OP_TARGET_TABLE = {
 def _constant_key(fill_value, dtype) -> tuple:
     """Key of a materialized constant in a constant_map.
 
-    NaN is not equal to itself, so a NaN fill value would never find its own
-    entry. It is keyed by a string instead.
+    ``scalar_fill_key`` keys NaN by a string (NaN is not equal to itself, so a
+    NaN fill value would never find its own entry) and keeps ``-0.0`` apart
+    from ``0.0`` (they compare and hash equal).
     """
-    if isinstance(fill_value, float) and math.isnan(fill_value):
-        return ("nan", dtype)
-    return (fill_value, dtype)
+    return (scalar_fill_key(fill_value), dtype)
 
 
 class _SplitOpsHandler(WrapperHandler):

@@ -22,6 +22,7 @@ from torch._inductor.virtualized import V
 
 from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
+from .op_spec import scalar_fill_key
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
 from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
@@ -31,7 +32,11 @@ logger = get_inductor_logger("dedup_constants")
 
 
 def _constant_key(op: SpyreConstantFallback) -> tuple:
-    """Normalised (value, dtype, device) identity key for a SpyreConstantFallback."""
+    """Normalised (value, dtype, device) identity key for a SpyreConstantFallback.
+
+    The value goes through ``scalar_fill_key``, so ``-0.0`` and ``0.0`` stay
+    apart and NaN constants merge.
+    """
     layout = op.layout
     dev = layout.device
     norm_dev = (
@@ -39,7 +44,7 @@ def _constant_key(op: SpyreConstantFallback) -> tuple:
         if dev.index is not None
         else torch.device(dev.type)
     )
-    return (op.constant_args[0], layout.dtype, norm_dev)
+    return (scalar_fill_key(op.constant_args[0]), layout.dtype, norm_dev)
 
 
 def _patch_inner_fn(consumer: ComputedBuffer, name_map: dict[str, str]) -> None:
@@ -193,7 +198,9 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
     """Deduplicate SpyreConstantFallback ops and move them to the head of operations.
 
     Steps:
-      1. Group SpyreConstantFallback ops by (value, dtype, device).
+      1. Group SpyreConstantFallback ops by (value, dtype, device), with the
+         value normalised by ``scalar_fill_key`` (``-0.0`` apart from ``0.0``,
+         every NaN one group).
       2. If any group has >1 instance, build a live reverse consumer index
          once by scanning graph.operations and inspecting each op's live
          get_read_writes. For each duplicate, rewrite its ComputedBuffer
