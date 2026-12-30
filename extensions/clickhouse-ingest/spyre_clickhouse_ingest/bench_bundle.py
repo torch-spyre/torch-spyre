@@ -100,6 +100,26 @@ def downgrade(trust: str, run_props: dict, clean: dict) -> tuple:
     return run_props, clean
 
 
+PROBE_PREFIXES = ("run.clean.", "run.exec.")
+
+
+def probe_clean(run_props: dict) -> dict:
+    """The probe block of `run_props`, keyed the way `clean` keys it: prefix stripped, empties out.
+
+    These readings are in every repeat's props as well, but props reach ClickHouse through
+    benchmark_runs alone, which an env-only pass does not write -- so a leg whose measurements landed
+    as xml stored no throttling, no cgroup budget and no pinning anywhere. The placement row is the
+    one per-repeat row that pass does write, and schema 82 already describes `clean` as holding
+    "exclusive, co_tenants, idle load before/after, throttled".
+    """
+    out = {}
+    for key, value in (run_props or {}).items():
+        for pre in PROBE_PREFIXES:
+            if key.startswith(pre) and str(value) != "":
+                out[key[len(pre) :]] = str(value)
+    return out
+
+
 def repeat_hash(parts: dict) -> str:
     return hashlib.sha256(
         json.dumps(parts, sort_keys=True, default=str).encode()
@@ -186,7 +206,8 @@ def build(root: Path, trust: str) -> dict:
             slot["nodes"] |= set(nodes)
             slot["devices"] |= set(devices)
             slot["links"] |= set(links)
-            slot["cleans"].append(stored_clean)
+            # The bundle's own clean object wins: a probe prop is the same reading, read indirectly.
+            slot["cleans"].append({**probe_clean(stored_props), **stored_clean})
             if r.get("started_at") and (
                 slot["started"] is None or _utc(r["started_at"]) < slot["started"]
             ):
