@@ -961,6 +961,42 @@ def test_env_only_writes_the_environment_and_leaves_the_measurements_alone(
     )
 
 
+def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_drop(
+    tmp_path, db
+):
+    """Throttling, the cgroup budget and pinning are in each repeat's props, and props reach
+    ClickHouse through benchmark_runs alone -- which env_only does not write. Read from prod
+    spyre_v2 on 30 Dec 2026: of 14 torch-spyre and 12 hf-adapters x86_64 bench runs on the xml
+    route, none recorded a throttle percentage, a CPU quota or a pinning policy, against 5 of 5 for
+    the bundle route. The placement row is the one per-repeat row env_only writes, and schema 82
+    already describes `clean` as holding "exclusive, co_tenants, idle load before/after, throttled".
+    """
+    probe = {"run.clean.throttled": "true", "run.clean.throttled_pct": "22.981",
+             "run.clean.throttle_periods": "124", "run.exec.cpu_quota_cores": "9.375",
+             "run.exec.cpu_pinning": "device_local", "run.exec.cpu_set": "0-191",
+             "run.exec.pinning_violations": "0", "run.exec.cpu_set_source": "",
+             "run.clean.exclusive": "enforced"}  # fmt: skip
+    res = result(run_props={"run.purpose": "nightly", **probe})
+    rep = ingest(
+        seal(tmp_path, run_dir(tmp_path, res)), trust="ci", bench_env_only=True
+    )
+    assert rep["status"] == "environment" and rep["benchmark_runs"] == 0
+    (row,) = db.rows("SELECT clean FROM run_placements ORDER BY repeat LIMIT 1")
+    got = row[0]
+    assert got["throttled_pct"] == "22.981" and got["throttle_periods"] == "124"
+    assert got["cpu_quota_cores"] == "9.375" and got["cpu_pinning"] == "device_local"
+    assert got["cpu_set"] == "0-191" and got["pinning_violations"] == "0"
+    assert "cpu_set_source" not in got, "an empty reading is not a reading"
+    # The bundle's own clean object is the direct reading, so it wins where both name a key: the
+    # repeat declares `observed` (stored as the trust allows) against the prop's `enforced`.
+    assert got["exclusive"] != "enforced", (
+        "the clean object outranks the same reading as a prop"
+    )
+    assert "purpose" not in got and "trust" not in got, (
+        "only the probe block is carried"
+    )
+
+
 def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_path, db):
     """Re-sending is a retry, and a bundle whose rows already landed through the xml route must not
     read as a repeat conflict: env_only adds no repeats, so it has nothing to conflict about."""
