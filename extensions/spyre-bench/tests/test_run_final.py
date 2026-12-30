@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from spyre_bench import cliutil, planfile, store as stores
+from spyre_bench import cliutil, engine, planfile, store as stores
 from spyre_bench import run as run_cmd
 from spyre_bench import verdict as verdict_cmd
 from test_run import (
@@ -555,6 +555,38 @@ class RunContractTests(unittest.TestCase):
             run_main(make_plan(FTMP / "node.json", "--cases", "op_add_fp16"), out, "--env-file", str(env))
         res = json.loads((out / manifest(out)["cases"][0]["result"]).read_text())
         self.assertEqual(res["status"]["repeats"][0]["placement"]["nodes"], [])
+
+    def test_placement_props_from_the_probe_file_reach_every_repeat_without_changing_the_placement_id(self):
+        props = {"node.machine_type": "class-a", "cpu.sockets": "2"}
+        out = {}
+        for label, doc in (("with", {"node": "n1", "placement_props": props}), ("without", {"node": "n1"})):
+            env = FTMP / f"props-env-{label}.json"
+            env.write_text(json.dumps(doc))
+            o = fresh(f"props-out-{label}")
+            run_main(make_plan(FTMP / f"props-{label}.json", "--cases", "op_add_fp16"), o, "--env-file", str(env))
+            res = json.loads((o / manifest(o)["cases"][0]["result"]).read_text())
+            out[label] = [r["placement"] for r in res["status"]["repeats"]]
+            self.assertEqual(engine.recompute(res), [])
+        self.assertTrue(out["with"])
+        for pl in out["with"]:
+            self.assertEqual(pl["props"], props)
+        for pl in out["without"]:
+            self.assertNotIn("props", pl)
+        self.assertEqual([p["id"] for p in out["with"]], [p["id"] for p in out["without"]])
+
+    def test_bad_placement_props_in_the_probe_file_are_exit_2(self):
+        for i, bad in enumerate(({"memory.size": "1"}, {"cpu.sockets": 2}, {"run.x": None}, ["cpu.sockets"])):
+            with self.subTest(bad=bad):
+                env = FTMP / f"bad-props-{i}.json"
+                env.write_text(json.dumps({"placement_props": bad}))
+                code, _, err = run_main(
+                    make_plan(FTMP / f"bad-props-{i}-plan.json", "--cases", "op_add_fp16"),
+                    fresh(f"bad-props-out-{i}"),
+                    "--env-file",
+                    str(env),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("placement_props", err)
 
     def test_the_ingest_python_flag_names_the_interpreter(self):
         cmds = run_cmd.ingest_commands(

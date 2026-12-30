@@ -1211,6 +1211,7 @@ PLACEMENT = obj(
         "nodes": arr(s()),
         "devices": arr(obj({"serial": s(), "group": s(), "firmware": s()}, extra=True)),
         "links": arr(s()),
+        "props": {"type": "object", "additionalProperties": s()},
     },
     required=("id", "nodes"),
 )
