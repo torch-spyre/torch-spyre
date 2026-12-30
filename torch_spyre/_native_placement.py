@@ -83,9 +83,13 @@ def sharded_receipt_from_native(
 ) -> ShardedReceipt:
     """Validate the native per-chunk placement records and build the receipt.
 
-    Fails closed on any malformed, partial, or inconsistent placement. The
-    per-segment overlap check is performed here only — the native allocator
-    does not prove extents disjoint.
+    ``shard_device_bytes`` is the largest shard's device allocation size; each
+    chunk carries its own ``size_bytes`` (device allocation) and
+    ``valid_byte_length`` (logical data size), so shards may be uneven and an
+    empty shard still owns an addressable chunk. Fails closed on any
+    malformed, partial, or inconsistent placement. The per-segment overlap
+    check is performed here only — the native allocator does not prove
+    extents disjoint.
     """
 
     count = _require_logical_chunk_count(num_shards)
@@ -112,6 +116,7 @@ def sharded_receipt_from_native(
 
     entries = []
     extents_by_segment: dict[int, list[tuple[int, int]]] = {}
+    shard_sizes: list[int] = []
     for position, native in enumerate(native_chunks):
         where = f"segment-emulated chunk at position {position}"
         if not isinstance(native, Mapping):
@@ -127,6 +132,7 @@ def sharded_receipt_from_native(
         segment_id = integer("segment_id")
         segment_offset_bytes = integer("segment_offset_bytes")
         size_bytes = integer("size_bytes")
+        valid_byte_length = integer("valid_byte_length")
         is_device_addressable = _require_exact_bool(
             "is_device_addressable", _field(native, "is_device_addressable", where)
         )
@@ -139,10 +145,15 @@ def sharded_receipt_from_native(
             raise ValueError(
                 f"chunk {logical_chunk_id} is not in a dispatchable Tensor segment"
             )
-        if size_bytes <= 0 or size_bytes != shard_device_bytes:
-            raise ValueError("segment-emulated chunks must be equal-sized")
+        if size_bytes <= 0:
+            raise ValueError(f"chunk {logical_chunk_id} byte length must be positive")
         if size_bytes % DEVICE_ALIGNMENT_BYTES:
             raise ValueError(f"chunk {logical_chunk_id} size is not device aligned")
+        if valid_byte_length < 0 or valid_byte_length > size_bytes:
+            raise ValueError(
+                f"chunk {logical_chunk_id} valid_byte_length must be between 0 "
+                "and its byte length"
+            )
         if segment_offset_bytes < 0:
             raise ValueError(f"chunk {logical_chunk_id} has a negative segment offset")
         if segment_offset_bytes % DEVICE_ALIGNMENT_BYTES:
@@ -155,11 +166,13 @@ def sharded_receipt_from_native(
         extents_by_segment.setdefault(segment_id, []).append(
             (segment_offset_bytes, segment_offset_bytes + size_bytes)
         )
+        shard_sizes.append(size_bytes)
         entries.append(
             ShardPlacementEntry(
                 shard_ordinal=logical_chunk_id,
                 core_id=logical_core_id,
                 byte_length=size_bytes,
+                valid_byte_length=valid_byte_length,
                 is_device_addressable=is_device_addressable,
                 # Read-only view: the receipt is documented as immutable.
                 physical=types.MappingProxyType(
@@ -179,7 +192,9 @@ def sharded_receipt_from_native(
             if start < prev_end:
                 raise ValueError("chunks overlap within a physical segment")
 
-    if total_bytes != shard_device_bytes * count:
+    if max(shard_sizes) != shard_device_bytes:
+        raise ValueError("shard_device_bytes must equal the largest shard byte length")
+    if total_bytes != sum(shard_sizes):
         raise ValueError("total_bytes must equal the sum of chunk sizes")
 
     neutral = ShardedReceipt(

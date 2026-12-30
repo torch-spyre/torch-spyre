@@ -29,6 +29,7 @@ from torch_spyre.sharding import (
     ShardRange,
     compute_shard_range,
     plan_equal_shards,
+    plan_shards,
 )
 
 
@@ -140,7 +141,7 @@ def test_exact_shard_placement_is_required(placement):
     with pytest.raises(TypeError, match="exactly"):
         compute_shard_range(placement, 2, 16, 8, 0)
     with pytest.raises(TypeError, match="exactly"):
-        plan_equal_shards((16, 2), placement, 8)
+        plan_shards((16, 2), placement, 8)
 
 
 def test_shard_boolean_dimension_has_public_observable_value():
@@ -214,7 +215,7 @@ def test_raising_helper_fails_closed_without_fallback(monkeypatch):
 
 
 def test_plan_accepts_exactly_eight_equal_nonempty_ranges():
-    result = plan_equal_shards([3, 32], Shard(-1), 8)
+    result = plan_shards([3, 32], Shard(-1), 8)
     assert len(result) == 8
     assert tuple(r.shard_ordinal for r in result) == tuple(range(8))
     assert tuple(r.logical_offset for r in result) == tuple(range(0, 32, 4))
@@ -227,10 +228,73 @@ def test_plan_accepts_exactly_eight_equal_nonempty_ranges():
     assert not hasattr(result[0], "__dict__")
 
 
+def test_plan_equal_shards_alias_keeps_chunk_semantics():
+    # Historical name: same plan as plan_shards, including uneven shards.
+    assert plan_equal_shards((10, 3), Shard(0), 8) == plan_shards((10, 3), Shard(0), 8)
+
+
+@pytest.mark.parametrize("shard_count", [8, 16])
+@pytest.mark.parametrize("extent", [1, 3, 5, 10, 15, 17, 20, 24, 65, 100])
+def test_plan_follows_pytorch_shard_chunk_semantics(extent, shard_count):
+    placement = Shard(0)
+    result = plan_shards((extent, 3), placement, shard_count)
+
+    assert len(result) == shard_count
+    for ordinal, shard_range in enumerate(result):
+        want_extent, want_offset = placement.local_shard_size_and_offset(
+            extent, shard_count, ordinal
+        )
+        assert shard_range.shard_ordinal == ordinal
+        assert shard_range.tensor_dim == 0
+        assert shard_range.logical_offset == want_offset
+        assert shard_range.logical_extent == want_extent
+
+    # Equal full chunks, at most one smaller non-empty trailing shard, then
+    # empty shards (extent 0) whose offsets cover the global extent.
+    chunk = (extent + shard_count - 1) // shard_count
+    extents = [r.logical_extent for r in result]
+    nonempty = [extent_i for extent_i in extents if extent_i > 0]
+    assert nonempty
+    assert all(extent_i == chunk for extent_i in nonempty[:-1])
+    assert nonempty[-1] <= chunk
+    assert extents == nonempty + [0] * (shard_count - len(nonempty))
+    assert sum(extents) == extent
+
+
+@pytest.mark.parametrize(
+    "shard_count,extent,expected_extents,expected_offsets",
+    [
+        (8, 10, [2, 2, 2, 2, 2, 0, 0, 0], [0, 2, 4, 6, 8, 10, 10, 10]),
+        (8, 20, [3, 3, 3, 3, 3, 3, 2, 0], [0, 3, 6, 9, 12, 15, 18, 20]),
+        (
+            16,
+            20,
+            [2] * 10 + [0] * 6,
+            [2 * i for i in range(10)] + [20] * 6,
+        ),
+        (
+            16,
+            67,
+            [5] * 13 + [2, 0, 0],
+            [5 * i for i in range(13)] + [65, 67, 67],
+        ),
+    ],
+)
+def test_plan_uneven_shards_have_smaller_last_and_empty_trailing_shards(
+    shard_count, extent, expected_extents, expected_offsets
+):
+    result = plan_shards((extent, 4), Shard(0), shard_count)
+
+    assert [r.logical_extent for r in result] == expected_extents
+    assert [r.logical_offset for r in result] == expected_offsets
+    # Empty shards address no element; their offset is the global extent.
+    assert all(r.logical_offset == extent for r in result if r.logical_extent == 0)
+
+
 @pytest.mark.parametrize("shape", [(), [], (8, 0), (0, 8), (8, -1)])
 def test_plan_rejects_scalar_zero_and_negative_shapes(shape):
     with pytest.raises(ValueError):
-        plan_equal_shards(shape, Shard(0), 8)
+        plan_shards(shape, Shard(0), 8)
 
 
 @pytest.mark.parametrize(
@@ -245,65 +309,46 @@ def test_plan_rejects_scalar_zero_and_negative_shapes(shape):
 )
 def test_plan_rejects_nonconcrete_shape_entries(shape):
     with pytest.raises(TypeError, match="concrete ints"):
-        plan_equal_shards(shape, Shard(0), 8)
+        plan_shards(shape, Shard(0), 8)
 
 
-@pytest.mark.parametrize("extent", [3, 7, 10, 15])
-def test_plan_rejects_uneven_or_empty_tail_geometry(extent):
-    with pytest.raises(ValueError, match="shards must be equal"):
-        plan_equal_shards((extent, 2), Shard(0), 8)
+@pytest.mark.parametrize("count", [8, 16])
+def test_plan_rejects_out_of_range_shard_dim(count):
+    with pytest.raises(ValueError, match="outside"):
+        plan_shards((16, 4), Shard(2), count)
+    with pytest.raises(ValueError, match="outside"):
+        plan_shards((16, 4), Shard(-3), count)
 
 
-@pytest.mark.parametrize(
-    "shape, dim, count, fragments",
-    [
-        # Fewer elements than shards: says so, and names the dims that divide.
-        (
-            (3, 32, 64),
-            0,
-            8,
-            [
-                "dim 0 of shape [3, 32, 64]",
-                "only 3 elements, fewer than 8",
-                "1 (size 32), 2 (size 64)",
-                "pad dim 0 to a multiple of 8",
-            ],
-        ),
-        # More elements than shards, but not a multiple.
-        (
-            (10, 16),
-            0,
-            8,
-            ["size 10 is not a multiple of 8", "1 (size 16)"],
-        ),
-        # No dim divides: says so instead of suggesting one.
-        ((10, 3), 0, 8, ["No dim of this shape is a multiple of 8"]),
-        # 16 shards, and a negative dim is reported by its normalized index.
-        ((24, 32), -2, 16, ["dim 0 of shape [24, 32]", "1 (size 32)"]),
-    ],
-)
-def test_plan_rejection_explains_and_suggests(shape, dim, count, fragments):
-    """An unshardable dim names the reason and the dims that would work.
+def test_planner_rejects_geometry_that_is_not_pytorch_chunk_semantics(monkeypatch):
+    # Gap-free and covering, non-increasing, yet not torch.chunk's split:
+    # for extent 20 over 8 shards the last shards must be (2, 0), not (1, 1).
+    original = Shard.local_shard_size_and_offset
 
-    The shard count is never reduced to fit: the request is rejected.
-    """
-    with pytest.raises(ValueError, match="shards must be equal") as error:
-        plan_equal_shards(shape, Shard(dim), count)
-    message = str(error.value)
-    for fragment in fragments:
-        assert fragment in message, (fragment, message)
+    def bad_tail_helper(extent, count, ordinal):
+        if ordinal == 6:
+            return (1, 18)
+        if ordinal == 7:
+            return (1, 19)
+        return original(extent, count, ordinal)
+
+    monkeypatch.setattr(
+        Shard, "local_shard_size_and_offset", staticmethod(bad_tail_helper)
+    )
+    with pytest.raises(ValueError, match="chunk semantics"):
+        plan_shards((20, 2), Shard(0), 8)
 
 
 def test_planner_does_not_mutate_mutable_input():
     accepted = [16, 3]
     before = accepted.copy()
-    plan_equal_shards(accepted, Shard(0), 8)
+    plan_shards(accepted, Shard(0), 8)
     assert accepted == before
 
-    rejected = [10, 3]
+    rejected = [0, 3]
     before = rejected.copy()
     with pytest.raises(ValueError):
-        plan_equal_shards(rejected, Shard(0), 8)
+        plan_shards(rejected, Shard(0), 8)
     assert rejected == before
 
 
@@ -318,7 +363,7 @@ def test_planner_calls_helper_once_for_each_ordinal(monkeypatch):
     monkeypatch.setattr(
         Shard, "local_shard_size_and_offset", staticmethod(recording_helper)
     )
-    plan_equal_shards((24, 3), Shard(0), 8)
+    plan_shards((24, 3), Shard(0), 8)
     assert calls == [(24, 8, ordinal) for ordinal in range(8)]
 
 
@@ -333,12 +378,12 @@ def test_planner_rejects_inconsistent_helper_geometry(monkeypatch):
         Shard, "local_shard_size_and_offset", staticmethod(gapped_helper)
     )
     with pytest.raises(ValueError, match="gap-free"):
-        plan_equal_shards((16, 2), Shard(0), 8)
+        plan_shards((16, 2), Shard(0), 8)
 
 
 def test_planning_has_no_distributed_side_effects(monkeypatch):
     assert not torch.distributed.is_initialized()
     forbid_distributed(monkeypatch)
     compute_shard_range(Shard(0), 2, 16, 8, 0)
-    plan_equal_shards((16, 2), Shard(0), 8)
+    plan_shards((16, 2), Shard(0), 8)
     assert not torch.distributed.is_initialized()

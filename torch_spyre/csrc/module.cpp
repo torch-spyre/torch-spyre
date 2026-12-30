@@ -1261,11 +1261,15 @@ PYBIND11_MODULE(_C, m) {
         py::dict result;
         result["shard_dim"] = info.shard_dim;
         result["num_shards"] = info.num_shards;
-        result["shard_device_bytes"] = info.shard_device_bytes;
+        // Device bytes of the largest shard (the common value when shards
+        // are equal); per-shard lengths are on each chunk record.
+        result["shard_device_bytes"] = info.max_alloc_bytes();
         result["total_bytes"] = ctx->composite_addr.total_size();
         // The shape the storage was allocated for; a view of it has a
         // different shape.
         result["global_shape"] = info.global_shape;
+        result["shard_offsets"] = info.shard_offsets;
+        result["shard_extents"] = info.shard_extents;
         py::list entries;
         // The shard table is indexed by shard ordinal; shard i backs core i.
         // logical_core_id and is_device_addressable are asserted by
@@ -1286,6 +1290,7 @@ PYBIND11_MODULE(_C, m) {
           entry["segment_id"] = region->hardwareId();
           entry["segment_offset_bytes"] = chunk.addr.offset;
           entry["size_bytes"] = static_cast<uint64_t>(chunk.size);
+          entry["valid_byte_length"] = info.shard_valid_bytes[i];
           entry["is_device_addressable"] = true;
           entries.append(entry);
         }

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Decision-independent semantic shard geometry for equal-shard planning."""
+"""Decision-independent semantic shard geometry (PyTorch ``Shard`` semantics)."""
 
 from __future__ import annotations
 
@@ -71,6 +71,9 @@ class ShardChunkBinding:
 class ShardPlacementEntry:
     """One semantic shard's generation-neutral placement record.
 
+    ``byte_length`` is the shard's device allocation size and
+    ``valid_byte_length`` its logical data size (the two differ: an empty
+    shard still has an addressable device chunk, and a layout pads to sticks).
     ``physical`` carries backend-specific placement fields opaquely (for
     example segment, region, or HBM-group identity). It is inspection-only
     and is never part of the shard's semantic identity.
@@ -79,13 +82,21 @@ class ShardPlacementEntry:
     shard_ordinal: int
     core_id: int
     byte_length: int
+    valid_byte_length: int
     is_device_addressable: bool
     physical: Mapping[str, int]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ShardedReceipt:
-    """Generation-neutral placement receipt for one sharded allocation."""
+    """Generation-neutral placement receipt for one sharded allocation.
+
+    Shards follow PyTorch ``Shard`` semantics, so their extents (and device
+    byte lengths) may differ: ``shard_device_bytes`` is the largest shard's
+    device byte length, and the per-shard lengths live on ``entries``.
+    ``total_bytes`` is the device allocation total, which may exceed the sum
+    of the shards' device byte lengths.
+    """
 
     num_shards: int
     shard_device_bytes: int
@@ -106,14 +117,19 @@ def validate_sharded_receipt(
 ) -> None:
     """Check the neutral placement invariants every backend must uphold.
 
-    One entry per shard with unique ordinals, one core per shard, equal
-    device-addressable shard extents, and a total that covers the request.
-    Anything backend-specific (physical fields) is not interpreted here.
+    One entry per shard with unique ordinals, one core per shard, per-shard
+    device and valid byte lengths (uneven shards allowed; the largest device
+    length is ``shard_device_bytes``), a total that covers the sum of the
+    shards' device byte lengths, and device-addressable entries. Anything
+    backend-specific (physical fields) is not interpreted here.
     """
 
     num_shards = _require_exact_int("num_shards", num_shards)
+    shard_device_bytes = _require_exact_int("shard_device_bytes", shard_device_bytes)
     if num_shards <= 0:
         raise ValueError("placement receipt must describe at least one shard")
+    if receipt.num_shards != num_shards:
+        raise ValueError("placement receipt num_shards does not match the shard count")
     if len(receipt.entries) != num_shards:
         raise ValueError("placement receipt must contain one entry per shard")
     if {entry.shard_ordinal for entry in receipt.entries} != set(range(num_shards)):
@@ -121,13 +137,23 @@ def validate_sharded_receipt(
     if len({entry.core_id for entry in receipt.entries}) != num_shards:
         raise ValueError("placement receipt must bind one core per shard")
     for entry in receipt.entries:
-        if entry.byte_length != shard_device_bytes:
-            raise ValueError("placement receipt shards must be equal-sized")
         if entry.byte_length <= 0:
             raise ValueError("placement receipt shard byte_length must be positive")
+        if entry.valid_byte_length < 0:
+            raise ValueError(
+                "placement receipt shard valid_byte_length must be nonnegative"
+            )
+        if entry.valid_byte_length > entry.byte_length:
+            raise ValueError(
+                "placement receipt shard valid_byte_length must not exceed byte_length"
+            )
         if not entry.is_device_addressable:
             raise ValueError(f"shard {entry.shard_ordinal} is not device addressable")
-    if receipt.total_bytes < shard_device_bytes * num_shards:
+    if max(entry.byte_length for entry in receipt.entries) != shard_device_bytes:
+        raise ValueError(
+            "placement receipt shard_device_bytes must be the largest shard byte_length"
+        )
+    if receipt.total_bytes < sum(entry.byte_length for entry in receipt.entries):
         raise ValueError("placement receipt total must cover the requested bytes")
 
 
@@ -154,7 +180,7 @@ class SpyreShardingSpec:
     def plan(self, global_shape: Sequence[int]) -> tuple[ShardRange, ...]:
         """Return the admitted semantic shard plan for ``global_shape``."""
 
-        return plan_equal_shards(global_shape, self.placement, self.num_shards)
+        return plan_shards(global_shape, self.placement, self.num_shards)
 
     def bindings(self, global_shape: Sequence[int]) -> tuple[ShardChunkBinding, ...]:
         """Bind each semantic shard to its placement slot and core (identity)."""
@@ -249,50 +275,6 @@ def compute_shard_range(
     )
 
 
-def _require_divisible_shard_dim(
-    shape: tuple[int, ...], dim: int, shard_count: int
-) -> None:
-    """Reject a shard dim that cannot split into equal, non-empty shards.
-
-    Every core must get the same, non-empty amount of work, so the sharded
-    dim's size must be a multiple of the shard count. The shard count is never
-    reduced to fit: a tensor always has exactly the shards that were asked for.
-    The error names the dims that would divide, so the caller can pick one.
-    """
-
-    extent = shape[dim]
-    if extent % shard_count == 0:
-        return
-    reason = (
-        f"it has only {extent} element{'s' if extent != 1 else ''}, fewer than "
-        f"{shard_count}"
-        if extent < shard_count
-        else f"its size {extent} is not a multiple of {shard_count}"
-    )
-    candidates = [
-        f"{d} (size {size})"
-        for d, size in enumerate(shape)
-        if d != dim and size % shard_count == 0
-    ]
-    if candidates:
-        hint = (
-            f"Dims whose size is a multiple of {shard_count}: "
-            f"{', '.join(candidates)}. Shard one of them, or pad dim {dim} to a "
-            f"multiple of {shard_count}."
-        )
-    else:
-        hint = (
-            f"No dim of this shape is a multiple of {shard_count}; pad dim {dim} "
-            f"to a multiple of {shard_count}."
-        )
-    raise ValueError(
-        f"shards must be equal: cannot shard dim {dim} of shape {list(shape)} "
-        f"into {shard_count} equal, non-empty shards ({reason}). {hint} "
-        "Compiled ops also need the shard dim to be the outermost device dim "
-        "(docs/source/compiler/sharded_tensors.md)."
-    )
-
-
 def _require_shard_count(shard_count: object) -> int:
     shard_count = _require_exact_int("num_shards", shard_count)
     if shard_count not in SUPPORTED_SHARD_COUNTS:
@@ -300,12 +282,21 @@ def _require_shard_count(shard_count: object) -> int:
     return shard_count
 
 
-def plan_equal_shards(
+def plan_shards(
     global_shape: Sequence[int],
     placement: Shard,
     shard_count: int,
 ) -> tuple[ShardRange, ...]:
-    """Admit exactly ``shard_count`` (8 or 16) equal, non-empty shard ranges."""
+    """Admit exactly ``shard_count`` (8 or 16) PyTorch ``Shard`` ranges.
+
+    Follows PyTorch's ``Shard`` (``torch.chunk``) semantics: the shard dim is
+    cut into ``ceil(extent / shard_count)``-sized chunks, so the last
+    non-empty shard may be smaller and trailing shards are empty (extent 0)
+    when the extent is smaller than the chunk count times the chunk size. The
+    shard count is never reduced to fit: a tensor always has exactly the
+    shards that were asked for. The geometry returned by PyTorch's helper is
+    re-proven against this contract so a misbehaving helper fails closed.
+    """
 
     try:
         shape = tuple(global_shape)
@@ -330,9 +321,6 @@ def plan_equal_shards(
         raise TypeError("Shard.dim must be a concrete int")
     normalized_dim = dim % len(shape)
     shard_count = _require_shard_count(shard_count)
-    if -len(shape) <= dim < len(shape):
-        # An out-of-range dim is reported by compute_shard_range below.
-        _require_divisible_shard_dim(shape, normalized_dim, shard_count)
 
     ranges = tuple(
         compute_shard_range(
@@ -344,18 +332,38 @@ def plan_equal_shards(
         )
         for shard_ordinal in range(shard_count)
     )
-    expected_extent = ranges[0].logical_extent
-    if expected_extent <= 0:
-        raise ValueError("shards must be non-empty")
     expected_offset = 0
+    previous_extent = None
     for shard_range in ranges:
         if shard_range.tensor_dim != normalized_dim:
             raise ValueError("shard dimensions are inconsistent")
-        if shard_range.logical_extent != expected_extent:
-            raise ValueError("shards must be equal")
         if shard_range.logical_offset != expected_offset:
             raise ValueError("shards must be ordered and gap-free")
+        if previous_extent is not None and shard_range.logical_extent > previous_extent:
+            raise ValueError("shards must be ordered by non-increasing extent")
         expected_offset += shard_range.logical_extent
+        previous_extent = shard_range.logical_extent
     if expected_offset != shape[normalized_dim]:
         raise ValueError("shards must cover the global extent exactly")
+
+    extent = shape[normalized_dim]
+    chunk = (extent + shard_count - 1) // shard_count
+    for ordinal, shard_range in enumerate(ranges):
+        start = ordinal * chunk
+        want_offset = min(start, extent)
+        want_extent = max(0, min(extent, start + chunk) - start)
+        if (shard_range.logical_offset, shard_range.logical_extent) != (
+            want_offset,
+            want_extent,
+        ):
+            raise ValueError(
+                "shard ranges must follow PyTorch Shard chunk semantics "
+                "(equal chunks, last non-empty shard smaller, trailing shards "
+                "empty)"
+            )
     return ranges
+
+
+# Historical name kept for callers that predate uneven shard support; shards
+# follow PyTorch Shard semantics now, so they need not be equal.
+plan_equal_shards = plan_shards

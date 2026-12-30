@@ -244,27 +244,29 @@ namespace {
 // multi-chunk scheduler, and DMA paths are exercised. The domain is an
 // allocation-time fact only — it enters no guard, cache key, or kernel, and
 // the region/segment/offset placement within the domain remains the Flex
-// allocator's choice. Device sizes are stick-multiples, so each shard's chunk
-// is exactly shard_device_bytes.
+// allocator's choice. Each shard is allocated its own aligned byte size
+// (shard_alloc_bytes[i]), so uneven and empty shards each get their own chunk.
 std::vector<flex::CompositeAddress> allocateShardTable(
     const std::shared_ptr<flex::FlexAllocator>& flex_alloc,
-    uint64_t shard_device_bytes, uint32_t logical_chunks) {
+    const std::vector<uint64_t>& shard_alloc_bytes, uint32_t logical_chunks) {
   const uint32_t num_domains =
       static_cast<uint32_t>(flex_alloc->topology().numDomains());
   std::vector<flex::CompositeAddress> shards;
   shards.reserve(logical_chunks);
   for (uint32_t i = 0; i < logical_chunks; ++i) {
+    const uint64_t shard_bytes = shard_alloc_bytes[i];
+    TORCH_CHECK(shard_bytes != 0, "plain per-shard allocation ", i,
+                " has zero bytes");
     flex::AllocationDirective directive(flex::PlacementPolicy::Bind,
                                         {i % num_domains}, std::nullopt,
                                         flex::MemoryType::Tensor);
-    flex::CompositeAddress shard = flex_alloc->allocate(
-        static_cast<size_t>(shard_device_bytes), directive);
+    flex::CompositeAddress shard =
+        flex_alloc->allocate(static_cast<size_t>(shard_bytes), directive);
     TORCH_CHECK(shard.num_chunks() == 1, "plain per-shard allocation ", i,
                 " is not single-chunk");
-    TORCH_CHECK(shard.chunks()[0].size == shard_device_bytes,
+    TORCH_CHECK(shard.chunks()[0].size == shard_bytes,
                 "plain per-shard allocation ", i, " covers ",
-                shard.chunks()[0].size, " bytes, expected ",
-                shard_device_bytes);
+                shard.chunks()[0].size, " bytes, expected ", shard_bytes);
     shards.push_back(std::move(shard));
   }
   return shards;
@@ -285,17 +287,26 @@ flex::CompositeAddress wholeStorageView(
 }  // namespace
 
 c10::DataPtr SpyreAllocator::allocateShardedStorage(
-    int64_t shard_dim, uint32_t logical_chunks, uint64_t shard_device_bytes) {
-  TORCH_CHECK(shard_device_bytes != 0,
-              "sharded storage requires nonzero shard bytes");
+    const ShardedStorageInfo& info) {
+  const uint32_t logical_chunks = info.num_shards;
   TORCH_CHECK(logical_chunks == 8 || logical_chunks == 16,
               "sharded storage supports 8 or 16 shards, got ", logical_chunks);
-  TORCH_CHECK(shard_device_bytes % 128 == 0,
-              "sharded storage requires device-aligned shard bytes, got ",
-              shard_device_bytes);
-  TORCH_CHECK(
-      shard_device_bytes <= std::numeric_limits<size_t>::max() / logical_chunks,
-      "sharded storage size overflows");
+  TORCH_CHECK(info.shard_alloc_bytes.size() == logical_chunks &&
+                  info.shard_device_bytes.size() == logical_chunks &&
+                  info.shard_valid_bytes.size() == logical_chunks &&
+                  info.shard_offsets.size() == logical_chunks &&
+                  info.shard_extents.size() == logical_chunks,
+              "sharded storage geometry must have one entry per shard");
+  size_t actual_nbytes = 0;
+  for (uint64_t bytes : info.shard_alloc_bytes) {
+    TORCH_CHECK(bytes != 0, "sharded storage requires nonzero shard bytes");
+    TORCH_CHECK(bytes % flex::DEVICE_ALIGNMENT == 0,
+                "sharded storage requires device-aligned shard bytes, got ",
+                bytes);
+    TORCH_CHECK(actual_nbytes <= std::numeric_limits<size_t>::max() - bytes,
+                "sharded storage size overflows");
+    actual_nbytes += static_cast<size_t>(bytes);
+  }
 
   c10::Device curr_device =
       c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1)->getDevice();
@@ -306,16 +317,13 @@ c10::DataPtr SpyreAllocator::allocateShardedStorage(
   // the torch-spyre-owned shard table (Flex places it within the named
   // domain — see allocateShardTable).
   std::vector<flex::CompositeAddress> shards =
-      allocateShardTable(flex_alloc, shard_device_bytes, logical_chunks);
+      allocateShardTable(flex_alloc, info.shard_alloc_bytes, logical_chunks);
 
-  const size_t actual_nbytes =
-      static_cast<size_t>(shard_device_bytes) * logical_chunks;
   auto device_id = curr_device.index();
   auto* ctx = new SharedOwnerCtx(wholeStorageView(shards), device_id,
                                  flex::MemoryType::Tensor);
   ctx->shard_addrs = std::move(shards);
-  ctx->sharding =
-      ShardedStorageInfo{shard_dim, logical_chunks, shard_device_bytes};
+  ctx->sharding = info;
   void* ctx_void = static_cast<void*>(ctx);
   SpyreAllocator::instance().recordAlloc(actual_nbytes, ctx_void, device_id,
                                          flex::MemoryType::Tensor);

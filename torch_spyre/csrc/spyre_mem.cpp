@@ -2222,6 +2222,59 @@ void delete_shard_view(void* owner_ctx) {
   delete owner->shard_view;
 }
 
+// Per-shard storage geometry for PyTorch Shard (torch.chunk) semantics:
+// equal-sized chunks along shard_dim, the last non-empty shard possibly
+// smaller and trailing shards empty. Must agree with sharding.plan_shards.
+// Empty shards get a minimum device-aligned placeholder allocation so every
+// shard owns one addressable chunk; their valid and device bytes are zero.
+ShardedStorageInfo makeShardedStorageInfo(c10::IntArrayRef size,
+                                          c10::ScalarType dtype,
+                                          int64_t shard_dim,
+                                          uint32_t num_shards) {
+  ShardedStorageInfo info;
+  info.shard_dim = shard_dim;
+  info.num_shards = num_shards;
+  info.global_shape = size.vec();
+  info.dtype = dtype;
+  const int64_t extent = size[shard_dim];
+  TORCH_CHECK(extent > 0, "sharded dimension ", extent, " must be positive");
+  const int64_t chunk =
+      extent / num_shards + (extent % num_shards != 0 ? 1 : 0);
+  const uint64_t elem_bytes = c10::elementSize(dtype);
+  for (uint32_t i = 0; i < num_shards; ++i) {
+    // Avoid i * chunk overflow: past extent / chunk the shard is empty.
+    const int64_t start = static_cast<int64_t>(i) > extent / chunk
+                              ? extent
+                              : static_cast<int64_t>(i) * chunk;
+    int64_t end;
+    if (start >= extent || extent - start <= chunk) {
+      end = extent;
+    } else {
+      end = start + chunk;
+    }
+    const int64_t shard_extent = end - start;
+    std::vector<int64_t> local_shape = size.vec();
+    local_shape[shard_dim] = shard_extent;
+    const SpyreTensorLayout layout(local_shape, dtype);
+    const uint64_t device_bytes = get_device_size_in_bytes(layout);
+    // Flex allocations are device-aligned with a minimum of one alignment
+    // unit, so an empty shard (0 device bytes) still owns a chunk.
+    const size_t alignment = flex::DEVICE_ALIGNMENT;
+    const uint64_t alloc_bytes =
+        device_bytes == 0
+            ? alignment
+            : (device_bytes + alignment - 1) / alignment * alignment;
+    const int64_t local_numel = c10::multiply_integers(local_shape);
+    info.shard_offsets.push_back(start);
+    info.shard_extents.push_back(shard_extent);
+    info.shard_device_bytes.push_back(device_bytes);
+    info.shard_alloc_bytes.push_back(alloc_bytes);
+    info.shard_valid_bytes.push_back(static_cast<uint64_t>(local_numel) *
+                                     elem_bytes);
+  }
+  return info;
+}
+
 }  // namespace
 
 at::Tensor spyre_empty_sharded(c10::IntArrayRef size, c10::ScalarType dtype,
@@ -2240,21 +2293,20 @@ at::Tensor spyre_empty_sharded(c10::IntArrayRef size, c10::ScalarType dtype,
   TORCH_CHECK(rank > 0, "sharded tensors must not be scalars");
   TORCH_CHECK(shard_dim >= 0 && shard_dim < rank, "shard_dim ", shard_dim,
               " is out of range for rank ", rank);
-  TORCH_CHECK(size[shard_dim] > 0 && size[shard_dim] % num_shards == 0,
-              "sharded dimension ", size[shard_dim],
-              " must divide evenly into ", num_shards, " non-empty shards");
+  for (int64_t d = 0; d < rank; ++d) {
+    TORCH_CHECK(size[d] > 0, "sharded tensor dims must be positive; dim ", d,
+                " of shape ", size, " is ", size[d]);
+  }
   const c10::DeviceGuard device_guard(device);
 
+  ShardedStorageInfo info = makeShardedStorageInfo(
+      size, dtype, shard_dim, static_cast<uint32_t>(num_shards));
+  // The tensor's device layout describes the full-size shard (shard 0).
   std::vector<int64_t> shard_size = size.vec();
-  shard_size[shard_dim] /= num_shards;
+  shard_size[shard_dim] = info.shard_extents[0];
   SpyreTensorLayout shard_layout(shard_size, dtype);
-  const uint64_t shard_device_bytes = get_device_size_in_bytes(shard_layout);
 
-  c10::DataPtr data_ptr = SpyreAllocator::allocateShardedStorage(
-      shard_dim, static_cast<uint32_t>(num_shards), shard_device_bytes);
-  static_cast<SharedOwnerCtx*>(data_ptr.get_context())->sharding->global_shape =
-      size.vec();
-  static_cast<SharedOwnerCtx*>(data_ptr.get_context())->sharding->dtype = dtype;
+  c10::DataPtr data_ptr = SpyreAllocator::allocateShardedStorage(info);
   const size_t total_bytes =
       static_cast<SharedOwnerCtx*>(data_ptr.get_context())
           ->composite_addr.total_size();
@@ -2269,7 +2321,6 @@ at::Tensor spyre_empty_sharded(c10::IntArrayRef size, c10::ScalarType dtype,
   auto* impl = static_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
   impl->set_sizes_contiguous(size);
   const auto strides = tensor.strides().vec();
-  // spyre_layout describes one shard; every shard uses the same layout.
   impl->spyre_layout = shard_layout;
   impl->dma_sizes = size.vec();
   impl->dma_strides = strides;
@@ -2371,15 +2422,22 @@ uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
                               int64_t expected_num_shards,
                               int64_t expected_shard_bytes) {
   // Launch-time check that the tensor is sharded the way the kernel was
-  // compiled for: same shard count and per-shard device bytes.
+  // compiled for: same shard count and equal per-shard device bytes. Uneven
+  // shards cannot be expressed by a non-unified kernel today (SuperDSC has
+  // one per-core tile size), so they fail closed here too.
   auto* owner = sharding_of(sharded);
   const auto& info = *owner->sharding;
-  TORCH_CHECK(
-      static_cast<int64_t>(info.num_shards) == expected_num_shards &&
-          static_cast<int64_t>(info.shard_device_bytes) == expected_shard_bytes,
-      "sharded tensor has ", info.num_shards, " shards of ",
-      info.shard_device_bytes, " bytes, but the kernel was compiled for ",
-      expected_num_shards, " shards of ", expected_shard_bytes, " bytes");
+  TORCH_CHECK(static_cast<int64_t>(info.num_shards) == expected_num_shards,
+              "sharded tensor has ", info.num_shards,
+              " shards, but the kernel was compiled for ", expected_num_shards,
+              " shards");
+  bool uniform = info.shard_alloc_bytes.size() == info.num_shards;
+  for (uint64_t bytes : info.shard_alloc_bytes) {
+    uniform = uniform && bytes == static_cast<uint64_t>(expected_shard_bytes);
+  }
+  TORCH_CHECK(uniform, "sharded tensor does not have ", expected_num_shards,
+              " equal shards of ", expected_shard_bytes,
+              " bytes; non-unified kernels need equal-sized shards");
   TORCH_CHECK(shard_index >= 0 && shard_index < expected_num_shards,
               "shard index ", shard_index, " is out of range for ",
               expected_num_shards, " shards");
@@ -2396,9 +2454,10 @@ uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
   TORCH_CHECK(static_cast<size_t>(shard_index) < owner->shard_addrs.size(),
               "sharded storage has no allocation for shard ", shard_index);
   flex::Chunk chunk = owner->shard_addrs[shard_index].chunks()[0];
-  TORCH_CHECK(chunk.size >= info.shard_device_bytes, "chunk for shard ",
-              shard_index, " is not an addressable chunk of one shard");
-  chunk.size = info.shard_device_bytes;
+  TORCH_CHECK(chunk.size >= info.shard_alloc_bytes[shard_index],
+              "chunk for shard ", shard_index,
+              " is not an addressable chunk of one shard");
+  chunk.size = info.shard_alloc_bytes[shard_index];
   // Non-owning single-chunk address, used only for translation; the
   // tensor (held by the launch) keeps the allocation alive.
   return SpyreAllocator::instance().compositeAddressToDeviceAddress(
@@ -2466,10 +2525,10 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
       // set_.source_Tensor path re-copies the source's reservation after
       // this call.
       impl->reserved_dims.clear();
-      // The tensor's device layout describes one shard; a plain (unified)
-      // tensor set onto sharded storage takes it over now.
+      // The tensor's device layout describes the full-size shard; a plain
+      // (unified) tensor set onto sharded storage takes it over now.
       std::vector<int64_t> shard_size = info.global_shape;
-      shard_size[info.shard_dim] /= info.num_shards;
+      shard_size[info.shard_dim] = info.shard_extents[0];
       impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
       impl->dma_sizes = size.vec();
       impl->dma_strides = impl->strides().vec();
@@ -2615,14 +2674,15 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
   TORCH_CHECK(shard_index >= 0 && shard_index < info.num_shards, "shard index ",
               shard_index, " is out of range for ", info.num_shards, " shards");
   // The shard table is indexed by shard ordinal by construction: shard i
-  // backs core i. Exactly one shard's device bytes from the start of its
-  // own allocation.
+  // backs core i. Exactly one shard's allocation bytes from the start of its
+  // own allocation; its logical shape is that shard's own extent.
   TORCH_CHECK(static_cast<size_t>(shard_index) < owner->shard_addrs.size(),
               "sharded storage has no allocation for shard ", shard_index);
+  const uint64_t shard_alloc_bytes = info.shard_alloc_bytes[shard_index];
   flex::Chunk chunk = owner->shard_addrs[shard_index].chunks()[0];
-  TORCH_CHECK(chunk.size >= info.shard_device_bytes, "chunk for shard ",
-              shard_index, " is too small");
-  chunk.size = info.shard_device_bytes;
+  TORCH_CHECK(chunk.size >= shard_alloc_bytes, "chunk for shard ", shard_index,
+              " is too small");
+  chunk.size = shard_alloc_bytes;
 
   auto view_ctx = std::make_unique<ShardViewCtx>(
       flex::CompositeAddress(chunk), owner->device_id, sharded.storage());
@@ -2634,17 +2694,17 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 
   auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
       c10::StorageImpl::use_byte_size_t(),
-      static_cast<int64_t>(info.shard_device_bytes), std::move(view_ptr),
+      static_cast<int64_t>(shard_alloc_bytes), std::move(view_ptr),
       &SpyreAllocator::instance());
   constexpr c10::DispatchKeySet pu1_dks(c10::DispatchKey::PrivateUse1);
   auto view = at::detail::make_tensor_base<SpyreTensorImpl>(
       c10::Storage(std::move(storage_impl)), pu1_dks, sharded.dtype());
   auto* impl = static_cast<SpyreTensorImpl*>(view.unsafeGetTensorImpl());
   std::vector<int64_t> shard_size = info.global_shape;
-  shard_size[info.shard_dim] /= info.num_shards;
+  shard_size[info.shard_dim] = info.shard_extents[shard_index];
   impl->set_sizes_contiguous(shard_size);
   const auto strides = view.strides().vec();
-  // The layout every shard was allocated with (spyre_empty_sharded), rather
+  // The layout this shard was allocated with (spyre_empty_sharded), rather
   // than `sharded`'s own: a view may carry another layout.
   impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
   impl->dma_sizes = shard_size;
@@ -2871,7 +2931,11 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
               "yet; only copies to the CPU are (view: ",
               sharded.sizes(), " of ", info.global_shape, ")");
   const int64_t dim = info.shard_dim;
-  const int64_t extent = info.global_shape[dim] / info.num_shards;
+  // Shard extents follow PyTorch Shard chunk semantics: non-increasing, with
+  // trailing empty shards. The largest is shard 0's.
+  const int64_t max_shard_extent = info.shard_extents[0];
+  const int64_t max_shard_alloc_bytes =
+      static_cast<int64_t>(info.max_alloc_bytes());
   const int64_t box_lo = box->start[dim];
   const int64_t box_hi = box_lo + box->sizes[dim];
   // The host tensor has the view's shape, which may drop dimensions of the
@@ -2956,41 +3020,56 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // reason for the failure, so a throwing synchronize must not mask the
     // original exception.
     try {
+      // The ordinal of the shard whose DMA is in flight; empty shards are
+      // skipped (they hold no elements and no DMA is issued for them).
+      int64_t prev_i = -1;
       for (int64_t i = 0; i < info.num_shards; ++i) {
+        const int64_t shard_extent = info.shard_extents[i];
+        // PyTorch Shard chunk semantics make non-empty shards a contiguous
+        // prefix (empties are trailing only), so prev_i == i - 1 here and
+        // the two staging slots stay in parity.
+        if (shard_extent == 0) continue;
+        const int64_t shard_offset = info.shard_offsets[i];
         shard_views.push_back(spyre_shard_view(sharded, i));
         const at::Tensor& shard = shard_views.back();
         // host_src is host itself unless H2D materialized a dense copy, so
         // it names the right source in both directions.
-        at::Tensor host_slice = host_src.narrow(dim, i * extent, extent);
+        at::Tensor host_slice =
+            host_src.narrow(dim, shard_offset, shard_extent);
         if (host2device) {
           stream.copyAsync(host_slice, shard);
           continue;
         }
         at::Tensor& buf = staging[i % 2];
-        if (!buf.defined()) {
+        // Staging must be dense (a strided host destination cannot be a DMA
+        // target); an uneven shard's shape differs, so rebuild the slot.
+        if (!buf.defined() || buf.sizes() != shard.sizes()) {
           buf = at::empty(shard.sizes(), host.options());
         }
-        if (i >= 1) {
-          // Shard i-1 has landed in staging[(i-1) % 2]; its write-back
-          // below overlaps shard i's DMA. The synchronize is stream-wide,
-          // so it retires everything enqueued so far — including shard
-          // i-1, which the write-back below reads — and in particular
-          // shard i-2, whose write-back already ran in iteration i-1,
-          // freeing staging[i % 2] for reuse.
+        if (prev_i >= 0) {
+          // The previous shard has landed in staging[prev_i % 2]; its
+          // write-back below overlaps this shard's DMA. The synchronize is
+          // stream-wide, so it retires everything enqueued so far —
+          // including prev_i, which the write-back below reads — and in
+          // particular the shard before it, whose write-back already ran in
+          // the previous iteration, freeing staging[i % 2] for reuse.
           stream.synchronize();
         }
         stream.copyAsync(shard, buf);
-        if (i >= 1) {
-          host.narrow(dim, (i - 1) * extent, extent)
-              .copy_(staging[(i - 1) % 2]);
+        if (prev_i >= 0) {
+          const int64_t prev_extent = info.shard_extents[prev_i];
+          host.narrow(dim, info.shard_offsets[prev_i], prev_extent)
+              .copy_(staging[prev_i % 2]);
         }
+        prev_i = i;
       }
       // The copy is blocking by contract: return only after every shard
       // has landed.
       stream.synchronize();
-      if (!host2device && info.num_shards > 0) {
-        host.narrow(dim, (info.num_shards - 1) * extent, extent)
-            .copy_(staging[(info.num_shards - 1) % 2]);
+      if (!host2device && prev_i >= 0) {
+        const int64_t prev_extent = info.shard_extents[prev_i];
+        host.narrow(dim, info.shard_offsets[prev_i], prev_extent)
+            .copy_(staging[prev_i % 2]);
       }
     }
     catch (...) {
@@ -3026,16 +3105,13 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   std::vector<PendingPart> pending;
   // One entry per shard the box overlaps, reserved so a push_back never
   // reallocates (and cannot throw) while DMAs are in flight.
-  pending.reserve(static_cast<size_t>(
-      std::max<int64_t>(0, (box_hi - 1) / extent - box_lo / extent + 1)));
+  pending.reserve(info.num_shards);
   const int64_t host_elem_bytes = static_cast<int64_t>(host.element_size());
-  const int64_t shard_device_bytes =
-      static_cast<int64_t>(info.shard_device_bytes);
-  std::vector<int64_t> shard_shape = info.global_shape;
-  shard_shape[dim] = extent;
+  std::vector<int64_t> max_shard_shape = info.global_shape;
+  max_shard_shape[dim] = max_shard_extent;
   const int64_t host_budget =
-      2 * c10::multiply_integers(shard_shape) * host_elem_bytes;
-  const int64_t device_budget = 2 * shard_device_bytes;
+      2 * c10::multiply_integers(max_shard_shape) * host_elem_bytes;
+  const int64_t device_budget = 2 * max_shard_alloc_bytes;
   int64_t host_in_flight = 0;
   int64_t device_in_flight = 0;
   const auto retire_pending = [&] {
@@ -3050,10 +3126,14 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   // (see the fast path above). A throwing synchronize must not mask the
   // original exception.
   try {
-    for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
+    for (int64_t i = 0; i < info.num_shards; ++i) {
+      const int64_t shard_extent = info.shard_extents[i];
+      if (shard_extent == 0) continue;
+      const int64_t shard_offset = info.shard_offsets[i];
       // The rows of shard i (along the shard dimension) inside the box.
-      const int64_t lo = std::max(box_lo, i * extent);
-      const int64_t hi = std::min(box_hi, (i + 1) * extent);
+      const int64_t lo = std::max(box_lo, shard_offset);
+      const int64_t hi = std::min(box_hi, shard_offset + shard_extent);
+      if (lo >= hi) continue;
       at::Tensor shard = spyre_shard_view(sharded, i);
       at::Tensor host_slice = host_box.narrow(dim, lo - box_lo, hi - lo);
       if (host2device) {
@@ -3076,7 +3156,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       part_sizes[dim] = hi - lo;
       int64_t part_offset = shard.storage_offset();
       for (int64_t d = 0; d < rank; ++d) {
-        const int64_t start = d == dim ? lo - i * extent : box->start[d];
+        const int64_t start = d == dim ? lo - shard_offset : box->start[d];
         part_offset += start * shard.stride(d);
       }
       const SpyreTensorImpl& shard_impl =
@@ -3084,6 +3164,8 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       const bool stage_whole = d2h_stages_whole_allocation(
           part_sizes, shard.strides(), part_offset, shard_impl);
       int64_t host_bytes = shard.numel() * host_elem_bytes;
+      const int64_t shard_device_bytes =
+          static_cast<int64_t>(info.shard_alloc_bytes[i]);
       int64_t device_bytes = shard_device_bytes;
       if (!stage_whole) {
         host_bytes = c10::multiply_integers(part_sizes) * host_elem_bytes;
@@ -3095,10 +3177,12 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
         const int64_t eps = shard_impl.spyre_layout.elems_per_stick();
         const int64_t last = rank - 1;
         const int64_t start_last =
-            last == dim ? lo - i * extent : box->start[last];
+            last == dim ? lo - shard_offset : box->start[last];
         const int64_t part_sticks =
             c10::multiply_integers(part_sizes.begin(), part_sizes.end() - 1) *
             ((start_last % eps + part_sizes[last] + eps - 1) / eps);
+        std::vector<int64_t> shard_shape = info.global_shape;
+        shard_shape[dim] = shard_extent;
         const int64_t shard_sticks =
             c10::multiply_integers(shard_shape.begin(), shard_shape.end() - 1) *
             ((shard_shape[last] + eps - 1) / eps);
@@ -3117,7 +3201,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       // exception at any point leaves every in-flight DMA's tensors held.
       if (stage_whole) {
         at::Tensor staging = at::empty(shard.sizes(), host.options());
-        at::Tensor from = staging.narrow(dim, lo - i * extent, hi - lo);
+        at::Tensor from = staging.narrow(dim, lo - shard_offset, hi - lo);
         for (int64_t d = 0; d < rank; ++d) {
           if (d != dim) from = from.narrow(d, box->start[d], box->sizes[d]);
         }
@@ -3340,14 +3424,11 @@ const at::Tensor& spyre_resize_(
     // The rank check above pins rank == the global rank, and shard_dim is
     // always inside the global rank, so shard_dim is in range here by
     // construction -- no separate bounds check is needed.
-    TORCH_CHECK(size_int[info.shard_dim] > 0 &&
-                    size_int[info.shard_dim] % info.num_shards == 0,
+    TORCH_CHECK(size_int[info.shard_dim] > 0,
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
-                " would not divide into ", info.num_shards,
-                " non-empty shards along dim ", info.shard_dim);
+                " requires dim ", info.shard_dim, " to stay positive");
     // Name a zero-sized non-shard dim as the offending argument rather than
-    // letting allocateShardedStorage fail with "requires nonzero shard
-    // bytes".
+    // letting sharded storage geometry reject it.
     for (int64_t d = 0; d < rank; d++) {
       if (d == info.shard_dim) continue;
       TORCH_CHECK(size_int[d] > 0,
@@ -3356,15 +3437,13 @@ const at::Tensor& spyre_resize_(
                   "; shard storage requires every dim outside the shard dim ",
                   info.shard_dim, " to be nonzero");
     }
+    ShardedStorageInfo new_info = makeShardedStorageInfo(
+        size_int, dtype, info.shard_dim, info.num_shards);
     std::vector<int64_t> shard_size = size_int.vec();
-    shard_size[info.shard_dim] /= info.num_shards;
+    shard_size[info.shard_dim] = new_info.shard_extents[0];
     SpyreTensorLayout shard_layout(shard_size, dtype);
-    const uint64_t shard_device_bytes = get_device_size_in_bytes(shard_layout);
-    c10::DataPtr data_ptr = SpyreAllocator::allocateShardedStorage(
-        info.shard_dim, info.num_shards, shard_device_bytes);
+    c10::DataPtr data_ptr = SpyreAllocator::allocateShardedStorage(new_info);
     auto* new_ctx = static_cast<SharedOwnerCtx*>(data_ptr.get_context());
-    new_ctx->sharding->global_shape = size_int.vec();
-    new_ctx->sharding->dtype = dtype;
     const size_t total_bytes = new_ctx->composite_addr.total_size();
     auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
         c10::StorageImpl::use_byte_size_t(), static_cast<int64_t>(total_bytes),
@@ -3582,6 +3661,7 @@ void fill_sharded(const at::Tensor& sharded, double value) {
               "dtype no longer matches the sharded allocation (",
               sharded.scalar_type(), " vs ", info.dtype, ")");
   for (int64_t i = 0; i < static_cast<int64_t>(info.num_shards); ++i) {
+    if (info.shard_extents[i] == 0) continue;
     at::Tensor shard = spyre_shard_view(sharded, i);
     launch_device_fill(get_composite_address(shard), value,
                        shard.scalar_type());
