@@ -42,6 +42,7 @@ from torch_spyre._inductor.codegen import ktir
 from torch_spyre._inductor.constants import MAX_POOL_SIZE_BYTES, STAGGERED_EAS
 from torch_spyre._inductor.op_spec import (
     CountSource,
+    IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
@@ -594,6 +595,92 @@ def make_plan_fusion(**overrides) -> ktir.PlanFusion:
     }
     entry.update(overrides)
     return ktir.PlanFusion(**entry)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Indirect access (gather / scatter)
+#
+# The specs torch-spyre lowers ``table[idx]`` and ``table.index_copy(0, idx,
+# src)`` to, for a [128, 256] fp16 table and 32 i32 indices: the table is laid
+# out rows-outermost (device [128, 4, 64]) and its row coordinate is
+# ``IndirectAccess(idx)``; the index is stickified to device [1, 1, 32].  All
+# HBM, symbolic addresses.
+# ---------------------------------------------------------------------------
+
+INT32 = DataFormats.IEEE_INT32
+_C0, _C1 = sympy.symbols("c0 c1")
+_ROWS_OUTER = [sympy.floor(_C1 / 64), _C0, sympy.Mod(_C1, 64)]  # [4, n, 64]
+_INDEX_COORDS = [sympy.floor(_C0 / 32), 0, sympy.Mod(_C0, 32)]  # [1, 1, 32]
+
+
+def _hbm_arg(name, size, coords, arg_index, *, is_input=True, dtype=FP16):
+    return TensorArg(
+        is_input=is_input,
+        arg_index=arg_index,
+        device_dtype=dtype,
+        device_size=list(size),
+        device_coordinates=list(coords),
+        allocation={"hbm": None},
+        name=name,
+    )
+
+
+def _table_coords(row=None):
+    row = IndirectAccess(sympy.Symbol("idx")) if row is None else row
+    return [row, sympy.floor(_C1 / 64), sympy.Mod(_C1, 64)]
+
+
+def _identity_spec(space, args) -> OpSpec:
+    return OpSpec(
+        op="identity",
+        is_reduction=False,
+        iteration_space=space,
+        args=args,
+        op_info={},
+        tiled_symbols=[],
+        tiled_symbol_trip_counts={},
+    )
+
+
+def make_gather_op_spec(
+    *,
+    index_dtype: DataFormats = INT32,
+    index_size: tuple = (1, 1, 32),
+    table_coords: list | None = None,
+) -> OpSpec:
+    """``out = table[idx]``: 32 rows of the table into a [4, 32, 64] output."""
+    return _identity_spec(
+        {_C0: (32, 1), _C1: (256, 1)},
+        [
+            _hbm_arg("idx", index_size, _INDEX_COORDS, 0, dtype=index_dtype),
+            _hbm_arg("table", [128, 4, 64], table_coords or _table_coords(), 1),
+            _hbm_arg("out", [4, 32, 64], _ROWS_OUTER, 2, is_input=False),
+        ],
+    )
+
+
+def make_scatter_op_spec() -> OpSpec:
+    """``table[idx] = src``: 32 rows of a [4, 32, 64] ``src`` into the table."""
+    return _identity_spec(
+        {_C0: (32, 1), _C1: (256, 1)},
+        [
+            _hbm_arg("idx", (1, 1, 32), _INDEX_COORDS, 0, dtype=INT32),
+            _hbm_arg("src", [4, 32, 64], _ROWS_OUTER, 1),
+            _hbm_arg("table", [128, 4, 64], _table_coords(), 2, is_input=False),
+        ],
+    )
+
+
+def make_relayout_op_spec() -> OpSpec:
+    """The relayout before a gather: [4, 128, 64] (sticks outermost) to
+    [128, 4, 64] (rows outermost), the same [128, 256] tensor."""
+    return _identity_spec(
+        {_C0: (128, 1), _C1: (256, 1)},
+        [
+            _hbm_arg("x", [4, 128, 64], _ROWS_OUTER, 0),
+            _hbm_arg("y", [128, 4, 64], _table_coords(_C0), 1, is_input=False),
+        ],
+    )
 
 
 class TestValidateRejections(unittest.TestCase):
@@ -2771,6 +2858,92 @@ class TestEmissionCannotRefuse(unittest.TestCase):
         # so they silently asserted nothing for as long as that lasted.
         self.assertTrue(raised, "expected the plan-bug assertions to be found")
         self.assertEqual({kind for _, kind in raised}, {"AssertionError"})
+
+
+class TestIndirectAccessPlan(unittest.TestCase):
+    """Gather and scatter (``IndirectAccess``) in the plan walk, dialect-free."""
+
+    @staticmethod
+    def _step(spec):
+        [step] = ktir.build_kernel_plan([spec], ktir.PlanOptions()).steps
+        return step
+
+    def test_strip_gathers_drops_the_index_and_rewrites_the_row_coordinate(self):
+        spec, gathers = ktir._strip_gathers(make_gather_op_spec())
+        self.assertEqual([a.name for a in spec.args], ["table", "out"])
+        table = spec.args[0]
+        self.assertEqual(table.device_coordinates[0], _C0)
+        self.assertEqual(table.device_size, [32, 4, 64])
+        dim, index, table_size = gathers["table"]
+        self.assertEqual((dim, index.name, table_size), (0, "idx", (128, 4, 64)))
+
+    def test_strip_gathers_leaves_a_spec_without_indirect_access_alone(self):
+        spec = make_op_spec()
+        self.assertEqual(ktir._strip_gathers(spec), (spec, {}))
+
+    def test_gather_loads_through_a_1d_i32_index(self):
+        step = self._step(make_gather_op_spec())
+        [(name, access)] = step.ins
+        self.assertEqual(name, "table")
+        self.assertEqual(access.extent, (32, 4, 64))
+        self.assertEqual(access.buffer.layout.extent, (128, 4, 64))
+        indirect = access.indirect
+        self.assertEqual(indirect.dim, 0)
+        self.assertEqual(indirect.index.layout.extent, (32,))
+        self.assertEqual(indirect.index.elems.storage, "i32")
+        self.assertIsNone(step.out.indirect)
+
+    def test_the_index_is_a_kernel_parameter(self):
+        plan = ktir.build_kernel_plan([make_gather_op_spec()], ktir.PlanOptions())
+        self.assertEqual(set(plan.buffers), {"idx", "table", "out"})
+
+    def test_table_base_is_divided_by_the_element_size(self):
+        """The dataflow-scheduler issue 222 workaround: 2 bytes per fp16."""
+        [(_, access)] = self._step(make_gather_op_spec()).ins
+        self.assertEqual(access.indirect.addr_divisor, 2)
+
+    def test_scatter_stores_through_the_index(self):
+        step = self._step(make_scatter_op_spec())
+        [(name, source)] = step.ins
+        self.assertEqual(name, "src")
+        self.assertIsNone(source.indirect)
+        self.assertEqual(step.out.indirect.dim, 0)
+        self.assertEqual(step.out.indirect.index.layout.extent, (32,))
+
+    def test_relayout_is_an_identity_permutation(self):
+        spec = make_relayout_op_spec()
+        [x], y = spec.args[:1], spec.args[1]
+        self.assertEqual(ktir._identity_permutation("identity", [x], y), (1, 0, 2))
+        self.assertIsNone(ktir._identity_permutation("add", [x], y))
+        self.assertIsNone(ktir._identity_permutation("identity", [x], x))
+
+    def test_relayout_stores_with_permuted_strides(self):
+        step = self._step(make_relayout_op_spec())
+        self.assertEqual(step.out.buffer.layout.strides, (64, 256, 1))
+
+    # -- refusals ----------------------------------------------------------
+
+    def _rejects(self, spec, fragment):
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec], ktir.PlanOptions())
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_non_i32_index_rejected(self):
+        self._rejects(make_gather_op_spec(index_dtype=FP16), "not i32")
+
+    def test_2d_index_rejected(self):
+        self._rejects(make_gather_op_spec(index_size=(1, 2, 32)), "must be 1-D")
+
+    def test_two_indirect_axes_rejected(self):
+        coords = _table_coords()
+        coords[1] = IndirectAccess(sympy.Symbol("idx"))
+        spec = make_gather_op_spec(table_coords=coords)
+        self._rejects(spec, "single bare IndirectAccess")
+
+    def test_computed_indirect_coordinate_rejected(self):
+        coords = _table_coords(IndirectAccess(sympy.Symbol("idx")) + 1)
+        spec = make_gather_op_spec(table_coords=coords)
+        self._rejects(spec, "single bare IndirectAccess")
 
 
 class TestNoModuleLevelDialectImport(unittest.TestCase):
