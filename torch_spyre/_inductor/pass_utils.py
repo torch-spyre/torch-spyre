@@ -3475,10 +3475,15 @@ def compute_restickify_target_layout(
             j for j in range(len(idc) - 1) if old_var in idc[j].free_symbols
         ]
     else:
-        # Constant stick expression: the old stick dim has no variable (size-1
-        # contraction dim in matmul).  Callers are responsible for rejecting this
-        # case for non-matmul ops before calling here.
-        old_sd_host_size, old_sd_host_stride = 1, 1
+        # Constant stick coordinate: a size-1 stick dim (matmul's size-1
+        # contraction dim), or a read pinned to one position of a longer stick.
+        # The restickify moves the whole buffer, so keep the stick's full extent.
+        stick_dim = len(stl.device_size) - 1
+        count = next((v for k, v in stl.valid_elements.items() if stick_dim in k), 1)
+        stride = stl.stride_map[-1]
+        old_sd_host_size, old_sd_host_stride = (
+            (count, stride) if count > 1 and stride > 0 else (1, 1)
+        )
         old_var_outer_dims = []
         old_var = None
     if len(old_var_outer_dims) > 1:
