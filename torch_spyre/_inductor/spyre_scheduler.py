@@ -32,6 +32,7 @@ The pipeline, in order:
    the name tables, the traced order of collectives.
 4. ``compute_dependencies`` (upstream) on the flat list, with each device-read
    trip count filed as a dependency of its loop's first leaf.
+4a. Dead-node elimination with a loop as one unit (``dead_node_elimination``).
 5. Order fields on every node (``init_group_node`` reads them when
    ``spyre_fuse_nodes`` builds a bundle).
 6. Each ``LoopNode`` becomes one ``LoopSchedulerNode``, built bottom-up from the
@@ -55,6 +56,7 @@ from typing import Any
 
 import torch
 from torch._inductor import comms, ir
+from torch._inductor import config as inductor_config
 from torch._inductor import scheduler as scheduler_module
 from torch._inductor.scheduler import (
     BaseScheduling,
@@ -152,6 +154,7 @@ class SpyreScheduler(Scheduler):
         )
         self._add_count_source_deps(self._loop_shape)
         self.compute_dependencies()
+        self.dead_node_elimination()
         _set_order_fields(self.nodes)
         self.num_orig_nodes = len(self.nodes)
         self.nodes = self._group_loops(self._loop_shape)
@@ -235,6 +238,72 @@ class SpyreScheduler(Scheduler):
         shape.children[loop] = children
         shape.leaves[loop] = leaves[start:]
 
+    def dead_node_elimination(self) -> None:
+        """Remove what nothing live reads, treating each loop as one unit.
+
+        Runs on the flat list, before the loops are grouped, in reverse program
+        order. Outside loops it is upstream's rule: a node goes when it has no
+        side effects (``has_spyre_side_effects``) and every user of every output
+        is weak or removed, and an output with no live user is marked removed
+        even when its node stays. A loop is atomic: it is live when a member has
+        side effects or a member's output has a live user outside the loop, and
+        a live loop keeps every member and every member's buffer (a body buffer
+        nobody reads is dead compute, not wrong code). A dead loop goes whole.
+        Weak dependencies on removed nodes are pruned afterwards, as upstream
+        does. ``config.use_dce = False`` skips it, as it skips upstream's.
+        """
+        if not inductor_config.use_dce:
+            return
+        shape = self._loop_shape
+        removed = V.graph.removed_operations
+
+        def dead(user) -> bool:
+            return user.is_weak or user.get_name() in removed
+
+        kept: list[BaseSchedulerNode | LoopNode] = []
+        for entry in reversed(shape.top):
+            if isinstance(entry, LoopNode):
+                members = shape.leaves[entry]
+                inside = {m.get_name() for m in members}
+                live = any(has_spyre_side_effects(m) for m in members) or any(
+                    not dead(user) and user.get_name() not in inside
+                    for m in members
+                    for buf in m.get_outputs()
+                    for user in buf.users
+                )
+                if live:
+                    kept.append(entry)
+                    continue
+                self._remove(members)
+                removed.update(loop.get_name() for loop in _loops_under(shape, entry))
+                continue
+            active = False
+            for buf in entry.get_outputs():
+                if all(dead(user) for user in buf.users):
+                    V.graph.removed_buffers.add(buf.get_name())
+                else:
+                    active = True
+            if active or has_spyre_side_effects(entry):
+                kept.append(entry)
+            else:
+                self._remove([entry])
+        shape.top = list(reversed(kept))
+        self.nodes = [n for n in self.nodes if n.get_name() not in removed]
+        for node in self.nodes:
+            node.prune_weak_deps()
+
+    def _remove(self, nodes: list[BaseSchedulerNode]) -> None:
+        """Mark ``nodes`` and their buffers removed, and drop them from the users
+        of what they read, as upstream's pass does."""
+        for node in nodes:
+            name = node.get_name()
+            V.graph.removed_operations.add(name)
+            V.graph.removed_buffers.update(node.get_buffer_names())
+            for read in node.read_writes.reads:
+                buf = self.name_to_buf.get(read.name)
+                if buf is not None:
+                    buf.users = [u for u in buf.users if u.node.get_name() != name]
+
     @staticmethod
     def _add_count_source_deps(shape: _LoopShape) -> None:
         """A loop whose trip count is read on the device reads its count buffer
@@ -314,6 +383,15 @@ class SpyreScheduler(Scheduler):
         self.removed_ops = OrderedSet()
 
 
+def _loops_under(shape: _LoopShape, loop: LoopNode) -> list[LoopNode]:
+    """``loop`` and every loop nested in it."""
+    out = [loop]
+    for child in shape.children[loop]:
+        if isinstance(child, LoopNode):
+            out.extend(_loops_under(shape, child))
+    return out
+
+
 def _set_order_fields(nodes: list) -> None:
     """Give every node the fields ``compute_ancestors`` and
     ``compute_input_distances`` would set, which SpyreScheduler does not call:
@@ -322,3 +400,26 @@ def _set_order_fields(nodes: list) -> None:
     for index, node in enumerate(nodes):
         node.min_order = node.max_order = index
         node.min_input_distance = node.max_input_distance = 0
+
+
+def has_spyre_side_effects(node: BaseSchedulerNode) -> bool:
+    """Whether ``node`` must run although nothing reads what it writes.
+
+    Upstream's own rule, plus two Spyre conventions the stock pass cannot see
+    (formerly a patch of ``SchedulerNode.has_side_effects`` in patches.py):
+
+    - ``_coarse_tile_force_live``: a coarse-tile copy-out whose updated value is
+      read by the NEXT outer-tile trip's copy-in, a read the single-pass IR does
+      not show (``wsr/coarse_tile._lower_reduction``);
+    - a ``ComputedBuffer`` with a ``MutationLayoutSHOULDREMOVE`` layout writes
+      into a pre-existing buffer (``copy_forced``'s destination, for example), so
+      no reader names its output.
+    """
+    op = getattr(node, "node", None)
+    if getattr(op, "_coarse_tile_force_live", False):
+        return True
+    if isinstance(op, ir.ComputedBuffer) and isinstance(
+        op.layout, ir.MutationLayoutSHOULDREMOVE
+    ):
+        return True
+    return node.has_side_effects()

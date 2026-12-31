@@ -22,15 +22,18 @@ the two builds the graph twice, once per scheduler.
 """
 
 import importlib
+from unittest import mock
 
 import torch
 
 from torch._inductor import scheduler as scheduler_module
 from torch._inductor.dependencies import StarDep
+from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE
 from torch._inductor.scheduler import (
     FusedSchedulerNode,
     NopKernelSchedulerNode,
     Scheduler,
+    SchedulerNode,
 )
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -42,6 +45,7 @@ from torch_spyre._inductor.spyre_scheduler import (
     ALLOWED_MISSING,
     UPSTREAM_SURFACE,
     SpyreScheduler,
+    has_spyre_side_effects,
 )
 
 from test_loop_scheduler import _Graph
@@ -354,3 +358,135 @@ class TestLoopDependencies(_Graph):
         V.graph.additional_star_deps["t"].add("side")
         sched = SpyreScheduler([side, self._loop("loopnode0", [t])])
         self.assertIn("side", {d.name for d in sched.nodes[1].unmet_dependencies})
+
+
+class TestDce(_Graph):
+    def test_dead_loop_is_removed_with_its_body(self):
+        t = self._buf("t", reads="x")
+        u = self._buf("u", reads="t")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        sched = SpyreScheduler([self._loop("loopnode0", [t, u]), keep])
+        self.assertEqual(_names(sched.nodes), ["keep"])
+        for name in ("loopnode0", "t", "u"):
+            self.assertIn(name, V.graph.removed_operations)
+        for name in ("t", "u"):
+            self.assertIn(name, V.graph.removed_buffers)
+
+    def test_live_loop_keeps_an_unread_body_buffer(self):
+        t = self._buf("t", reads="x")
+        dead = self._buf("dead", reads="t")
+        out = self._buf("out", reads="t")
+        self.outputs = ["out"]
+        sched = SpyreScheduler([self._loop("loopnode0", [t, dead, out])])
+        self.assertEqual(_names(sched.nodes[0].get_nodes()), ["t", "dead", "out"])
+        for name in ("t", "dead", "out"):
+            self.assertNotIn(name, V.graph.removed_buffers)
+
+    def test_nested_loop_with_no_external_user_is_dead(self):
+        a = self._buf("a", reads="x")
+        b = self._buf("b", reads="a")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        outer = self._loop("loopnode0", [a, self._loop("loopnode1", [b])])
+        sched = SpyreScheduler([outer, keep])
+        self.assertEqual(_names(sched.nodes), ["keep"])
+        for name in ("loopnode0", "loopnode1", "a", "b"):
+            self.assertIn(name, V.graph.removed_operations)
+
+    def test_force_live_body_op_keeps_its_loop(self):
+        t = self._buf("t", reads="x")
+        t._coarse_tile_force_live = True
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        sched = SpyreScheduler([self._loop("loopnode0", [t]), keep])
+        self.assertEqual(_names(sched.nodes), ["loopnode0", "keep"])
+        self.assertNotIn("t", V.graph.removed_buffers)
+
+    def test_mutation_layout_write_is_kept(self):
+        pre = self._buf("pre", reads="x")
+        upd = self._buf("upd", reads="x", mutates="pre")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        sched = SpyreScheduler([pre, upd, keep])
+        self.assertIn("upd", _names(sched.nodes))
+
+    def test_dead_node_outside_loops_is_removed(self):
+        dead = self._buf("dead", reads="x")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        sched = SpyreScheduler([dead, keep])
+        self.assertEqual(_names(sched.nodes), ["keep"])
+        self.assertIn("dead", V.graph.removed_operations)
+        self.assertIn("dead", V.graph.removed_buffers)
+
+    def test_use_dce_false_removes_nothing(self):
+        dead = self._buf("dead", reads="x")
+        t = self._buf("t", reads="x")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        with torch._inductor.config.patch(use_dce=False):
+            sched = SpyreScheduler([dead, self._loop("loopnode0", [t]), keep])
+        self.assertEqual(_names(sched.nodes), ["dead", "loopnode0", "keep"])
+        self.assertEqual(set(V.graph.removed_operations), set())
+
+    def test_weak_deps_on_a_removed_node_are_pruned(self):
+        dead = self._buf("dead", reads="x")
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        V.graph.additional_buffer_deps["keep"].add("dead")
+        sched = SpyreScheduler([dead, keep])
+        self.assertEqual(_names(sched.nodes), ["keep"])
+        self.assertNotIn("dead", {d.name for d in sched.nodes[0].unmet_dependencies})
+
+
+class TestDceMatchesStock(_FlatGraph):
+    """On a graph with no loop, Spyre's DCE removes what the stock pass removes
+    with today's ``SchedulerNode.has_side_effects`` patch (patches.py)."""
+
+    def _ops(self):
+        pre = self._buf("pre", reads="x")
+        upd = self._buf("upd", reads="x", mutates="pre")
+        dead = self._buf("dead", reads="pre")
+        live = self._buf("live", reads="pre")
+        forced = self._buf("forced", reads="x")
+        forced._coarse_tile_force_live = True
+        self.outputs = ["live"]
+        return [pre, upd, dead, live, forced]
+
+    def _removed(self, cls):
+        sched = self._build(cls)
+        # Kept nodes as a set: the stock scheduler also reorders this CPU graph,
+        # which is not what is compared here.
+        return (
+            sorted(_names(sched.nodes)),
+            sorted(V.graph.removed_operations),
+            sorted(V.graph.removed_buffers),
+        )
+
+    def test_same_removals_as_the_patched_stock_pass(self):
+        original = SchedulerNode.has_side_effects
+
+        def patched(node):
+            # The rule patches.py installs today, written out: the oracle.
+            if getattr(node.node, "_coarse_tile_force_live", False):
+                return True
+            if isinstance(node.node, ComputedBuffer) and isinstance(
+                node.node.layout, MutationLayoutSHOULDREMOVE
+            ):
+                return True
+            return original(node)
+
+        with mock.patch.object(SchedulerNode, "has_side_effects", patched):
+            stock = self._removed(Scheduler)
+        self.assertEqual(self._removed(SpyreScheduler), stock)
+
+    def test_side_effect_rules(self):
+        self._exit()
+        self.setUp()
+        ops = {op.get_name(): op for op in self._ops()}
+        sched = Scheduler([])
+        nodes = {n: sched.create_scheduler_node(op) for n, op in ops.items()}
+        self.assertTrue(has_spyre_side_effects(nodes["upd"]))
+        self.assertTrue(has_spyre_side_effects(nodes["forced"]))
+        self.assertFalse(has_spyre_side_effects(nodes["dead"]))
