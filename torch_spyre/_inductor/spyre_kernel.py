@@ -1683,7 +1683,10 @@ class SpyreKernel(Kernel[CSEVariable]):
         non-integer (sub-stick) coefficient, so an unknown advance is never
         silently accepted. Whole-stick advances pass untouched.
         """
-        from torch_spyre._inductor.pass_utils import coeff_through_floor
+        from torch_spyre._inductor.pass_utils import (
+            coeff_through_floor,
+            interleaved_index_row_axes,
+        )
         from torch_spyre._inductor.views import UnalignedStickSplit
 
         expr = idx_arg.device_tile_advance_expr
@@ -1692,22 +1695,15 @@ class SpyreKernel(Kernel[CSEVariable]):
         # The indirect row walker advances through adjacent physical sticks.
         # An interleaved trip/batch axis between the row's outer-stick and
         # inner-stick axes introduces a gap that the walker does not encode.
-        coords = idx_arg.device_coordinates
-        if coords:
-            for axis, coord in enumerate(coords[:-1]):
-                for symbol in coord.free_symbols & coords[-1].free_symbols:
-                    if any(
-                        size != 1 and symbol not in middle.free_symbols
-                        for size, middle in zip(
-                            idx_arg.device_size[axis + 1 : -1],
-                            coords[axis + 1 : -1],
-                        )
-                    ):
-                        raise Unsupported(
-                            "counted-loop indirect index rows require adjacent "
-                            "physical sticks; put the trip/batch axes outside "
-                            "all index-row axes in SpyreTensorLayout"
-                        )
+        # reorder_nonstick_dims lays a gather's index out to avoid this
+        # (_compute_loop_index_row_constraint, the same rule); what reaches
+        # here is a scatter index or a row no reorder can make adjacent.
+        if interleaved_index_row_axes(idx_arg.device_size, idx_arg.device_coordinates):
+            raise Unsupported(
+                "counted-loop indirect index rows require adjacent "
+                "physical sticks; put the trip/batch axes outside "
+                "all index-row axes in SpyreTensorLayout"
+            )
         # Read the index's committed device format rather than assuming int32
         # (same query as pass_utils' dev_layout.device_dtype.elems_per_stick()).
         elems_per_stick = idx_arg.device_dtype.elems_per_stick()

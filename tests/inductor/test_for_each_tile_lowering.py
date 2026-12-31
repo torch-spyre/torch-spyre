@@ -551,6 +551,65 @@ class TestIndirectIndexStepGuard(unittest.TestCase):
                 SpyreKernel._check_indirect_index_step(None, arg)
 
 
+class TestIndexRowAdjacentOrder(unittest.TestCase):
+    """The rule shared by _check_indirect_index_step and the layout pass (#6545).
+
+    ``interleaved_index_row_axes`` names the axes between a row's sticks;
+    ``_index_row_adjacent_order`` moves them out, or gives up when no order
+    makes the row adjacent.
+    """
+
+    def setUp(self):
+        import sympy
+
+        self.sympy = sympy
+        self.row, self.batch = sympy.symbols("c1 c0", integer=True)
+
+    def _sticks(self, sym, blocks=32):
+        return self.sympy.floor(sym / blocks), self.sympy.Mod(sym, blocks)
+
+    def test_batch_between_row_sticks_moves_outside(self):
+        from torch_spyre._inductor.nonstick_dim_order import _index_row_adjacent_order
+        from torch_spyre._inductor.pass_utils import interleaved_index_row_axes
+
+        block, lane = self._sticks(self.row)
+        coords = [block, self.batch, lane]
+        self.assertEqual(interleaved_index_row_axes([2, 64, 32], coords), [1])
+        self.assertEqual(_index_row_adjacent_order([2, 64, 32], coords), [1, 0, 2])
+
+    def test_outermost_dims_stay_in_place(self):
+        """A held dim another constraint put outermost is not moved."""
+        from torch_spyre._inductor.nonstick_dim_order import _index_row_adjacent_order
+
+        block, lane = self._sticks(self.row)
+        coords = [self.sympy.S.Zero, block, self.batch, lane]
+        self.assertEqual(
+            _index_row_adjacent_order([3, 2, 64, 32], coords), [0, 2, 1, 3]
+        )
+
+    def test_adjacent_row_is_left_alone(self):
+        from torch_spyre._inductor.nonstick_dim_order import _index_row_adjacent_order
+        from torch_spyre._inductor.pass_utils import interleaved_index_row_axes
+
+        block, lane = self._sticks(self.row)
+        for sizes, coords in (
+            ([64, 2, 32], [self.batch, block, lane]),
+            ([2, 1, 32], [block, self.batch, lane]),  # an extent-1 axis is no gap
+            ([64, 32], [self.batch, self.row]),  # a row within one stick
+        ):
+            with self.subTest(sizes=sizes):
+                self.assertEqual(interleaved_index_row_axes(sizes, coords), [])
+                self.assertIsNone(_index_row_adjacent_order(sizes, coords))
+
+    def test_rows_that_split_each_other_are_not_reordered(self):
+        """Moving one row's gap out would interleave the other: give up."""
+        from torch_spyre._inductor.nonstick_dim_order import _index_row_adjacent_order
+
+        a, b = self.row, self.batch
+        coords = [self.sympy.floor(a / 32), self.sympy.floor(b / 32), (a + b) % 32]
+        self.assertIsNone(_index_row_adjacent_order([2, 2, 32], coords))
+
+
 class TestPerTripIndex(unittest.TestCase):
     """``per_trip_index`` pins a spliced loop's trip counter to zero.
 
