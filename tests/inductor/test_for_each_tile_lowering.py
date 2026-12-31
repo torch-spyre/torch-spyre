@@ -2093,6 +2093,8 @@ class TestSpliceWhileLoops(unittest.TestCase):
             dim, why = _counter_write_dim(while_op, op, carry, trips + 1)
         self.assertIsNone(dim)
         self.assertIn("less than the", why)
+        # A fixed size really is too short: no torch._check hint.
+        self.assertNotIn("torch._check", why)
 
     def test_counter_proofs_cover_the_step_counter_carry(self):
         """The init and step proofs hold for the frontend's own counter carry too.

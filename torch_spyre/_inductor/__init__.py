@@ -277,6 +277,11 @@ def enable_spyre_compile_fx_wrapper():
                     )
 
                     kwargs.setdefault("decompositions", get_spyre_decomp_table())
+                    from torch_spyre._inductor.narrowing_check import (
+                        check_declared_ranges,
+                        refuse_one_tile_minimum,
+                    )
+
                     # Route inner compilation through _spyre_inner_compile,
                     # which re-binds ``get_decomp_fn`` to a picklable
                     # module-level callable so the FX graph cache key stays
@@ -298,14 +303,11 @@ def enable_spyre_compile_fx_wrapper():
                             # during lowering, and a declared dimension's
                             # geometry is built from its declared maximum.
                             declared = _declared_dims_of(gm, example_inputs)
+                            refuse_one_tile_minimum(gm, declared)
                             with enable_spyre_context(
                                 example_inputs, declared_dims=declared
                             ):
                                 compiled = _orig(gm, example_inputs, *args, **kwargs)
-                                from torch_spyre._inductor.narrowing_check import (
-                                    check_declared_ranges,
-                                )
-
                                 check_declared_ranges(declared)
                                 return compiled
                     finally:

@@ -675,10 +675,19 @@ def _counter_write_dim(
     if len(sizes) != len(scatter.ranges) or not covers:
         return None, "its tile does not span the destination outside the counter's dim"
     if not V.graph.sizevars.statically_known_leq(trip_count * extent, sizes[dim]):
-        return None, (
+        why = (
             f"its destination has size {sizes[dim]} along dim {dim}, less than the "
             f"{trip_count} tiles of {extent} it writes"
         )
+        # A symbolic size here is often just a second symbol for the same length
+        # (each declared tensor gets its own). Say how to tell the compiler.
+        if sympy.sympify(sizes[dim]).free_symbols:
+            why += (
+                ". If out is as long as the dim the loop walks, say so before "
+                f"the loop, e.g. torch._check(out.shape[{dim}] == x.shape[d]) "
+                "for an operand x tiled along d"
+            )
+        return None, why
     return dim, None
 
 

@@ -58,8 +58,10 @@ from torch_spyre._C import (
     DataFormats,
     ElementArrangement,
     SpyreTensorLayout,
+    carries_reservation,
     get_device_dtype,
     get_elem_in_stick,
+    get_layout_in_current_strides,
 )
 from .dtype_ops import (
     bool_equivalent_dtype,
@@ -110,6 +112,7 @@ from .pass_utils import (
     compute_size1_restickify_layout,
     compute_size1_restickify_target,
     concretize_expr,
+    declared_dims_in,
     dense_relocation_serves_read,
     find_matmul_generated_var,
     find_reduction_var,
@@ -4125,6 +4128,25 @@ def _resolve_copy_back_candidates(
         remove_op(operations, op)
 
 
+def _graph_input_stl(
+    real_input: torch.Tensor, ptl: FixedLayout
+) -> "SpyreTensorLayout | None":
+    """The device layout of a graph input, in the strides this compile uses.
+
+    For a tensor declared with ``.to("spyre", dynamic=...)`` on a dim other than
+    0, the stored layout has the strides of the declared maximum. That fits a
+    compile over the declared symbol, whose indices are built at the maximum too
+    (``concretize_index``). In a compile for one size, such as every eager op,
+    the indices have the tensor's current strides, so the layout must as well:
+    matched against the stored one, they read other rows with no error.
+    """
+    if not carries_reservation(real_input):
+        return real_input.device_tensor_layout()
+    if any(declared_dims_in(s) for s in (*ptl.size, *ptl.stride)):
+        return real_input.device_tensor_layout()
+    return get_layout_in_current_strides(real_input)
+
+
 def _eager_view_input_layout(
     real_input: torch.Tensor,
     ptl: FixedLayout,
@@ -4191,7 +4213,8 @@ def _eager_view_input_layout(
     # has to be asked in device space.  Admission is left to the passes that
     # own the policy; this function sees only the input's own dims, while a
     # consumer enumerates candidates over its output dims.
-    stl = real_input.device_tensor_layout()
+    stl = _graph_input_stl(real_input, ptl)
+    assert stl is not None  # the caller skips inputs without a Spyre layout
     elem_in_stick = get_elem_in_stick(ptl.dtype)
     rank = len(real_input.shape)
     ivars = sympy.symbols(f"_offset_check_i0:{rank}", integer=True, nonnegative=True)
@@ -4369,6 +4392,9 @@ def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
     operations = flat_view(graph.operations)
+    # Graph inputs that carry a tensor.to("spyre", dynamic=...) reservation,
+    # intact or not. A relayout of one is refused below.
+    reserved_inputs: set[str] = set()
     # Convert InputBuffers from FixedLayout to SpyreTensorLayouts
     if len(graph.graph_input_names) > 0:
         if getattr(graph, "parent", None) is not None:
@@ -4457,6 +4483,8 @@ def propagate_spyre_tensor_layouts(
                 )
             for name, real_input in zip(graph.graph_input_names, real_inputs):
                 if isinstance(real_input, torch.Tensor):
+                    if carries_reservation(real_input):
+                        reserved_inputs.add(name)
                     stl = real_input.device_tensor_layout()
                     placement = (
                         placement_from_tensor(real_input) if stl is not None else None
@@ -4499,6 +4527,9 @@ def propagate_spyre_tensor_layouts(
                         raise Unsupported(
                             f"graph input {name} does not have a FixedLayout"
                         )
+                    if name in reserved_inputs and placement is None:
+                        # A sharded input keeps the global layout set above.
+                        stl = _graph_input_stl(real_input, ptl)
                     new_layout = _eager_view_input_layout(real_input, ptl, name)
                     if new_layout is not None:
                         # Keeps stride and offset, so readers' memoized
@@ -4634,6 +4665,24 @@ def propagate_spyre_tensor_layouts(
                                 f"offset-free sub-stick write to graph input "
                                 f"{target_name} is not yet supported (write stick "
                                 f"{write_stick!r}, size={target_layout.size})"
+                            )
+                        # The relayout ends in set_spyre_tensor_layout, which the
+                        # wrapper emits after the kernel has already written the
+                        # input in alt_stl. For a reserved tensor that call raises,
+                        # but too late: the tensor and its aliases keep the old
+                        # layout over bytes in the new one. A detach() or view of a
+                        # declared tensor keeps the reservation but not the
+                        # mark_dynamic, so no declared-dim refusal catches it.
+                        # Refuse it here instead.
+                        if target_name in reserved_inputs:
+                            raise Unsupported(
+                                f"graph input {target_name} needs a relayout for "
+                                f"this write ({target_stl!r} -> {alt_stl!r}), but "
+                                f"it carries a reservation from "
+                                f'tensor.to("spyre", dynamic=...) (it is the '
+                                f"declared tensor, or a detach() or view of it), "
+                                f"and a reserved tensor keeps the layout it was "
+                                f"allocated with."
                             )
                         # A graph input holds only one device layout.
                         graph_input.layouts = [alt_stl]

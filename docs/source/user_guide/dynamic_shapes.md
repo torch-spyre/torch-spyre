@@ -1,7 +1,7 @@
 # Dynamic Shapes
 
-One compiled graph and one device program can serve a tensor whose first
-dimension changes size from call to call: the number of rows, tokens, pages or
+One compiled graph and one device program can serve a tensor with one dimension
+that changes size from call to call: the number of rows, tokens, pages or
 tiles. Two things make that work:
 
 1. **Declare** the range on the tensor when it is moved to the device, with
@@ -66,6 +66,7 @@ A complete script, with a second function that carries a running sum, is in
 | Compute over the declared dimension | a `for_each_tile` loop over it | a plain op on the declared tensor outside a loop |
 | Use the size as a number | pass the count in as a small device tensor | `x.shape[0]` in arithmetic, or as a start offset |
 | Put the declared axis somewhere else in the output | `out_dim=0`, then `movedim` after the loop, or a destination passed as `out=` | `out_dim` other than 0 without `out=` |
+| Keep a declared middle dimension in place, for the next compiled function | `out=` a destination declared the same way, and `torch._check` that its size is the input's | |
 | Join declared tensors | join on the host and declare the result, or one loop per input | `torch.cat` of declared tensors in the graph |
 
 ## Compiling
@@ -137,6 +138,55 @@ avg = compiled_mean(y, count)
 
 Keeping `count` in step with the tensor's size is the caller's job.
 
+## Declaring a Dimension Other Than the First
+
+Any one dimension except the innermost (the stick dimension) can be declared,
+such as the sequence length of a `[batch, L, hidden]` tensor or of a
+`[batch, heads, L, head_dim]` KV cache:
+
+```python
+SPEC = {"min": 2 * G, "max": 8 * G, "granularity": G}
+
+
+def sum_of_tiles(x):                    # x: [B, L, H], L declared
+    ...                                 # torch._check on x.shape[1]
+
+    def body(acc, tiles):
+        (tile,) = tiles                 # [B, G, H]
+        return acc + tile, None
+
+    init = torch.zeros((B, G, H), dtype=x.dtype, device=x.device)
+    acc, _ = for_each_tile(body, (x,), dims=(1,), tile_size=G, init=init)
+    return acc
+
+
+y = host.to("spyre", dynamic={1: SPEC})
+```
+
+Three rules are particular to it:
+
+- **The declared `min` has to be at least two tiles**, and the function has to be
+  called with at least two. With one tile PyTorch puts a guard on the size that
+  one graph cannot satisfy for the whole range. A smaller `min` is refused at
+  compile, with an error that names the smallest one that works. If one batch
+  (`B == 1`) is all there is, or the declared dimension is the first one, one
+  tile is fine.
+- **Copies into a view from the host are refused**, such as `y[:, :64].copy_(x)`.
+  Update the whole tensor on the host and copy it back. Copies out of a view,
+  such as `y[1].cpu()` or `y[0, 0, 0].item()`, work: the whole tensor is copied
+  and the view is taken on the host. Eager ops on a view, such as `y[1] + 1`, also
+  work.
+- **`resize_` keeps each row in place.** A row's device address does not depend
+  on the declared size, so after `y.resize_` the row at `(b, l)` holds what it
+  held before, for every `l` below both the old and the new size. This differs
+  from PyTorch's `resize_`, which keeps elements in flat order. Growing a KV cache
+  therefore keeps the rows already written.
+
+A loop's output has the declared axis first (`out_dim=0`) unless it is written
+into a destination. To keep L at dimension 1, so the output can feed the next
+compiled function, see
+[Keeping a declared dimension in place](#keeping-a-declared-dimension-in-place).
+
 ## Loop Outputs
 
 - The per-trip outputs are stitched along dimension 0, so use `out_dim=0` for a
@@ -170,6 +220,45 @@ Keeping `count` in step with the tensor's size is the caller's job.
   `tile.reshape(-1, G, C)`, is not supported yet. Depending on the tile's
   layout it can fail at compile with `affine stride ... is not divisible by the
   loop step`.
+
+### Keeping a declared dimension in place
+
+A model runs blocks one after another, each taking `[B, L, H]` with L declared
+and giving back `[B, L, H]`. For one block's output to feed the next, it must
+keep L at dimension 1 and keep its declaration. Write the loop's tiles into a
+destination declared the same way:
+
+```python
+def block(x, dest):                     # x, dest: [B, L, H], L declared
+    ...                                 # torch._check on x.shape[1]
+    torch._check(dest.shape[1] == x.shape[1])
+
+    def body(_carry, tiles):
+        (tile,) = tiles                 # [B, G, H]
+        return None, torch.nn.functional.gelu(tile)
+
+    for_each_tile(body, (x,), dims=(1,), tile_size=G, out_dim=1, out=dest)
+    return dest
+
+
+x = host.to("spyre", dynamic={1: SPEC})
+dest = torch.empty_like(host).to("spyre", dynamic={1: SPEC})
+y = torch.compile(block)(x, dest)       # y is dest: L at dim 1, still declared
+```
+
+Resize `dest` with `x` before each call. `y` can then be passed to a second
+compiled function that loops over L again; both compile one graph each for the
+whole range, and both load from the compile cache.
+
+The `torch._check` line is needed. Each declared tensor gets its own size
+symbol, so without it the compiler cannot prove that `dest` holds every tile
+the loop writes, and it refuses:
+
+```text
+... its destination has size s25 along dim 1, less than the (s27//64) tiles of 64
+it writes. If out is as long as the dim the loop walks, say so before the loop,
+e.g. torch._check(out.shape[1] == x.shape[d]) for an operand x tiled along d
+```
 
 ## Ops Over the Declared Size Outside a Loop
 
@@ -287,8 +376,11 @@ tile of 256.
 - A declared size of 0 (`min=0`): the device loop runs its first trip before it
   tests the count. Walk a statically empty tensor instead; `for_each_tile` runs no
   loop over zero tiles.
-- A declared dimension other than 0, or more than one declared dimension per
-  tensor.
+- More than one declared dimension per tensor, or a declared innermost (stick)
+  dimension, which includes the only dimension of a 1-D tensor.
+- For a declared dimension other than 0: an explicit `device_layout=`, and
+  copies from the host into a view
+  ([#2434](https://github.com/torch-spyre/torch-spyre/issues/2434)).
 - The declared size used as a value: in arithmetic, or as a start offset.
 - An op over the declared size outside a loop, such as `torch.cat`.
 - `out_dim` other than 0 without `out=`, and a new axis above the tile's rows in
