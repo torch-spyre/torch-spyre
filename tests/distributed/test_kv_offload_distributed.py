@@ -196,7 +196,8 @@ class TestKVOffloadCrossProcess(TestCase):
                     )
                     status, descriptor = create_pool(config)
                     self.assertEqual(status, PoolStatus.Ok)
-                    status, pool = attach_pool(descriptor)
+                    result = attach_pool(descriptor)
+                    status, pool = result.status, result.pool
                     self.assertEqual(status, PoolStatus.Ok)
                     copy_kv_page_raw(cache, BLOCK_ID, pool, 0, to_device=False)
                     detach_pool(pool)
@@ -208,7 +209,8 @@ class TestKVOffloadCrossProcess(TestCase):
                 if self.comm_rank == 1:
                     # Process 1: attach with the descriptor it received and
                     # reload the page from the pool
-                    status, pool = attach_pool(received)
+                    result = attach_pool(received)
+                    status, pool = result.status, result.pool
                     self.assertEqual(status, PoolStatus.Ok)
                     reloaded_cache = make_cache(kv_cache_shape, fill_data=False)
                     copy_kv_page_raw(reloaded_cache, BLOCK_ID, pool, 0, to_device=True)

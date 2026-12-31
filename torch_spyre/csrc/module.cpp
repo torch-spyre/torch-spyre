@@ -498,6 +498,38 @@ PYBIND11_MODULE(_C, m) {
     return py::make_tuple(result.status, result.descriptor);
   };
 
+  // AttachResult pybind
+  py::class_<flex::AttachResult>(m, "AttachResult", py::dynamic_attr())
+      .def_readonly("status", &flex::AttachResult::status)
+      // a unique_ptr cannot be copied, and can only ever have one single
+      // wrapper object holding it
+      .def_property_readonly("pool",
+                             [](py::object& self) -> py::object {
+                               // Check if the pointer wrapper object already
+                               // exists
+                               if (py::hasattr(self, "stored_pool")) {
+                                 return self.attr("stored_pool");
+                               }
+
+                               // Extract the object's AttachResult reference
+                               auto& result = self.cast<flex::AttachResult&>();
+
+                               // Check for nullptr
+                               if (!result.pool) {
+                                 return py::none();
+                               }
+
+                               // Move unique_ptr into Python and store it
+                               py::object stored_pool =
+                                   py::cast(std::move(result.pool));
+
+                               // result retains the pool in stored_pool;
+                               // use detach_pool() for explicit cleanup
+                               self.attr("stored_pool") = stored_pool;
+                               return stored_pool;
+                             })
+      .def_readonly("metadata", &flex::AttachResult::metadata);
+
   // Delegator side: no device needed. createPool() and destroyPool() wait on
   // a per-name lock another process may hold, so release the GIL.
   m.def(
@@ -545,12 +577,12 @@ PYBIND11_MODULE(_C, m) {
         flex::AttachResult result;
         {
           // Release the GIL for attachPool; the closing brace takes it back
-          // before py::make_tuple() below touches Python objects.
+          // before the result
           py::gil_scoped_release release;
           result =
               flex::attachPool(spyre::GlobalRuntime::get(), descriptor_copy);
         }
-        return py::make_tuple(result.status, std::move(result.pool));
+        return result;
       },
       py::arg("descriptor"));
   // Takes the pool's unique_ptr out of the Python object (see SharedPool
@@ -574,6 +606,105 @@ PYBIND11_MODULE(_C, m) {
         flex::detachPool(std::move(owned));
       },
       py::arg("pool"));
+
+  // Start of Shared Metadata bindings
+
+  py::enum_<flex::SlotStatus>(m, "SlotStatus")
+      .value("EMPTY", flex::SlotStatus::EMPTY)
+      .value("RESERVED", flex::SlotStatus::RESERVED)
+      .value("VALID", flex::SlotStatus::VALID);
+
+  py::class_<flex::SlotRef>(m, "SlotRef")
+      .def_readonly("pool_id", &flex::SlotRef::poolId)
+      .def_readonly("slot_id", &flex::SlotRef::slotId);
+
+  py::class_<flex::SlotUtilized>(m, "SlotUtilized")
+      .def_readonly("slot", &flex::SlotUtilized::slot)
+      .def_readonly("status", &flex::SlotUtilized::status);
+
+  py::class_<flex::SlotReservation>(m, "SlotReservation")
+      .def_readonly("slot", &flex::SlotReservation::slot)
+      .def_readonly("status", &flex::SlotReservation::status)
+      .def_readonly("generation", &flex::SlotReservation::generation);
+
+  py::class_<flex::PoolFull>(m, "PoolFull")
+      .def_readonly("pool_id", &flex::PoolFull::poolId);
+
+  // Empty struct
+  py::class_<flex::PoolUnavailable>(m, "PoolUnavailable")
+      // Default constructor binding for testing
+      .def(py::init<>());
+
+  py::class_<flex::ChunkEntry>(m, "ChunkEntry")
+      // Callers need to supply chunks, hence the constructor binding
+      .def(py::init<uint32_t, uint64_t>(), py::arg("domain_id"),
+           py::arg("size"))
+      .def_readonly("domain_id", &flex::ChunkEntry::domainId)
+      .def_readonly("size", &flex::ChunkEntry::size);
+
+  py::classh<flex::SharedMetadata>(m, "SharedMetadata")
+      .def(
+          "claim",
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId) {
+            py::gil_scoped_release release;
+            return self.claim(hash, poolId);  // ClaimResponse
+          },
+          py::arg("hash"), py::arg("pool_id"))
+      .def(
+          "publish",
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
+             uint32_t slotId, uint32_t generation,
+             const std::vector<flex::ChunkEntry>& chunks) {
+            py::gil_scoped_release release;
+            self.publish(hash, poolId, slotId, generation,
+                         flex::ChunkSpan(chunks));
+          },
+          py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
+          py::arg("generation"),
+          py::arg("chunks") = std::vector<flex::ChunkEntry>{})
+      .def(
+          "abort",
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
+             uint32_t slotId, uint32_t generation) {
+            py::gil_scoped_release release;
+            self.abort(hash, poolId, slotId, generation);
+          },
+          py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
+          py::arg("generation"))
+      .def(
+          "lookup",
+          [](flex::SharedMetadata& self, uint64_t hash) {
+            py::gil_scoped_release release;
+            return self.lookup(hash);  // std::optional<SlotRef>
+          },
+          py::arg("hash"))
+      .def(
+          "chunk_desc_at",
+          [](flex::SharedMetadata& self, uint32_t slotId) {
+            py::gil_scoped_release release;
+
+            const flex::ChunkSpan span = self.chunkDescAt(slotId);
+            return std::vector<flex::ChunkEntry>(
+                span.begin(),
+                span.end());  // vector copy, not span
+          },
+          py::arg("slot_id"))
+      .def(
+          "release_slot",
+          [](flex::SharedMetadata& self, uint32_t slotId) {
+            py::gil_scoped_release release;
+            self.releaseSlot(slotId);
+          },
+          py::arg("slot_id"))
+      .def(
+          "evict",
+          [](flex::SharedMetadata& self, uint64_t hash) {
+            py::gil_scoped_release release;
+            return self.evict(hash);  // bool
+          },
+          py::arg("hash"));
+
+  // End of Shared Metadata bindings
 
   dci_cls.def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
       .def_readonly("stride_map", &spyre::SpyreTensorLayout::stride_map)
