@@ -20,6 +20,7 @@ test_suite_config:
             # flip: non-stick dims reverse via index_select; the stick-dim
             # cases are skipped inside the test: they fault the card
             - TestOps::test_flip.*
+            - TestOps::test_upsample_nearest.*
             - TestOps::test_permute.*
             - TestOps::test_unbind.*
             - TestOps::test_size_one.*
