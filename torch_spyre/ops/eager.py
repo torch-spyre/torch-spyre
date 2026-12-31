@@ -962,6 +962,20 @@ torch.library.register_kernel("aten::floor_divide_.Tensor", ["spyre"])(
     _make_inplace_kernel(aten.floor_divide.default)
 )
 
+# ``x <<= k`` and ``x >>= k`` dispatch to ``__ilshift__``/``__irshift__``, whose
+# functional siblings are ``__lshift__``/``__rshift__``, not names
+# ``register_inplace_kernels`` can derive.
+for _inplace_op, _functional_op in (
+    (aten.__ilshift__.Scalar, aten.__lshift__.Scalar),
+    (aten.__ilshift__.Tensor, aten.__lshift__.Tensor),
+    (aten.__irshift__.Scalar, aten.__rshift__.Scalar),
+    (aten.__irshift__.Tensor, aten.__rshift__.Tensor),
+):
+    torch.library.register_kernel(_inplace_op.name(), ["spyre"])(
+        _make_inplace_kernel(_functional_op)
+    )
+del _inplace_op, _functional_op
+
 # fmod and remainder are not in COMPILED_OPS: their functional overloads run the
 # Spyre decomposition eagerly (see ``register_spyre_decompositions``), so
 # ``register_inplace_kernels`` does not derive their in-place siblings. Without

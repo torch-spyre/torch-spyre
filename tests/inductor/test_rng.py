@@ -87,11 +87,15 @@ def _uniform32(w):
 
 
 def _assert_matches_model(got, ref):
-    """``stateless_uniform``'s contract: exact below 2**-9, one float32 step above."""
-    small = ref < 2.0**-9
-    assert torch.equal(got[small], ref[small])
-    steps = (got.view(torch.int32).long() - ref.view(torch.int32).long()).abs()
-    assert int(steps.max()) <= 1
+    """``stateless_uniform``'s contract against the correctly rounded value.
+
+    Exact outside [2**-9, 2**-8); inside it, a tie rounded away from zero is one
+    float32 step up.
+    """
+    tie_band = (ref >= 2.0**-9) & (ref < 2.0**-8)
+    assert torch.equal(got[~tie_band], ref[~tie_band])
+    steps = got.view(torch.int32).long() - ref.view(torch.int32).long()
+    assert int(steps[tie_band].min()) >= 0 and int(steps[tie_band].max()) <= 1
 
 
 def _key_schedule(seed):

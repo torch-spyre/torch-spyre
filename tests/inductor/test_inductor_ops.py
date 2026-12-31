@@ -14,6 +14,7 @@
 
 import functools
 import math
+import operator
 import os
 import platform
 import sys
@@ -733,6 +734,11 @@ _INT32_BIT_PATTERNS = (
 
 
 @functools.lru_cache(maxsize=None)
+def _on_clone(inplace_op, *args):
+    """Apply an in-place operator (``operator.ilshift``) to a clone of the input."""
+    return lambda x: inplace_op(x.clone(), *args)
+
+
 def _cached_int32_bits(shape, differentiation=None):
     """int32 words over the full 32-bit range, edge bit patterns first.
 
@@ -7565,6 +7571,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "rshift_31": lambda x: x >> 31,
                 "rshift_40": lambda x: x >> 40,
                 "rshift_neg1": lambda x: x >> -1,
+                "ilshift_3": _on_clone(operator.ilshift, 3),
+                "irshift_3": _on_clone(operator.irshift, 3),
             },
             "param_sets": {
                 "int32_2d": (cached_randint((67, 256), low=-(2**31), high=2**31 - 1),),
@@ -7580,6 +7588,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "ops_dict": {
                 "lshift_3": lambda x: x << 3,
                 "rshift_by_tensor": lambda x: x >> x,
+                "irshift_by_tensor": lambda x: operator.irshift(x.clone(), x),
             },
             "param_sets": {
                 "int8": (torch.randint(-128, 127, (4, 64), dtype=torch.int8),),
@@ -7595,6 +7604,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "rshift_by_tensor_int8": "bitwise_right_shift by a tensor amount",
                 "rshift_by_tensor_int64": "bitwise_right_shift by a tensor amount",
                 "rshift_by_tensor_int32": "bitwise_right_shift by a tensor amount",
+                "irshift_by_tensor_int8": "bitwise_right_shift by a tensor amount",
+                "irshift_by_tensor_int64": "bitwise_right_shift by a tensor amount",
+                "irshift_by_tensor_int32": "bitwise_right_shift by a tensor amount",
             },
         },
         (

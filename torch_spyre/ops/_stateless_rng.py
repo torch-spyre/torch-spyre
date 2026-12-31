@@ -167,8 +167,11 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     graph on Spyre; ``cols`` is static. Each uniform is ``(w + 0.5) * 2**-32`` of
     a 32-bit cipher word ``w``, in float32. Below 2**-9 it is exact, so the small
     values that decide a Gumbel-max or exponential-race draw keep every bit of
-    ``w`` (the smallest is about 1.2e-10). From 2**-9 up it is rounded, and may
-    be one float32 step from the correctly rounded value. A word that rounds to
+    ``w`` (the smallest is about 1.2e-10). In [2**-9, 2**-8) ``w + 0.5`` lies
+    halfway between two float32 values, and the device rounds such ties away
+    from zero: about 1 uniform in 1,024 (an even ``w`` there) is one float32 step
+    above the correctly rounded value. From 2**-8 up it is correctly rounded.
+    A word that rounds to
     1.0 (about the top 2**-25 of them) is clamped to the largest uniform,
     ``1 - 2**-24``, giving it about 2**-25 more weight than its neighbors; that
     matters to a threshold ``u <= p`` only for ``p`` above ``1 - 2**-24``.
@@ -219,7 +222,8 @@ def _uniforms32(w: list[torch.Tensor]) -> list[torch.Tensor]:
     """``(w + 0.5) * 2**-32`` of each int32 output word ``w``, as float32.
 
     Each word is split into its 16-bit halves, exact integers in float32, and the
-    two are summed at their weights, so float32 rounds only the sum.
+    two are summed at their weights. The add is the only rounding, so the result
+    is correctly rounded except for the ties ``stateless_uniform`` describes.
     """
     uniforms = []
     for x in w:
