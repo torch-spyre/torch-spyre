@@ -451,6 +451,12 @@ def copy_kv_page_raw(
     """
     ...
 
+def _copy_bytes_from_device(
+    src: torch.Tensor, dst: torch.Tensor, byte_offset: int
+) -> None:
+    """Copy device bytes into pinned dst, raw (private, see the PR)."""
+    ...
+
 def fill_tensor(self: torch.Tensor, value: float) -> torch.Tensor:
     """
     Fill a spyre tensor with a scalar value using device-side FillDMA.
