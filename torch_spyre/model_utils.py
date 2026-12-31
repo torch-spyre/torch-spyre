@@ -337,6 +337,13 @@ def zeros_qfp8wt(
     device, giving ``[..., K, 1, N]`` for rank 3 and above.  A rank-2 ``[K, N]``
     tensor takes the default 2D-stick weight layout, as
     ``_dma_to_spyre_fp8_kernel`` does.
+
+    Host transfers of a batched (rank 3 or higher) QFP8WT tensor address it in
+    the device order this layout produces,
+    ``[outer][N-strip][last batch][K/2][stick]``.  They reject a tensor whose
+    batch dims are not outermost on the device (for example one built with
+    ``spyre_empty_with_layout`` and ``list(range(rank))``), because it would be
+    read and written at the wrong addresses.
     """
     shape = tuple(shape)
     if len(shape) < 2:
