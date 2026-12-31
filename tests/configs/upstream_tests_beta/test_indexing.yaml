@@ -43,12 +43,18 @@ test_suite_config:
         # https://github.com/torch-spyre/torch-spyre/issues/6199
         - names:
             - TestIndexing::test_step  # issue 6199
-            - TestIndexing::test_variable_slicing  # issue 6199
-            - NumpyTests::test_empty_tuple_index  # issue 6199
             - NumpyTests::test_ellipsis_index  # issue 6199
             - NumpyTests::test_single_int_index  # issue 6199
             - NumpyTests::test_single_bool_index  # issue 6199
           mode: xfail  # xfail: Spyre backend does not support: abs on DataFormats.IEEE_INT32
+
+        # Their assertEqual compares two Spyre tensors, so isclose runs on the device.
+        # They failed there on eager bitwise_and_ (no out=) and then on in-place
+        # bitwise_or_ of an fp32-format bool (refused H2D copy); both now run on Spyre.
+        - names:
+            - TestIndexing::test_variable_slicing
+            - NumpyTests::test_empty_tuple_index
+          mode: mandatory_success
 
         # ---------------------------------------------------------------------------
         # torch.Tensor.__setitem__ with step slices and integer row assignment.
@@ -70,13 +76,20 @@ test_suite_config:
 
         # ---------------------------------------------------------------------------
         # aten::index.Tensor — indirect read via tensor index
-        # The first failure in these two is the assertEqual that follows the index:
-        # aten::isnan (https://github.com/torch-spyre/torch-spyre/issues/1738)
         # ---------------------------------------------------------------------------
+        # The assertEqual of two empty Spyre tensors compiles isclose eagerly, and work
+        # division of its zero-size output divides by a zero stride in
+        # validate_stick_dims. https://github.com/torch-spyre/torch-spyre/issues/7314
+        # Before that it failed later, in torch.all of the empty result (#7134).
         - names:
-            - TestIndexing::test_index  # issue 1738
-            - TestIndexing::test_advancedindex  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_index  # issue 7314
+          mode: xfail  # xfail: ZeroDivisionError: integer modulo by zero
+
+        # The indexed reads pass; the indexed write in validate_setting raises.
+        # https://github.com/torch-spyre/torch-spyre/issues/692
+        - names:
+            - TestIndexing::test_advancedindex  # issue 692
+          mode: xfail  # xfail: aten::_index_put_impl_ not registered
 
         # These two raised before aten::index.Tensor gained the x[index] kernel and now
         # pass on the latest image (confirmed locally with the normal run and --runxfail).
@@ -126,11 +139,11 @@ test_suite_config:
             - TestIndexing::test_byte_tensor_assignment  # issue 692
           mode: xfail  # xfail: aten::_index_put_impl_ not registered
 
-        # assertEqual → isclose → aten::isnan. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/1738
+        # Setitem with Python True/False passes; a[true] with a 0-d bool tensor raises.
+        # https://github.com/torch-spyre/torch-spyre/issues/692
         - names:
-            - TestIndexing::test_index_setitem_bools_slices  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_index_setitem_bools_slices  # issue 692
+          mode: xfail  # xfail: aten::_index_put_impl_ not registered
 
         # Dies on (c > 0).sum() before v[c > 0]: compile fails with "unexpected argument
         # PointwiseOp(op='identity' ... torch.bool ... to fp32t". The bool→int64 sum is the
@@ -240,17 +253,18 @@ test_suite_config:
         # ---------------------------------------------------------------------------
         # torch.index_select — selects along a dimension using an index tensor
         # The first error differs per dtype, so each dtype group has its own entry:
-        #   float16 / float32 / int64 — copy_from_d2d storage_offset 1  (#4329)
-        #   bool — torch.bool from IEEE_INT32, a gather of a bool source  (#7137)
-        #   bfloat16 — aten::isnan in assertEqual  (#1738)
+        #   float16 / float32 / int64 — index_select of a 0-d source raises "store
+        #     value of unexpected type Constant"  (#7258)
+        #   bool — gather from a bool source, torch.bool from IEEE_INT32  (#7137)
+        #   bfloat16 — copy_from_d2d storage_offset 1 in ref_index_select  (#7153)
         # @onlyNativeDeviceTypes: privateuse1 IS treated as native — collected on Spyre.
         # Upstream dtype coverage:
         #   @dtypes(*all_types_complex_float8_and(torch.half, torch.bool, torch.bfloat16))
         #   Active after filter: float16, float32, int64, bfloat16, bool
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_index_select  # issue 4329
-          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
+            - TestIndexing::test_index_select  # issue 7258
+          mode: xfail  # xfail: store value of unexpected type Constant
           edits:
             dtypes:
               include:
@@ -267,8 +281,8 @@ test_suite_config:
                 - name: bool
 
         - names:
-            - TestIndexing::test_index_select  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_index_select  # issue 7153
+          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
           edits:
             dtypes:
               include:
@@ -339,20 +353,22 @@ test_suite_config:
             - TestIndexing::test_empty_index  # issue 3454
           mode: xfail  # xfail: Unexpected stick expression 3*d0 + d1
 
-        # assertEqual(a[0], a[zero]) → isclose → aten::isnan. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/1738
+        # assertEqual(a[0], a[zero]) passes; assertEqual(a[0][1], a[zero][one]) runs
+        # isclose on two 0-d views, and its eq has no output layout for size [].
+        # Covered by https://github.com/torch-spyre/torch-spyre/issues/6939
         - names:
-            - TestIndexing::test_getitem_scalars  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_getitem_scalars  # issue 6939
+          mode: xfail  # xfail: no supported output layout found ... output size=[]
 
         # ---------------------------------------------------------------------------
         # Scalar-tensor setitem — indirect write path
-        # assertEqual after row assign → isclose → aten::isnan. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/1738
+        # a[1, zero] = 7.7 writes a float32 view at storage_offset 3, and copy_from_d2d
+        # refuses an offset that is not stick-aligned. #4329 is closed; the recheck of
+        # its xfails is https://github.com/torch-spyre/torch-spyre/issues/7153
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_setitem_scalars  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_setitem_scalars  # issue 7153
+          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
 
         # ---------------------------------------------------------------------------
         # aten::index_put extended cases — indirect write (#692)
@@ -383,11 +399,12 @@ test_suite_config:
             - TestIndexing::test_index_add_large_index_vectorized_path
           mode: mandatory_success
 
-        # assertEqual after index_add → isclose → aten::isnan. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/1738
+        # torch.index_add compiles through index_put_, which upstream lowers to a
+        # mutating fallback that has no Spyre kernel. Covered by
+        # https://github.com/torch-spyre/torch-spyre/issues/692
         - names:
-            - TestIndexing::test_index_add_deterministic  # issue 1738
-          mode: xfail  # xfail: aten::isnan not registered
+            - TestIndexing::test_index_add_deterministic  # issue 692
+          mode: xfail  # xfail: aten.index_put_ lowers to a mutating fallback with no Spyre kernel
 
   global:
     supported_dtypes:

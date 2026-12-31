@@ -694,6 +694,45 @@ def _distinct_rows(rows, n, dtype):
 
 
 @functools.lru_cache(maxsize=None)
+def _isnan_input(shape, dtype):
+    """Random values with NaN, +inf, -inf and 0.0 spread through them, so an
+    isnan that confuses NaN with an infinity, or flags nothing, is caught.
+
+    The NaNs come in the two bit patterns a host produces: ``float("nan")`` is
+    0x7FC00000, while ``-float("nan")`` and an x86 ``0/0`` are 0xFFC00000. On the
+    device they are different values (#5190), so each must be detected.
+    """
+    gen = torch.Generator().manual_seed(0x15A4)
+    x = torch.randn(shape, generator=gen).to(dtype).flatten()
+    specials = torch.stack(
+        [
+            torch.tensor(float("nan")),
+            torch.tensor(-float("nan")),
+            torch.tensor(0.0) / 0,
+            torch.tensor(float("inf")),
+            torch.tensor(-float("inf")),
+            torch.tensor(0.0),
+        ]
+    )
+    picks = torch.randint(0, 9, (x.numel(),), generator=gen)
+    for i, value in enumerate(specials):
+        x[picks == i] = value.to(dtype)
+    return x.reshape(shape)
+
+
+def _nanmean_input():
+    """A 3x4 fp32 tensor with one host NaN per row and no infinities."""
+    return torch.tensor(
+        [
+            [float("nan"), 1.0, -2.0, 3.0],
+            [4.0, float("nan"), -5.0, 6.0],
+            [7.0, 8.0, float("nan"), -9.0],
+        ],
+        dtype=torch.float32,
+    )
+
+
+@functools.lru_cache(maxsize=None)
 def _counts_4754():
     """The #4754 repro's counts input, verbatim: 128 experts, the first 8
     with a count of 8 rows each, the rest 0.
@@ -7692,6 +7731,110 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # Eager bool bitwise_and_ and bitwise_or_, and the out= overloads, are
+        # what device-side isclose runs through (``test_isclose_eager``).
+        (
+            "test_bitwise_and_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "out": lambda a, b: torch.bitwise_and(a, b, out=torch.empty_like(a)),
+                "inplace": lambda a, b: a.clone().bitwise_and_(b),
+            },
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        (
+            "test_bitwise_or_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "functional": torch.bitwise_or,
+                "out": lambda a, b: torch.bitwise_or(a, b, out=torch.empty_like(a)),
+                "inplace": lambda a, b: a.clone().bitwise_or_(b),
+            },
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        # ORs an fp16 comparison (64 bools per stick) with an fp32 one (32 per
+        # stick), as isclose does for fp32 inputs; the two device formats are
+        # unified before the op.
+        (
+            "test_bitwise_or_mixed_formats",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"fp16_cmp_or_fp32_cmp": lambda x, y: (x > 0) | (y > 0)},
+            "param_sets": {
+                "67x256": (
+                    cached_randn((67, 256), dtype=torch.float16),
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float32),
+                ),
+            },
+        },
+        # In-place bitwise_or_ on an fp32 comparison result, a bool in IEEE_FP32
+        # device format, as isclose does for fp32 inputs.
+        (
+            "test_bitwise_or_eager_fp32_cmp",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "inplace": lambda x, y: (x > 0).bitwise_or_(y > 0),
+            },
+            "param_sets": {
+                "fp32_67x256": (
+                    cached_randn((67, 256), dtype=torch.float32),
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float32),
+                ),
+            },
+        },
+        # isclose has no Spyre kernel: it runs as aten C++ over eq, isnan,
+        # bitwise_and_ and friends, so this is what assertEqual does when both
+        # tensors are on the device. The second input is the first with a few
+        # elements changed, so the result is neither all True nor all False.
+        (
+            "test_isclose_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "isclose": torch.isclose,
+                "isclose_equal_nan": lambda a, b: torch.isclose(a, b, equal_nan=True),
+            },
+            "param_sets": {
+                f"{_dtype_name(dt)}_67x256": (
+                    _isnan_input((67, 256), dt),
+                    torch.where(
+                        torch.arange(67 * 256).reshape(67, 256) % 7 == 0,
+                        torch.tensor(5.0, dtype=dt),
+                        _isnan_input((67, 256), dt),
+                    ),
+                )
+                for dt in (torch.float16, torch.float32)
+            },
+            "expect_fail": {
+                "isclose_float32_67x256": (
+                    "fp32 NaN == NaN is True on the device, so isclose(nan, nan) "
+                    "without equal_nan is True where CPU gives False (#5190)"
+                ),
+            },
+        },
         (
             # Integer comparisons give fp32-backed bools (32 elems/stick); combining
             # two of them must not assume the 64-elem stick of an fp16 bool.
@@ -10745,6 +10888,41 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         generator=torch.Generator().manual_seed(0x51A7),
                     ).to(torch.bool),
                 ),
+            },
+        },
+        # isnan is decomposed for fp16, bf16, fp32, integer and bool (spyre_isnan).
+        (
+            "test_isnan",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"isnan": torch.isnan},
+            "param_sets": {
+                "fp16_64": (_isnan_input((64,), torch.float16),),
+                "fp16_67": (_isnan_input((67,), torch.float16),),
+                "fp16_67x256": (_isnan_input((67, 256), torch.float16),),
+                "fp16_3x5x71": (_isnan_input((3, 5, 71), torch.float16),),
+                "fp16_2x3x4x128": (_isnan_input((2, 3, 4, 128), torch.float16),),
+                "fp32_64": (_isnan_input((64,), torch.float32),),
+                "fp32_67x256": (_isnan_input((67, 256), torch.float32),),
+                "fp32_3x5x71": (_isnan_input((3, 5, 71), torch.float32),),
+                "int32_256": (_cached_randint((256,), torch.int32),),
+                "int64_256": (_cached_randint((256,), torch.int64),),
+                "bool_256": (cached_randn((256,), dtype=torch.float16) > 0,),
+                "bf16_256": (_isnan_input((256,), torch.bfloat16),),
+                "bf16_67x256": (_isnan_input((67, 256), torch.bfloat16),),
+            },
+        },
+        # A NaN the device computes is a different value there from a NaN copied
+        # from the host (#5190), so isnan is checked on one as well: a negative
+        # base to a fractional power. Positive bases give finite values.
+        (
+            "test_isnan_computed",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"isnan_neg_pow": lambda x: torch.isnan(x**-0.5)},
+            "param_sets": {
+                f"{_dtype_name(dt)}_67x256": (cached_randn((67, 256), dtype=dt),)
+                for dt in (torch.float16, torch.float32)
             },
         },
         # with_int_as_float32 computes int64 operands in fp32 and converts the
@@ -14815,6 +14993,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ).cpu()
                 torch.testing.assert_close(result, fn(x, y))
 
+    def test_eager_exact_binary_op_cpu(self, op, x, y):
+        """Compare the eager Spyre path with CPU exactly."""
+        self.compare_with_cpu(op, x, y, run_compile=False, atol=0, rtol=0)
+
     # Increased mm test tolerance for splitk
     def test_mm_relaxed(self, op, a, b):
         K = b.shape[-2]
@@ -16495,22 +16677,24 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @expects_raise
-    def test_nanmean_all_dims_rejected(self):
-        # nanmean decomposes to a sum over where(isnan(x), 0, x), so it contains isnan,
-        # which has no Spyre lowering.
-        # TODO: a missing feature. When isnan is implemented this stops raising, and
-        # the test has to become a positive one.
-        x = torch.tensor(
-            [
-                [float("nan"), 1.0, -2.0, 3.0],
-                [4.0, float("nan"), -5.0, 6.0],
-                [7.0, 8.0, float("nan"), -9.0],
-            ],
-            dtype=torch.float32,
-        )
-        with pytest.raises(Exception, match=r"unimplemented operation isnan"):
-            self.compare_with_cpu(lambda x: torch.nanmean(x), x, run_eager=False)
+    # nanmean divides nansum(x) by the count of non-NaN values. Host fp32 NaNs are
+    # values the device treats as finite, so both the sum and the count must use the
+    # Spyre isnan; with a count of numel the all-dims result would be 13/12, not
+    # 13/9.
+    def test_nanmean_all_dims(self):
+        x = _nanmean_input()
+        self.compare_with_cpu(lambda x: torch.nanmean(x), x)
+
+    def test_nanmean_dim1(self):
+        x = _nanmean_input()
+        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x)
+
+    # A row that is all NaN has a nansum and a count of 0, so its mean is 0 / 0.
+    # CPU returns NaN for it, and so must the device, eager and compiled.
+    def test_nanmean_dim1_all_nan_row(self):
+        x = _nanmean_input().clone()
+        x[1] = float("nan")
+        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x)
 
     # fp32 max, min and softmax over a stick dim that needs padding (100 is not a
     # multiple of the 32 elements in an fp32 stick). With coordinate masking
@@ -16545,16 +16729,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @pytest.mark.xfail(
-        reason=(
-            "Spyre compiled backend has no lowering for the isnan in "
-            "torch.nansum (stable error signature: RuntimeError: Invoked "
-            "<kernel> which contains unimplemented operation isnan)"
-        ),
-        raises=RuntimeError,
-        strict=True,
-    )
-    def test_nansum_all_dims_known_xfail(self):
+    def test_nansum_all_dims(self):
         x = torch.tensor(
             [
                 [float("nan"), 1.0, -2.0, 3.0],
