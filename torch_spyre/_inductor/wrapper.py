@@ -32,7 +32,7 @@ from torch._inductor.sizevars import SizeVarAllocator
 from . import config as spyre_config
 from .device_agnostic import DEVICE_VAR, HEADER_LINE, device_expr
 from .errors import Unsupported
-from .ir import FixedTiledLayout
+from .ir import FixedTiledLayout, SpyreDtypeAlias
 from .reserved_dims_contract import output_reserved_dims
 from .sharded_hbm import placement_of
 
@@ -127,6 +127,25 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
                 out += f", reserved_dims={reserved!r}"
 
         return out + ")"
+
+    def codegen_allocation(self, buffer: ir.Buffer):
+        if isinstance(buffer, SpyreDtypeAlias):
+            name = buffer.get_name()
+            if name in self.allocated:
+                return
+            base = V.graph.get_buffer(buffer.base_name())
+            # A graph input or a constant is bound by the caller, not allocated.
+            if base.get_name() not in V.graph.graph_inputs and (
+                base.get_name() not in V.graph.constants
+            ):
+                self.codegen_allocation(base)
+            self.allocated.add(name)
+            self.writeline(
+                f"{self.declare}{name} = {base.get_name()}.view({buffer.get_dtype()})"
+                f"{self.ending}  {self.comment} alias"
+            )
+            return
+        super().codegen_allocation(buffer)
 
     def generate_const_tensor_fallback(self, node):
         value = node.constant_args[0]

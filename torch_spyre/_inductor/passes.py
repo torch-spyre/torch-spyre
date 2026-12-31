@@ -85,6 +85,7 @@ from .insert_restickify import (
     validate_no_restickify_on_mutation_targets,
 )
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
+from .ir import register_dtype_alias_deps
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
 from .sharded_hbm import plan_sharded_hbm
@@ -670,6 +671,7 @@ class CustomPreSchedulingPasses:
             # Preserve copies through physical planning, then remove only
             # those whose direct-read form is proven equivalent.
             elide_proven_read_copies,
+            register_dtype_alias_deps,
         ]
 
     def __call__(self, graph: GraphLowering) -> None:

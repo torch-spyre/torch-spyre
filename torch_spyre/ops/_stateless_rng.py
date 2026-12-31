@@ -198,10 +198,9 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
         raise Unsupported(f"stateless_uniform: at most {MAX_COLS} columns, got {cols}")
     elements = _row_elements(cols)
     rows = keys.shape[1]
-    # Inductor runs a view between dtypes of different widths as the eager
-    # ``aten.view.dtype``: a metadata view of the same device bytes, with no
-    # kernel and no host copy. Each one between kernels ends a bundle, so the
-    # views sit at the cipher's edges, and the keys are viewed once as a whole.
+    # A view between dtypes of different widths is an alias of the same device
+    # bytes in the compiled graph, with no kernel. The keys are viewed once as a
+    # whole: a view of a slice would be a copy.
     words = keys.view(torch.int16)  # [KEY_WORDS, rows, 1, 64]
     key = [words[i] for i in range(KEY_WORDS)]
     w = _threefry(*_counter_words(elements, keys.device), key)

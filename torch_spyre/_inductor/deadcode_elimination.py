@@ -112,6 +112,11 @@ def _walk_once(
         # target's storage, so the target has to survive with it.
         for dep in rw.reads:
             live_bufs.add(dep.name)
+        # An output that shares an input's storage (a dtype alias, which reads
+        # nothing) keeps that input's writer.
+        alias_inputs = getattr(op, "get_inputs_that_alias_output", None)
+        if alias_inputs is not None:
+            live_bufs.update(alias_inputs())
         for target in _mutation_targets(op):
             live_bufs.add(target)
 

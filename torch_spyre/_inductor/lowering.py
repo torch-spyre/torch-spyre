@@ -68,6 +68,7 @@ from .ir import (
     BroadcastKernel,
     FixedTiledLayout,
     SpyreConstantFallback,
+    SpyreDtypeAlias,
     SpyreEmptyFallback,
     ReduceScatterKernel,
     SpyreArangeFallback,
@@ -1819,9 +1820,41 @@ def lower_i16_top3_to_fp32(a, b, c):
 
 @register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
 def lower_view_dtype(x, dtype):
-    """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view)."""
+    """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view).
+
+    A view between widths is a SpyreDtypeAlias of a whole contiguous buffer:
+    ``x`` itself, or a copy of it when ``x`` is a view of a buffer, whose device
+    bytes are not in ``x``'s order (a reshape that changes the row length).
+    """
     check_bit_view(x.get_dtype(), dtype)
+    # TODO: alias inside a loop body (for_each_tile); there the view stays the
+    # eager op, which the loop passes refuse as Unsupported.
+    in_subgraph = getattr(V.graph, "parent", None) is not None
+    if x.get_dtype().itemsize != dtype.itemsize and not in_subgraph:
+        base = _whole_contiguous_buffer(x)
+        if base is None:
+            base = _whole_contiguous_buffer(_dense_copy(x))
+        size = base.get_size() if base is not None else ()
+        if size and (size[-1] * x.get_dtype().itemsize) % dtype.itemsize == 0:
+            return SpyreDtypeAlias.create(base, dtype)
     return lowering.to_dtype_bitcast(x, dtype)
+
+
+def _whole_contiguous_buffer(x) -> "ir.Buffer | None":
+    """The realized buffer ``x`` is, if it covers it whole with contiguous strides."""
+    if not (isinstance(x, ir.TensorBox) and isinstance(x.data, StorageBox)):
+        return None
+    x.realize()
+    buf = x.data.data
+    if not isinstance(buf, ir.Buffer):
+        return None
+    buf.freeze_layout()
+    layout = buf.get_layout()
+    if not isinstance(layout, ir.FixedLayout) or layout.offset != 0:
+        return None
+    if not layout.is_contiguous():
+        return None
+    return buf
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)

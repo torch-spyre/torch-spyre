@@ -24,7 +24,13 @@ import torch
 
 from .constants import ELIDED_COPY_BACK_ATTR
 from .errors import Unsupported
-from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
+from .ir import (
+    FixedTiledLayout,
+    SpyreDtypeAlias,
+    SpyreEmptyFallback,
+    committed_dtype_alias_layout,
+    _resize_device_layout,
+)
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
@@ -725,6 +731,8 @@ def finalize_layouts(graph: GraphLowering) -> None:
         # until after the scheduler runs
         if op_layouts and not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             stl = committed if cost_fn else op_layouts[0]
+            if isinstance(op, SpyreDtypeAlias):
+                stl = committed_dtype_alias_layout(graph, op)
             op.layout = _fixed_tiled(op.layout, cast(SpyreTensorLayout, stl))
             # Tiled-reduction scratch: propagate the reduction op's device
             # layout to accum_full so fill, combine, and copy all agree on
