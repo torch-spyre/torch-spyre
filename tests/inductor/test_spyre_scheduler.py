@@ -21,6 +21,7 @@ state (``removed_buffers``, ``additional_star_deps``), so a test that compares
 the two builds the graph twice, once per scheduler.
 """
 
+import contextlib
 import importlib
 from unittest import mock
 
@@ -28,7 +29,11 @@ import torch
 
 from torch._inductor import scheduler as scheduler_module
 from torch._inductor.dependencies import StarDep
-from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE
+from torch._inductor.ir import (
+    ComputedBuffer,
+    FixedLayout,
+    MutationLayoutSHOULDREMOVE,
+)
 from torch._inductor.scheduler import (
     FusedSchedulerNode,
     NopKernelSchedulerNode,
@@ -38,6 +43,8 @@ from torch._inductor.scheduler import (
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from torch_spyre.constants import DEVICE_NAME
+from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_node import LoopCountSource
 from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
@@ -45,6 +52,8 @@ from torch_spyre._inductor.spyre_scheduler import (
     ALLOWED_MISSING,
     UPSTREAM_SURFACE,
     SpyreScheduler,
+    build_scheduler,
+    graph_has_spyre_op,
     has_spyre_side_effects,
 )
 
@@ -490,3 +499,184 @@ class TestDceMatchesStock(_FlatGraph):
         self.assertTrue(has_spyre_side_effects(nodes["upd"]))
         self.assertTrue(has_spyre_side_effects(nodes["forced"]))
         self.assertFalse(has_spyre_side_effects(nodes["dead"]))
+
+
+class _Identity:
+    """Stands for a node-pass pipeline: records each call, returns the list."""
+
+    calls: list = []
+
+    def __init__(self, tag):
+        self.tag = tag
+
+    def __call__(self, nodes):
+        type(self).calls.append((self.tag, _names(nodes)))
+        return nodes
+
+
+def _identity_passes():
+    """Replace both node-pass pipelines (looked up on the passes module)."""
+    from torch_spyre._inductor import passes
+
+    _Identity.calls = []
+    return (
+        mock.patch.object(passes, "CustomPreFusionPasses", lambda: _Identity("pre")),
+        mock.patch.object(passes, "CustomPostFusionPasses", lambda: _Identity("post")),
+    )
+
+
+class TestPipeline(_Graph):
+    def test_order_check_raises_on_a_non_topological_list(self):
+        a = self._buf("a", reads="x")
+        b = self._buf("b", reads="a")
+        self.outputs = ["b"]
+        with self.assertRaisesRegex(RuntimeError, "b .*a.*later"):
+            SpyreScheduler([b, a])
+
+    def test_spyre_node_passes_run_once_in_order_on_the_grouped_list(self):
+        pre = self._buf("pre", reads="x")
+        t = self._buf("t", reads="pre")
+        self.outputs = ["t"]
+        first, second = _identity_passes()
+        with first, second:
+            SpyreScheduler([pre, self._loop("loopnode0", [t])])
+        self.assertEqual(
+            _Identity.calls,
+            [("pre", ["pre", "loopnode0"]), ("post", ["pre", "loopnode0"])],
+        )
+
+    def test_upstream_build_stages_are_not_called(self):
+        a = self._buf("a", reads="x")
+        t = self._buf("t", reads="a")
+        self.outputs = ["t"]
+        stages = (
+            "fuse_nodes",
+            "compute_ancestors",
+            "compute_input_distances",
+            "topological_sort_schedule",
+            "create_foreach_nodes",
+            "merge_loops",
+            "finalize_multi_template_buffers",
+            "_populate_stream_assignments",
+            "_populate_mempool_assignments",
+        )
+        with contextlib.ExitStack() as stack:
+            for name in stages:
+                stack.enter_context(
+                    mock.patch.object(Scheduler, name, side_effect=AssertionError(name))
+                )
+            stack.enter_context(
+                mock.patch(
+                    "torch._inductor.memory.reorder_for_peak_memory",
+                    side_effect=AssertionError("reorder_for_peak_memory"),
+                )
+            )
+            SpyreScheduler([a, self._loop("loopnode0", [t])])
+
+
+class TestSelection(_Graph):
+    def _spyre_buf(self, name, reads="x"):
+        buf = self._buf(name, reads=reads)
+        buf.layout = FixedLayout(torch.device(DEVICE_NAME), torch.float32, [8], [1])
+        return buf
+
+    def test_graph_has_spyre_op(self):
+        cpu = self._buf("cpu", reads="x")
+        self.assertFalse(graph_has_spyre_op([cpu]))
+        dev = self._spyre_buf("dev")
+        self.assertTrue(graph_has_spyre_op([cpu, self._loop("loopnode0", [dev])]))
+
+    def test_graph_without_spyre_op_uses_the_stock_scheduler(self):
+        V.graph.operations = [self._buf("a", reads="x")]
+        self.outputs = ["a"]
+        sched = build_scheduler(V.graph)
+        self.assertIs(type(sched), Scheduler)
+        self.assertIs(V.graph.scheduler, sched)
+
+    def test_graph_with_spyre_op_uses_spyre_scheduler(self):
+        V.graph.operations = [self._spyre_buf("a", reads="x")]
+        self.outputs = ["a"]
+        first, second = _identity_passes()
+        with first, second:
+            sched = build_scheduler(V.graph)
+        self.assertIs(type(sched), SpyreScheduler)
+
+    def test_a_non_spyre_graph_holding_a_loop_node_is_refused(self):
+        t = self._buf("t", reads="x")
+        V.graph.operations = [self._loop("loopnode0", [t])]
+        with self.assertRaisesRegex(RuntimeError, "LoopNode"):
+            build_scheduler(V.graph)
+
+    def test_switch_off_installs_the_patches(self):
+        from torch_spyre._inductor.patches import enable_spyre_context
+
+        before = _scheduler_methods()
+        with spyre_config.patch(spyre_scheduler=False), enable_spyre_context([]):
+            self.assertNotEqual(_scheduler_methods(), before)
+
+    def test_switch_on_installs_neither_patch(self):
+        from torch_spyre._inductor.patches import enable_spyre_context
+
+        before = _scheduler_methods()
+        with spyre_config.patch(spyre_scheduler=True), enable_spyre_context([]):
+            self.assertEqual(_scheduler_methods(), before)
+        self.assertEqual(_scheduler_methods(), before)
+
+    def test_second_update_reuses_pre_scheduling(self):
+        from torch_spyre._inductor import passes
+        from torch_spyre._inductor.patches import enable_spyre_context
+
+        runs = []
+
+        class _Pre:
+            def __call__(self, graph):
+                runs.append(graph)
+
+        V.graph.operations = [self._buf("a", reads="x")]
+        self.outputs = ["a"]
+        with (
+            mock.patch.object(passes, "CustomPreSchedulingPasses", _Pre),
+            spyre_config.patch(spyre_scheduler=True),
+            enable_spyre_context([]),
+        ):
+            V.graph._update_scheduler()
+            first = V.graph.scheduler
+            V.graph._update_scheduler()
+        self.assertEqual(len(runs), 1)
+        self.assertIsNot(V.graph.scheduler, first)
+
+
+def _scheduler_methods():
+    from torch_spyre._inductor.loop_scheduler import _PATCHED
+
+    methods = {name: Scheduler.__dict__[name] for name in _PATCHED}
+    methods["has_side_effects"] = SchedulerNode.__dict__["has_side_effects"]
+    methods["refresh"] = scheduler_module.refresh_group_node_dependencies
+    return methods
+
+
+class TestReleaseGate(_Graph):
+    def test_unsupported_release_warns_and_builds(self):
+        a = self._buf("a", reads="x")
+        self.outputs = ["a"]
+        with (
+            mock.patch.object(torch, "__version__", "2.99.0"),
+            self.assertLogs("spyre.inductor.spyre_scheduler", "WARNING") as logs,
+        ):
+            sched = SpyreScheduler([a])
+        self.assertEqual(_names(sched.nodes), ["a"])
+        self.assertIn("2.99.0", "\n".join(logs.output))
+        self.assertIn("2.14", "\n".join(logs.output))
+
+    def test_unsupported_release_does_not_refuse_a_loop_when_switch_on(self):
+        from torch_spyre._inductor import passes
+
+        t = self._buf("t", reads="x")
+        loop = self._loop("loopnode0", [t])
+        V.graph.operations = [loop]
+        with (
+            mock.patch.object(torch, "__version__", "2.98.0"),
+            spyre_config.patch(spyre_scheduler=True),
+        ):
+            passes._hand_off_loop_nodes(V.graph)
+        self.assertEqual(V.graph.operations, [loop])

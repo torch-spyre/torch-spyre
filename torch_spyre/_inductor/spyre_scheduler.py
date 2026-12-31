@@ -37,7 +37,30 @@ The pipeline, in order:
    ``spyre_fuse_nodes`` builds a bundle).
 6. Each ``LoopNode`` becomes one ``LoopSchedulerNode``, built bottom-up from the
    loop tree after dependency analysis (``_group_loops``).
-7. ``compute_last_usage`` (upstream).
+7. Spyre's node passes, in order: ``CustomPreFusionPasses`` then
+   ``CustomPostFusionPasses`` (wait sinking, ``spyre_fuse_nodes``, kernel
+   preparation, HBM-pool planning).
+8. ``compute_last_usage`` (upstream).
+
+The order the pre-scheduling passes hand over is program order and must already
+be topological; it is checked, not sorted (step 4).
+
+Not run, because Spyre needs none of them: the topological sorts, upstream
+dead-node elimination, ``compute_ancestors``, ``compute_input_distances``,
+foreach and combo kernels, ``fuse_nodes``, ``merge_loops``, multi-template
+finalization, stream and mempool assignment, distributed autotune, switch
+ordering, ``reorder_for_peak_memory``, comm-overlap reordering and
+``simple_overlap``, partition reordering, ``process_grouped_nodes``. So these
+Inductor settings have no effect on a Spyre graph: ``reorder_for_peak_memory``,
+``aten_distributed_optimizations.enable_simple_overlap``,
+``reorder_for_compute_comm_overlap``, ``combo_kernels``, graph-partition
+reordering, ``test_configs.track_memory_lifecycle``, distributed autotune (the
+first two were measured to leave every Spyre graph unchanged; the rest are
+CUDA/Triton features). ``use_dce`` is honoured.
+
+On a torch release outside ``loop_scheduler.SUPPORTED_RELEASES`` the build warns
+once and proceeds (``warn_if_unsupported_release``); the attribute test and the
+``UPSTREAM_SURFACE`` diff are the upgrade gate.
 
 Building the loop nodes after dependency analysis is what lets the dependency
 code be upstream's unchanged: renames, users and mutation ordering are computed
@@ -65,13 +88,19 @@ from torch._inductor.scheduler import (
     NopKernelSchedulerNode,
     Scheduler,
 )
+from torch._inductor.debug import log_ir_post_fusion, log_ir_pre_fusion
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from . import loop_scheduler
+from .constants import DEVICE_NAME
 from .errors import Unsupported
+from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import runs_once_outside_loops
-from .loop_node import LoopNode, expand, top_level
+from .loop_node import LoopNode, all_ops, expand, has_loop_nodes, top_level
 from .loop_scheduler import LoopSchedulerNode, _check_members, _descendants
+
+logger = get_inductor_logger("spyre_scheduler")
 
 # Attributes stock ``Scheduler._init`` sets that SpyreScheduler does not, each
 # with why: only a stage SpyreScheduler does not run reads it. The attribute test
@@ -133,6 +162,7 @@ class SpyreScheduler(Scheduler):
     """
 
     def _init(self, nodes: list[ir.Operation]) -> None:
+        warn_if_unsupported_release()
         self._init_codegen_state()
         self.nodes, self._loop_shape = self._build_leaves(nodes)
         # Scheduler-time readers of graph.operations (kernel preparation's LX
@@ -154,11 +184,50 @@ class SpyreScheduler(Scheduler):
         )
         self._add_count_source_deps(self._loop_shape)
         self.compute_dependencies()
+        self._check_topological()
         self.dead_node_elimination()
         _set_order_fields(self.nodes)
         self.num_orig_nodes = len(self.nodes)
         self.nodes = self._group_loops(self._loop_shape)
+        log_ir_pre_fusion(self.nodes)
+        self.nodes = self._run_spyre_node_passes(self.nodes)
         self.compute_last_usage()
+        log_ir_post_fusion(self.nodes)
+        V.debug.graph_diagram(self.nodes)
+        self.debug_draw_graph()
+
+    def _check_topological(self) -> None:
+        """Raise when a node depends on a buffer a later node writes.
+
+        Program order is topological by construction of the pre-scheduling
+        pipeline; a violation is a pass bug, and sorting would hide it (and move
+        nodes after LX planning has placed them)."""
+        producer = {
+            name: index
+            for index, node in enumerate(self.nodes)
+            for name in node.get_buffer_names()
+        }
+        for index, node in enumerate(self.nodes):
+            for dep in node.unmet_dependencies:
+                later = producer.get(dep.name)
+                if later is not None and later > index:
+                    raise RuntimeError(
+                        f"{node.get_name()} depends on {dep.name}, which "
+                        f"{self.nodes[later].get_name()} writes later: the "
+                        "pre-scheduling passes must hand over a topological order"
+                    )
+
+    @staticmethod
+    def _run_spyre_node_passes(
+        nodes: list[BaseSchedulerNode],
+    ) -> list[BaseSchedulerNode]:
+        """Spyre's node-pass pipelines, which return early on a graph with no
+        Spyre node. Looked up on the passes module when called, so a test can
+        replace them there."""
+        from . import passes
+
+        nodes = passes.CustomPreFusionPasses()(nodes)
+        return passes.CustomPostFusionPasses()(nodes)
 
     def _build_leaves(
         self, operations: list[ir.Operation]
@@ -423,3 +492,49 @@ def has_spyre_side_effects(node: BaseSchedulerNode) -> bool:
     ):
         return True
     return node.has_side_effects()
+
+
+def warn_if_unsupported_release() -> None:
+    """Warn, once per release, when torch is outside the releases the build
+    pipeline was checked against. The build proceeds (decided 2026-12-31)."""
+    if loop_scheduler.loop_scheduler_supported():
+        return
+    supported = ", ".join(
+        f"{major}.{minor}" for major, minor in loop_scheduler.SUPPORTED_RELEASES
+    )
+    warn_once(
+        logger,
+        f"unsupported torch {torch.__version__}",
+        "SpyreScheduler was checked against torch %s.x, not %s: building anyway. "
+        "Run the SpyreScheduler tests and diff UPSTREAM_SURFACE before relying "
+        "on it.",
+        supported,
+        torch.__version__,
+    )
+
+
+def graph_has_spyre_op(operations) -> bool:
+    """Whether any leaf operation (inside loops too) runs on the Spyre device."""
+    for op in all_ops(operations):
+        device = op.get_device()
+        if device is not None and device.type == DEVICE_NAME:
+            return True
+    return False
+
+
+def build_scheduler(graph) -> Scheduler:
+    """The scheduler for ``graph``, as ``GraphLowering._update_scheduler`` builds
+    it: ``SpyreScheduler`` for a graph with a Spyre op, the stock ``Scheduler``
+    otherwise (a CPU graph compiled inside a Spyre compile keeps Inductor's own
+    pipeline, fusion included)."""
+    operations = graph.operations
+    spyre = graph_has_spyre_op(operations)
+    if not spyre and has_loop_nodes(top_level(operations)):
+        raise RuntimeError(
+            "a graph with no Spyre op holds a LoopNode: only Spyre lowerings make "
+            "loops, and the stock scheduler cannot take one"
+        )
+    cls = SpyreScheduler if spyre else Scheduler
+    with inductor_config.patch("triton.store_cubin", False):
+        graph.scheduler = cls(operations)
+    return graph.scheduler
