@@ -44,16 +44,40 @@ python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
 | `kind` | `ttft` when the iteration admitted any context request (continuous batching lets one carry both), else `itl` |
 | `cold` | the first step of each kind: the first token pays the prefill, the first decode step pays the expansion |
 
-**One rank, whatever the tensor parallelism.** One engine process logs these, so the trace is rank 0 alone and
-`v_bench_rank_coverage` reports a `tp4` case as 1 of 4 present. That is the honest state; the per-rank, per-kernel half needs real
-traces. **One engine, too:** two engines logging into one file are two step series, and a mixed log is refused unless `--engine` names
-one. A log holding two server runs (the iteration counter restarts) is refused outright.
+**One rank, whatever the tensor parallelism.** One engine process logs these, so a trace read from the log is rank 0 alone and
+`v_bench_rank_coverage` reports a `tp4` case as 1 of 4 present. That is the honest state of the log route; the sidecar route below
+reports every rank. **One engine, too:** two engines logging into one file are two step series, and a mixed log is refused unless
+`--engine` names one. A log holding two server runs (the iteration counter restarts) is refused outright.
 
 Dropped and counted, never silently: an iteration marked `(dummy)` is a step the scheduler synthesised rather than work the model did,
 and vLLM's timing half is conditional, so an iteration can be logged with no elapsed time at all. Neither is a step. The engine's own
 counter runs across both kinds, so each kind is re-indexed from zero -- schema 87 wants `(kind, step_index)` unique within a rank.
 Note that `v_bench_step_records.step` numbers only `itl`: every prefill step is labelled `ttft`, so select a particular one by
 `step_index`.
+
+### The per-rank sidecar (`step_trace.rank<N>.<pid>.jsonl`)
+
+**Off cuda the log route has nothing to store.** `VllmConfig.gpu_iteration_timing` ends in `device_type == "cuda"`, so on Spyre the
+`Iteration(...)` line never carries its elapsed-time clause and every fold of such a log fails with *no timed engine iteration was
+logged*. spyre-inference therefore times each step in the worker and appends one JSON row per step to
+`step_trace.rank<N>.<pid>.jsonl` beside the server log, in the case's `raw/repeat-NNN/`. `step_trace` reads those files **in
+preference to a log in the same path** -- the positional argument is a log, a sidecar or a directory of either, and `--source`
+(`auto`, the default, `log`, `sidecar`) overrides the choice. The signals, `kind`, `cold` and the per-kind re-indexing are the log
+route's; only the input differs, and `reporter_version` (`spyre-worker-step-trace-1` against `engine-iteration-details-1`) tells a
+reader which one a row came from.
+
+Every rank of the world, so a `tp4` case reads as 4 of 4 present and `v_bench_step_rank_agg` has a real cross-rank `max` to take.
+What the files do not say, the reader decides:
+
+- **Two pids for one rank** are a cold-warm case's two server starts into one directory. The pid with the most rows wins, ties going
+  to the newest: the cold start serves no request, so its file holds a handful of rows or none. The choice is per rank, since the
+  ranks are separate processes whose pids nothing could match up across ranks.
+- **Sidecars in two directories** under one path are two repeats, and are refused as two server logs are.
+- **A short rank** lost its buffered tail when the server was killed, so the ranks of a repeat are cut to the shortest of them --
+  `trace_bundle` wants one `(kind, step_index)` set across them. The count trimmed is reported. A rank that recorded nothing at all
+  while the others did is refused instead: those files are not one server run's.
+- **A torn or ill-shaped row** -- a half-written last line, a kind that is not `ttft`/`itl`, a `step_ms` that is not a finite number
+  -- is dropped and counted, like a dummy iteration on the log route. An index that restarts inside one pid's file is refused.
 
 ### Linking a step trace to the run it measured
 
