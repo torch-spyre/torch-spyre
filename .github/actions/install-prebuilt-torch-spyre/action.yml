@@ -157,18 +157,15 @@ runs:
         echo "Installing prebuilt wheel: $WHEEL"
         uv pip install --no-deps --reinstall "$WHEEL"
 
-        # Remove the checked-out torch_spyre/ SOURCE package so it cannot shadow
-        # the installed wheel. The repo-root conftest.py makes pytest's rootdir
-        # (the repo root) land on sys.path, so `import torch_spyre` would resolve
-        # to this source tree — which, in the wheel flow, has NO compiled _C.so —
-        # and autoload dies with "No module named 'torch_spyre._C'" (that is what
-        # broke every test job). We install and test the wheel, never the source
-        # tree, so dropping the source package here makes the wheel the only
-        # importable torch_spyre. tests/ (oot_framework, configs, test files) is
-        # untouched; no test imports from the source package.
-        if [[ -d torch_spyre ]]; then
-          echo "Removing checked-out torch_spyre/ source package (wheel is authoritative)"
-          rm -rf torch_spyre
+        # Stop the checked-out torch_spyre/ SOURCE package from shadowing the
+        # installed wheel: the repo root lands on sys.path (see conftest.py), and
+        # the source tree has no compiled _C.so. Removing only __init__.py makes
+        # the directory a namespace portion, which loses to the regular package
+        # in site-packages, while torch_spyre/csrc stays on disk for tests that
+        # JIT-compile csrc sources (tests/profiler/test_trace_export.py).
+        if [[ -f torch_spyre/__init__.py ]]; then
+          echo "Un-importing checked-out torch_spyre/ source package (wheel is authoritative)"
+          rm -f torch_spyre/__init__.py
         fi
 
         uv pip show torch
