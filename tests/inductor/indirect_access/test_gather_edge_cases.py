@@ -53,11 +53,6 @@ _NUMERICAL_MISMATCH = (
     "Eager gather followed by a sum accumulate mismatches CPU.",
     r"spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
-_STICK_INCOMPATIBLE = rejection(
-    3732,
-    "compile single-row gather: Pointwise no mechanism to resolve stick incompatibility.",
-    r"no mechanism to resolve stick incompatibility",
-)
 _MASKED_SELECT = rejection(
     4371,
     "aten::masked_select is not registered on Spyre.",
@@ -126,8 +121,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_single_row_source(self, execution_mode):
         """Source has a single row (M=1); all indices must be 0."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/3732
-        _xfail_existing(execution_mode, compiled=_STICK_INCOMPATIBLE)
         x = cached_randn((1, 64), differentiation="ec01", dtype=torch.float16)
         idx = torch.zeros(8, dtype=torch.int64)
         compare_mode(execution_mode, lambda x, i: x[i], x, idx, atol=0, rtol=0)
