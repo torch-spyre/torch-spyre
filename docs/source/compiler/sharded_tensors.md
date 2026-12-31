@@ -171,15 +171,23 @@ everything outside it fails at compile time with a specific message:
   | --- | --- |
   | `Shard(d)` with `Shard(d)` (same dim and shard count) | `Shard(d)` |
   | `Shard(d)` with `Replicate()`, a plain tensor, or a scalar | `Shard(d)` |
+  | `Shard(d)` with a per-core or per-HBM-group `Replicate()` read whole | `Shard(d)`; core *c* reads the whole operand from copy `core_to_replica[c]` |
   | `Replicate()` with `Replicate()`, a plain tensor, or a scalar | an ordinary unified tensor; no sharded kernel is involved |
   | `Shard(d1)` with `Shard(d2)` | rejected, naming both placements: it needs data movement between shards |
+  | `Shard(d)` with a localized replica whose core map has another core count | rejected: some core has no copy to read |
 
   `combine_placements` (`_inductor/sharded_hbm.py`) is the single place this
   table is implemented; a plain tensor or scalar is `None` there. The compiler
-  records a `Replicate()` tag from the real graph input as a
-  `ReplicatedPlacement(copies=1)`. Only the one-copy read path exists, so a
-  replica with any other copy count fails closed instead of compiling as a
-  unified operand.
+  builds a `ReplicatedPlacement` from the real graph input's placement
+  receipt (`replication_info`), not from a storage tag. A localized replica
+  is addressed like a shard (`nonUnifiedAllocInHBM_`): core *c* starts at the
+  first byte of its own copy, resolved at launch
+  (`SymbolicArgKind.kReplicaAddress`, checked against the copy count and
+  size the kernel was compiled for). So each core must read all of it: the
+  operand's index must not walk the shard dim (shard such an operand
+  instead), it must be a whole tensor, not a view, and it may only be an
+  input. In a kernel with no sharded operand it is an ordinary unified
+  tensor, read through copy 0.
 * **Reductions of one sharded operand are admitted** (`sum`, `mean`,
   `amax`/`amin`). Reducing only non-shard dims is *shard-local*: each core
   reduces its own shard and the result stays sharded. Reducing the shard
@@ -289,30 +297,72 @@ shape; its storage holds `num_shards` placement slots with shard *i*
 to core *i*.
 
 **`Replicate()`.** `to_sharded(x, Replicate())` returns one unified copy that
-every core reads, with a `Replicate()` tag on its storage. Replication is
-recorded as a tag rather than as per-core copies: the tensor keeps its
-ordinary layout and addressing, so no extra device memory is used and a
-kernel compiled for a plain unified operand is unchanged. The tag is part of
-the compile guards and cache key (address-free), so a replicated tensor never
-shares a compiled entry with a plain or sharded one. It takes no
-`num_shards` (that raises `ValueError`), needs no divisible dimension, and
-is not sharded: `is_sharded` is `False` and `sharding_info` raises
-`TypeError`. Use `torch.spyre.is_replicated(tensor)` to query the tag. There is
-exactly one copy; its compile signature is
-`("replicate", 1)`, where the second field is the copy count, so a later
-per-core replica (a different copy count) can never share a compiled entry with
-it.
+every core reads, with a `Replicate()` placement recorded on its storage. The
+tensor keeps its ordinary layout and addressing, so no extra device memory is
+used and a kernel compiled for a plain unified operand is unchanged. The
+placement is part of the compile guards and cache key (address-free), so a
+replicated tensor never shares a compiled entry with a plain or sharded one.
+It takes no `num_shards` (that raises `ValueError`), needs no divisible
+dimension, and is not sharded: `is_sharded` is `False` and `sharding_info`
+raises `TypeError`. Use `torch.spyre.is_replicated(tensor)` to query it and
+`torch.spyre.replication_info(tensor)` to read its placement receipt. Its
+compile signature is `("replicate", locality, copies, core_to_replica)`,
+`("replicate", "unified", 1, None)` here, so a replica with another copy
+topology can never share a compiled entry with it.
+
+**Localized replicas.** `to_sharded(x, Replicate(), locality=...)` keeps
+whole-tensor copies placed by the core-to-domain map (see
+[Core-to-domain map](#core-to-domain-map)). Core *c*'s *home domain* is
+`home(c)`, the domain its shard lives in:
+
+| `locality` | Copies | Core *c* reads | Copy *k* lives in memory domain |
+| --- | --- | --- | --- |
+| `"unified"` (default) | 1 | copy 0, through ordinary unified addressing | wherever Flex places it |
+| `"hbm_group"` | one per home domain of the active cores | the copy in `home(c)` | the *k*-th home domain |
+| `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `home(c)` |
+
+So with either localized layout core *c* reads a copy in the domain of its own
+shard, and that domain lists core *c* in the table. On the 1p5 table
+`home(c)` is `c // 2`: `"hbm_group"` keeps 4 copies at `SENCORES=8` (cores 0-7
+only touch domains 0-3) and 8 at `SENCORES=16`, and core *c* reads copy
+`c // 2`. The copies cost that many (or `SENCORES`) times the tensor's device
+bytes: use them for small operands read by every core (biases, scales,
+replicated weights). Localized replicas are opt-in; no speedup over unified
+has been measured yet. The receipt (`replication_info`) records the locality,
+the copy count and the core map, and all three are part of the compile
+signature, so the three layouts never share a compiled entry, even on a
+one-domain backend. In a sharded kernel each core reads its own copy (see the
+placement table above).
+
+Reads of a localized replica see copy 0, an ordinary unified tensor
+(`.cpu()` and eager reads are unchanged). Writes must reach every copy:
+`copy_` from the CPU and `fill_` of the whole tensor write all of them;
+anything else that would write one copy (a copy from the device or into a
+view, a fill of a view, `resize_`, in-place writes in a compiled graph, and
+a `copy_kv_page_raw` reload into it) fails closed. Collectives
+(`dist.broadcast`, `dist.all_reduce` and the rest) also reach copy 0 only,
+so they reject a localized replica as input or output, read-only uses
+included; native collective support is not provided yet. A `copy_` or
+`fill_` that fails partway (an allocation
+or transfer error) may already have written some copies: after it, the
+replica's contents are undefined, and the whole tensor must be written again
+before it is read or launched. `locality` with a `Shard` placement raises
+`ValueError`.
+
+`set_` follows the sharded rule. Onto replicated storage it is allowed only at
+the storage's exact recorded geometry (offset 0, the recorded shape,
+contiguous strides, the recorded dtype), as a metadata-only rebind: the tensor
+then reads that storage's copies, with its locality, copy count and core map,
+and every write path still checks the storage. A localized replica set onto
+any other storage, and any sharded tensor set onto replicated storage, fail
+closed, because they would silently change the storage kind.
 
 The tag costs compiles today: the same bias used once as a plain tensor and
 once as `Replicate()` compiles twice, to a bit-identical kernel. That
 separation has no behavioral benefit now. It is kept deliberately, as
-forward-compatibility, so that per-core replicas (`copies != 1`) can never hit
-a cache entry compiled for the one-copy path. The tag marks the storage, not
+forward-compatibility, so that localized replicas can never hit a cache
+entry compiled for the one-copy path. The placement marks the storage, not
 the tensor, so it is only applied to a whole, contiguous base tensor.
-Per-HBM-group copies for locality are
-not provided: they need a receipt that can describe a whole-tensor replica per
-core, and are deferred until broadcasting (#5821) defines how a replica is
-read per core.
 
 The whole request is validated before the runtime is touched: the placement
 must be exactly `torch.distributed.tensor.Shard` or `Replicate` (or a
@@ -324,6 +374,58 @@ placement dims are rejected by the planner before allocation. If validation
 passes but allocation or any shard copy fails, no tensor is returned — the
 result is dropped and freed; nothing falls back to unified storage.
 
+### Core-to-domain map
+
+Shards and localized replicas are placed by one table, `core_affinity`: memory
+domain id → the cores local to it, in the shape of Flex's
+`MemoryDomain::core_affinity`. On 1p5 the domains overlap (domain 0 = cores
+0-2, 1 = 2-4, 2 = 4-6, 3 = 6-7, 4 = 8-10, 5 = 10-12, 6 = 12-14, 7 = 14-15), so
+a core at the edge of a domain is local to two of them. Each active core gets
+one home domain: of the domains listing it, the one that is home to the fewest
+lower-numbered cores so far (ties to the lowest id), which spreads the cores
+evenly. `torch_spyre._C.core_affinity()` returns the table and
+`torch_spyre._C.core_domain_map(num_cores, core_affinity=None)` the resulting
+map, for any table, with no runtime.
+
+**What torch-spyre owns, and what it does not.** torch-spyre owns the
+placement policy: the home domain of each core, the copy counts and which core
+reads which copy. The table is Flex's: it is the real 1p5 table of
+`Device1p5MemoryTopology::populate`, and Flex is where it belongs. The copy in
+[core_domain_map.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/core_domain_map.cpp)
+is a **temporary bridge**, not a second source of truth to evolve. It exists
+because Flex cannot report that table on the emulated and VF devices:
+
+* `EMUL1p5` reports 4 synthetic, disjoint domains and a VF reports one, so
+  reading Flex's topology there would give different home domains and copy
+  counts than on hardware, and the overlapping-domain behaviour could not be
+  exercised without a device.
+* Flex's `Bind` places an allocation only into the pre-allocated regions of
+  the domain it names, so a domain the device lacks cannot be bound.
+* Flex cannot simply report 8 domains in emulation. `EMUL1p5` runs on 1p0
+  addressing, which has 5 usable tensor segments, and a region past that
+  ceiling is never handed out. Eight backed domains do not fit.
+
+Because the table can have more domains than the device, the map's domain ids
+are logical. On a device with fewer Flex domains (*F*) the allocator folds
+them onto Flex's, logical domain `d` going to Flex domain `d % F` (the
+identity on native 1p5, where *F* = 8). The placement logic therefore runs
+the same in emulation and on a VF; only where the bytes physically sit
+differs. With *F* = 1 every copy and shard is in the one domain, and the
+layouts differ in the receipt and the compile signature only.
+
+**Native 1p5.** On native 1p5 (#5830) Flex already reports the real table, so
+`core_affinity()` reads it from Flex's topology and the fold is the identity.
+The table in `core_domain_map.cpp` and the fold (`flex_domain`, `fold_domain`)
+are only needed for the emulated and VF devices, and they are the only two
+places that change; each says so where it is defined. The map builder and
+everything above it stay.
+
+Whether `locality="core"` is worth keeping next to `"hbm_group"` is not
+settled: it only wins if cores of one domain collide on the same bytes. The
+emulator cannot show that, so it is verified in testing, from a timing run on a
+real device (`tests/sharding/bench_replica_locality.py compare`, #7361). Both
+stay until that run shows whether `"core"` beats `"hbm_group"`.
+
 ### `is_replicated`
 
 ```python
@@ -333,6 +435,22 @@ torch.spyre.is_replicated(tensor) -> bool
 Returns whether `tensor` carries the `Replicate()` tag from
 `to_sharded(x, Replicate())` — `False` for any other value, including
 non-Spyre tensors and sharded tensors; never raises.
+
+### `replication_info`
+
+```python
+torch.spyre.replication_info(tensor) -> ReplicatedTensorInfo
+```
+
+Returns the read-only `Replicate()` record of a replicated Spyre tensor: the
+`placement` (`Replicate()`), its `locality`, `num_copies`,
+`copy_device_bytes`, and `receipt`. The receipt (`ReplicatedReceipt` in
+`torch_spyre/sharding.py`) is the source of truth for the placement: its
+locality, copy count, and `core_to_replica` (which copy each core reads;
+`None` for one unified copy that every core reads). Each entry carries
+`(replica_ordinal, byte_length)` plus an opaque physical mapping for
+inspection. Raises `TypeError` for anything that is not a replicated Spyre
+tensor and `NotImplementedError` for a view of one.
 
 ### `is_sharded`
 
@@ -417,9 +535,10 @@ The sharded storage lives in the Spyre allocator,
   shard count, per-shard bytes, the global shape the storage was allocated
   for) marks the storage as sharded; a `shard_view`
   back-pointer lets a view's `DataPtr` deleter free its enclosing
-  `ShardViewCtx`. Each shard's allocation is placed round-robin: shard *i*
-  is bound to Flex memory domain `i % num_memory_domains()`, spreading the
-  shards across the device's domains.
+  `ShardViewCtx`. Each shard's allocation is bound to a Flex memory domain
+  by the core-to-domain map: shard *i* goes to core *i*'s home domain,
+  folded onto the device's domains (`num_memory_domains()`); see
+  [Core-to-domain map](#core-to-domain-map).
 
 On top of that,
 [spyre_mem.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_mem.cpp)
@@ -518,7 +637,8 @@ artifacts** — a compiled kernel names its sharded arguments symbolically
 and the runner resolves them against the actual tensor at call time.
 
 The pybind surface (`_spyre_empty_sharded`, `_spyre_is_sharded`,
-`_spyre_sharding_info`, `num_memory_domains`) is declared in
+`_spyre_sharding_info`, `num_memory_domains`, `core_affinity`,
+`core_domain_map`) is declared in
 [module.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/module.cpp)
 and mirrored in
 [_C.pyi](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_C.pyi).
@@ -642,7 +762,7 @@ milestone 1:
 
 * `ShardPlacementEntry.physical` — the opaque per-entry physical mapping
   (today: domain, region, segment, offset, filled from the live region
-  map at allocation time; shards spread round-robin across domains).
+  map at allocation time; shards are placed by the core-to-domain map).
   Non-identity *placement policies* would land here.
 * `SpyreShardingSpec.bindings()` / `ShardChunkBinding` — binds each
   semantic shard to a placement slot and core. Today the map is identity;

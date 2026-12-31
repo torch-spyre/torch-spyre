@@ -15,12 +15,14 @@
  */
 #include "spyre_allocator.h"
 
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
 
+#include "core_domain_map.h"
 #include "logging.h"
 #include "module.h"
 #include "spyre_mem.h"
@@ -234,40 +236,56 @@ c10::DataPtr SpyreAllocator::allocate(
 
 namespace {
 
+// One plain single-chunk allocation of entry_device_bytes per entry, entry i
+// bound to Flex memory domain domain_of(i). The table behind sharded storage
+// (one entry per shard) and localized replica storage (one entry per copy).
+std::vector<flex::CompositeAddress> allocatePlainTable(
+    const std::shared_ptr<flex::FlexAllocator>& flex_alloc,
+    uint64_t entry_device_bytes, uint32_t count,
+    const std::function<uint32_t(uint32_t)>& domain_of, const char* what) {
+  std::vector<flex::CompositeAddress> entries;
+  entries.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    flex::AllocationDirective directive(flex::PlacementPolicy::Bind,
+                                        {domain_of(i)}, std::nullopt,
+                                        flex::MemoryType::Tensor);
+    flex::CompositeAddress entry = flex_alloc->allocate(
+        static_cast<size_t>(entry_device_bytes), directive);
+    TORCH_CHECK(entry.num_chunks() == 1, "plain per-", what, " allocation ", i,
+                " is not single-chunk");
+    TORCH_CHECK(entry.chunks()[0].size == entry_device_bytes, "plain per-",
+                what, " allocation ", i, " covers ", entry.chunks()[0].size,
+                " bytes, expected ", entry_device_bytes);
+    entries.push_back(std::move(entry));
+  }
+  return entries;
+}
+
 // Backing for sharded storage on plain Flex (no allocator-side sharding API):
 // one ordinary allocation per shard, indexed by shard ordinal. The shard table
 // is torch-spyre-owned — shard i backs core i — and each shard names its Flex
-// memory domain explicitly: shard i is bound to domain i % num_domains from
-// the topology. On single-domain backends that is domain 0 for every shard
-// (the domain first-fit chose, now by statement); under multi-domain
-// emulation it spreads the shards so the per-domain region bookkeeping,
-// multi-chunk scheduler, and DMA paths are exercised. The domain is an
-// allocation-time fact only — it enters no guard, cache key, or kernel, and
-// the region/segment/offset placement within the domain remains the Flex
-// allocator's choice. Device sizes are stick-multiples, so each shard's chunk
-// is exactly shard_device_bytes.
+// memory domain explicitly: shard i is bound to core i's home domain from the
+// core-to-domain map (core_domain_map.h), folded onto the domains Flex has. On
+// native 1p5 that is the domain the hardware lists the core in; under
+// emulation (4 synthetic domains) and on a VF (1) several logical domains
+// share one Flex domain, which still spreads the shards so the per-domain
+// region bookkeeping, multi-chunk scheduler, and DMA paths are exercised. The
+// domain is an allocation-time fact only — it enters no guard, cache key, or
+// kernel, and the region/segment/offset placement within the domain remains
+// the Flex allocator's choice. Device sizes are stick-multiples, so each
+// shard's chunk is exactly shard_device_bytes.
 std::vector<flex::CompositeAddress> allocateShardTable(
     const std::shared_ptr<flex::FlexAllocator>& flex_alloc,
     uint64_t shard_device_bytes, uint32_t logical_chunks) {
   const uint32_t num_domains =
       static_cast<uint32_t>(flex_alloc->topology().numDomains());
-  std::vector<flex::CompositeAddress> shards;
-  shards.reserve(logical_chunks);
-  for (uint32_t i = 0; i < logical_chunks; ++i) {
-    flex::AllocationDirective directive(flex::PlacementPolicy::Bind,
-                                        {i % num_domains}, std::nullopt,
-                                        flex::MemoryType::Tensor);
-    flex::CompositeAddress shard = flex_alloc->allocate(
-        static_cast<size_t>(shard_device_bytes), directive);
-    TORCH_CHECK(shard.num_chunks() == 1, "plain per-shard allocation ", i,
-                " is not single-chunk");
-    TORCH_CHECK(shard.chunks()[0].size == shard_device_bytes,
-                "plain per-shard allocation ", i, " covers ",
-                shard.chunks()[0].size, " bytes, expected ",
-                shard_device_bytes);
-    shards.push_back(std::move(shard));
-  }
-  return shards;
+  const CoreDomainMap map = core_domain_map(logical_chunks);
+  return allocatePlainTable(
+      flex_alloc, shard_device_bytes, logical_chunks,
+      [&map, num_domains](uint32_t i) {
+        return flex_domain(map.core_to_domain[i], num_domains);
+      },
+      "shard");
 }
 
 // Non-owning whole-storage view over the shard table's chunks, in shard order.
@@ -288,7 +306,7 @@ c10::DataPtr SpyreAllocator::allocateShardedStorage(
     int64_t shard_dim, uint32_t logical_chunks, uint64_t shard_device_bytes) {
   TORCH_CHECK(shard_device_bytes != 0,
               "sharded storage requires nonzero shard bytes");
-  TORCH_CHECK(logical_chunks == 8 || logical_chunks == 16,
+  TORCH_CHECK(is_supported_shard_count(logical_chunks),
               "sharded storage supports 8 or 16 shards, got ", logical_chunks);
   TORCH_CHECK(shard_device_bytes % 128 == 0,
               "sharded storage requires device-aligned shard bytes, got ",
@@ -322,12 +340,95 @@ c10::DataPtr SpyreAllocator::allocateShardedStorage(
   return c10::DataPtr(ctx_void, ctx_void, &ReportAndDelete, curr_device);
 }
 
+c10::DataPtr SpyreAllocator::allocateReplicatedStorage(
+    ReplicaLocality locality, uint32_t num_cores, uint64_t copy_device_bytes) {
+  TORCH_CHECK(locality != ReplicaLocality::kUnified,
+              "unified replicas are ordinary unified storage");
+  TORCH_CHECK(is_supported_shard_count(num_cores),
+              "localized replicas are read by 8 or 16 cores, got ", num_cores);
+  TORCH_CHECK(copy_device_bytes != 0 && copy_device_bytes % 128 == 0,
+              "replica copies need nonzero device-aligned bytes, got ",
+              copy_device_bytes);
+
+  c10::Device curr_device =
+      c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1)->getDevice();
+  auto flex_alloc = getFlexAllocator();
+  TORCH_CHECK(flex_alloc != nullptr, "Flex allocator is not available");
+  const uint32_t num_domains =
+      static_cast<uint32_t>(flex_alloc->topology().numDomains());
+  TORCH_CHECK(num_domains > 0, "Flex topology has no memory domains");
+
+  // Which copy each core reads, and which logical domain each copy lives in,
+  // from the core-to-domain map: a core reads a copy in its own home domain,
+  // the domain its shard is placed in (allocateShardTable). kCore keeps one
+  // copy per core, copy c in core c's home domain. kHbmGroup keeps one copy
+  // per home domain (so every copy has a reader), copy j in the j-th of them;
+  // domains that are no active core's home get none (cores 0-7 of 1p5 only
+  // touch domains 0-3).
+  const CoreDomainMap map = core_domain_map(num_cores);
+  const bool per_core = locality == ReplicaLocality::kCore;
+  const uint32_t num_copies =
+      per_core ? num_cores : static_cast<uint32_t>(map.domains.size());
+  TORCH_CHECK(
+      copy_device_bytes <= std::numeric_limits<size_t>::max() / num_copies,
+      "replica storage size overflows");
+  std::vector<uint32_t> core_to_replica(num_cores);
+  for (uint32_t c = 0; c < num_cores; ++c) {
+    core_to_replica[c] = per_core ? c : map.core_to_group[c];
+  }
+  std::vector<flex::CompositeAddress> copies = allocatePlainTable(
+      flex_alloc, copy_device_bytes, num_copies,
+      [&map, per_core, num_domains](uint32_t k) {
+        return flex_domain(per_core ? map.core_to_domain[k] : map.domains[k],
+                           num_domains);
+      },
+      "replica");
+
+  const size_t actual_nbytes =
+      static_cast<size_t>(copy_device_bytes) * num_copies;
+  auto device_id = curr_device.index();
+  // composite_addr: a non-owning view of copy 0 (hand-built, so its
+  // destructor never frees); the copies are owned by replica_addrs.
+  auto* ctx = new SharedOwnerCtx(flex::CompositeAddress(copies[0].chunks()[0]),
+                                 device_id, flex::MemoryType::Tensor);
+  ctx->replica_addrs = std::move(copies);
+  ReplicatedStorageInfo info;
+  info.locality = locality;
+  info.num_copies = num_copies;
+  info.copy_device_bytes = copy_device_bytes;
+  info.core_to_replica = std::move(core_to_replica);
+  ctx->replication = std::move(info);
+  void* ctx_void = static_cast<void*>(ctx);
+  SpyreAllocator::instance().recordAlloc(actual_nbytes, ctx_void, device_id,
+                                         flex::MemoryType::Tensor);
+  return c10::DataPtr(ctx_void, ctx_void, &ReportAndDelete, curr_device);
+}
+
+const char* replica_locality_name(ReplicaLocality locality) {
+  switch (locality) {
+    case ReplicaLocality::kUnified:
+      return "unified";
+    case ReplicaLocality::kHbmGroup:
+      return "hbm_group";
+    case ReplicaLocality::kCore:
+      return "core";
+  }
+  TORCH_CHECK(false, "unknown replica locality ", static_cast<int>(locality));
+  return "";  // unreachable
+}
+
 void SpyreAllocator::ReportAndDelete(void* ctx_void) {
   if (!ctx_void) {
     return;
   }
   auto* ctx = static_cast<SharedOwnerCtx*>(ctx_void);
+  // What allocate*() recorded: a localized replica's composite_addr views
+  // only copy 0, so count its copies instead.
   size_t nbytes = ctx->composite_addr.total_size();
+  if (!ctx->replica_addrs.empty()) {
+    nbytes = 0;
+    for (const auto& copy : ctx->replica_addrs) nbytes += copy.total_size();
+  }
 
   SpyreAllocator::instance().recordRelease(nbytes, static_cast<void*>(ctx),
                                            ctx->device_id, ctx->memory_type);

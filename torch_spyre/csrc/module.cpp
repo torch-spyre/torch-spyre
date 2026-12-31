@@ -42,6 +42,7 @@
 #include <variant>
 #include <vector>
 
+#include "core_domain_map.h"
 #include "job_plan.h"
 #include "kernel_provenance_registry.h"
 #include "layout_guard.h"
@@ -1030,7 +1031,8 @@ PYBIND11_MODULE(_C, m) {
   py::enum_<spyre::SymbolicArgKind>(m, "SymbolicArgKind")
       .value("kAddress", spyre::SymbolicArgKind::kAddress)
       .value("kDimension", spyre::SymbolicArgKind::kDimension)
-      .value("kShardAddress", spyre::SymbolicArgKind::kShardAddress);
+      .value("kShardAddress", spyre::SymbolicArgKind::kShardAddress)
+      .value("kReplicaAddress", spyre::SymbolicArgKind::kReplicaAddress);
 
   py::class_<spyre::SymbolicArg>(m, "SymbolicArg")
       .def(py::init([](spyre::SymbolicArgKind kind, int64_t tensor_id,
@@ -1152,7 +1154,8 @@ PYBIND11_MODULE(_C, m) {
         values.reserve(resolved.size());
         for (const auto& host_arg : resolved) {
           // A slot holds an address or a size (a kDimension slot, and a
-          // kShardAddress slot already resolved to a device address), so read
+          // kShardAddress or kReplicaAddress slot already resolved to a
+          // device address), so read
           // whichever alternative is there rather than naming one: naming the
           // other kind throws.
           if (const auto* size = std::get_if<int64_t>(&host_arg)) {
@@ -1248,6 +1251,116 @@ PYBIND11_MODULE(_C, m) {
   m.def("_spyre_is_replicated", &spyre::spyre_is_replicated, py::arg("tensor"),
         "Whether a tensor's storage carries the Replicate() placement.");
   m.def(
+      "_spyre_replication_signature",
+      [](const at::Tensor& tensor) -> py::object {
+        // Called on every guard evaluation (_sharding_key), so it reads the
+        // record only: no Python dict, no region lookup.
+        const spyre::ReplicatedStorageInfo* info =
+            spyre::replication_of(tensor);
+        if (info == nullptr) return py::none();
+        py::object core_map = py::none();
+        if (!info->core_to_replica.empty()) {
+          core_map = py::tuple(py::cast(info->core_to_replica));
+        }
+        return py::make_tuple(spyre::replica_locality_name(info->locality),
+                              info->num_copies, core_map);
+      },
+      py::arg("tensor"),
+      "Address-free (locality, num_copies, core_to_replica) of a "
+      "Replicate() tensor, or None.");
+  m.def(
+      "_spyre_replication_info",
+      [](const at::Tensor& tensor) {
+        const spyre::ReplicatedStorageInfo* info =
+            spyre::replication_of(tensor);
+        TORCH_CHECK(info != nullptr, "expected a Replicate() Spyre tensor");
+        auto* ctx = static_cast<spyre::SharedOwnerCtx*>(
+            tensor.storage().data_ptr().get_context());
+        py::dict result;
+        result["locality"] = spyre::replica_locality_name(info->locality);
+        result["num_copies"] = info->num_copies;
+        result["copy_device_bytes"] = info->copy_device_bytes;
+        result["global_shape"] = info->global_shape;
+        result["core_to_replica"] = info->core_to_replica;
+        py::list copies;
+        if (ctx->replica_addrs.empty()) {
+          // A unified replica is one ordinary allocation, which Flex may
+          // place as several chunks: only its total is reported.
+          py::dict copy;
+          copy["replica_ordinal"] = 0;
+          copy["size_bytes"] =
+              static_cast<uint64_t>(ctx->composite_addr.total_size());
+          copy["is_device_addressable"] = true;
+          copies.append(copy);
+          result["total_bytes"] =
+              static_cast<uint64_t>(ctx->composite_addr.total_size());
+          result["copies"] = copies;
+          return result;
+        }
+        // A localized replica: the copy table is indexed by replica ordinal.
+        // Physical placement is read from the live region map, as for
+        // shards; is_device_addressable holds by construction (plain
+        // per-copy allocations).
+        const auto& regions = flex::RuntimeContext::getInstance()
+                                  ->getAllocator()
+                                  ->getIdToRegionMap();
+        uint64_t total_bytes = 0;
+        for (size_t k = 0; k < ctx->replica_addrs.size(); ++k) {
+          const flex::Chunk& chunk = ctx->replica_addrs[k].chunks()[0];
+          auto region_it = regions.find(chunk.addr.region_id);
+          TORCH_CHECK(region_it != regions.end(), "replica copy ", k,
+                      " references unknown region ", chunk.addr.region_id);
+          const flex::MemoryRegion* region = region_it->second;
+          py::dict copy;
+          copy["replica_ordinal"] = k;
+          copy["physical_domain_id"] = region->domainId();
+          copy["region_id"] = region->regionId();
+          copy["segment_id"] = region->hardwareId();
+          copy["segment_offset_bytes"] = chunk.addr.offset;
+          copy["size_bytes"] = static_cast<uint64_t>(chunk.size);
+          copy["is_device_addressable"] = true;
+          copies.append(copy);
+          total_bytes += static_cast<uint64_t>(chunk.size);
+        }
+        result["total_bytes"] = total_bytes;
+        result["copies"] = copies;
+        return result;
+      },
+      py::arg("tensor"),
+      "Address-free Replicate() record and per-copy placement receipt.");
+  m.def(
+      "_spyre_empty_replicated",
+      [](std::vector<int64_t> size, c10::ScalarType dtype,
+         const std::string& locality, int64_t num_cores,
+         std::optional<c10::Device> device) {
+        spyre::ReplicaLocality kind;
+        if (locality == "hbm_group") {
+          kind = spyre::ReplicaLocality::kHbmGroup;
+        } else if (locality == "core") {
+          kind = spyre::ReplicaLocality::kCore;
+        } else {
+          TORCH_CHECK(false,
+                      "_spyre_empty_replicated allocates 'hbm_group' or "
+                      "'core' replicas, got '",
+                      locality, "'");
+        }
+        return spyre::spyre_empty_replicated(size, dtype, kind, num_cores,
+                                             device);
+      },
+      py::arg("size"), py::arg("dtype"), py::arg("locality"),
+      py::arg("num_cores"), py::arg("device") = std::nullopt,
+      "Allocate an uninitialized per-core or per-HBM-group replica.");
+  // Readback only. The device view of one copy stays internal to C++: handed
+  // to Python it would be an ordinary unified tensor, and a write through it
+  // would update that copy alone.
+  m.def(
+      "_spyre_replica_to_cpu",
+      [](const at::Tensor& replicated, int64_t replica_index) {
+        return spyre::spyre_replica_view(replicated, replica_index).cpu();
+      },
+      py::arg("replicated"), py::arg("replica_index"),
+      "Copy one copy of a per-core or per-HBM-group replica to the CPU.");
+  m.def(
       "_spyre_sharding_info",
       [](const at::Tensor& tensor) {
         TORCH_CHECK(spyre::spyre_is_sharded(tensor),
@@ -1304,6 +1417,34 @@ PYBIND11_MODULE(_C, m) {
         return allocator->topology().numDomains();
       },
       "Number of memory domains in the Flex device topology.");
+  m.def(
+      "core_affinity", []() { return spyre::core_affinity(); },
+      "The core-to-domain table shards and localized replicas are placed by: "
+      "memory domain id -> the cores local to it (the shape of Flex's "
+      "MemoryDomain::core_affinity). A temporary copy of Flex's real 1p5 "
+      "table, used because Flex cannot report it on emulated and VF devices. "
+      "Needs no runtime.");
+  m.def(
+      "core_domain_map",
+      [](uint32_t num_cores,
+         const std::optional<spyre::CoreAffinity>& affinity) {
+        // An unusable table or core count throws std::invalid_argument,
+        // which pybind11 raises as ValueError.
+        const spyre::CoreDomainMap map =
+            affinity ? spyre::build_core_domain_map(*affinity, num_cores)
+                     : spyre::core_domain_map(num_cores);
+        py::dict result;
+        result["core_to_domain"] = map.core_to_domain;
+        result["domains"] = map.domains;
+        result["core_to_group"] = map.core_to_group;
+        return result;
+      },
+      py::arg("num_cores"), py::arg("core_affinity") = std::nullopt,
+      "Where shards and localized replicas of num_cores cores are placed: the "
+      "home (logical) memory domain of each core, the distinct home domains "
+      "(one 'hbm_group' copy each) and the copy each core reads. Derived from "
+      "core_affinity, or from the table of core_affinity() when omitted. "
+      "Needs no runtime.");
 
   // Allocator statistics functions
   m.def(

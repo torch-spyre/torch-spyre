@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "module.h"
 #include "spyre_allocator.h"
@@ -42,14 +43,19 @@
 namespace spyre {
 namespace {
 
-// _sharding_key's tuple: ("replicate", 1) for a Replicate()-tagged tensor,
-// which is never sharded, else (shard_dim, num_shards, shard_device_bytes).
+// _sharding_key's tuple: ("replicate", locality, copies, core_to_replica) for
+// a Replicate() tensor, which is never sharded, else
+// (shard_dim, num_shards, shard_device_bytes). The replica copy topology is
+// part of the key, so a one-copy, per-HBM-group and per-core replica never
+// share a compiled graph.
 struct ShardingKey {
   bool replicated = false;
+  ReplicaLocality locality = ReplicaLocality::kUnified;
+  uint32_t num_copies = 0;
+  std::vector<uint32_t> core_to_replica;
   int64_t shard_dim = 0;
   uint32_t num_shards = 0;
   uint64_t shard_device_bytes = 0;
-  bool operator==(const ShardingKey&) const = default;
 };
 
 using ReservedDims = std::optional<std::map<int64_t, ReservedDimInfo>>;
@@ -62,8 +68,11 @@ const SpyreTensorImpl* spyre_impl(const at::Tensor& tensor) {
 }
 
 std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
-  if (spyre_is_replicated(tensor)) {
-    return ShardingKey{.replicated = true};
+  if (const ReplicatedStorageInfo* replication = replication_of(tensor)) {
+    return ShardingKey{.replicated = true,
+                       .locality = replication->locality,
+                       .num_copies = replication->num_copies,
+                       .core_to_replica = replication->core_to_replica};
   }
   if (!spyre_is_sharded(tensor)) {
     return std::nullopt;
@@ -74,6 +83,31 @@ std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
   return ShardingKey{.shard_dim = info.shard_dim,
                      .num_shards = info.num_shards,
                      .shard_device_bytes = info.shard_device_bytes};
+}
+
+// sharding_key(tensor) == key, read off the tensor's storage record in place.
+// A guard runs on every call of a compiled graph, and building the live key
+// would copy a replica's core_to_replica each time. Only the fields
+// sharding_key() sets for the tensor's kind are compared: the others are
+// default in any key it builds.
+bool sharding_matches(const std::optional<ShardingKey>& key,
+                      const at::Tensor& tensor) {
+  if (const ReplicatedStorageInfo* replication = replication_of(tensor)) {
+    return key.has_value() && key->replicated &&
+           key->locality == replication->locality &&
+           key->num_copies == replication->num_copies &&
+           key->core_to_replica == replication->core_to_replica;
+  }
+  if (!spyre_is_sharded(tensor)) {
+    return !key.has_value();
+  }
+  const auto* ctx = static_cast<const SharedOwnerCtx*>(
+      tensor.storage().data_ptr().get_context());
+  const auto& info = *ctx->sharding;
+  return key.has_value() && !key->replicated &&
+         key->shard_dim == info.shard_dim &&
+         key->num_shards == info.num_shards &&
+         key->shard_device_bytes == info.shard_device_bytes;
 }
 
 class LayoutGuard {
@@ -97,7 +131,7 @@ class LayoutGuard {
     const SpyreTensorImpl* impl = spyre_impl(tensor);
     return impl != nullptr && impl->spyre_layout == layout_ &&
            tensor.storage_offset() == storage_offset_ &&
-           sharding_key(tensor) == sharding_ && same_reservation(*impl);
+           sharding_matches(sharding_, tensor) && same_reservation(*impl);
   }
 
   // The text the Python lambda's verbose code part used to carry.
@@ -106,7 +140,20 @@ class LayoutGuard {
     out << layout_.toString() << " and storage_offset == " << storage_offset_
         << " and sharding == ";
     if (sharding_.has_value() && sharding_->replicated) {
-      out << "('replicate', 1)";
+      out << "('replicate', '" << replica_locality_name(sharding_->locality)
+          << "', " << sharding_->num_copies << ", ";
+      if (sharding_->core_to_replica.empty()) {
+        out << "None";
+      } else {
+        const char* sep = "";
+        out << "(";
+        for (uint32_t copy : sharding_->core_to_replica) {
+          out << sep << copy;
+          sep = ", ";
+        }
+        out << ")";
+      }
+      out << ")";
     } else if (sharding_.has_value()) {
       out << "(" << sharding_->shard_dim << ", " << sharding_->num_shards
           << ", " << sharding_->shard_device_bytes << ")";
