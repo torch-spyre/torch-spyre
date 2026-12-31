@@ -3744,6 +3744,7 @@ def _first_max_index_chunked(
     largest: bool,
     nan_first: bool = True,
     own_buffer: bool = False,
+    dense: bool = False,
 ) -> torch.Tensor:
     """Index of the largest (or smallest) element along ``dim``, in keepdim shape.
 
@@ -3760,6 +3761,9 @@ def _first_max_index_chunked(
     The tail, the fewer than ``chunks`` elements left over, is ranked by one k=1
     topk and wins only with a larger value, or a NaN the head lacks, as ties go
     to the lowest index.
+
+    ``dense`` says ``x`` is contiguous at offset 0, so its strides are not read: a
+    ``for_each_tile`` body that Dynamo traces (the eager path) cannot read them.
 
     ``own_buffer`` says ``x`` was just written to a buffer of its own (by a copy),
     so its head needs no copy of its own for a slice along the last dim.
@@ -3785,7 +3789,7 @@ def _first_max_index_chunked(
                 f"{FP16_TOPK_MAX_DIM * chunks + chunks - 1} elements, only a "
                 f"multiple of {chunks} is supported"
             )
-        if x.storage_offset() != 0 or not x.is_contiguous():
+        if not dense and (x.storage_offset() != 0 or not x.is_contiguous()):
             x = torch.ops.spyre.copy(x)
         x = _key_for_upcast(x, largest, nan_first).to(torch.float32)
         largest, nan_first = True, False
@@ -3798,8 +3802,8 @@ def _first_max_index_chunked(
     if (
         sliced_off_stick
         or sliced_input
-        or x.storage_offset() != 0
-        or not x.is_contiguous()
+        or not dense
+        and (x.storage_offset() != 0 or not x.is_contiguous())
     ):
         # TODO(#6738): view the head in place once a reshape of a slice reads the
         # right elements. A reshape of a slice can read them from the wrong place:
@@ -3882,6 +3886,75 @@ def _flat_first_max_index_2d(
         x = x.to(torch.float32)
     index, _, _ = _first_max_index_of_chunk_view(x, 0, largest, nan_first, hint_dtype)
     return _index_in_dtype(index, dtype)
+
+
+# Bytes live at once while ranking a row, per byte of the row in float32: the rank key
+# and the chunk view next to the input. Measured on fp32 rows of 65,536 to 262,144: a
+# tile spills when its rows pass about a third of the LX budget, and ranking it then
+# costs several times more per row.
+_ARG_REDUCE_LIVE_BYTES_PER_ROW_BYTE = 3
+
+# Fewest rows per step worth a loop: below it the steps cost more than the spill.
+# TODO: measure the crossover; the fewest rows per step timed is 4 (64 rows of 262,144).
+_ARG_REDUCE_MIN_TILE_ROWS = 4
+
+
+def _arg_reduce_tile_rows(input: torch.Tensor, dim: int) -> int:
+    """Rows of a 2-D ``input`` ranked per step of a row loop, or 0 to rank it whole.
+
+    The largest divisor of the rows whose live bytes fit the LX budget, as
+    :func:`_fp32_matmul_tile_rows` picks M rows; 0 when every row fits at once, or
+    when the divisor is too small to be worth the steps.
+    """
+    if input.dim() != 2 or dim % 2 != 1:
+        # TODO: tile the rows of a higher-rank input, as [B, L, V] logits.
+        return 0
+    if input.dtype != torch.float32:
+        # TODO: tile float16/bfloat16 rows once their live bytes are measured.
+        return 0
+    rows, elements = input.shape
+    if not isinstance(rows, int) or not isinstance(elements, int):
+        return 0
+    if elements <= _ARG_REDUCE_CHUNKS:
+        return 0
+    row_bytes = elements * torch.float32.itemsize * _ARG_REDUCE_LIVE_BYTES_PER_ROW_BYTE
+    max_rows = _sdpa_lx_budget_bytes() * config.sencores // row_bytes
+    if rows <= max_rows:
+        return 0
+    tile = next(t for t in range(max(1, max_rows), 0, -1) if rows % t == 0)
+    return tile if tile >= _ARG_REDUCE_MIN_TILE_ROWS else 0
+
+
+def _arg_reduce_row_tiles(
+    input: torch.Tensor,
+    dim: int,
+    keepdim: bool,
+    largest: bool,
+    dtype: torch.dtype,
+    nan_first: bool,
+    tile_rows: int,
+) -> torch.Tensor:
+    """``_arg_reduce`` of a 2-D ``input`` over its last dim, ``tile_rows`` rows per step.
+
+    Each step ranks rows few enough for its intermediates to stay in LX. The index
+    stays a float through the loop and is converted once after it.
+    """
+    # The rows may be a reshape merging dims that the device lays out apart
+    # (logits.view(-1, v) of [b, l, v]); a tile advance cannot carry across them. A
+    # copy gives the rows a device dim of their own, and makes every tile dense.
+    # TODO(#7275): drop the copy once a tile loop can advance over a merged dim.
+    input = torch.ops.spyre.copy(input)
+
+    def step(_, tiles):
+        return None, _first_max_index_chunked(
+            tiles[0], dim, largest, nan_first, dense=True
+        )
+
+    _, index = for_each_tile(step, (input,), dims=(0,), tile_size=tile_rows, out_dim=0)
+    index = _index_in_dtype(index, dtype)
+    if keepdim:
+        return index
+    return index.squeeze(dim)
 
 
 def _arg_reduce(
@@ -3972,6 +4045,12 @@ def _arg_reduce(
         raise Unsupported(
             f"argmax/argmin over a dim of {input.shape[dim]} elements returning "
             f"{dtype}: its index is exact only up to {limit}"
+        )
+
+    tile_rows = _arg_reduce_tile_rows(input, dim)
+    if tile_rows:
+        return _arg_reduce_row_tiles(
+            input, dim, keepdim, largest, dtype, nan_first, tile_rows
         )
 
     chunked = input.shape[dim] > _ARG_REDUCE_CHUNKS
