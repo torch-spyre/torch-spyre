@@ -32,10 +32,15 @@ from torch._inductor.ir import (
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
+from torch_spyre._C import (
+    ElementArrangement,
+    SpyreTensorLayout,
+    get_device_size_in_bytes,
+)
 from .constants import (
     RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    STAGGERED_EAS,
 )
 from .loop_node import all_ops
 from .pass_utils import (
@@ -46,6 +51,14 @@ from .pass_utils import (
 )
 
 INF = math.inf
+# Added to a restickify of a staggered input that compute_restickify_needed
+# refuses, so that the planner takes one only where every other plan is
+# infeasible. Such a restickify needs a shuffle to STANDARD first, which the byte
+# cost does not count, and a plan built around it can be slower than the one it
+# displaces. The constant exceeds the byte cost of any whole graph, yet leaves
+# those costs resolvable when two plans both pay it.
+# TODO(#7231): price the shuffle instead, so the planner can weigh it.
+STAGGERED_RESTICKIFY_COST = 1e15
 
 logger = get_inductor_logger("optimize_restickify")
 
@@ -135,7 +148,9 @@ class EdgeCostMap:
         Cost is 0 if stick-compatible, the larger of the input and restickify-target
         device sizes in bytes, each weighted by its device dtype
         (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16 per byte)
-        if restickifiable, or INF if infeasible.
+        if restickifiable, plus STAGGERED_RESTICKIFY_COST for a staggered input
+        compute_restickify_needed refuses,
+        or INF if infeasible.
         _layout stores:
           None               — compatible, no restickify needed
           INFEASIBLE         — restickify needed but compute_restickify_target_layout returned None
@@ -144,6 +159,23 @@ class EdgeCostMap:
         needed, tgt = compute_restickify_needed(
             in_stl, self._dep_layout, self.dep, target_stl, self._target_dep, self._op
         )
+        # A restickify moves each element as if its stick were in STANDARD order,
+        # so compute_restickify_needed refuses most staggered inputs. Such an input
+        # can still be restickified: insert_ea_shuffle shuffles it back to STANDARD
+        # first (restickify_requires_STANDARD), so the edge is planned as the
+        # STANDARD layout of the same shape, at the last-resort cost.
+        last_resort = (
+            needed and tgt is None and in_stl.element_arrangement in STAGGERED_EAS
+        )
+        if last_resort:
+            needed, tgt = compute_restickify_needed(
+                in_stl.with_element_arrangement(ElementArrangement.STANDARD),
+                self._dep_layout,
+                self.dep,
+                target_stl,
+                self._target_dep,
+                self._op,
+            )
         if not needed and self._forbidden_stick_sym is not None:
             stick_expr = device_coordinates(in_stl, self.dep, None)[-1]
             if self._forbidden_stick_sym in stick_expr.free_symbols:
@@ -184,6 +216,8 @@ class EdgeCostMap:
             # A restickify reads the input and writes the target, so the larger of
             # the two bounds its cost: a padded target costs more than its input.
             cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
+            if last_resort:
+                cost += STAGGERED_RESTICKIFY_COST
             self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 

@@ -2046,6 +2046,93 @@ def test_size1_restickify_target_is_feasible_from_a_staggered_input():
     assert guard(edge_map, staggered_stl, tgt, target_stl)
 
 
+# (id, host dtype, device cast): an fp16 -> fp32 cast on device leaves its result
+# DL16_TO_FP32, an fp32 -> fp16 cast FP32_TO_DL16.
+STAGGERED_CASTS = [
+    ("dl16_to_fp32", torch.float16, torch.float32),
+    ("fp32_to_dl16", torch.float32, torch.float16),
+]
+
+
+@pytest.mark.parametrize("cols", [8, 128])
+@pytest.mark.parametrize(
+    "host_dtype, device_dtype",
+    [c[1:] for c in STAGGERED_CASTS],
+    ids=[c[0] for c in STAGGERED_CASTS],
+)
+def test_restickify_of_a_staggered_input_keeps_its_values(
+    host_dtype, device_dtype, cols
+):
+    """A staggered graph input is restickified, and the topk over it is right.
+
+    ``topk`` over the last dim of a [4, cols] input moves the stick onto the rows,
+    which needs a restickify of the input. The input is cast on device before the
+    compile, so it arrives staggered. The restickify edge is planned as from the
+    STANDARD layout of the same shape, at the last-resort cost, and the input is
+    shuffled to STANDARD first, so the stagger is not dropped. Every value is
+    different and exact in DLFloat16, so the comparison is exact.
+    """
+    from torch._inductor.utils import fresh_cache
+
+    edge_cost_map = _optimize_restickify.EdgeCostMap
+    compute = edge_cost_map._compute_and_cache_cost
+    last_resort_edges = []
+
+    def recording(self, in_stl, target_stl):
+        compute(self, in_stl, target_stl)
+        cost = self._cost[in_stl][target_stl]
+        if _optimize_restickify.STAGGERED_RESTICKIFY_COST <= cost < math.inf:
+            last_resort_edges.append((in_stl.element_arrangement.name, cost))
+
+    def fn(x):
+        values, ids = torch.topk(x, 2)
+        return values, ids.to(torch.int64)
+
+    g = torch.Generator().manual_seed(cols)
+    rows = torch.stack([torch.randperm(cols, generator=g) for _ in range(4)])
+    x = (rows / 64).to(host_dtype)
+    x_dev = x.to(DEVICE).to(device_dtype)
+    torch._dynamo.reset()
+    with (
+        fresh_cache(),
+        patch.object(edge_cost_map, "_compute_and_cache_cost", recording),
+    ):
+        values, ids = _compile_and_run(fn, [x_dev], DEVICE)
+
+    ref_values, ref_ids = torch.topk(x.to(device_dtype), 2)
+    assert torch.equal(values, ref_values)
+    assert torch.equal(ids, ref_ids)
+    assert last_resort_edges
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_staggered_where_output_converts_to_the_input_layout(dtype):
+    """A staggered ``where`` output converts to the default layout of its input.
+
+    An int32 compare runs in fp32 and is cast down, so the mask is staggered
+    (``FP32_TO_DL16``) and the ``where`` keeps that order. Converting the output
+    to the layout of ``x`` moves the stick from dim 1 to dim 2, a restickify of
+    a staggered input with no other plan (#7501). Every value is a small
+    integer, exact in DLFloat16 and bfloat16.
+    """
+    torch._dynamo.reset()
+    x = torch.randint(1, 64, (1, 64, 2304), generator=torch.Generator().manual_seed(0))
+    x = x.to(dtype)
+    ids = torch.tensor([[0, 1023, 1024, 2047]], dtype=torch.int32).repeat(1, 16)
+    scale = torch.tensor(2.0, dtype=dtype)
+
+    def fn(x, ids, scale):
+        return torch.where((ids < 1024).unsqueeze(-1), x * scale, 0.0)
+
+    x_dev = x.to(DEVICE)
+    with torch.inference_mode():
+        out = torch.compile(fn, fullgraph=True, dynamic=False)(
+            x_dev, ids.to(DEVICE), scale.to(DEVICE)
+        )
+        converted = out.to(device_layout=x_dev.device_tensor_layout()).cpu()
+    assert torch.equal(converted, fn(x, ids, scale))
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:

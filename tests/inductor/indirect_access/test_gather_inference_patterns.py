@@ -53,9 +53,9 @@ _GATHER_STICK_MISMATCH = (
     "(the issue reported an 'op_spec has 3 args' abort, then a 'cannot re-tile' error).",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
-_CAST_STICK_INCOMPATIBLE = rejection(
-    5856,
-    "Eager topk of an fp16 tensor cast to fp32 on device: the topk reduction of the small fp32 tensor raises 'no mechanism to resolve stick incompatibility'.",
+_WEIGHTED_STICK_INCOMPATIBLE_EAGER = rejection(
+    6390,
+    "Eager gather followed by a broadcast multiply by a size-1-last-dim tensor: the multiply raises 'no mechanism to resolve stick incompatibility'.",
     r"no mechanism to resolve stick incompatibility",
 )
 _WEIGHTED_NO_LAYOUT = rejection(
@@ -463,8 +463,6 @@ class TestGatherInferencePatternsEagerCompile:
 
     def test_topk_moe_routing_top1(self, execution_mode):
         """MoE top-1 routing: softmax → topk(1) → index → gather expert weights."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STICK_INCOMPATIBLE)
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 64, 32), differentiation="topk01", dtype=torch.float16
@@ -485,8 +483,6 @@ class TestGatherInferencePatternsEagerCompile:
 
     def test_topk_moe_routing_top2(self, execution_mode):
         """MoE top-2 routing: topk(2) flattened → gather 2 experts per token."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STICK_INCOMPATIBLE)
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 32, 64), differentiation="topk02", dtype=torch.float16
@@ -506,11 +502,10 @@ class TestGatherInferencePatternsEagerCompile:
     @gap_one_core
     def test_topk_moe_weighted_routing(self, execution_mode):
         """MoE top-2 weighted: topk scores × gathered expert outputs → weighted sum."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6390
         _xfail_existing(
             execution_mode,
-            eager=_CAST_STICK_INCOMPATIBLE,
+            eager=_WEIGHTED_STICK_INCOMPATIBLE_EAGER,
             compiled=_WEIGHTED_NO_LAYOUT,
         )
         n_experts = 8
