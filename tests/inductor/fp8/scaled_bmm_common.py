@@ -554,6 +554,7 @@ class _KnownFailure(NamedTuple):
 
 
 _SCHEDULER_FAILURE = "sbf-run-scheduler-on-sdsc: failed on program"
+_WORK_DIVISION_LOST = "cannot be preserved when splitting it into"
 _NO_STICK_MECHANISM = "no mechanism to resolve stick incompatibility"
 _OUTSIDE_BOUND = "elements outside"
 
@@ -633,9 +634,11 @@ _KNOWN_FAILURES = [
         "test_padded_inputs",
         r"pad_n_3d_moe_bmm_as_captured_8x2816x704x1-cores\d+",
         InductorError,
-        _SCHEDULER_FAILURE,
+        _WORK_DIVISION_LOST,
         "#6079: [fp8] scaled_bmm: compilation fails when the contraction K is "
-        "not a multiple of 128 (now in the scheduler, after layout planning)",
+        "not a multiple of 128 (now in align_tensors: the planned 3-way split of "
+        "c1 does not divide its 704 elements, so the work division cannot be "
+        "preserved)",
     ),
 ]
 
