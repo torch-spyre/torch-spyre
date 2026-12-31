@@ -459,7 +459,7 @@ need a new allocation and a new layout, and a compiled graph would see a layout
 change and recompile.
 
 The `dynamic=` argument of `to()` avoids this by reserving the device buffer at
-the **maximum** size of its first dimension, up front. This is the allocation
+the **maximum** size of one dimension, up front. This is the allocation
 half of dynamic-shape support: it keeps the buffer and the device layout fixed
 across sizes. The compile half is a `for_each_tile` loop over the declared
 dimension, which is built once for the whole range and runs for the current size
@@ -473,7 +473,7 @@ y = x.to("spyre", dynamic={0: {"min": 70, "max": 630, "granularity": 70}})
 print(y.shape)  # torch.Size([560, 1024])
 ```
 
-The argument maps the dimension (currently always `0`) to its declaration:
+The argument maps the dimension (any one but the innermost) to its declaration:
 
 - `max` (required): the largest size the dimension may ever have. The buffer and
   the device layout are sized for it.
@@ -482,7 +482,7 @@ The argument maps the dimension (currently always `0`) to its declaration:
   `max` must be a multiple of it too.
 
 The call allocates the buffer and device layout for `max` and copies the real
-data into the front of the buffer. The tensor still reports its real shape
+data into the buffer. The tensor still reports its real shape
 (`560` above, not `630`), and `torch._dynamo.mark_dynamic` is applied to the
 dimension, so `torch.compile` treats it as symbolic from the first trace. The
 `min`/`max` range itself is not passed to Dynamo; it is enforced when the tensor
@@ -508,7 +508,8 @@ stay the same, otherwise `resize_` raises.
 
 #### Declaring with an explicit device layout
 
-`dynamic=` can be combined with `device_layout=`. The layout then describes the
+`dynamic=` can be combined with `device_layout=`. Only dimension 0 can be
+declared this way. The layout then describes the
 reserved buffer, so it is the layout of the tensor at `max`, not at its current
 size:
 
@@ -604,13 +605,17 @@ about 15 ms with the derived layout.
   host before the transfer); a non-default `memory_format` is rejected.
   `non_blocking=True` returns before the transfer completes (see "Non-blocking
   host-to-device copies" in the runtime docs).
-- Only dimension 0, the outermost dimension, can be reserved, and only one
-  dimension per tensor. Negative dimensions are accepted if they resolve to
-  dimension 0 (`-2` on a 2-D tensor). Reserving any other dimension raises an
-  error: padding it changes the host stride of every dimension outside it, which
-  the host-to-device copy does not handle. This also covers the innermost (stick)
-  dimension, which additionally changes the `stride_map` of every outer
-  dimension.
+- Only one dimension per tensor can be reserved, and not the innermost (stick)
+  one, so a 1-D tensor cannot be declared. Negative dimensions are accepted.
+- Reserving a dimension other than 0 makes the layout disagree with the tensor's
+  strides below `max`, for every dimension outside it. For `[B, L, H]` with `L`
+  declared, the layout's `stride_map` has `max * H` for `B` at every size, while
+  `y.stride(0)` is `L * H`.
+  `torch_spyre._C.get_layout_in_current_strides(y)` returns the layout in the
+  tensor's current strides. Two things are refused for such a tensor: an
+  explicit `device_layout=`, and a copy from the host into a view of it (copy
+  the whole tensor instead). A copy out of a view goes through the whole tensor.
+  `resize_` keeps each row at its `(b, l)` position, not in flat order.
 - The declaration must be valid: `min`, `max` and `granularity` are positive
   integers, `min <= max`, and `max` is a multiple of `granularity`.
 - `min` must be at least `min_reserved_dim_size` (default 8), and
@@ -730,8 +735,8 @@ is refused with an error naming the symbol. The declaration bounds the index
 values by the maximum, not by the pool's current size, so an index at or past
 the current size reads whatever the reserved rows hold at that moment and no
 error is raised. Keeping every index below the current size is the caller's
-contract. Only one declared dimension per pool is supported, since a tensor
-declares only dimension 0 today (see the reservation rules above).
+contract. A pool can have one declared dimension, and it has to be dimension 0:
+a pool declared on another dimension has not been tested.
 
 #### A trip count read on the device: `active_count`
 
@@ -817,9 +822,20 @@ size and strides. A view that changes any of them (`t()`, a `view()` to another
 shape, a slice such as `x[1:]`) has no valid reservation: `get_reserved_dims`
 returns `None`. If a reserved tensor is reshaped in place (`t_()`, `squeeze_()`,
 `unsqueeze_()`, `as_strided_()`), or you call `resize_` on a view that changed
-the geometry (`x[1:].resize_(...)`, `x.view(280, 2048).resize_(...)`), its
-reservation is no longer valid: `resize_` raises an error instead of resizing
-the wrong axis.
+the geometry (`x[1:].resize_(...)`, `x.view(280, 2048).resize_(...)`,
+`x.unfold(0, 70, 70).resize_(...)`), its reservation is no longer valid:
+`resize_` raises an error instead of resizing the wrong axis.
+
+A view in a different device layout (`as_strided_with_layout` or
+`reinterpret_tensor_with_layout` with a layout other than the tensor's own)
+reads the same bytes through another layout, so it cannot show a reserved
+tensor's data. Creating one from a reserved tensor raises an error, and so does
+replacing a reserved tensor's layout with `set_spyre_tensor_layout`. For the
+same reason, `torch.compile` refuses a graph that would have to change the
+layout of a reserved input (for example, an in-place write into it that starts
+mid-stick, such as `x[..., 32:96].copy_(y)`). It refuses at compile time, before
+any kernel writes to the tensor. This applies to the declared tensor and to any
+`detach()` or view of it.
 
 A view or `detach()` result is a new tensor object, so it does not carry the
 `torch._dynamo.mark_dynamic` that `to(dynamic=...)` placed on the original.

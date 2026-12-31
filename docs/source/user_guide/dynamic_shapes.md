@@ -1,7 +1,7 @@
 # Dynamic Shapes
 
-One compiled graph and one device program can serve a tensor whose first
-dimension changes size from call to call: the number of rows, tokens, pages or
+One compiled graph and one device program can serve a tensor with one dimension
+that changes size from call to call: the number of rows, tokens, pages or
 tiles. Two things make that work:
 
 1. **Declare** the range on the tensor when it is moved to the device, with
@@ -136,6 +136,52 @@ avg = compiled_mean(y, count)
 ```
 
 Keeping `count` in step with the tensor's size is the caller's job.
+
+## Declaring a Dimension Other Than the First
+
+Any one dimension except the innermost (the stick dimension) can be declared,
+such as the sequence length of a `[batch, L, hidden]` tensor or of a
+`[batch, heads, L, head_dim]` KV cache:
+
+```python
+SPEC = {"min": 2 * G, "max": 8 * G, "granularity": G}
+
+
+def sum_of_tiles(x):                    # x: [B, L, H], L declared
+    ...                                 # torch._check on x.shape[1]
+
+    def body(acc, tiles):
+        (tile,) = tiles                 # [B, G, H]
+        return acc + tile, None
+
+    init = torch.zeros((B, G, H), dtype=x.dtype, device=x.device)
+    acc, _ = for_each_tile(body, (x,), dims=(1,), tile_size=G, init=init)
+    return acc
+
+
+y = host.to("spyre", dynamic={1: SPEC})
+```
+
+Three rules are particular to it:
+
+- **The declared `min` has to be at least two tiles**, and the function has to be
+  called with at least two. With one tile PyTorch puts a guard on the size that
+  one graph cannot satisfy for the whole range. A smaller `min` is refused at
+  compile, with an error that names the smallest one that works. If one batch
+  (`B == 1`) is all there is, or the declared dimension is the first one, one
+  tile is fine.
+- **Copies into a view from the host are refused**, such as `y[:, :64].copy_(x)`.
+  Update the whole tensor on the host and copy it back. Copies out of a view,
+  such as `y[1].cpu()` or `y[0, 0, 0].item()`, work: the whole tensor is copied
+  and the view is taken on the host. Eager ops on a view, such as `y[1] + 1`, also
+  work.
+- **`resize_` keeps each row in place.** A row's device address does not depend
+  on the declared size, so after `y.resize_` the row at `(b, l)` holds what it
+  held before, for every `l` below both the old and the new size. This differs
+  from PyTorch's `resize_`, which keeps elements in flat order. Growing a KV cache
+  therefore keeps the rows already written.
+
+The loop's output still has the declared axis first (`out_dim=0`), see below.
 
 ## Loop Outputs
 
@@ -287,8 +333,11 @@ tile of 256.
 - A declared size of 0 (`min=0`): the device loop runs its first trip before it
   tests the count. Walk a statically empty tensor instead; `for_each_tile` runs no
   loop over zero tiles.
-- A declared dimension other than 0, or more than one declared dimension per
-  tensor.
+- More than one declared dimension per tensor, or a declared innermost (stick)
+  dimension, which includes the only dimension of a 1-D tensor.
+- For a declared dimension other than 0: an explicit `device_layout=`, and
+  copies from the host into a view
+  ([#2434](https://github.com/torch-spyre/torch-spyre/issues/2434)).
 - The declared size used as a value: in arithmetic, or as a start offset.
 - An op over the declared size outside a loop, such as `torch.cat`.
 - `out_dim` other than 0 without `out=`, and a new axis above the tile's rows in

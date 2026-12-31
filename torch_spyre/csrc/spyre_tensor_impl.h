@@ -345,10 +345,12 @@ class SpyreTensorImpl : public at::TensorImpl {
    * resizes to a smaller/larger (but still within [min, max] and a
    * multiple of granularity) concrete shape never require reallocation
    * or invalidate the compiled graph's layout guard. Scope today: at most
-   * one entry (dim 0). This field and spyre_resize_()'s guard already
-   * loop per-dim and are ready for more; spyre_empty_reserved() still
-   * takes a single scalar `dim`, so adding a second reserved dim needs a
-   * signature change there, not here. See spyre_empty_reserved() and
+   * one entry, on any dim but the innermost. Padding a dim other than 0
+   * leaves the stride_map with strides at the max; see
+   * get_layout_in_current_strides(). This field and spyre_resize_()'s guard
+   * already loop per-dim and are ready for more; spyre_empty_reserved()
+   * still takes a single scalar `dim`, so adding a second reserved dim needs
+   * a signature change there, not here. See spyre_empty_reserved() and
    * spyre_resize_() in spyre_mem.cpp.
    */
   std::map<int64_t, ReservedDimInfo> reserved_dims;
@@ -427,6 +429,16 @@ std::vector<int64_t> get_spyre_tensor_strides(const at::Tensor& tensor);
  */
 std::optional<std::map<int64_t, ReservedDimInfo>> get_reserved_dims(
     const at::Tensor& tensor);
+
+/**
+ * Whether the tensor carries a to("spyre", dynamic=...) reservation map,
+ * intact or not: true for the declared tensor and for a detach() or any view
+ * of it, which get_reserved_dims() reports as nullopt once the view no longer
+ * matches the allocation. The layout-change checks (set_spyre_tensor_layout,
+ * the view constructors) refuse on this, so a compile-time check that must
+ * agree with them reads this too. Never throws.
+ */
+bool carries_reservation(const at::Tensor& tensor);
 
 }  // namespace spyre
 

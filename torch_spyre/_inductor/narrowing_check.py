@@ -25,13 +25,20 @@ and reports the ones that reject any.
 guard: ``warn`` (default) warns and lets the compile through, ``error`` stops
 the compile, ``off`` skips the check. An unknown value falls back to ``warn``
 with a logged warning.
+
+``refuse_one_tile_minimum`` runs before the compile and catches one such split
+by its cause: a loop over a declared dim other than the outermost one, whose
+declared minimum is a single tile. It always raises, whatever the mode.
 """
 
 import os
 import warnings
 
+import torch
 from torch._guards import TracingContext
+from torch.utils._pytree import tree_leaves
 
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre.ops.warning_types import DeclaredRangeNarrowedWarning
 
@@ -141,3 +148,102 @@ def check_declared_ranges(declared):
         raise DeclaredRangeNarrowedError("\n".join(reports))
     for report in reports:
         warnings.warn(report, DeclaredRangeNarrowedWarning, stacklevel=2)
+
+
+def _expr_of(size):
+    """The sympy expression behind a SymInt, or None for a plain int."""
+    return size.node.expr if isinstance(size, torch.SymInt) else None
+
+
+def one_tile_minimum_message(count, name, contract):
+    """Why a loop of ``count`` trips needs a larger declared minimum, or None.
+
+    ``count`` is the trip count as an expression in the declared symbol ``name``
+    alone, and ``contract`` the symbol's ``(min, max, granularity)``. None when
+    the loop has two trips or more at the minimum, or when ``count`` cannot be
+    evaluated.
+    """
+    lo, hi, granularity = contract
+    (sym,) = count.free_symbols
+
+    def trips(n):
+        return int(count.xreplace({sym: n}))
+
+    try:
+        trips_at_min = trips(lo)
+        if trips_at_min >= 2:
+            return None
+        two_tiles = next(
+            (n for n in range(lo, hi + 1, granularity) if trips(n) >= 2), None
+        )
+    except (TypeError, ValueError):
+        return None
+    fix = (
+        f"Declare min={two_tiles} or more for this dimension"
+        if two_tiles is not None
+        else "Declare a min and max of at least two tiles for this dimension"
+    )
+    return (
+        f"a loop over a declared dimension (min={lo}, max={hi}, "
+        f"granularity={granularity}) that is not the outermost dimension of the "
+        f"tensor, when the declared minimum gives {trips_at_min} tile(s). With "
+        "one tile, the strides of the tiled view coincide, so PyTorch guards on "
+        "the size and one compiled graph cannot serve the whole range. "
+        f"{fix}, and call it with at least two tiles"
+    )
+
+
+def _one_tile_minimum_of(leaf, declared):
+    """The message for one scanned tensor, or None if its declaration is fine."""
+    count = _expr_of(leaf.shape[0]) if leaf.dim() else None
+    if count is None or len(count.free_symbols) != 1:
+        return None
+    (sym,) = count.free_symbols
+    if str(sym) not in declared:
+        return None
+    # A dim outside the tiled one has the declared size in its stride. A loop
+    # over the outermost dim has none, and is fine with one tile.
+    for size, stride in zip(leaf.shape[1:], leaf.stride()[1:]):
+        if isinstance(size, int) and size == 1:
+            continue
+        expr = _expr_of(stride)
+        if expr is not None and sym in expr.free_symbols:
+            return one_tile_minimum_message(count, str(sym), declared[str(sym)])
+    return None
+
+
+def refuse_one_tile_minimum(gm, declared):
+    """Refuse a loop over an inner declared dim whose minimum is one tile.
+
+    ``for_each_tile`` over L of ``[B, L, H]`` scans a view of shape
+    ``[L // T, T, B, H]``. At exactly one tile (``L == T``) the stride of the
+    tile count equals the stride of B. PyTorch's view and contiguity checks
+    compare the two, so they add a guard on L that is true at one tile and false
+    above it, and the other sizes compile a second graph. With a minimum of two
+    tiles the guard is false for every legal size.
+
+    ``gm`` is Dynamo's graph, whose ``scan`` nodes carry the scanned tensors as
+    fake tensors, and ``declared`` is what ``_declared_dims_of`` returned for it.
+
+    Raises:
+        Unsupported: the declared minimum is below two tiles.
+    """
+    if not declared:
+        return
+    for module in gm.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if node.op != "call_function" or node.target is not (
+                torch.ops.higher_order.scan
+            ):
+                continue
+            # scan(combine_fn, init, xs, additional_inputs)
+            xs = node.args[2] if len(node.args) > 2 else node.kwargs.get("xs", ())
+            for arg in tree_leaves(xs):
+                leaf = getattr(arg, "meta", {}).get("example_value")
+                if not isinstance(leaf, torch.Tensor):
+                    continue
+                message = _one_tile_minimum_of(leaf, declared)
+                if message is not None:
+                    raise Unsupported(message)
