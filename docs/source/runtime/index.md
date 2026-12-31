@@ -321,7 +321,8 @@ correction whole, as before. These also upload whole:
 - any launch when no pinned staging buffer is available
 
 `torch_spyre._C._correction_upload_stats()` reports the host-compute steps,
-the cut uploads and the bytes held and sent.
+the cut uploads, the bytes held and sent, and the steps whose stream batches
+the correction.
 
 The pinned host buffer is allocated once during `prepareKernel` and reused
 across launches. For tiled execution the same buffer cycles through every

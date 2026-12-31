@@ -730,6 +730,7 @@ struct CorrectionUploadStats {
   uint64_t prefixed = 0;    ///< uploads cut to the current trip count
   uint64_t bytes_full = 0;  ///< bytes the correction regions hold
   uint64_t bytes_sent = 0;  ///< bytes uploaded
+  uint64_t batched = 0;     ///< steps whose stream batches the correction
 };
 
 CorrectionUploadStats correction_upload_stats();

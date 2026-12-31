@@ -322,11 +322,13 @@ PYBIND11_MODULE(_C, m) {
         result["prefixed"] = stats.prefixed;
         result["bytes_full"] = stats.bytes_full;
         result["bytes_sent"] = stats.bytes_sent;
+        result["batched"] = stats.batched;
         return result;
       },
       "Process-lifetime counters of program-correction uploads: host-compute "
       "launches, uploads cut to the current trip count, bytes held by the "
-      "correction regions and bytes uploaded");
+      "correction regions, bytes uploaded and steps whose stream batches the "
+      "correction with the compute launch");
   m.def(
       "_correction_reads_inputs",
       [](const std::string& hcm_json) {
