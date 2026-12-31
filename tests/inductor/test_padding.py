@@ -823,6 +823,20 @@ class TestDomainRangeSolver(unittest.TestCase):
             domain=FiniteSet(0),
         )
 
+    def test_multi_output_reduction_returns_one_set_per_output(self) -> None:
+        for reduction_type, outputs, value in [
+            ("welford_reduce", 3, FiniteSet(0)),
+            ("welford_combine", 3, (FiniteSet(0),) * 3),
+            ("argmax_with_value", 2, FiniteSet(0)),
+            ("argmin_with_value", 2, FiniteSet(0)),
+            ("online_softmax_reduce", 2, FiniteSet(0)),
+        ]:
+            with self.subTest(reduction_type=reduction_type):
+                result = self.s.reduction(
+                    torch.float32, torch.float32, reduction_type, value
+                )
+                self.assertEqual(result, (padding._user_values(),) * outputs)
+
 
 instantiate_parametrized_tests(TestDomainRangeSolver)
 
@@ -1127,6 +1141,26 @@ class TestSetDtypeTracer(unittest.TestCase):
             {"x": (FiniteSet(0), torch.float16)},
         )
         self.assertEqual(r, SetDtype(S.Reals, torch.float32))
+
+    def test_welford_reduction_returns_tuple_of_output_sets(self) -> None:
+        # MultiOutputReduction.store_reduction indexes the result of
+        # ops.reduction; collapsing the three outputs to one Set makes
+        # ops.reduction return an OpsValue instead of a tuple.
+        tracer = SetDtypeTracer(_FixedLoadSolver({"x": FiniteSet(0)}))
+        with (
+            V.set_graph_handler(_DtypeGraph({"x": torch.float32})),
+            V.set_ops_handler(tracer),
+        ):
+            values = ops.reduction(
+                torch.float32,
+                torch.float32,
+                "welford_reduce",
+                self._load("x"),
+            )
+        self.assertIsInstance(values, tuple)
+        self.assertEqual(len(values), 3)
+        for value in values:
+            self.assertEqual(value.value, SetDtype(S.Reals, torch.float32))
 
     def test_unknown_input_dtype_stays_unknown(self) -> None:
         tracer = SetDtypeTracer(_FixedLoadSolver({}))
