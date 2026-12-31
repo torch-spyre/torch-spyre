@@ -1747,6 +1747,32 @@ def lower_silu(x):
     return pw
 
 
+@register_spyre_lowering(torch.ops.spyre.batchnormfwd)
+def lower_batchnormfwd(x, scale, shift):
+    fn = lowering.ops_wrapper(torch.ops.spyre.batchnormfwd.__name__)
+
+    def inner_fn(index):
+        # scale/shift are per-channel and broadcast over every other dim.  This
+        # assumes rank >= 2 with channels at dim 1 (N, C, *), the layout
+        # aten.batch_norm requires; index[1:2] is then the channel index.
+        return fn(
+            x.make_loader()(index),
+            scale.make_loader()(index[1:2]),
+            shift.make_loader()(index[1:2]),
+        )
+
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=x.get_size(),
+        origin_node=x.get_origin_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
 def _lower_shift_by_constant(op, x, amount: int):
     """A shift as its own kernel, the amount passed as a scalar like clamp's bounds.
 

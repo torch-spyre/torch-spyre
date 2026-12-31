@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import functools
 import math
 import os
@@ -677,6 +678,64 @@ TO_DTYPE_OP_SHAPES = TO_DTYPE_OP_SHAPES_UNALIGNED + TO_DTYPE_OP_SHAPES_ALIGNED
 
 def _dtype_name(dt):
     return str(dt).split(".")[-1]
+
+
+def _batch_norm_args(shape, dtype=torch.float16, var_scale=1.0, var_offset=0.5):
+    """(x, running_mean, running_var, weight, bias) with channels at dim 1.
+
+    running_var is ``|randn| * var_scale + var_offset``.
+    """
+    c = shape[1]
+    var = cached_randn(
+        (c,), differentiation="var", abs=True, dtype=dtype, scale=var_scale
+    )
+    return (
+        cached_randn(shape, dtype=dtype),
+        cached_randn((c,), differentiation="mean", dtype=dtype),
+        var + var_offset,
+        cached_randn((c,), differentiation="weight", dtype=dtype),
+        cached_randn((c,), differentiation="bias", dtype=dtype),
+    )
+
+
+def _batch_norm_args_no_affine(shape, dtype=torch.float16):
+    """Like _batch_norm_args but with weight=None and bias=None (affine=False)."""
+    return _batch_norm_args(shape, dtype)[:3] + (None, None)
+
+
+BATCH_NORM_PARAM_SETS = {
+    "2d": _batch_norm_args((64, 256)),
+    "2d_unaligned_c": _batch_norm_args((64, 67)),
+    "3d": _batch_norm_args((8, 64, 128)),
+    "3d_unaligned_l": _batch_norm_args((8, 64, 71)),
+    "4d": _batch_norm_args((2, 64, 8, 64)),
+    "4d_unaligned_c": _batch_norm_args((2, 67, 8, 64)),
+    "4d_unaligned_w": _batch_norm_args((2, 64, 8, 71)),
+    "4d_singleton_n": _batch_norm_args((1, 64, 8, 64)),
+    "2d_fp32": _batch_norm_args((64, 256), dtype=torch.float32),
+    "4d_fp32": _batch_norm_args((2, 64, 8, 64), dtype=torch.float32),
+    "2d_no_affine": _batch_norm_args_no_affine((64, 256)),
+    "2d_unaligned_c_no_affine": _batch_norm_args_no_affine((64, 67)),
+    "3d_no_affine": _batch_norm_args_no_affine((8, 64, 128)),
+    "4d_no_affine": _batch_norm_args_no_affine((2, 64, 8, 64)),
+    "4d_singleton_n_no_affine": _batch_norm_args_no_affine((1, 64, 8, 64)),
+    "2d_fp32_no_affine": _batch_norm_args_no_affine((64, 256), dtype=torch.float32),
+    # running_var ~1e-3, so eps (1e-5) is ~1% of var + eps and the folded scale
+    # is ~30x; exercises the fp32 fold of the running stats.
+    "2d_small_var": _batch_norm_args((64, 256), var_scale=1e-4, var_offset=1e-3),
+    "4d_small_var": _batch_norm_args((2, 64, 8, 64), var_scale=1e-4, var_offset=1e-3),
+}
+
+
+# The multi-worker CP-SAT layout solver can return a different, equally valid
+# LX layout on each run; some layouts of the 4d no-affine batchnormfwd kernels
+# make dbo-opt fail with "DtException: multiple assignments to the same
+# variable".  The same layout always gives the same result, and a single
+# solver worker (torch.use_deterministic_algorithms) always passes.
+_BATCH_NORM_4D_NO_AFFINE_FLAKE = (
+    "dbo-opt DtException 'multiple assignments to the same variable' on some "
+    "CP-SAT LX layouts; the layout varies run to run"
+)
 
 
 @functools.lru_cache(maxsize=None)
@@ -8109,21 +8168,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
-        # TODO: aten::native_batch_norm not implemented for the 'spyre' backend
-        # (runtime NotImplementedError before compilation) (issue #1889)
         ("test_batch_norm_functional", "test_batch_norm_functional_cpu"): {
+            "param_sets": BATCH_NORM_PARAM_SETS,
+            "expect_fail_unstable": {"4d_no_affine": _BATCH_NORM_4D_NO_AFFINE_FLAKE},
+        },
+        ("test_batch_norm_module", "test_batch_norm_module_cpu"): {
             "param_sets": {
-                "eval_mode": (
-                    cached_randn((64, 256), dtype=torch.float16),
-                    torch.zeros((256,), dtype=torch.float16),
-                    torch.ones((256,), dtype=torch.float16),
-                    torch.ones((256,), dtype=torch.float16),
-                    torch.zeros((256,), dtype=torch.float16),
-                ),
+                k: BATCH_NORM_PARAM_SETS[k]
+                for k in ("2d", "3d", "4d", "4d_no_affine", "4d_fp32")
             },
-            # TODO: a missing feature, not a design limit. When aten::native_batch_norm
-            # is registered this stops raising, and the case has to become a positive one.
-            "expect_raise": {"eval_mode": "Could not run 'aten::native_batch_norm'"},
+            "expect_fail_unstable": {"4d_no_affine": _BATCH_NORM_4D_NO_AFFINE_FLAKE},
         },
         # TODO: group_norm fails layout propagation with a stick incompatibility
         # (issue #3287).
@@ -17608,6 +17662,82 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             )
 
         self.compare_with_cpu(fn, x, running_mean, running_var, weight, bias)
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_batch_norm_module_cpu(self, x, running_mean, running_var, weight, bias):
+        # An eval-mode nn.BatchNorm{1,2}d with loaded running stats, the way a
+        # trained model reaches the op.
+        bn_cls = {2: torch.nn.BatchNorm1d, 3: torch.nn.BatchNorm1d}.get(
+            x.dim(), torch.nn.BatchNorm2d
+        )
+        affine = weight is not None
+        # Frozen params: spyre custom ops register no autograd formula, so a
+        # requires_grad weight would make AOTAutograd trace a backward.
+        bn = (
+            bn_cls(x.size(1), affine=affine, dtype=x.dtype).eval().requires_grad_(False)
+        )
+        with torch.no_grad():
+            bn.running_mean.copy_(running_mean)
+            bn.running_var.copy_(running_var)
+            if affine:
+                bn.weight.copy_(weight)
+                bn.bias.copy_(bias)
+
+        # One module per device, built outside the compiled fn.
+        dev = torch.device(utils_inductor.DEVICE)
+        mods = {"cpu": bn, dev.type: copy.deepcopy(bn).to(dev)}
+
+        def fn(x):
+            return mods[x.device.type](x)
+
+        self.compare_with_cpu(fn, x)
+
+    @expects_raise
+    def test_batch_norm_unsupported_rejected(self):
+        # Only inference with running stats lowers to batchnormfwd; training-mode
+        # batch statistics and missing running stats are rejected, in eager and
+        # compiled mode.
+        x, running_mean, running_var, weight, bias = _batch_norm_args((64, 256))
+        dev = utils_inductor.DEVICE
+        x, running_mean, running_var, weight, bias = (
+            t.to(dev) for t in (x, running_mean, running_var, weight, bias)
+        )
+        ours = "only inference mode"
+        # name: (fn, eager message, compiled message).  Compiled without running
+        # stats, PyTorch's own meta check rejects the call while Dynamo traces,
+        # before any Spyre decomposition runs.
+        # An eval-mode BatchNorm2d without running stats still normalizes with
+        # batch stats: nn.BatchNorm calls batch_norm with training=True.
+        x4 = cached_randn((2, 64, 8, 64), differentiation="bn_reject").to(dev)
+        bn_no_stats = (
+            torch.nn.BatchNorm2d(64, track_running_stats=False, dtype=x4.dtype)
+            .eval()
+            .requires_grad_(False)
+            .to(dev)
+        )
+        cases = {
+            "training": (
+                lambda x: F.batch_norm(
+                    x, running_mean, running_var, weight, bias, training=True
+                ),
+                x,
+                ours,
+                ours,
+            ),
+            "module_no_running_stats": (bn_no_stats, x4, ours, ours),
+            "no_running_stats": (
+                lambda x: F.batch_norm(x, None, None, weight, bias, training=False),
+                x,
+                ours,
+                "running_mean must be defined in evaluation mode",
+            ),
+        }
+        for name, (fn, inp, eager_msg, compiled_msg) in cases.items():
+            with self.subTest(case=name):
+                with pytest.raises(Exception, match=eager_msg):
+                    fn(inp)
+                with pytest.raises(Exception, match=compiled_msg):
+                    torch.compile(fn)(inp)
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_group_norm_functional_cpu(self, x, weight, bias):
