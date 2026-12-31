@@ -287,6 +287,42 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             expected = torch.mul(x, y)
             torch.testing.assert_close(out.cpu(), expected.cpu())
 
+    def test_spyre_rms_norm_keeps_input_dtype(self):
+        """spyre_rms_norm returns the input dtype whatever the weight dtype is.
+
+        aten.rms_norm returns ``type_as(input)`` and so does the spyre::rms_norm
+        fake, so a weight of another dtype must not promote the result. Runs the
+        Python decomposition on CPU tensors: no device needed.
+        """
+        from torch_spyre._inductor.decompositions import spyre_rms_norm
+
+        D, eps = 256, 1e-6
+        cases = [
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float16, torch.float16),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.float32, torch.float16),
+            (torch.float16, None),
+        ]
+        for x_dtype, w_dtype in cases:
+            with self.subTest(x_dtype=x_dtype, w_dtype=w_dtype):
+                x = torch.randn(64, D).to(x_dtype)
+                w = None if w_dtype is None else torch.randn(D).to(w_dtype)
+                out = spyre_rms_norm(x, [D], w, eps)
+                self.assertEqual(out.dtype, x.dtype)
+                if w is not None and w.dtype != x.dtype:
+                    # A mismatched weight is brought to the input dtype first.
+                    expected = spyre_rms_norm(x, [D], w.to(x.dtype), eps)
+                else:
+                    # Matched dtypes and weight=None keep the unchanged formula.
+                    expected = x * torch.rsqrt(
+                        torch.mean(x * x, dim=-1, keepdim=True) + eps
+                    )
+                    if w is not None:
+                        expected = expected * w
+                self.assertTrue(torch.equal(out, expected))
+
     def test_bool_amax_amin(self):
         """Test amax/amin on boolean tensors"""
         x = torch.randint(low=0, high=2, size=(256, 256)).to(torch.bool)
