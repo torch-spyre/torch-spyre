@@ -139,9 +139,9 @@ The second command fails differently: `unknown case or selection 'nothing'` name
 A token in `run.command` is spelled wrong or names a value the case does not have. The error lists the run tokens;
 `spyre-bench explain <case>` lists the case values under `identity.disc`.
 
-### A case is `skip` with `capacity` or `reference_node_required`
+### A case is `skip` with `capacity`, `reference_node_required` or `node_class_mismatch`
 
-The leg does not offer what the Environment asked for. Add `--devices CLASS=N`, `--nodes N` or `--reference-node` to
+The leg does not offer what the Environment asked for. Add `--devices CLASS=N`, `--nodes N`, `--node-labels K=V` or `--reference-node` to
 describe the leg, or choose a smaller Environment ([guide 3](03-environments-and-node-classes.md)).
 
 ### A case is `run` with reason `no_result_for_case`
