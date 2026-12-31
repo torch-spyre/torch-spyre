@@ -178,8 +178,13 @@ before any bundle is written, by `compute_specs_hash`
 ([`execution/kernel_cache.py`](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/execution/kernel_cache.py)).
 It covers the JSON of every `sdsc_N.json` (op structure, iteration space,
 tiling, shapes, dtypes), each `LoopSpec` trip count, the baked symbol offsets
-and total pool size, the active compile config, and the versions of torch,
-torch_spyre, and the deeptools/flex toolchain. The toolchain version is read
+and total pool size, the active compile config, the versions of torch,
+torch_spyre, and the deeptools/flex toolchain, and the backend compiler's
+environment: the raw value (or `<unset>`) of each variable in
+`_BACKEND_ENV_VARS`, the environment variables dbo-opt reads that change its
+output (`DXP_LX_FRAC_AVAIL`, `SENCORES`, `SENARCH`, `DT_OPT`, `FLEX_COMPUTE`
+and others). dbo-opt records none of them in its artifacts, so runs that
+differ in one of them do not share a cached kernel. The toolchain version is read
 from the file named by `LIB_VERSION_FILE`; when that variable is unset the key
 cannot be formed, so caching is disabled for that kernel with a warning (set
 `SPYRE_KERNEL_CACHE=0` to silence it).
