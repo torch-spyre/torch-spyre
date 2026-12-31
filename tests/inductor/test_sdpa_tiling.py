@@ -14,6 +14,7 @@
 
 """Tests for the SDPA decomposition and its tiling cost model."""
 
+import contextlib
 import dataclasses
 import sys
 import unittest
@@ -235,7 +236,7 @@ class TestSDPATiling(unittest.TestCase):
                     head_dim=head_dim,
                 )
 
-                self.assertGreater(config.num_group_tiles, 1)
+                self.assertEqual(config.num_group_tiles, 1)
                 self.assertEqual(config.num_kv_blocks, 1)
                 self.assertFalse(
                     _sdpa_has_loop_boundary(
@@ -271,6 +272,9 @@ class TestSDPATiling(unittest.TestCase):
             head_dim=128,
         )
         self.assertEqual(tiled.num_kv_blocks, 2)
+        self.assertEqual(tiled.num_group_tiles, 1)
+        # One K and one V stream per block, not per block and group tile.
+        self.assertEqual(tiled.estimated_load_bursts, 2 * tiled.num_kv_blocks)
         self.assertTrue(
             _sdpa_has_loop_boundary(
                 num_non_group_outer_tiles=(
@@ -281,6 +285,47 @@ class TestSDPATiling(unittest.TestCase):
                 num_kv_blocks=tiled.num_kv_blocks,
             )
         )
+
+    def test_multi_block_decode_keeps_group_visible(self):
+        """A multi-block decode scan reads each K/V block once for all of G.
+
+        With a serial G-tile loop around the scan, every K/V block was streamed
+        and K restickified once per group tile.
+        """
+        head_dim, element_size = 128, 2
+        for num_heads, num_kvheads, kv_length in (
+            (16, 4, 512),
+            (16, 4, 1024),
+            (16, 2, 2048),
+            (8, 1, 1280),
+        ):
+            with self.subTest(
+                num_heads=num_heads, num_kvheads=num_kvheads, kv_length=kv_length
+            ):
+                config = self._select(
+                    num_heads=num_heads,
+                    num_kvheads=num_kvheads,
+                    max_seqlen_q=1,
+                    max_seqlen_kv=kv_length,
+                    head_dim=head_dim,
+                )
+
+                self.assertGreater(config.num_kv_blocks, 1)
+                self.assertEqual(config.num_group_tiles, 1)
+                self.assertEqual(
+                    _decompositions._sdpa_effective_group_tiles(
+                        config.num_group_tiles, 1, config.num_kv_blocks
+                    ),
+                    1,
+                )
+                query_output_bytes = 2 * num_heads * head_dim * element_size
+                kv_bytes_once = 2 * num_kvheads * kv_length * head_dim * element_size
+                # No mask, so no mask term.
+                self.assertEqual(
+                    config.estimated_hbm_bytes, query_output_bytes + kv_bytes_once
+                )
+                if (num_heads, num_kvheads, kv_length) == (16, 4, 1024):
+                    self.assertEqual(config.estimated_hbm_bytes, 2_105_344)
 
     def test_batch_tiles_are_exact_for_odd_extents(self):
         for batch_size, expected_tiles in ((1, 1), (2, 1), (3, 3), (4, 2), (7, 7)):
@@ -438,7 +483,8 @@ class TestSDPATiling(unittest.TestCase):
                 self.assertEqual(config.kv_block_size, expected_block)
                 self.assertEqual(config.num_kv_blocks, 1024 // expected_block)
                 self.assertEqual(config.num_head_tiles, 1)
-                self.assertEqual(config.num_group_tiles, num_heads // num_kvheads)
+                # Decode keeps G visible inside the K/V scan.
+                self.assertEqual(config.num_group_tiles, 1)
                 self.assertIsNone(config.estimated_active_cores)
 
     def test_decode_uses_full_feasible_block_when_execution_count_dominates(self):
@@ -1095,7 +1141,12 @@ class TestSDPAForEachTileIntegration(unittest.TestCase):
         torch.testing.assert_close(actual.cpu().float(), expected, atol=0.01, rtol=0.01)
 
     def test_gqa_decode_with_interleaved_kv_cache(self):
-        """A tiled-away group must preserve query strides across KV heads."""
+        """Decode over the production cache layout, G visible and G tiled.
+
+        The default selector keeps G visible inside the K/V scan. A forced
+        group-tile loop keeps the tiled-group path covered: a tiled-away group
+        must preserve query strides across KV heads.
+        """
         generator = torch.Generator().manual_seed(123)
         dtype = torch.bfloat16
         query = torch.randn(1, 16, 1, 128, dtype=dtype, generator=generator)
@@ -1129,10 +1180,75 @@ class TestSDPAForEachTileIntegration(unittest.TestCase):
             for tensor in (key, value)
         ]
         expected = sdpa(query.float(), key.float(), value.float(), mask.float())
-        actual = torch.compile(sdpa, fullgraph=True, dynamic=False)(
-            query_device, *caches, mask.to("spyre")
-        )
-        torch.testing.assert_close(actual.cpu().float(), expected, atol=0.03, rtol=0.03)
+
+        def tiled_group(**kwargs):
+            return dataclasses.replace(_select_sdpa_tiling(**kwargs), num_group_tiles=4)
+
+        for name, selector in (("group_visible", None), ("group_tiled", tiled_group)):
+            with self.subTest(plan=name):
+                patch = (
+                    mock.patch.object(
+                        _decompositions, "_select_sdpa_tiling", side_effect=selector
+                    )
+                    if selector is not None
+                    else contextlib.nullcontext()
+                )
+                # A fresh cache: the patched selector is not part of the compile
+                # cache key, so a cached compile of the same graph would be reused.
+                with fresh_cache(), patch:
+                    torch._dynamo.reset()
+                    actual = torch.compile(sdpa, fullgraph=True, dynamic=False)(
+                        query_device, *caches, mask.to("spyre")
+                    )
+                torch.testing.assert_close(
+                    actual.cpu().float(), expected, atol=0.03, rtol=0.03
+                )
+
+    def test_gqa_decode_multi_block_has_no_group_loop(self):
+        """Multi-block GQA decode lowers one K/V scan and no G-tile loop.
+
+        B1 Hq16 Hkv4 D128 KV1024 is the granite-3.3-8b TP2 decode shape at a
+        1024-token cache. It is scanned in K/V blocks; the scan is the only loop
+        that a single-block decode of the same heads does not have.
+        """
+        head_dim = 128
+
+        def sdpa(q, k, v, mask):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, scale=head_dim**-0.5, enable_gqa=True
+            )
+
+        def compile_and_count(kv_length, valid):
+            generator = torch.Generator().manual_seed(kv_length)
+            q = torch.randn(
+                1, 16, 1, head_dim, dtype=torch.float16, generator=generator
+            )
+            k = torch.randn(
+                1, 4, kv_length, head_dim, dtype=torch.float16, generator=generator
+            )
+            v = torch.randn(
+                1, 4, kv_length, head_dim, dtype=torch.float16, generator=generator
+            )
+            mask = torch.full((1, 1, 1, kv_length), float("-inf"), dtype=torch.float16)
+            mask[..., :valid] = 0
+            expected = sdpa(q.float(), k.float(), v.float(), mask.float())
+            with fresh_cache():
+                torch._dynamo.reset()
+                actual, sources = run_and_get_code(
+                    torch.compile(sdpa, fullgraph=True, dynamic=False),
+                    q.to("spyre"),
+                    k.to("spyre"),
+                    v.to("spyre"),
+                    mask.to("spyre"),
+                )
+            torch.testing.assert_close(
+                actual.cpu().float(), expected, atol=0.05, rtol=0.05
+            )
+            return "\n".join(sources).count("LoopSpec(")
+
+        single_block_loops = compile_and_count(128, 80)
+        multi_block_loops = compile_and_count(1024, 80)
+        self.assertEqual(multi_block_loops, single_block_loops + 1)
 
     def test_gqa_decode_direct_body_tracks_effective_group_loop(self):
         """A nominal G split is a real loop only when a sequence axis is tiled."""
