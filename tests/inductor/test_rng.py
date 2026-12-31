@@ -77,10 +77,6 @@ def _rotl(v, r):
     return ((v << r) | (v >> (16 - r))) & M16
 
 
-def _uniform24(s):
-    return ((s + 1).double() * 2.0**-24).float()
-
-
 def _uniform32(w):
     """Correctly rounded float32 of ``(w + 0.5) * 2**-32``, ``w`` uint32 in int64."""
     return ((w.double() + 0.5) * 2.0**-32).float()
@@ -181,19 +177,6 @@ class TestStatelessRngOps:
         (al, ah), (bl, bh) = _halves(a), _halves(b)
         assert torch.equal(got, _join(_rotl(al, r) ^ bl, _rotl(ah, r) ^ bh))
 
-    def test_i16_low24_to_fp32(self):
-        a = _random_elements(self.ROWS, 7)
-        dev = _compile(torch.ops.spyre.i16_low24_to_fp32)(a.to(DEVICE)).cpu()
-        assert torch.equal(dev, _uniform24((a.to(torch.int64) & 0xFFFFFF)))
-
-    def test_i16_top3_to_fp32(self):
-        a, b, c = (_random_elements(self.ROWS, s) for s in (8, 9, 10))
-        dev = _compile(torch.ops.spyre.i16_top3_to_fp32)(
-            a.to(DEVICE), b.to(DEVICE), c.to(DEVICE)
-        ).cpu()
-        top = [(x.to(torch.int64) & 0xFFFFFFFF) >> 24 for x in (a, b, c)]
-        assert torch.equal(dev, _uniform24((top[0] << 16) | (top[1] << 8) | top[2]))
-
     @expects_raise
     def test_aten_add_on_int16_is_unsupported(self):
         # Only spyre::addi16 may use the back end's int16 add.
@@ -212,16 +195,6 @@ class TestStatelessRngOps:
         a = _random_elements(self.ROWS, 13).to(DEVICE)
         with pytest.raises(TorchRuntimeError, match="takes int16 words"):
             _compile(lambda x: op(x, x, *args))(a)
-
-    @expects_raise
-    @pytest.mark.parametrize("name", ["i16_low24_to_fp32", "i16_top3_to_fp32"])
-    def test_i16_to_fp32_on_fp32_is_unsupported(self, name):
-        # Both ops bind 32-bit integer elements only.
-        op = getattr(torch.ops.spyre, name)
-        a = _random_elements(self.ROWS, 12).view(torch.float32).to(DEVICE)
-        args = (a,) if name == "i16_low24_to_fp32" else (a, a, a)
-        with pytest.raises(InductorError, match=f"{name} on"):
-            _compile(op)(*args)
 
 
 class TestStatelessUniform:

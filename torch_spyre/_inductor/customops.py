@@ -102,32 +102,6 @@ def _(x: torch.Tensor, y: torch.Tensor, n: int):
     return _int16_words_like("rotlxori16", x, y)
 
 
-@torch.library.custom_op(
-    "spyre::i16_low24_to_fp32", mutates_args=(), device_types="spyre"
-)
-def i16_low24_to_fp32(x: torch.Tensor) -> torch.Tensor:
-    """(s + 1) * 2**-24 for s = the low 24 bits of each int32 element; exact."""
-    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
-
-
-@i16_low24_to_fp32.register_fake
-def _(x: torch.Tensor):
-    return torch.empty(x.shape, dtype=torch.float32, device=x.device)
-
-
-@torch.library.custom_op(
-    "spyre::i16_top3_to_fp32", mutates_args=(), device_types="spyre"
-)
-def i16_top3_to_fp32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    """(s + 1) * 2**-24 for s = the top bytes of three int32 elements, a high."""
-    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
-
-
-@i16_top3_to_fp32.register_fake
-def _(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor):
-    return torch.empty(a.shape, dtype=torch.float32, device=a.device)
-
-
 @torch.library.custom_op("spyre::softplus", mutates_args=(), device_types="spyre")
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
