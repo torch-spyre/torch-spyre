@@ -4961,6 +4961,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "64x129_clone_int64": (
                     torch.randint(0, 100, (64, 129), dtype=torch.int64),
                 ),
+                "10x20_clone_int16": (
+                    cached_randint(
+                        (10, 20), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                ),
+                "64x129_clone_int16": (
+                    cached_randint(
+                        (64, 129), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                ),
             }
         },
         ("test_cmp", "test_binary_op_cpu"): {
@@ -7539,6 +7549,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "int32_pad_2d": (_cached_int32_bits((4, 17)),),
                 # int64 is held in 32-bit words on device, so its values stay in range.
                 "int64_2d": (_cached_int32_bits((67, 256)).to(torch.int64),),
+                "int16_2d": (
+                    cached_randint(
+                        (67, 256), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                ),
                 "int8_2d": (torch.randint(-128, 127, (128, 256), dtype=torch.int8),),
             },
             # TODO: int8 has no device bitwise op; when one exists this must pass.
@@ -7571,6 +7586,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "int32_pad_2d": (
                     cached_randint((4, 17), low=-(2**31), high=2**31 - 1),
                 ),
+                # 15 is the last in-range amount on 16-bit lanes; the larger ones
+                # give 0 for `<<` and the sign fill for `>>`, as in torch.
+                "int16_2d": (
+                    cached_randint(
+                        (67, 256), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                ),
             },
         },
         (
@@ -7586,9 +7608,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "int64": (torch.randint(0, 1000, (4, 64), dtype=torch.int64),),
                 "int32": (cached_randint((4, 64), low=0, high=31),),
             },
-            # TODO: the device shift serves 32-bit lanes (16-bit ones wait on
-            # SENINT16 support) and takes a constant amount; when either grows,
-            # the matching case must pass.
+            # TODO: the device shift works on 16- and 32-bit lanes and takes a
+            # constant amount; when either grows, the matching case must pass.
             "expect_raise": {
                 "lshift_3_int8": "bitwise_left_shift on torch.int8",
                 "lshift_3_int64": "bitwise_left_shift on torch.int64",
@@ -7649,6 +7670,36 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "bcast_4d": (
                     cached_randn((2, 8, 32, 64), dtype=torch.float16) > 0,
                     cached_randn((2, 1, 32, 64), dtype=torch.float16) > 0,
+                ),
+            },
+        },
+        (
+            "test_bitwise_int16",
+            "test_bitwise_binary_op",
+        ): {
+            "ops_dict": {
+                "and": torch.bitwise_and,
+                "or": torch.bitwise_or,
+                "xor": torch.bitwise_xor,
+            },
+            "param_sets": {
+                "2d": (
+                    cached_randint(
+                        (67, 256), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                    cached_randint(
+                        (67, 256),
+                        differentiation=1,
+                        low=-(2**15),
+                        high=2**15 - 1,
+                        dtype=torch.int16,
+                    ),
+                ),
+                "mask_scalar": (
+                    cached_randint(
+                        (67, 256), low=-(2**15), high=2**15 - 1, dtype=torch.int16
+                    ),
+                    0x7FFF,
                 ),
             },
         },

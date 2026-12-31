@@ -33,6 +33,7 @@ SPYRE_STICK_BYTES = 128  # for every DataFormats
 # supported dtypes below.
 RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT = {
     DataFormats.SEN169_FP16: 1,
+    DataFormats.SENINT16: 1,
     DataFormats.IEEE_FP32: 2,
     DataFormats.IEEE_INT32: 2,
     DataFormats.SENUINT32: 2,
@@ -229,8 +230,9 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
-# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane.
-# The operands they take are checked in spyre_kernel._require_bitwise_operands.
+# The bitwise ops, constant shifts included, work on the bits of each 16-bit or
+# 32-bit lane. The operands they take are checked in
+# spyre_kernel._require_bitwise_operands.
 SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
     {
         "bitwiseand",
@@ -246,10 +248,9 @@ SPYRE_SHIFT_OPS: frozenset[str] = frozenset({"bitwiseleftshift", "bitwiserightsh
 # element size, so the view reads the device's bytes unchanged. For float32 and
 # int32 these are PyTorch's bits. float16 is held as DLFloat16, so a view of
 # float16 data sees DLFloat16 bit patterns, not the IEEE fp16 bits a view on
-# the CPU sees; int16 is here for code that works on the device's own words,
-# such as the RNG reading int32 words as int16. int64 (kept in 32 bits), bool
-# (DLFloat16 0.0/1.0) and uint8 (32 bits) are not held at PyTorch's element
-# size, and bfloat16 (held as DLFloat16) is left out.
+# the CPU sees. int64 (kept in 32 bits), bool (DLFloat16 0.0/1.0) and uint8
+# (32 bits) are not held at PyTorch's element size, and bfloat16 (held as
+# DLFloat16) is left out.
 SPYRE_RAW_BITS_DTYPES: frozenset = frozenset(
     {torch.float32, torch.int32, torch.float16, torch.int16}
 )

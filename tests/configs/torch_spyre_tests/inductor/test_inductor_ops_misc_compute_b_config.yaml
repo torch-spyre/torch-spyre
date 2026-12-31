@@ -37,6 +37,7 @@ test_suite_config:
             - TestOps::test_bitwise_and.*
             - TestOps::test_bitwise_shift.*
             - TestOps::test_bitwise_int32.*
+            - TestOps::test_bitwise_int16.*
             - TestOps::test_bitwise_bool.*
             - TestOps::test_bitwise_not.*
             - TestOps::test_logical_int_mask.*
