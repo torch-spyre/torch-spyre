@@ -20,6 +20,7 @@
 #include <torch/types.h>
 
 #include <cstdint>
+#include <exception>
 #include <flex/flex.hpp>
 #include <iostream>
 #include <memory>
@@ -644,6 +645,15 @@ class JobPlanStepHostCompute final : public JobPlanStep {
       prefix_candidate_ = true;
       copies_bytes_ = correction_size_ - address_table_bytes_;
     }
+    // The same size and destination limits hold for a correction whose copy
+    // layout the backend records, read before flex takes the Hcm.
+    if (address_table_bytes_ != 0 && correction_size_ > address_table_bytes_ &&
+        correction_size_ <= kMaxPrefixCorrectionBytes &&
+        address_table_bytes_ % kStickBytes == 0 &&
+        device_address_.chunks().size() == 1) {
+      loop_layout_ =
+          readLoopLayout(*hcm, correction_size_, address_table_bytes_);
+    }
     // Inherits pipeline_barrier_ = true from the base. HostCompute keeps strict
     // per-stream FIFO like every other op; overlap with device compute comes
     // from placing HostCompute on the prep stream (S_prep), NOT from relaxing
@@ -691,6 +701,49 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   bool loopCorrectionPrefix(const LaunchContext& ctx, size_t* bytes) const;
 
   /**
+   * @brief A loop correction's copy layout, as the backend records it.
+   *
+   * With the fix for DeepTools issue 5016, the backend records in the Hcm how
+   * a loop's correction lays out its copies (vdci.loopSlots_): one copy of
+   * slot_bytes per iteration of the loop nest, innermost level first, and per
+   * level the symbol of its trip count, MIN(DIV_CEIL(dim, step), maximum),
+   * when the host can compute it from the launch's inputs. The host then
+   * fills only up to the last copy a launch reads. Read here, the upload stops
+   * at the same copy for any nest: several declared dimensions, several tile
+   * sizes on one dimension, a loop inside another. A backend that does not
+   * record it leaves loop_layout_ empty, and loopCorrectionPrefix decides as
+   * before.
+   */
+  struct LoopLayout {
+    struct Level {
+      int64_t max_iterations;
+      int64_t stride;              ///< copies one step of this level moves by
+      std::optional<size_t> trip;  ///< index into trips.slotsOf, none: all
+    };
+    std::vector<Level> levels;
+    size_t slot_bytes = 0;
+    /// The trip counts' definitions, evaluated at each launch.
+    deeptools::VariableDefinition::Prepared trips;
+    /// The input slots those definitions read. Each must be a dimension
+    /// (an int64_t argument) at the launch, or the launch uploads whole.
+    std::vector<size_t> trip_inputs;
+  };
+
+  template <typename HcmT>
+  static std::optional<LoopLayout> readLoopLayout(const HcmT& hcm,
+                                                  size_t correction_size,
+                                                  size_t address_table_bytes);
+
+  /**
+   * @brief The bytes of this correction the device reads at this launch, from
+   * the backend's copy layout: the address table and the copies up to the last
+   * one this launch's trip counts reach. Returns false, leaving *bytes alone,
+   * when there is no layout or a trip count cannot be computed from @p args.
+   */
+  bool loopLayoutPrefix(const std::vector<flex::HostComputeArg>& args,
+                        size_t* bytes) const;
+
+  /**
    * @brief Upload the first @p bytes of @p buffer to the correction region
    * through a buffer from the pinned staging cache, so the DMA reads
    * pre-mapped memory instead of going through flex's shadow copy of a raw
@@ -709,6 +762,7 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   std::vector<bool> reads_input_;   ///< input slots the definitions read
   bool prefix_candidate_ = false;   ///< the launch-independent gate passed
   size_t copies_bytes_ = 0;         ///< the blob behind the table
+  std::optional<LoopLayout> loop_layout_;  ///< the backend's, when recorded
   /// Device sticks, and so flex's pinned DMA sizes, are 128-byte aligned.
   static constexpr size_t kStickBytes = 128;
   /// Above this size a partial upload of the correction region was measured
@@ -721,15 +775,112 @@ class JobPlanStepHostCompute final : public JobPlanStep {
       handle_;  ///< handle to the host compute operation
 };
 
+/// Whether the backend records a loop correction's copy layout in the Hcm
+/// (DeepTools issue 5016). A variable template, so that against a DeepTools
+/// without vdci.loopSlots_ it is false instead of a compile error.
+template <typename HcmT>
+inline constexpr bool kRecordsLoopLayout = requires(const HcmT& hcm) {
+  hcm.vdci.loopSlots_.levels;
+  hcm.vdci.loopSlots_.slotFlits;
+};
+
+// Without the layout the branch that reads it is discarded, and every
+// correction has none.
+template <typename HcmT>
+std::optional<JobPlanStepHostCompute::LoopLayout>
+JobPlanStepHostCompute::readLoopLayout(const HcmT& hcm, size_t correction_size,
+                                       size_t address_table_bytes) {
+  if constexpr (kRecordsLoopLayout<HcmT>) {
+    const auto& slots = hcm.vdci.loopSlots_;
+    if (slots.levels.empty() || slots.slotFlits <= 0) {
+      return std::nullopt;
+    }
+    LoopLayout layout;
+    // A flit is one stick.
+    layout.slot_bytes = static_cast<size_t>(slots.slotFlits) * kStickBytes;
+    std::vector<deeptools::VariableSymbol> trip_symbols;
+    int64_t copies = 1;
+    for (const auto& level : slots.levels) {
+      if (level.maxIterations <= 0) {
+        return std::nullopt;
+      }
+      LoopLayout::Level out{level.maxIterations, copies, std::nullopt};
+      if (level.tripCountSym != 0) {
+        out.trip = trip_symbols.size();
+        trip_symbols.push_back(level.tripCountSym);
+      }
+      layout.levels.push_back(out);
+      copies *= level.maxIterations;
+    }
+    // Without a trip count every launch reads every copy. And the layout has
+    // to describe this blob exactly: the table, then one copy per iteration.
+    if (trip_symbols.empty() ||
+        address_table_bytes + static_cast<size_t>(copies) * layout.slot_bytes !=
+            correction_size) {
+      return std::nullopt;
+    }
+    try {
+      layout.trips =
+          hcm.vdci.variableDefs_.prepare(hcm.vdci.inputSym_, trip_symbols);
+    }
+    catch (const std::exception&) {
+      return std::nullopt;
+    }
+    // The input slots the trip counts read: a step's symbol operands are slots,
+    // the inputs first, then one per step before it.
+    const size_t num_inputs = layout.trips.numInputs;
+    std::vector<std::vector<bool>> reads(layout.trips.steps.size(),
+                                         std::vector<bool>(num_inputs, false));
+    for (size_t i = 0; i < layout.trips.steps.size(); ++i) {
+      for (const auto& operand : layout.trips.steps[i].second) {
+        if (!operand.isSymbol_) {
+          continue;
+        }
+        const auto slot = static_cast<size_t>(operand.val_);
+        if (slot < num_inputs) {
+          reads[i][slot] = true;
+        } else if (slot - num_inputs < i) {
+          const auto& earlier = reads[slot - num_inputs];
+          for (size_t s = 0; s < num_inputs; ++s) {
+            reads[i][s] = reads[i][s] || earlier[s];
+          }
+        }
+      }
+    }
+    std::vector<bool> trip_reads(num_inputs, false);
+    for (const size_t slot : layout.trips.slotsOf) {
+      if (slot < num_inputs) {
+        trip_reads[slot] = true;
+      } else {
+        for (size_t s = 0; s < num_inputs; ++s) {
+          trip_reads[s] = trip_reads[s] || reads[slot - num_inputs][s];
+        }
+      }
+    }
+    for (size_t s = 0; s < num_inputs; ++s) {
+      if (trip_reads[s]) {
+        layout.trip_inputs.push_back(s);
+      }
+    }
+    return layout;
+  } else {
+    (void)hcm;
+    (void)correction_size;
+    (void)address_table_bytes;
+    return std::nullopt;
+  }
+}
+
 /**
  * @brief Process-lifetime counters of the correction uploads made by
  * JobPlanStepHostCompute, for tests and tuning.
  */
 struct CorrectionUploadStats {
-  uint64_t launches = 0;    ///< host-compute steps constructed
-  uint64_t prefixed = 0;    ///< uploads cut to the current trip count
-  uint64_t bytes_full = 0;  ///< bytes the correction regions hold
-  uint64_t bytes_sent = 0;  ///< bytes uploaded
+  uint64_t launches = 0;     ///< host-compute steps constructed
+  uint64_t prefixed = 0;     ///< uploads cut to the current trip count
+  uint64_t from_layout = 0;  ///< of those, cut by the backend's copy layout
+  uint64_t bytes_full = 0;   ///< bytes the correction regions hold
+  uint64_t bytes_sent = 0;   ///< bytes uploaded
 };
 
 CorrectionUploadStats correction_upload_stats();

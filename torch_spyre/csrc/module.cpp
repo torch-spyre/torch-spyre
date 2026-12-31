@@ -313,6 +313,11 @@ PYBIND11_MODULE(_C, m) {
   m.def("device_count", &spyre::getVisibleDeviceCount);
   m.def("encode_constant", &spyre::encodeConstant);
   m.def(
+      "_correction_layout_supported",
+      []() { return spyre::kRecordsLoopLayout<deeptools::Hcm>; },
+      "Whether this build reads the copy layout the backend records for a "
+      "loop correction (DeepTools issue 5016), so that the upload follows it");
+  m.def(
       "_correction_upload_stats",
       []() {
         const spyre::CorrectionUploadStats stats =
@@ -320,13 +325,15 @@ PYBIND11_MODULE(_C, m) {
         py::dict result;
         result["launches"] = stats.launches;
         result["prefixed"] = stats.prefixed;
+        result["from_layout"] = stats.from_layout;
         result["bytes_full"] = stats.bytes_full;
         result["bytes_sent"] = stats.bytes_sent;
         return result;
       },
       "Process-lifetime counters of program-correction uploads: host-compute "
-      "launches, uploads cut to the current trip count, bytes held by the "
-      "correction regions and bytes uploaded");
+      "launches, uploads cut to the current trip count, of those the ones cut "
+      "by the backend's copy layout, bytes held by the correction regions and "
+      "bytes uploaded");
   m.def(
       "_correction_reads_inputs",
       [](const std::string& hcm_json) {
