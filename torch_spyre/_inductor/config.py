@@ -273,6 +273,29 @@ lx_solver_relayout_presolve_max_copies: int = int(
     os.getenv("SPYRE_LX_SOLVER_RELAYOUT_PRESOLVE_MAX_COPIES", "0")
 )
 
+# Rewrite mm(x, W) whose output is cut into two stick-aligned last-dim halves
+# (a fused gate_up feeding a GLU such as SiluAndMul) into two mm(x, W[:, a:b]),
+# so each half is a matmul output read in full and may stay in LX (the
+# partial_read residency rule bars the fused output). W must be a graph input.
+# Set SPYRE_SPLIT_GLU_MM=0 to disable.
+split_glu_mm: bool = os.getenv("SPYRE_SPLIT_GLU_MM", "1").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# Apply that rewrite only when each half is at most this fraction of the
+# aggregate LX planning budget (sencores * per-core planning size). Above it the
+# halves go to HBM anyway and the split only adds a second read of x.
+split_glu_mm_lx_fraction: float = float(
+    os.getenv("SPYRE_SPLIT_GLU_MM_LX_FRACTION", "0.5")
+)
+
+# ... and only when the matmul has at least this many rows. A decode-sized
+# matmul gains nothing from LX and pays a second launch (measured slower at 8
+# rows on granite-3.3-8b sizes).
+split_glu_mm_min_rows: int = int(os.getenv("SPYRE_SPLIT_GLU_MM_MIN_ROWS", "128"))
+
 allow_all_ops_in_lx_planning: bool = False
 
 dxp_lx_frac_avail: float = float(os.environ.get("DXP_LX_FRAC_AVAIL", "0.2"))

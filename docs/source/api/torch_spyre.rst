@@ -955,6 +955,19 @@ Environment Variables
      - Enable the optional ownership proofs and local reads added after prefix
        support (default ``1``; set ``0`` to keep the earlier ownership and
        prefix rules)
+   * - ``SPYRE_SPLIT_GLU_MM``
+     - Rewrite a matmul ``x @ W`` whose output is cut into two stick-aligned
+       last-dim halves (a fused gate_up feeding a GLU such as
+       ``silu(y[..., :d]) * y[..., d:]``) into two matmuls on column views of
+       ``W``, so each half is read in full and may stay in LX. ``W`` must be a
+       graph input (default ``1``; set ``0`` to disable)
+   * - ``SPYRE_SPLIT_GLU_MM_LX_FRACTION``
+     - Apply the ``SPYRE_SPLIT_GLU_MM`` rewrite only when each half is at most
+       this fraction of the aggregate LX planning budget (default ``0.5``)
+   * - ``SPYRE_SPLIT_GLU_MM_MIN_ROWS``
+     - Apply the ``SPYRE_SPLIT_GLU_MM`` rewrite only when the matmul has at
+       least this many rows, so decode-sized matmuls keep one launch
+       (default ``128``)
    * - ``SPYRE_NDO_MATMUL_OUTPUT_REORDER``
      - Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
        buffer in addition to its input buffers (default ``0``)
