@@ -51,13 +51,14 @@ from .constants import (
 from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
-    insert_restickify_on_node_inputs,
-    RestickifyArgInfo,
+    insert_pinned_restickifies,
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
+from .optimizer.graph import PinSource, SpyreOptimizationGraph
+from .optimizer.pins import pin_restickify
 from .pass_utils import (
     AlignmentAccess,
     _fixed_read_layout,
@@ -87,6 +88,7 @@ def _real_layout(buf) -> FixedTiledLayout:
 
 
 def _insert_relayout_copy(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     consumer_op: ComputedBuffer,
     value_buf,
@@ -96,25 +98,17 @@ def _insert_relayout_copy(
     consumer_op, and patch consumer_op's inner_fn to read the new buffer.
 
     Returns the reconstructed ComputedBuffer that replaced consumer_op in
-    graph.operations (insert_restickify_on_node_inputs invalidates the
+    graph.operations (insert_pinned_restickifies invalidates the
     original instance).
     """
     operations = flat_view(graph.operations)
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
     before = {o.get_name() for o in operations}
-    insert_restickify_on_node_inputs(
-        consumer_op,
-        [
-            RestickifyArgInfo(
-                arg_name=arg_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=required_layout,
-            )
-        ],
-        operations,
-    )
+    node = sog.node(consumer_op)
+    read = next(dep for _, dep in sog.reads(node) if dep.name == arg_name)
+    pin_restickify(node, read, required_layout, PinSource.INDIRECT_ACCESS)
+    insert_pinned_restickifies(node, operations)
     # Nothing about a restickify copy says it feeds an indirect access, so mark
     # what this call inserted. The consumer keeps its name, so only the copy is
     # new here.
@@ -213,6 +207,7 @@ def _scatter_alignment_inputs(
 
 
 def _materialize_unaligned_scatter_source(
+    sog: SpyreOptimizationGraph,
     graph: GraphLowering,
     op: ComputedBuffer,
     index_names: AbstractSet[str],
@@ -322,6 +317,7 @@ def _materialize_unaligned_scatter_source(
             source_buf.layout = _fixed_tiled(source_layout, dense_stl)
             return op
         return _insert_relayout_copy(
+            sog,
             graph,
             op,
             source_buf,
@@ -439,7 +435,7 @@ def _index_made_each_trip(index_buf, op: ComputedBuffer, dep: MemoryDep) -> bool
 
 
 def _spread_small_gather_index(
-    graph: GraphLowering, op: ComputedBuffer
+    sog: SpyreOptimizationGraph, graph: GraphLowering, op: ComputedBuffer
 ) -> ComputedBuffer:
     """Lay a short 1-D int32 gather index out one entry per stick.
 
@@ -465,7 +461,7 @@ def _spread_small_gather_index(
     Works the same inside a counted loop when the loop body computes the index
     itself (a per-token MoE step packing routing ids into a stick, say): the copy
     joins the gather's loop as a tiled member (``place_copy_in_consumer_loops``,
-    through ``_insert_relayout_copy``'s ``insert_restickify_on_node_inputs``) and
+    through ``_insert_relayout_copy``'s ``insert_pinned_restickifies``) and
     runs once per trip, since the index changes every trip (``_index_made_each_trip``).
     Left alone: a loop-invariant index, and a per-trip slice of a larger index
     table (left to the companion issue, #7036).
@@ -505,11 +501,13 @@ def _spread_small_gather_index(
             name,
             op.get_name(),
         )
-        op = _insert_relayout_copy(graph, op, graph.get_buffer(name), spread)
+        op = _insert_relayout_copy(sog, graph, op, graph.get_buffer(name), spread)
     return op
 
 
-def enforce_indirect_access_layout(graph: GraphLowering) -> None:
+def enforce_indirect_access_layout(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Post-insert_restickify fixups for indirect-access ops.
 
     Handles IA-specific fixups that require committed FixedTiledLayout:
@@ -536,9 +534,9 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
 
         op = original_op
         if not is_scatter:
-            op = _spread_small_gather_index(graph, op)
+            op = _spread_small_gather_index(sog, graph, op)
         if is_scatter:
-            op = _materialize_unaligned_scatter_source(graph, op, dep_names)
+            op = _materialize_unaligned_scatter_source(sog, graph, op, dep_names)
             if op is not original_op:
                 # Check only: the materialized source must still carry the
                 # indirect-access requirement.

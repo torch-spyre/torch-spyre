@@ -33,6 +33,7 @@ TestMarkLxSafe/TestIsCpuOnlyFallback cover the Layer-1 helpers directly and
 need no compile or device.
 """
 
+import contextlib
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -50,6 +51,7 @@ from torch_spyre._inductor.scratchpad.lx_context_switching import (
 from torch_spyre.ops.fallbacks import fallback_ops
 
 
+@contextlib.contextmanager
 def _pr3683_guard_disabled():
     """Force PR3683's blanket "never pin a buffer to LX across an extern
     kernel" guard off, independent of config.enable_lx_context_switching.
@@ -58,18 +60,29 @@ def _pr3683_guard_disabled():
     to demonstrate the underlying failure mode when *neither* mechanism is
     active. Production code never runs with the guard forced off this way --
     the guard is otherwise only skipped via the config flag, which
-    simultaneously turns LxContextSwitchingPass on (allocator.py's
-    select_allocator()).
+    simultaneously turns LxContextSwitchingPass on
+    (SolverType.switches_context, set by configured_solver()).
 
-    Imports scratchpad.allocator lazily so importing this test module (and
+    The guard is patched where it is bound: in the optimizer's residency
+    checks, and in boundary_clones, whose input-clone hoist calls it.
+
+    Imports the patched modules lazily so importing this test module (and
     collecting TestMarkLxSafe/TestIsCpuOnlyFallback, which need neither
-    allocator nor a device) doesn't require it to succeed.
+    the optimizer nor a device) doesn't require it to succeed.
     """
-    from torch_spyre._inductor.scratchpad import allocator as ts_allocator
+    from torch_spyre._inductor.optimizer import residency
+    from torch_spyre._inductor.scratchpad import boundary_clones
 
-    return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span, **_: False
-    )
+    with contextlib.ExitStack() as stack:
+        for module in (residency, boundary_clones):
+            stack.enter_context(
+                patch.object(
+                    module,
+                    "_extern_kernel_in_live_range",
+                    lambda graph, span, **_: False,
+                )
+            )
+        yield
 
 
 DEVICE = "spyre"
@@ -196,10 +209,10 @@ class TestLxContextSwitching(unittest.TestCase):
         self.assertEqual(diff, 0.0)
 
     def test_context_switching_alone_is_correct(self):
-        """Default (on): PR3683's guard is skipped (see allocator.py's
-        matching comments), so `r` can go LX-resident across the opaque
-        call -- LxContextSwitchingPass brackets the call with dump/restore
-        instead, protecting it directly."""
+        """Default (on): PR3683's guard is skipped (see the
+        comments at its two calls in residency.py), so `r` can go LX-resident
+        across the opaque call -- LxContextSwitchingPass brackets the call with
+        dump/restore instead, protecting it directly."""
         with ts_inductor_config.patch({"enable_lx_context_switching": True}):
             diff = self._run_launch_diff(layers=1, n=128)
         self.assertEqual(diff, 0.0)

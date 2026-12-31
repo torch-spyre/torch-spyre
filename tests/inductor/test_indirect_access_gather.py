@@ -79,7 +79,11 @@ from torch_spyre._C import (  # noqa: E402
 )
 from torch_spyre._inductor.constants import IDENTITY_OP, RESTICKIFY_OP  # noqa: E402
 from torch_spyre._inductor.op_spec import find_unimplemented  # noqa: E402
-from torch_spyre._inductor.work_division_constraints import ConstraintResult  # noqa: E402
+from torch_spyre._inductor.optimizer.flags import Restriction  # noqa: E402
+from torch_spyre._inductor.optimizer.rules import (  # noqa: E402
+    SPLIT_RULES,
+    ConstraintResult,
+)
 from utils_inductor import expects_raise, mock_backend_compiler
 
 
@@ -1266,9 +1270,9 @@ class _GatherMulticoreScenarios:
             )
         # The value table may be relaid out too; only the index is int32.
         index_copies = [
-            c.args[2].get_name()
+            c.args[3].get_name()
             for c in relayout.call_args_list
-            if c.args[2].get_dtype() == torch.int32
+            if c.args[3].get_dtype() == torch.int32
         ]
         self.assertEqual(index_copies, [], "the 37-entry index must not be spread")
         self.assert_entry_dim_unsplit(source_codes[0], index_size=37, data_size=64)
@@ -1369,15 +1373,18 @@ class _GatherMulticoreScenarios:
             i = (torch.arange(40) % 128).int().to("spyre")
             return x, i
 
-        no_restickify_rule = patch(
-            "torch_spyre._inductor.work_division_constraints."
-            "restickify_padding_blocked_vars",
-            return_value=ConstraintResult(),
+        no_restickify_rule = patch.dict(
+            SPLIT_RULES,
+            {
+                Restriction.RESTICKIFY_PADDING_UNSPLIT: (
+                    lambda node, frame: ConstraintResult()
+                )
+            },
         )
         no_spread = patch(
             "torch_spyre._inductor.enforce_indirect_access_layout."
             "_spread_small_gather_index",
-            side_effect=lambda graph, op: op,
+            side_effect=lambda sog, graph, op: op,
         )
         with no_restickify_rule, no_spread:
             _, source_codes = run_and_get_code(

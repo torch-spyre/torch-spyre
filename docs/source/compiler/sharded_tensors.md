@@ -556,8 +556,8 @@ whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
    loop catches.
 
 Downstream, the sharding plan pins work division — a sharded op's core
-split is fixed by its shard plan (the scratchpad allocator's "shard plan"
-branch), never renegotiated by the work-division passes — and codegen
+split is fixed by its shard plan (the "shard plan" pin in
+`optimizer/divisions.py`), never renegotiated by the work-division passes — and codegen
 emits **one SDSC (kernel invocation) per op, with the non-unified
 `nonUnifiedAllocInHBM_` form and one `input_arg` per (sharded kernel
 argument, core) pair** — every core executes the same kernel on its own

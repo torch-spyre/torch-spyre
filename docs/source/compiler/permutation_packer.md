@@ -1,34 +1,28 @@
+# The permutation layout packer
 
-# A simulated annealing-based memory layout planner
+The code base contains a **permutation-based memory-layout packer**. Given a set of
+buffers, each with a size and a half-open lifetime `[start, end)`, and an allocation
+order, it decides where to place them in a fixed-capacity scratchpad. The simulated
+annealing co-optimizer searches over that order (see
+[Simulated annealing co-optimization](sa_co_optimization.md)). The packer's code is
+fairly tricky, which is why this document exists.
 
-The code base contains a **simulated annealing-based memory-layout planner**.
-Like all memory layout planners, when given a set of buffers, each with a size and a
-half-open lifetime `[start, end)`, it decides where to place them in a fixed-capacity scratchpad so that
-the total size of buffers that fit is maximised. Its code is fairly tricky, which is why this
-document exists.
+The packer and the routines around it are in the following files.
 
-The solver's code lives in `torch_spyre/_inductor/scratchpad/`,
-which contains the following files.
-
-- **`plan_solver.py`** — the shared `LifetimeBoundBuffer`
-  data type and the `MemoryPlanSolver` ABC.
+- **`torch_spyre/_inductor/optimizer/solver/firstfit_bestfit_solver.py`** — the `first_fit`
+  and `best_fit` gap engine. The co-optimizer's seed order comes from it, and the
+  greedy placement routines in `torch_spyre/_inductor/optimizer/solver/greedy.py` pack with
+  it. The nodes they place (`GraphNode`, `ComputeNode`, `InputNode`) live in
+  `torch_spyre/_inductor/optimizer/`.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of
   the earlier-placed buffers it overlaps in time (with in-place reuse) and re-places under
   `swap`/`rotate`/`resize`/`set_eligible`. Its from-scratch counterpart,
   `ReferencePermutationBasedLayoutSolver`, lives in `tests/inductor/reference_perm_layout.py` and is
   a test oracle only.
-- **`cooling_schedules.py`** — the `CoolingSchedule` family: `ExponentialCoolingSchedule` and the
-  default, auto-calibrated `SelfCalibratingReheatingSchedule`.
-- **`simulated_annealing.py`** — `SimulatedAnnealingLayoutSolver`, a simulated-annealing search over allocation
-  orders (following a paper by Imanishi & Xu) that drives the permutation solver by composition. It
-  is wired in as the opt-in `layout_solver = "simulated_annealing"` config option; the default is
-  `cpsat`.
-
-Runnable examples that drive the solver in isolation — a fixed-ordering layout plot,
-a first-fit vs simulated-annealing quality comparison, and an in-place convergence
-study — live in
-[`docs/source/user_guide/examples/scratchpad/`](../user_guide/examples/index.md).
+- **`torch_spyre/_inductor/optimizer/solver/simulated_annealing.py`** — `PackerRecord`, the
+  packer's view of one buffer: plain values (size, lifetime, in-place parents by name),
+  never a node.
 
 **Native packer.** The packer is C++ only. A Python implementation was the original one and
 served as the canonical spec until the C++ port took over as the default; it was measured at
@@ -97,43 +91,8 @@ and its inverse are edited in one pass and the layout is re-placed, so the cost 
 
 ### The annealing search
 
-`SimulatedAnnealingLayoutSolver` is the search that optimises the layout, following the
-simulated-annealing algorithm of Imanishi & Xu. Each step picks a buffer and probes every reinsertion
-position by bubbling it across a throwaway `copy()` of the plan, recording `quality()` at each, and
-accepts a move by the Metropolis criterion.
-
-The annealer *owns* a plan (composition, not inheritance) and probes on copies: `copy()` is a cheap
-O(n), so probing on a copy is cheaper than sweeping the live plan and restoring it. The compile path
-uses a seeded RNG, so layout planning is deterministic — the same graph always compiles to the same
-scratchpad layout, which build reproducibility and compilation caching depend on.
-
-### Cooling schedules
-
-The `CoolingSchedule` interface is acceptance-*responsive*: `reset()` returns the first temperature
-and `update(accepted, move_scale)` the next (or `None` to stop). After each step the annealer reports
-both whether the step accepted a move and the *move scale* — the mean `|Δquality|` over the
-reinsertion positions it probed, ignoring no-op positions — so a schedule can react to the run.
-`ExponentialCoolingSchedule` is a fixed geometric cool-down; `SelfCalibratingReheatingSchedule` is
-the default.
-
-The **default `SelfCalibratingReheatingSchedule`** needs no tuning beyond the step budget.
-It sizes its temperatures to the instance **online** from the streamed move scale, locates the
-productive temperature, and spends the budget on **reheating cycles** around it. With
-`A = -ln(accept_hi)` and `B = -ln(accept_lo)` (~0.8 and ~0.01), each cycle cools geometrically from
-`center·delta` (accepts a mean-magnitude *worsening* move with probability `accept_hi`) down to
-`center/delta` (probability `accept_lo`), where `delta = sqrt(B/A)` fixes the band width and
-`center = d_hat/sqrt(A·B)` tracks the move scale as an EMA (`d_hat`). `center` is re-derived from
-`d_hat` **every step**, so the band drifts down (or re-expands) with the landscape *within* a cycle,
-not only at its boundaries — the EMA horizon is `cycle_len / horizons_per_cycle` (`H`, default 2), so
-a stale band never persists for a large fraction of a cycle. `cycles = 1` degenerates to a single
-tracked cool. Before the first move scale is known, `center` is seeded from the
-peak-load estimate placed at the band top — a single, best-tracked step before the data snaps it
-onto the right scale. Sizing temperatures from the data (rather than tuned constants that would
-silently degenerate into a random walk or a greedy search on a differently scaled instance) is the
-robust default while we lack representative example models; it is a *reasonable, non-definitive*
-default — two unvalidated bets (reheating beats a single long cool; online learning beats a
-pre-committed warm-up), both bounded by best-seen tracking so they can waste budget but never worsen
-the result — to revisit once we can benchmark on real workloads. Knobs: `total_steps`,
-`cycles` (default 4), and `horizons_per_cycle` (default 2, sets the center-tracking EMA horizon);
-the budget is adaptive (`clamp(30·n, 500, 5000)`), so the n=100 example uses 3000 steps and nothing
-exceeds 5000.
+The packer has no search of its own. `SAFamily` owns one (composition, not
+inheritance) and anneals its order and the work division together; see
+[Simulated annealing co-optimization](sa_co_optimization.md). `copy()` is a cheap
+O(n), so a search can snapshot the plan, probe moves on the live one and restore the
+snapshot.

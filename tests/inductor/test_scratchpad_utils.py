@@ -155,7 +155,9 @@ class SingleWriterTest(TestCase):
 
 class PointwiseInPlaceInputsTest(TestCase):
     def test_lowered_indices_determine_reuse(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.residency import (
+            op_inputs_good_for_lx_inplace,
+        )
 
         def same(i, j):
             return 64 * i + j
@@ -172,7 +174,6 @@ class PointwiseInPlaceInputsTest(TestCase):
             ("mixed reads", [("a", same), ("a", transpose)], []),
             ("mixed reads reversed", [("a", transpose), ("a", same)], []),
         ]
-        allocator = object.__new__(ScratchpadAllocator)
         for label, reads, expected in cases:
             with self.subTest(label=label):
 
@@ -205,7 +206,7 @@ class PointwiseInPlaceInputsTest(TestCase):
                             SimpleNamespace(sizevars=SizeVarAllocator())
                         ):
                             self.assertEqual(
-                                allocator._op_inputs_good_for_lx_inplace(op), expected
+                                op_inputs_good_for_lx_inplace(op), expected
                             )
 
 
@@ -583,7 +584,7 @@ class TestBackGapProducingBufferExclusion(TestCase):
     """
 
     def _residency_reasons(self, c1, c2):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer import residency
 
         def cat_then_use_twice(a, b):
             cat = torch.cat([a, b], dim=-1)
@@ -593,16 +594,16 @@ class TestBackGapProducingBufferExclusion(TestCase):
         b = cached_randn((32, c2), differentiation=1)
 
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = residency._output_residency_reason
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
+        def wrapper(graph, name, uses, op, **kwargs):
+            reason = orig(graph, name, uses, op, **kwargs)
             captured[name] = reason
             return reason
 
         with (
             config.patch({"lx_planning": True, "allow_all_ops_in_lx_planning": True}),
-            mock.patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper),
+            mock.patch.object(residency, "_output_residency_reason", wrapper),
         ):
             torch._dynamo.reset()
             compare_with_cpu(cat_then_use_twice, a, b)
@@ -678,7 +679,7 @@ class TestLayerNormAddressing:
 
     The LX residency check is applied only where the normalized output can
     reside: its per-core slice, ceil(rows / cores) * hidden * itemsize, must
-    fit the frontend's LX share (about 1.55 MiB, see _lx_planning_size).
+    fit the frontend's LX share (about 1.55 MiB, see spyre_v1_lx_capacity).
     Elsewhere the test is a correctness check only. The check reads the
     normalized output's own placement: a search of the generated code cannot
     tell, because the small LayerNorm statistics buffers are in LX in every

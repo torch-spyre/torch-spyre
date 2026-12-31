@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capture graph-operation and LX-allocation records from allocator solves."""
+"""Capture graph-operation and LX-allocation records from the optimizer's solves."""
 
 from __future__ import annotations
 # ruff: noqa: E402, I001, RUF100
@@ -47,45 +47,65 @@ from torch._functorch._aot_autograd.logging_utils import (
     get_aot_graph_name,
 )
 
+from torch_spyre._inductor.optimizer import optimizer as optimizer_module
+from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
-_ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
-_ORIGINAL_EXTRACT = CpSatLayoutSolver._extract
+_ORIGINAL_SOLVE = optimizer_module.solve
+_ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
 def _capture_extract(self, solver, bufs):
     result = _ORIGINAL_EXTRACT(self, solver, bufs)
-    # The model places boxes in slots (2*i is operation i's write, 2*i+1
+    # The model places nodes in slots (2*i is operation i's write, 2*i+1
     # its optional copy), not in the original buffer's operation indices.
     self._capture_slot_spans = {
-        name: tuple(
+        sb.name: tuple(
             bound if isinstance(bound, int) else solver.Value(bound)
             for bound in sb.slot_span
         )
-        for name, sb in bufs.items()
+        for sb in bufs.values()
         if sb.slot_span is not None
     }
     return result
 
 
-def _capture_solve(self, solver, graph, *args, **kwargs):
-    # Forward every other argument unchanged: the allocator's _solve signature
-    # gains keyword-only inputs over time, and this wrapper must not pin it.
-    allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
-    self._capture_slot_spans = (
-        getattr(solver, "_capture_slot_spans", {} if not allocation else None)
-        if isinstance(solver, CpSatLayoutSolver)
+def _capture_solve(engine, lowering):
+    allocation = _ORIGINAL_SOLVE(engine, lowering)
+    if not engine.graph.divides_later:
+        # Only the co-optimizing solve, which chooses divisions, is captured.
+        return allocation
+    slot_spans = (
+        getattr(engine, "_capture_slot_spans", {} if not allocation else None)
+        if isinstance(engine, OrToolsFamily)
         else None
     )
+    # Capture the solve's own result: apply_plan, which runs next, commits it
+    # to the graph.
+    try:
+        _capture_pre_commit(
+            engine, lowering, allocation, slot_spans, fired_relayout_plans(engine.graph)
+        )
+    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
+        # Inspection is best effort, but an omitted record must be visible.
+        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "event": "capture_failed",
+                        "pid": os.getpid(),
+                        "traceback": traceback.format_exc(),
+                    }
+                )
+                + "\n"
+            )
     return allocation
 
 
-CpSatLayoutSolver._extract = _capture_extract
-allocator_module.CoOptimizingAllocator._solve = _capture_solve
+OrToolsFamily._extract = _capture_extract
+optimizer_module.solve = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:
@@ -298,7 +318,8 @@ def _graph_edges(graph):
     return producers, consumers, readable
 
 
-def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
+def _capture_pre_commit(engine, graph, allocation, spans, accepted_lx_relayouts):
+    capacity = engine.graph.capacity
     try:
         aot_path, model_name, nth_graph = get_aot_compilation_context()
         aot_graph_name = get_aot_graph_name()
@@ -330,9 +351,8 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     plans_by_destination = {
         plan.destination_name: plan for plan in accepted_lx_relayouts
     }
-    # CP-SAT boxes use solver slots: operation i writes at 2*i and a cut's
+    # CP-SAT nodes use solver slots: operation i writes at 2*i and a cut's
     # optional copy executes at 2*i+1. These are not buffer.uses indices.
-    spans = allocator._capture_slot_spans
     if spans is None or set(spans) != {buffer.name for buffer in allocation}:
         raise ValueError("CP-SAT solved slot spans unavailable for capture")
 
@@ -341,7 +361,9 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     for buffer in allocation:
         division = getattr(buffer, "chosen_division", None)
         reserved_size = (
-            buffer.per_core_size(division) if division is not None else buffer.size
+            buffer.per_core_size(division)
+            if division is not None
+            else buffer.memory_block.size
         )
         synthetic = buffer.name.startswith("__spyre_lx_relayout__")
         candidates = getattr(buffer, "candidates", ())
@@ -359,7 +381,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
                     for accepted in accepted_lx_relayouts
                     if accepted.source_name == source_name
                     and accepted.destination_view == candidates[0].destination_view
-                    and accepted.destination_address == buffer.address
+                    and accepted.destination_address == buffer.memory_block.address
                 ),
                 None,
             )
@@ -386,7 +408,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
             lx_view = (
                 plan.destination_view
                 if plan is not None
-                else getattr(buffer, "lx_view", None)
+                else buffer.memory_block.lx_view
             )
         else:
             metadata = _tensor_metadata(graph, buffer.name)
@@ -398,7 +420,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
             consumer_indices = (
                 sorted(consumers.get(buffer.name, ())) if readable else None
             )
-            lx_view = getattr(buffer, "lx_view", None)
+            lx_view = buffer.memory_block.lx_view
             if lx_view is None:
                 lx_view = next(
                     (
@@ -411,19 +433,19 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         record = {
             "name": buffer.name,
             # Legacy v2 name: this is solver allocation footprint, NOT logical bytes.
-            "logical_size_bytes": buffer.size,
-            "allocated_size_bytes": buffer.size,
+            "logical_size_bytes": buffer.memory_block.size,
+            "allocated_size_bytes": buffer.memory_block.size,
             "reserved_size_bytes": reserved_size,
             "start_time": spans[buffer.name][0],
             "end_time": spans[buffer.name][1],
-            "uses": [2 * tick for tick in buffer.uses],
-            "address_bytes": buffer.address,
+            "uses": [2 * tick for tick in buffer.memory_block.uses],
+            "address_bytes": buffer.memory_block.address,
             "chosen_division": division,
             "chosen_division_label": (
                 buffer.core_divisions[division].label if division is not None else None
             ),
-            "spill_reason": buffer.spill_reason,
-            "residency_reason": buffer.residency_reason,
+            "spill_reason": buffer.memory_block.spill_reason,
+            "residency_reason": buffer.memory_block.residency_reason,
             "is_synthetic_relayout": synthetic,
             **metadata,
             "producer_op_index": producer_index,
@@ -445,7 +467,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
             "lx_view": _lx_view(lx_view),
         }
         buffers.append(record)
-        if buffer.address is not None:
+        if buffer.memory_block.address is not None:
             resident.append(record)
 
     timeline = []
@@ -468,7 +490,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
                 **operation,
                 "allocation_tick": index,
                 "watermark_bytes": watermark,
-                "capacity_bytes": allocator.size,
+                "capacity_bytes": capacity,
                 "active_resident_buffers": [buffer["name"] for buffer in active],
                 "buffers_at_watermark": [
                     buffer["name"]
@@ -501,13 +523,9 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         "inductor_graph_name": getattr(graph, "name", None),
         "inductor_graph_id": getattr(graph, "graph_id", None),
         "inductor_post_grad_graph_id": getattr(graph, "post_grad_graph_id", None),
-        "allocator": type(allocator).__name__,
-        "solver": (
-            allocator.layout_planning.__name__
-            if allocator.layout_planning is not None
-            else None
-        ),
-        "capacity_bytes": allocator.size,
+        "allocator": "optimize",
+        "solver": type(engine).__name__,
+        "capacity_bytes": capacity,
         "global_watermark_bytes": global_watermark,
         "max_operation_watermark_bytes": max(
             (row["watermark_bytes"] for row in timeline), default=0
@@ -517,7 +535,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
             == global_watermark
         ),
         "all_resident_spans_within_capacity": all(
-            buffer["address_bytes"] + buffer["reserved_size_bytes"] <= allocator.size
+            buffer["address_bytes"] + buffer["reserved_size_bytes"] <= capacity
             for buffer in resident
         ),
         "operation_count": len(operations),
@@ -532,25 +550,3 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     with _LOCK, path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, default=str) + "\n")
         stream.flush()
-
-
-def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
-    try:
-        _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
-    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
-        # Inspection is best effort, but an omitted record must be visible.
-        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(
-                    {
-                        "event": "capture_failed",
-                        "pid": os.getpid(),
-                        "traceback": traceback.format_exc(),
-                    }
-                )
-                + "\n"
-            )
-    return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
-
-
-allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve

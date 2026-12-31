@@ -255,18 +255,18 @@ The loop-tiling lowering (`wsr/loop_tiling_lowering.py`) tiles ops that a pass
 decided to tile, without a user-written loop. It has two entry points, both
 through `tile_groups(graph, groups, group_idx_offset)`:
 
-- the **span-overflow planner's tilings** (`apply_planner_tilings` in
+- the **span-overflow planner's tilings** (`apply_pinned_tilings` in
   `scratchpad/coarse_tiling.py`), for ops whose per-core span would exceed the
   hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`)
   for every op except one taking part in an indirect access, which is always
   considered because work division cannot bring a large one under the limit.
-  The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
-  CP-SAT the pass does nothing: `scratchpad_planning` runs the planner
-  instead, before the solve, so that the solve picks the tilings, and calls it
+  The optimizer's first step (`generate` in `optimizer/optimizer.py`)
+  calls it. When CP-SAT chooses the divisions it does not: `tiling_menus` runs
+  the planner instead, so that the solve picks the tilings, and calls it
   for the groups the solve cannot take
   ([Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve));
-- the **allocator's tiling** (`apply_tilings` in `scratchpad/coarse_tiling.py`),
-  which tiles to fit the working set in the scratchpad. It is opt-in
+- the **solver's tilings** (`apply_tilings` in `scratchpad/coarse_tiling.py`),
+  which tile to fit the working set in the scratchpad. They are opt-in
   (`config.auto_coarse_tiling`).
 
 `tile_groups` is `build_loop_tiling_plan` followed by `lower_loop_tiling`. A
@@ -355,7 +355,7 @@ the loop-tiling lowering) call `_wrap` and then `_record_node_facts`, which:
 ### What a member is
 
 An op is a **member** of a loop when the loop's nodes hold a tiling entry for it.
-Being placed in a loop's body is not enough: an LX clone the allocator puts beside
+Being placed in a loop's body is not enough: an LX clone LX planning puts beside
 a body consumer runs every trip, but it tiles nothing and is not part of the loop's
 computation. If it counted as looped, the relayout planner would treat it as part
 of its consumer's tile group and offer a relayout for it. A copy of a member made
@@ -529,7 +529,7 @@ op the loop should treat as part of its computation says so:
   looped matmul and the relayout copies of a looped scatter do this.
 - `copy_op_metadata(src, dst)` marks `dst` with `src` as its donor when `src` is a
   member; when a helper places `dst` in `src`'s nodes it tiles what `src` tiles.
-  The allocator's per-trip LX clones and the LX dump/restore copies are members
+  LX planning's per-trip LX clones and the LX dump/restore copies are members
   this way. A pass that makes something that must not be a member (a drain, a
   hoisted clone) clears the marker (`_clear_loop_membership_metadata`).
 - `inherit_loop_membership(source, target)` makes a probe copy of an op that is not
@@ -582,7 +582,7 @@ pipeline expects: the update becomes a `MutationLayoutSHOULDREMOVE` write into t
 storage, so the next trip reads what the last trip wrote, and every reader of the
 update reads the storage. The record tells scratchpad planning to treat the closed,
 compiler-created mutation differently from a user mutation, which must stay in HBM.
-`LoopNode.carries` lists the records of a node's body, and the allocator, the loop
+`LoopNode.carries` lists the records of a node's body, and the optimizer, the loop
 checker and dead-code elimination read them.
 
 ## Scheduling
@@ -832,7 +832,7 @@ redirected by `_patch_consumers`: `NameSwapHandler` swaps the name,
 | `wsr/loop_tiling_common.py` | shared range, layout and index helpers: `_divide_ranges`, `_RetileLoadIndexHandler`, `_patch_retiled_load_indexes`, `_ReadThroughLayout` |
 | `wsr/coarse_tile.py` | planning and validation helpers for the loop-tiling lowering, `_patch_consumers`, `_make_combine_buffer` |
 | `wsr/coarse_tile_span_overflow.py` | the span-overflow groups handed to `tile_groups` |
-| `scratchpad/coarse_tiling.py` | `apply_tilings`, the allocator's entry to `tile_groups` |
+| `scratchpad/coarse_tiling.py` | `apply_tilings`, the entry of the solver's tilings to `tile_groups` |
 | `pass_utils.py` | `replace_computed_buffer_body`, `NameSwapHandler`, `copy_op_metadata`, `op_read_writes`, `invalidate_op_read_writes`, `decompose_tiled_count` |
 | `op_spec.py` | `LoopSpec`, `OpSpec.tiled_symbols` |
 | `spyre_kernel.py` | builds `tiled_symbols` and `device_tile_advance_expr`, `counted_loop`, `codegen_kernel` |

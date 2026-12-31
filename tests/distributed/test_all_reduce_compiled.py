@@ -472,7 +472,7 @@ class TestAllReduceCompiled(TestCase):
         ``allreduce_run`` on a buffer it never allocated (#6563).
         """
         from torch._inductor import config as inductor_config
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer import residency
 
         g = torch.Generator().manual_seed(0)
         x = torch.randint(0, 2, (64, 256), generator=g).half()
@@ -482,10 +482,10 @@ class TestAllReduceCompiled(TestCase):
         expected = (x.float() @ w.float()) * rank_sum * 2.0
 
         reasons = []
-        check = ScratchpadAllocator._buffer_residency_reason
+        check = residency._output_residency_reason
 
-        def record(allocator, graph, name, *args, **kwargs):
-            reason = check(allocator, graph, name, *args, **kwargs)
+        def record(graph, name, *args, **kwargs):
+            reason = check(graph, name, *args, **kwargs)
             reasons.append((name, reason))
             return reason
 
@@ -501,7 +501,7 @@ class TestAllReduceCompiled(TestCase):
                     "enable_lx_context_switching": True,
                 }
             ),
-            patch.object(ScratchpadAllocator, "_buffer_residency_reason", record),
+            patch.object(residency, "_output_residency_reason", record),
         ):
             result, sources = run_and_get_code(
                 compiled, (x * scale).to(DEVICE), w.to(DEVICE)

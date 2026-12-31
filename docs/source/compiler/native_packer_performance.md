@@ -14,8 +14,8 @@ then-canonical Python `PermutationBasedLayoutSolver` and the C++ accelerator —
 selected by `config.native_layout_packer` / `TORCH_SPYRE_NATIVE_PACKER`. They were
 behaviourally identical, asserted bit-for-bit by the differential and
 SA-equivalence suites. See
-[Simulated annealing layout planner](simulated_annealing_layout.md) for the packer
-as it stands now.
+[The permutation layout packer](permutation_packer.md) for the packer as it stands
+now.
 
 That identity is what made the comparison clean: layout quality was not a random
 variable across the two arms, so **time was the only thing under test**.
@@ -25,7 +25,8 @@ variable across the two arms, so **time was the only thing under test**.
 - Both arms solve **the same instance**, and the ratio is formed per instance.
   Dividing summed per-size totals — the obvious shortcut — makes dispersion
   unrecoverable.
-- Timed region is solver construction plus `plan_layout()` (solve and finalize).
+- Timed region is solver construction plus `plan_layout()` (solve and finalize),
+  the placement-only annealer's entry point at the time.
   `deepcopy` of the buffer list is deliberately outside it: at ~0.6–1% of a native
   solve it is small, but it is an additive constant present in both arms, so
   including it biases every ratio toward 1.

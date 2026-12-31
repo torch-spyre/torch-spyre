@@ -157,6 +157,7 @@ from .loop_node import (
     top_level_entry,
 )
 from .op_spec import IndirectAccess
+from .optimizer.graph import GraphNode, SpyreOptimizationGraph
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -968,20 +969,17 @@ def _write_dep(op):
     return writes[0]
 
 
-def _restickify_input(op, graph: GraphLowering):
-    """Return ``(in_dep, in_buf, in_layout)`` for a restickify's single input, or
-    ``(None, None, None)`` if ``op`` cannot be one: it must have exactly one
-    named read whose buffer has a FixedTiledLayout.
+def _single_read(sog: SpyreOptimizationGraph, node: GraphNode):
+    """Return ``(in_dep, in_buf, in_layout)`` for ``node``'s one read, or
+    ``(None, None, None)`` unless it has exactly one read, of a buffer or graph
+    input with a FixedTiledLayout.
     """
-    # Callers that already know op is a confirmed restickify can assume this
-    # succeeds.
-    reads = [r for r in op_read_writes(op).reads if hasattr(r, "name")]
-    if len(reads) != 1:
+    # A read of a lowering constant has no node, so the op's own reads count it.
+    reads = sog.reads(node)
+    if len(reads) != 1 or len(op_read_writes(node.op).reads) != 1:
         return None, None, None
-    in_dep = reads[0]
-    in_buf = graph.get_buffer(in_dep.name)
-    if in_buf is None:
-        return None, None, None
+    parent, in_dep = reads[0]
+    in_buf = parent.op
     in_layout = in_buf.get_layout()
     if not isinstance(in_layout, FixedTiledLayout):
         return None, None, None
@@ -1053,7 +1051,9 @@ def _stick_symbol(stl: SpyreTensorLayout, dep) -> object | None:
     return next(iter(syms))
 
 
-def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
+def _split_sliced_restickify(
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
+) -> bool:
     """Split a restickify written straight into a slice of another buffer (the
     pieces of a ``torch.cat``) into a restickify into a fresh buffer, then a
     plain copy of that buffer into the slice (#6163).
@@ -1091,17 +1091,18 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     buffer other than a fresh allocation (the copy-back of a ``scatter_`` into
     its destination, #6730), an indirect write (a scatter whose index tensor is
     its only named read, so the "restickify" is not a copy of one tensor into
-    another), and an op inside a loop.
+    another), and an op inside a loop.  Returns whether it split ``node``'s op.
     """
+    op = node.op
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Pointwise):
-        return
+        return False
     layout = op.get_layout()
     if not isinstance(layout, MutationLayoutSHOULDREMOVE):
-        return
+        return False
     real = layout.real_layout()
-    in_dep, _in_buf, in_layout = _restickify_input(op, graph)
+    in_dep, _in_buf, in_layout = _single_read(sog, node)
     if in_dep is None or not isinstance(real, FixedTiledLayout):
-        return
+        return False
     write_dep = _write_dep(op)
     # This runs on every pointwise op with a mutation-layout output, which the
     # padding pass never computed coordinates for before.  Probe rather than
@@ -1114,10 +1115,10 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     in_coords = try_device_coordinates(in_layout.device_layout, in_dep, None)
     out_coords = try_device_coordinates(real.device_layout, write_dep, None)
     if not (in_coords and out_coords and is_restickify_coords(in_coords, out_coords)):
-        return
+        return False
     elided = bool(in_coords[-1].free_symbols) != bool(out_coords[-1].free_symbols)
     if not elided and _covers_whole_target(layout, real):
-        return
+        return False
     if (
         not _writes_a_fresh_allocation(layout)
         or _written_indirectly(layout.get_buffer().get_name(), graph)
@@ -1172,6 +1173,7 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
         copy.get_name(),
         layout.get_buffer().get_name(),
     )
+    return True
 
 
 def _writes_a_fresh_allocation(layout: MutationLayoutSHOULDREMOVE) -> bool:
@@ -1378,8 +1380,15 @@ def is_restickify_op(op: Operation, graph: GraphLowering) -> bool:
     if not isinstance(op.data, Pointwise):
         return False
 
-    in_dep, _in_buf, in_layout = _restickify_input(op, graph)
-    if in_dep is None:
+    # Read from the op, not the optimization graph: the LX passes ask too, and
+    # a solve's build adds reads of a loop carry's storage with no dependency.
+    reads = list(op_read_writes(op).reads)
+    if len(reads) != 1:
+        return False
+    in_dep = reads[0]
+    in_buf = graph.get_buffer(in_dep.name)
+    in_layout = None if in_buf is None else in_buf.get_layout()
+    if not isinstance(in_layout, FixedTiledLayout):
         return False
 
     # Probe rather than raise: before insert_restickify runs (track_padding_value
@@ -1466,7 +1475,7 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     )
 
 
-def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
+def _pad_restickify_output(sog: SpyreOptimizationGraph, node: GraphNode) -> None:
     """Pad the output dim carrying the input's old stick to a stick boundary, so
     the second+ stick block and every batch plane land at the correct offset.
 
@@ -1483,8 +1492,9 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
     no room to widen the dim. ``_split_sliced_restickify`` handles the sliced
     outputs it can before this runs.
     """
+    op = node.op
     assert isinstance(op, ComputedBuffer)
-    in_dep, _in_buf, in_layout = _restickify_input(op, graph)
+    in_dep, _in_buf, in_layout = _single_read(sog, node)
     assert in_dep is not None  # op is a confirmed restickify
     # The old stick is the INPUT's own stick symbol (None when it collapsed to a
     # size-1 device dim).
@@ -1861,7 +1871,9 @@ def _clone_input_for_padding(
     return clone_buf
 
 
-def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
+def _pad_restickify_input(
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
+) -> None:
     """Pad a restickify input's non-stick dim to cover codegen's stick-boundary
     read window.
 
@@ -1884,8 +1896,9 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     Does nothing when the read window already fits the allocation, or the input
     has no device.
     """
+    op = node.op
     assert isinstance(op, ComputedBuffer)
-    in_dep, in_buf, in_layout = _restickify_input(op, graph)
+    in_dep, in_buf, in_layout = _single_read(sog, node)
     assert in_dep is not None  # op is a confirmed restickify
 
     # --- Gates: decide whether (and how) to pad BEFORE mutating the graph. ---
@@ -1957,7 +1970,9 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     )
 
 
-def insert_restickify_padding(graph: GraphLowering) -> None:
+def insert_restickify_padding(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Pad a restickify's buffers so both are stick-aligned.
 
     A restickify re-tiles a tensor so a different host dim lands within the
@@ -1991,16 +2006,16 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     is first split into a restickify into a fresh buffer, padded here, and a
     plain copy into the slice (``_split_sliced_restickify``).
     """
-    for op in list(all_ops(graph.operations)):
+    for node in sog.nodes:
         # A zero-element op is scheduled as a NopKernelSchedulerNode and emits
         # no kernel, so there is no restickify to pad (#4929).
-        if op.is_no_op():
+        if node.op.is_no_op():
             continue
 
-        _split_sliced_restickify(op, graph)
-        if is_restickify_op(op, graph):
-            _pad_restickify_output(op, graph)
-            _pad_restickify_input(op, graph)
+        _split_sliced_restickify(sog, node, graph)
+        if is_restickify_op(node.op, graph):
+            _pad_restickify_output(sog, node)
+            _pad_restickify_input(sog, node, graph)
 
 
 class InvalidDomain(Exception):
@@ -3534,7 +3549,7 @@ def get_or_pick_pad_value(inv_domain: InvalidDomain, dtype: torch.dtype):
     return pad_value
 
 
-def track_padding_value(graph: GraphLowering) -> None:
+def track_padding_value(graph: GraphLowering, sog: SpyreOptimizationGraph) -> None:
     """Infer the padding of every buffer and decide which inputs to mask.
 
     Runs after split_multi_ops, so each op is a single SDSC op and a mask
@@ -3550,7 +3565,7 @@ def track_padding_value(graph: GraphLowering) -> None:
 
     operations = flat_view(graph.operations)
     tracer = DomainRangeTracer(graph)
-    tracer.shuffle_plan = shuffle_plan(graph)
+    tracer.shuffle_plan = shuffle_plan(sog, graph)
 
     with V.set_ops_handler(SetDtypeTracer(tracer)):
         for op in list(operations):
@@ -3798,7 +3813,9 @@ def _pad_upcast_output(
     )
 
 
-def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) -> None:
+def _pad_single_stick_shuffle_input(
+    sog: SpyreOptimizationGraph, node: GraphNode, graph: GraphLowering
+) -> None:
     """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
 
     A copy into ``DL16_TO_FP32`` (the shuffle ``insert_ea_shuffle`` inserts) writes
@@ -3808,17 +3825,11 @@ def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) ->
     after ``_pad_upcast_output``; so it is padded to a pair the same way.  An input
     of several sticks has a num-sticks dim and is left as it is.
     """
+    op = node.op
     if not isinstance(op.data, Pointwise):
         return
-    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
-    if len(reads) != 1:
-        return
-    in_dep = reads[0]
-    in_buf = graph.get_buffer(in_dep.name)
-    if in_buf is None:
-        return
-    in_layout = in_buf.get_layout()
-    if not isinstance(in_layout, FixedTiledLayout):
+    in_dep, in_buf, in_layout = _single_read(sog, node)
+    if in_dep is None:
         return
     in_stl = in_layout.device_layout
     if in_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
@@ -3832,7 +3843,9 @@ def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) ->
     _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
 
 
-def insert_staggered_ea_padding(graph: GraphLowering) -> None:
+def insert_staggered_ea_padding(
+    graph: GraphLowering, sog: SpyreOptimizationGraph
+) -> None:
     """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
     A typecast maps one stick of the dtype with more elements per stick onto
@@ -3860,7 +3873,8 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for op in list(all_ops(graph.operations)):
+    for node in sog.nodes:
+        op = node.op
         if not isinstance(op, ComputedBuffer):
             continue
         out_layout = op.get_layout()
@@ -3872,19 +3886,12 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
-            _pad_single_stick_shuffle_input(op, graph)
+            _pad_single_stick_shuffle_input(sog, node, graph)
             continue
 
         # Single-input ops: typecasts and copies out of DL16_TO_FP32.
-        reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
-        if len(reads) != 1:
-            continue
-        in_dep = reads[0]
-        in_buf = graph.get_buffer(in_dep.name)
-        if in_buf is None:
-            continue
-        in_layout = in_buf.get_layout()
-        if not isinstance(in_layout, FixedTiledLayout):
+        in_dep, in_buf, in_layout = _single_read(sog, node)
+        if in_dep is None:
             continue
         in_stl = in_layout.device_layout
         # A reduction of a DL16_TO_FP32 input writes reduced values, not the

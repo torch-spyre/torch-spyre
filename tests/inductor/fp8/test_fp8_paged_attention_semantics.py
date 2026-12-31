@@ -152,7 +152,7 @@ class TestPagedCacheWrite:
         """Two index_copy_ into one cache, then both pages read back.
 
         The second scatter and the reads must see the first write (#5178's
-        read-after-mutation fix in the scratchpad allocator), on a QFP8WT cache.
+        read-after-mutation check in optimizer.residency), on a QFP8WT cache.
         """
         k = _k_pages(2, GRANITE, BS, "PAWR-03")
         cache = zeros_qfp8wt((6, GRANITE.kv, GRANITE.d, BS))

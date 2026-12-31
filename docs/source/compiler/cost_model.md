@@ -14,14 +14,14 @@ choose between two plans; see
 compiler consumes that report yet.
 
 The `cost_model.py` *module* is a different matter: the co-optimizer builds a symbolic
-`cost_expr` out of `predict_by_bundle`/`predict_bundles` and minimizes it, so the pricing this
+`cost_expr` out of `price_bundles` (through `spyre_v1_cost` in `optimizer/cost.py`) and minimizes it, so the pricing this
 page describes does drive compilation on that path — it is how core divisions and LX residency
 get chosen. See [The co-optimizer](co_optimizer.md#cost-model) for how each
 solver consumes the expression, [Joint core-division + LX placement](sa_co_optimization.md#the-objective)
 for the simulated-annealing path, and
-[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for the CP-SAT one.
+[OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for the CP-SAT one.
 
-> **Not to be confused with** `work_division.cost_model_matmul_division`, an unrelated
+> **Not to be confused with** `work_division.cost_model_division`, an unrelated
 > model that chooses a matmul work division. This page describes the whole-program
 > runtime model in `cost_model.py` and the reporting pass in `cost_model_pass.py`.
 
@@ -42,7 +42,7 @@ packaged into kernels.
      ┌────────────────────────────────────────▼────────────────────────────┐
      │                    CustomPreSchedulingPasses                        │
      │  deadcode ▸ split_multi_ops ▸ layouts ▸ restickify ▸ coarse_tile    │
-     │  ▸ work_division ▸ scratchpad_planning                              │
+     │  ▸ optimize (work division, LX planning)                            │
      └────────────────────────────────────────┬────────────────────────────┘
                                               │
                           ═══════════ IR IS FINAL HERE ═══════════
@@ -313,18 +313,18 @@ not established for all shapes. Pointwise broadcast inputs retain their existing
 
 ### Two matmul models: the planner's and the report's
 
-The scratchpad allocator and the report price a matmul with different models, so a
+The solve and the report price a matmul with different models, so a
 fix to one is not a fix to the other.
 
 | caller | setting | matmul compute |
 |---|---|---|
-| scratchpad allocator (the CP-SAT objective that chooses plans) | `use_bundled_cost_model=False` | rebuilds batch, M, N and K from the features and calls `work_division._matmul_execution_cost` without its HBM term |
+| the solve (the objective that chooses plans) | `use_bundled_cost_model=False` (`COST_PARAMS`, `optimizer/pricing.py`) | rebuilds batch, M, N and K from the features and calls `work_division._matmul_execution_cost` without its HBM term |
 | report (`cost_model_pass`, `SPYRE_DUMP_COST`) | default, `use_bundled_cost_model=True` | `matmul_macs / cores / (mac_peak * pt_eff)` |
 
 Both must count the same work over a loop. The rebuilt axes describe **one pass over the
 output buffer**: batch × M × N is `out_elems`, and K is the slice of the reduction one
 trip sees. `matmul_macs` is the work of the whole loop: the extractor multiplies one
-pass by the write's own loop factor. The allocator's estimate is therefore charged once
+pass by the write's own loop factor. The solve's estimate is therefore charged once
 per pass, `passes = matmul_macs / (out_elems * K)`, and never multiplied by the trip
 count directly. Two loops of 128 experts, each expert a `[64, 128]` output with K = 64:
 
@@ -335,7 +335,7 @@ count directly. Two loops of 128 experts, each expert a `[64, 128]` output with 
 Both cost 128 experts of work on both models. A reduction-tiled loop makes one pass per
 K slice; a loop that tiles an output dimension walks its output once and makes one pass.
 
-The two also price a loop-invariant matmul operand differently. The allocator
+The two also price a loop-invariant matmul operand differently. The solve
 (`loop_reread_scale = 0`) leaves its repeated passes in `R` at the peak rate. The report
 takes them out of `R` and charges them once through the fitted `loop_reread_scale` term
 (see the [appendix](#appendix-the-re-fetch-column)).
@@ -349,14 +349,14 @@ equals 1, complementing replicated-read pricing. Unknown reuse does not qualify.
 
 A `for_each_tile` loop that reads one expert bank (or one KV page) per trip streams that
 operand from main memory one slice per trip. When too few cores stream it, delivery is
-slower than the shared peak. The allocator adds that excess time for an input of a
+slower than the shared peak. The solve's objective adds that excess time for an input of a
 looped matmul only when all three hold:
 
 1. a `for_each_tile` variable advances the read's address, by the lowering's own
    per-read verdict: its stamp, else a nonzero coefficient on the variable. This is the
    same verdict that sets the read's loop factor;
 2. the loop walks the read once (loop factor 1);
-3. some division in the allocator's legal menu splits a dimension the read indexes.
+3. some division in the op's legal menu splits a dimension the read indexes.
 
 The excess is `bytes / (cores * rate) - bytes / peak`, and never below zero. Three reads
 look similar but are not eligible: a read whose index contains the variable but does not
@@ -376,7 +376,7 @@ shared-load delivery charge.
 
 The report leaves this estimate out. It extracts features without the legal menu, so
 condition 3 never holds there, and its totals need not rank eligible looped-matmul plans
-the way the allocator does.
+the way the solve does.
 
 The loop estimate reuses the single-pass rate, selected by the 32/128/512-token
 expert-loop sweep. Scaling it by replication did not improve that screen; a

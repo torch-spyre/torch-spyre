@@ -1461,7 +1461,7 @@ class TestFP8ScaledMMRegressions:
           Fix 1 (compute_ops.py): corrects the out/N-dim elemArr constants
             emitted by gen_coord_info_value for the QFP8WT KERNEL weight.
           Fix 2 (work_division.py): routes batchmatmulfp8 through the analytic
-            cost model (_cost_model_divide_op), which was previously skipped for
+            cost model (cost_model_division), which was previously skipped for
             FP8 BMM ops. The cost model now produces a correct split for all N.
         """
         x = cached_randn((m, k), dtype=FP16, differentiation=("x", m, k, n), scale=0.5)

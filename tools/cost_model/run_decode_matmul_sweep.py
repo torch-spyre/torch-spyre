@@ -87,7 +87,7 @@ def measure(case, output):
     from torch.profiler import ProfilerActivity, profile
     from torch_spyre._C import DataFormats, SpyreTensorLayout
     from torch_spyre._inductor import config, cost_model, dump_cost_model, spyre_hint
-    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+    from torch_spyre._inductor.optimizer.pricing import COST_PARAMS
     from torch_spyre._inductor.work_division import _decode_weight_delivery_us
     from torch_spyre._inductor.wsr import propagate_named_dims as pnd
 
@@ -154,7 +154,7 @@ def measure(case, output):
         "delivery_prediction_us": _decode_weight_delivery_us(
             K * N * 2, case["m"] * case["n"] * case["k"], case["m"], case["k"]
         ),
-        "current_prediction_us": float(cost_model.predict_ops(features, _COST_PARAMS))
+        "current_prediction_us": float(cost_model.predict_ops(features, COST_PARAMS))
         / 1000,
         "features": [cost_model.op_to_dict(op) for op in features],
         "torch": torch.__version__,

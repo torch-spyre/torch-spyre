@@ -82,7 +82,8 @@ from torch_spyre._inductor.padding import (
     _new_stick_device_dims,
     _restickify_input_required_extent,
 )
-from torch_spyre._inductor.scratchpad import allocator
+from torch_spyre._inductor.optimizer import residency
+from torch_spyre._inductor.scratchpad import boundary_clones
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
@@ -157,7 +158,7 @@ class TestMutationRelayoutCopyReadsPaddedTarget(unittest.TestCase):
             patch.object(
                 module,
                 "_create_restickify_node",
-                side_effect=[(None, copy_in), (None, MagicMock(spec=ComputedBuffer))],
+                side_effect=[copy_in, MagicMock(spec=ComputedBuffer)],
             ),
             patch.object(module, "flat_view"),
             patch.object(module, "move_before"),
@@ -1437,12 +1438,12 @@ class TestInsertPaddingIR(unittest.TestCase):
         # Clone-at-boundaries runs later in the same pass pipeline and can
         # insert an unrelated aten.clone ComputedBuffer for a graph input read
         # by both the padding copy op and the matmul -- disable it here (in
-        # both the allocator and utils bindings) so the captured ops reflect
-        # only insert_bmm_padding's own output. tearDown's loop restores both
-        # via the same patchers list as everything else here.
+        # the residency, boundary_clones and utils bindings) so the captured ops
+        # reflect only insert_bmm_padding's own output. tearDown's loop restores
+        # them via the same patchers list as everything else here.
         self.patchers.extend(
             patch.object(mod, "clone_at_graph_boundaries", lambda: False)
-            for mod in (allocator, scratchpad_utils)
+            for mod in (residency, boundary_clones, scratchpad_utils)
         )
 
         CustomPreSchedulingPassesWithCapture.initialize(self)
@@ -2732,7 +2733,7 @@ class TestNonStandardArrangementPadding(unittest.TestCase):
         decisions: dict[str, padding.PaddingDecision] = {}
         track = padding.track_padding_value
 
-        def capture(graph: GraphLowering) -> None:
+        def capture(graph: GraphLowering, sog) -> None:
             tracer_cls = padding.DomainRangeTracer
             orig_run = tracer_cls.run_node
 
@@ -2743,7 +2744,7 @@ class TestNonStandardArrangementPadding(unittest.TestCase):
                 return decision
 
             with patch.object(tracer_cls, "run_node", run_node):
-                track(graph)
+                track(graph, sog)
 
         with patch.object(passes, "track_padding_value", capture):
             result = torch.compile(fn, dynamic=False)(x.to("spyre"))
@@ -3012,7 +3013,7 @@ class TestGraphInputPadding(unittest.TestCase):
         masked: dict[str, bool] = {}
         track = padding.track_padding_value
 
-        def capture(graph: GraphLowering) -> None:
+        def capture(graph: GraphLowering, sog) -> None:
             tracer_cls = padding.DomainRangeTracer
             orig_run = tracer_cls.run_node
 
@@ -3023,7 +3024,7 @@ class TestGraphInputPadding(unittest.TestCase):
                 return decision
 
             with patch.object(tracer_cls, "run_node", run_node):
-                track(graph)
+                track(graph, sog)
 
         x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
         x_spyre = x.to("spyre")
@@ -3043,7 +3044,7 @@ class TestGraphInputPadding(unittest.TestCase):
         ranges: dict[str, Any] = {}
         track = padding.track_padding_value
 
-        def capture(graph: GraphLowering) -> None:
+        def capture(graph: GraphLowering, sog) -> None:
             tracer_cls = padding.DomainRangeTracer
             orig_run = tracer_cls.run_node
 
@@ -3053,7 +3054,7 @@ class TestGraphInputPadding(unittest.TestCase):
                 return decision
 
             with patch.object(tracer_cls, "run_node", run_node):
-                track(graph)
+                track(graph, sog)
 
         x = torch.randn(4, 3, dtype=torch.float16)
         w = torch.randn(3, 8, dtype=torch.float16)
@@ -3502,7 +3503,8 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         # aten.clone ComputedBuffer at a graph input or output, so turn them off.
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(residency, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
@@ -3547,7 +3549,8 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         _RecordLayouts.drain()
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(residency, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):

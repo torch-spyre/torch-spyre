@@ -619,10 +619,9 @@ def test_a_span_overflow_group_is_one_loop_node(case):
 
 def _compile_seeing_carries(fn, args, limit, *, in_solve=True):
     """Compile, and return ``(compiled, [(node name, [(storage, update, storage is a
-    carry storage to the allocator, storage op has the record, update has it)])])``
+    carry storage to the planner, storage op has the record, update has it)])])``
     as the pass loop leaves the nodes just before the scheduler."""
-    from torch_spyre._inductor.loop_node import all_ops
-    from torch_spyre._inductor.scratchpad.allocator import _is_loop_carry_storage
+    from torch_spyre._inductor.loop_node import all_ops, is_loop_carry_storage
 
     seen: dict = {}
     original = passes._hand_off_loop_nodes
@@ -636,7 +635,7 @@ def _compile_seeing_carries(fn, args, limit, *, in_solve=True):
                     (
                         r.storage_name,
                         r.update_name,
-                        _is_loop_carry_storage(live[r.storage_name]),
+                        is_loop_carry_storage(live[r.storage_name]),
                         getattr(live[r.storage_name], "_loop_carry_record", None) is r,
                         getattr(live[r.update_name], "_loop_carry_record", None) is r,
                         r.loop_origin,
@@ -715,7 +714,7 @@ def test_declaring_the_carry_does_not_change_the_kernel(case, fn, shapes):
 
 
 def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
-    """The graph already holds a node when the span-overflow pass runs, so the pass
+    """The graph already holds a node when the span-overflow planner runs, so it
     sees the flat view of it; the new node is built after the pass, beside the
     existing one, with its own name and its own variable."""
     fn, args, limit = _mixed_graph()

@@ -507,7 +507,7 @@ def main():
     )
 
     # A forced work-division hint (WD_*) is a hard constraint on the compiled kernel's
-    # division (allocator.py pins it to a single fixed candidate before the co-optimizer's
+    # division (optimizer/divisions.py pins it to a single fixed candidate before the co-optimizer's
     # search runs), so split_forced should always equal split_actual on their shared keys
     # (m, n, k -- split_forced may also carry a batch key b that the matmul feature record
     # has no field for). A mismatch here means either the hint silently did not take, or

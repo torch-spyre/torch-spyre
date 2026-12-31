@@ -41,7 +41,8 @@ from ..pass_utils import (
     indirect_info_from_op,
     op_out_coords,
 )
-from ..work_division import MAX_SPAN_BYTES, fits_span_without_tiling
+from ..optimizer.hardware import span_limit
+from ..work_division import fits_span_without_tiling
 from .coarse_tile import _loop_var_hinted_ranges, _stick_host_dim
 from .loop_tiling_common import _non_stick_host_dims
 from .tile import compute_tile_stride
@@ -891,7 +892,7 @@ def _input_span_infos_controlled_by_output_dims(
             # below is that assumption made explicit -- see the max_cores note
             # in plan_span_overflow_tile's docstring.
             per_core_span = coord_span_elems * inner_stride_elems * itemsize
-            if per_core_span <= MAX_SPAN_BYTES:
+            if per_core_span <= span_limit():
                 continue
 
             for controlling_symbol in output_syms:
@@ -990,7 +991,7 @@ def _bmm_k_span_infos(
                     f"input dependency {dep.name} has an unsupported inner span."
                 )
             per_core_span = coord_span_elems * inner_stride_elems * itemsize
-            if per_core_span <= MAX_SPAN_BYTES:
+            if per_core_span <= span_limit():
                 continue
             infos.append(
                 BMMKSpanInfo(
@@ -1151,7 +1152,7 @@ def _has_untileable_reduction_span(op: ComputedBuffer, max_cores: int) -> bool:
                 # Cannot prove this coordinate's best case either way -- do
                 # not assume untileable from it.
                 continue
-            if span_elems * best_inner * itemsize > MAX_SPAN_BYTES:
+            if span_elems * best_inner * itemsize > span_limit():
                 return True
     return False
 
@@ -1273,7 +1274,7 @@ def _output_span_candidates_from_op(
     """Return output host dims whose physical write span needs tiling.
 
     This answers: "If work division gives this op no useful split, does any
-    non-stick output device coordinate span more than ``MAX_SPAN_BYTES``, and
+    non-stick output device coordinate span more than the span limit, and
     which output host dim controls that coordinate?"  The result is a list of
     candidate host dims that coarse tiling can shrink structurally.
 
@@ -1366,7 +1367,7 @@ def _output_span_candidates_from_op(
         per_core_span = (
             coord_span_elems * math.prod(device_size[device_dim + 1 :]) * itemsize
         )
-        if per_core_span <= MAX_SPAN_BYTES:
+        if per_core_span <= span_limit():
             continue
         for controlling_symbol in output_syms:
             output_dim = symbol_to_dim[controlling_symbol]
@@ -1424,7 +1425,7 @@ def _log_span_candidates(
             list(layout.size),
             layout.dtype,
             device_size,
-            MAX_SPAN_BYTES / (1024**2),
+            span_limit() / (1024**2),
         )
     return candidates
 
@@ -1520,7 +1521,7 @@ def _host_dim_has_legal_nontrivial_split(op: ComputedBuffer, host_dim: int) -> b
 def _candidate_required_split_count(candidate: SpanOverflowCandidate) -> int:
     """Return the minimum split needed if this candidate's dim tiled alone.
 
-    This is ``ceil(per_core_span / MAX_SPAN_BYTES)``: if a dim creates a
+    This is ``ceil(per_core_span / span_limit())``: if a dim creates a
     384 MB span and the limit is 256 MB it needs at least split ``2`` when
     considered by itself.
 
@@ -1528,7 +1529,7 @@ def _candidate_required_split_count(candidate: SpanOverflowCandidate) -> int:
     multiple smaller splits across dims; this value is only the starting lower
     bound for that dim's split candidates.
     """
-    return max(1, math.ceil(candidate.chunking_info.per_core_span / MAX_SPAN_BYTES))
+    return max(1, math.ceil(candidate.chunking_info.per_core_span / span_limit()))
 
 
 def _required_split_counts_by_axis(
@@ -2083,7 +2084,7 @@ def _search_min_cost_tile_plan(
         )
     raise Unsupported(
         f"Cannot auto-tile {op.get_name()}: no combined split among axes {axes} "
-        f"makes all spans fit within {MAX_SPAN_BYTES / (1024**2):.3f} MB "
+        f"makes all spans fit within {span_limit() / (1024**2):.3f} MB "
         f"after trying at most {_MAX_TILE_COMBOS} combinations."
     )
 

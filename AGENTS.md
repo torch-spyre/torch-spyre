@@ -130,9 +130,10 @@ them with `PARAMS`, and `pr-review` checks them.
 |---|---|
 | `TORCH_SPYRE_DEBUG=1` | Enable C++ debug logging and `-O0` builds |
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
-| `LX_PLANNING=1` | Enable LX scratchpad memory planning |
+| `LX_PLANNING` | LX scratchpad memory planning (default `1`; `0` turns it off) |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
-| `LAYOUT_SOLVER` | LX layout solver: `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `LAYOUT_SOLVER` | LX layout solver: `cpsat` (default), `simulated_annealing`, or the greedy placement routines `firstfit`, `bestfit` (these need `CO_OPTIMIZING_LX_PLANNING=0`) |
+| `CO_OPTIMIZING_LX_PLANNING` | The LX planning solve chooses core divisions together with placement (default 1; `0` keeps work division's splits) |
 | `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve; the best wins (default 8) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 100) |
 | `SPYRE_SA_COOPT_PARALLEL` | Run the SA co-optimizer's restarts in forked child processes, up to one per CPU of this rank's share; the result is the same (default 1) |

@@ -289,7 +289,7 @@ class TensorArg:
                 - "hbm": graph input/output or fallback-kernel input/output,
                   addressed directly in HBM.
                 - "lx": placed in on-chip LX scratchpad by LX planning
-                  (scratchpad/allocator.py).
+                  (optimizer/optimizer.py).
                 - "hbm_pool": intermediate that didn't fit in LX, bump-
                   allocated into the off-chip HBM intermediates segment by
                   hbm_pool_planning.py. See

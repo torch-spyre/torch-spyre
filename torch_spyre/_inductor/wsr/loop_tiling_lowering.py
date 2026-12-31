@@ -1011,8 +1011,8 @@ def tile_groups(
     graph: Any, groups: list[tuple], group_idx_offset: int = 0
 ) -> dict[int, sympy.Symbol]:
     """Tile ``groups`` (``(ops, [(hint_id, trip_count)])``): the one entry point of
-    the span-overflow pass and of the allocator's tiling. Plans them, lowers the plan
-    and returns ``{group index: loop variable}`` for ``request_loop_nodes``."""
+    the span-overflow planner's tilings and of the allocator's. Plans them, lowers
+    the plan and returns ``{group index: loop variable}`` for ``request_loop_nodes``."""
     return lower_loop_tiling(
         graph,
         build_loop_tiling_plan(flat_view(graph.operations), groups, group_idx_offset),

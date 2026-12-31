@@ -31,7 +31,7 @@ The DMA requests of a looped matmul's operand reads need no menu; with the deliv
 estimate omitted, the report charges their whole excess over the byte time, where
 the allocator charges only the part beyond that estimate.
 
-NOT related to ``work_division.cost_model_matmul_division``, which is a separate model
+NOT related to ``work_division.cost_model_division``, which is a separate model
 used to choose a matmul work division. This module is the analytical whole-program
 runtime model documented in ``docs/source/compiler/cost_model.md``.
 
@@ -366,7 +366,7 @@ def _price(feats, index, params) -> GroupCost | None:
         # sympy numbers out of them. Those neither format against the aligned specs
         # format() uses (`Zero.__format__` rejects ">13.1f") nor serialize to JSON, so
         # no sympy may reach a report field. A genuinely SYMBOLIC price does not
-        # convert -- the co-optimizing allocator builds symbolic features on purpose,
+        # convert -- the co-optimizing solve builds symbolic features on purpose,
         # this path does not -- and raising here drops the kernel like any other one
         # the model cannot price.
         predicted_us = float(predict_ops(feats, params)) / 1000.0

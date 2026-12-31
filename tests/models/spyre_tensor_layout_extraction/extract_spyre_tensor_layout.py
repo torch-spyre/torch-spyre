@@ -24,6 +24,7 @@ from torch._inductor.virtualized import V
 from torch._inductor import ir
 from torch._inductor.ir import FixedLayout
 
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.propagate_layouts import propagate_spyre_tensor_layouts
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -238,20 +239,18 @@ def _stub_input_buffers(graph, operations):
         ftl, stl = make_stub(ptl)
         ib.layout = ftl
         tb.layouts = [stl]
-        ib.committed_stl = stl
-        tb.committed_stl = stl
     for op in operations:
         if isinstance(op, (ir.ExternKernelOut, ir.MultiOutput)):
             if not isinstance(op.layout, FixedTiledLayout):
                 ftl, stl = make_stub(op.layout)
                 op.layout = ftl
                 op.layouts = [stl]
-                op.committed_stl = stl
 
 
 def _propagate_layouts(graph, operations):
+    sog = SpyreOptimizationGraph(graph)
     try:
-        propagate_spyre_tensor_layouts(graph)
+        propagate_spyre_tensor_layouts(graph, sog)
     except Exception as exc:
         log.warning(
             "_propagate_layouts: propagate_spyre_tensor_layouts stopped early — "

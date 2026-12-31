@@ -222,7 +222,7 @@ step reads and writes, and HBM traffic that depends on the plan (K/V replay
 and head-tile staging). The coefficients come from forced-plan timings over
 full and chunked prefill, including Gemma 4 global and sliding layers. The
 selector chooses tiles before scratchpad planning, so it can only estimate the
-allocator's placement; a placement-aware selector would remove that gap.
+solver's placement; a placement-aware selector would remove that gap.
 
 Sliding-window attention (`_select_swa_tiling`) applies the same resident
 floor to its per-query-block K/V window and takes the fewest blocks whose

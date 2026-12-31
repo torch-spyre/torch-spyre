@@ -15,7 +15,7 @@ agent. Only the final experiment Markdown interpretation is agent-authored.
 
 Read `tools/lx_planning/allocation_maps/README.md` before interpreting records. It defines capture and time-unit semantics, metadata and size fields, nonresident and relayout limits, viewer controls, and the related LX planning tools.
 
-- A record is one allocator solve for one compiled graph, not one runtime
+- A record is one solve for one compiled graph, not one runtime
   invocation. Do not infer request counts from allocation records.
 - Plots show static frontend placement only. They do not establish emitted
   bundle placement, runtime LX occupancy, HBM traffic, or numerical correctness.
@@ -23,7 +23,8 @@ Read `tools/lx_planning/allocation_maps/README.md` before interpreting records. 
   sum of buffer sizes. Nonresident does not prove HBM placement.
 - Read `allocation_time_unit` and `timeline[].allocation_tick`; lifetimes and
   uses can use solver slots rather than graph-operation indices.
-- The hook patches private allocator and CP-SAT methods. Check its patch points
+- The hook patches `solve` in `optimizer/optimizer.py` and private CP-SAT
+  methods. Check its patch points
   and the signature regression test when those modules change.
 - Capture files may contain source paths, graph names, tensor shapes and layout
   metadata. Review them before sharing.
@@ -121,10 +122,10 @@ processes/configurations cannot be mistaken for one capture set.
 
 `capture.py` writes:
 
-- `capture/allocations.<pid>.jsonl`: one complete JSON object per allocator
+- `capture/allocations.<pid>.jsonl`: one complete JSON object per
   solve, with graph identity, solver, per-buffer host and Spyre layout metadata
   where available, producer/consumer graph-op indices, operation origins,
-  allocator-tick timeline, address watermark, capacity, and invariant flags;
+  allocation-tick timeline, address watermark, capacity, and invariant flags;
 - `capture/processes.<pid>.jsonl`: confirms which Python processes loaded the
   hook; a `capture_failed` entry with traceback flags an omitted graph record
   without interrupting compilation;
@@ -157,7 +158,7 @@ python "$TOOLS/parse.py" "$RUN/capture/allocations.<pid>.jsonl" \
 
 The command validates JSON/schema, solver identity, graph operation counts,
 resident-buffer spans, global watermark, and per-operation watermarks at their
-allocator ticks. A transfer-only tick can set a global peak above the maximum
+allocation ticks. A transfer-only tick can set a global peak above the maximum
 sampled at graph operations. A valid run exits zero and writes:
 
 - `parsed/summary.json`: one row per captured graph with operation/source
@@ -206,7 +207,7 @@ rectangles are ordinary LX-resident buffers; orange marks ordinary buffers
 reaching the highest LX address, while teal identifies synthetic relayout
 buffers (with an orange outline if at the highest address). The red line is
 the highest live LX address at each tick; the dashed line is planner capacity.
-Both plots display numeric allocator ticks on aligned x-axes. The operation
+Both plots display numeric allocation ticks on aligned x-axes. The operation
 strip uses a separate repeating palette keyed to operation type. The operation
 ledger includes active resident buffers, operation watermark, FX source files,
 code, and operation names where available.

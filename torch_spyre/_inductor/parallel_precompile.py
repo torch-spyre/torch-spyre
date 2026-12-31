@@ -461,25 +461,26 @@ def _count_time_limited_solves() -> None:
 
     CP-SAT then returns the best feasible plan it found (status ``FEASIBLE``, not
     ``OPTIMAL``), and the FX graph cache keeps that plan for every later start. The
-    allocator imports the solver module lazily, so the hook sits on its accessor and
+    solver type imports the solver module lazily, so the hook sits on its accessor and
     reaches the solver class when the first plan asks for it.
     """
-    from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.optimizer.solver import solver_type
 
-    original = allocator._cpsat_solver_class
+    original = solver_type.family_for
 
-    def solver_class() -> type:
-        cls = original()
-        _hook_time_limited_solves(cls)
+    def family_for(layout_solver: str) -> Any:
+        cls = original(layout_solver)
+        if cls is not None:
+            _hook_time_limited_solves(cls)
         return cls
 
-    allocator._cpsat_solver_class = solver_class
+    solver_type.family_for = family_for
 
 
 def _hook_time_limited_solves(cls: type) -> None:
     """Wrap ``cls._solve_and_record``, the one way the CP-SAT solver solves, to count
     the solves that stopped at their time limit and warn about each; once per class.
-    A solver class without it (the firstfit fallback) is left alone."""
+    A family without it (simulated annealing) is left alone."""
     solve = getattr(cls, "_solve_and_record", None)
     if solve is None or getattr(solve, "_counts_time_limited", False):
         return
