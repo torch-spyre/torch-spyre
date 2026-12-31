@@ -687,6 +687,18 @@ def lower_bmm(x, y):
 
 @register_spyre_lowering(torch.ops.spyre.conv2d.default)
 def lower_depthwise_conv2d(x, w, stride, padding, dilation, groups):
+    # The lowering reads its operands as buffers (V.graph.get_buffer), and for
+    # a view that resolves to the buffer UNDER the view: its size, strides and
+    # offset, not the view's.  A channel slice x[:, 64:128] then reads as the
+    # full 128-channel buffer, and an unsqueezed [B, C, 1, T] input as its
+    # rank-3 base, so the channel/rank checks below fail (or the loader indexes
+    # the wrong elements).  Copy a viewed operand into its own buffer first so
+    # the buffer IS the logical tensor; a plain buffer (StorageBox) is used as
+    # is, at no cost.
+    if not isinstance(getattr(x, "data", None), StorageBox):
+        x = lowering.clone(x)
+    if not isinstance(getattr(w, "data", None), StorageBox):
+        w = lowering.clone(w)
     x = V.graph.get_buffer(x.realize())
     w = V.graph.get_buffer(w.realize())
     x_loader = x.make_loader()
@@ -695,8 +707,6 @@ def lower_depthwise_conv2d(x, w, stride, padding, dilation, groups):
     # Input / weight shapes. A depthwise conv1d arrives here at rank 3
     # ((N, C, L) activation, (C_out, G, K) weight) and is handled natively
     # rather than being reshaped to rank 4 by the decomposition.
-    # Reshape doesn't work as V.graph.get_buffer resolves to the underlying
-    # buffer with get_size() returning 3 entries only.
     #
     # Keeping the op at rank 3 enables using the input tensor's activation
     # and stick dim as pinned.
