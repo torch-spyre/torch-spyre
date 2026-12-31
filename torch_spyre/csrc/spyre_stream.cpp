@@ -546,6 +546,22 @@ flex::HostComputeBuffer* SpyreStream::launchHostCompute(
 void SpyreStream::launch(const JobPlan& plan,
                          const std::vector<at::Tensor>& args,
                          std::vector<SymbolicArg> symbolic_args) const {
+  if (symbolic_args.empty()) {
+    launch(plan, args, SymbolicArgPayload::none());
+    return;
+  }
+  // Unbound caller: bind for this launch only (the same conversion as before,
+  // plus the one-time loop-gate precompute, which is the scan
+  // loopCorrectionPrefix used to do on every launch).
+  launch(plan, args,
+         std::make_shared<SymbolicArgPayload>(std::move(symbolic_args)));
+}
+
+void SpyreStream::launch(const JobPlan& plan,
+                         const std::vector<at::Tensor>& args,
+                         const SymbolicArgPayloadPtr& symbolic_args) const {
+  TORCH_CHECK(symbolic_args != nullptr,
+              "SpyreStream::launch: symbolic_args payload must not be null");
   // Validate all tensors are on Spyre device
   for (size_t i = 0; i < args.size(); ++i) {
     TORCH_CHECK(args[i].is_privateuseone(), "SpyreStream::launch: argument ", i,
@@ -566,10 +582,9 @@ void SpyreStream::launch(const JobPlan& plan,
       getHostComputeStreamById(kHostComputeStreamStartPerDevice, device());
 
   // Create launch context with tensor arguments and typed symbolic payload.
-  // symbolic_args is moved in so the closure in
-  // JobPlanStepHostCompute::construct can capture it by value without an extra
-  // copy.
-  LaunchContext ctx{args, std::move(symbolic_args)};
+  // The context shares ownership of the payload: construct() reads it
+  // synchronously today, and a step that needs it later copies the pointer.
+  LaunchContext ctx{args, symbolic_args};
   const size_t max_corrections =
       s_dev.resolveRuntimeHandle()->maxProgramCorrections();
 

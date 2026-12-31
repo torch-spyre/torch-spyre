@@ -433,6 +433,79 @@ class TestSymbolicArg(TestCase):
                 ):
                     torch_spyre._C.launch_jobplan(job_plan, [t], symbolic_args=payload)
 
+    def test_bound_payload_matches_list_payload(self):
+        """A SymbolicArgPayload reaches the same C++ check as the list form.
+
+        Same fixture as test_tensor_id_out_of_range_raises, with the payload
+        bound once: both launch_jobplan overloads must end in the same
+        resolveSymbolicArgs bounds check.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spyrecode_dir = tpk().create_mock_spyrecode(
+                tmpdir, exec_command="ComputeOnHost"
+            )
+            job_plan = torch_spyre._C.prepare_kernel(spyrecode_dir)
+
+            t = torch.zeros(64, dtype=torch.float16, device="spyre")
+            payload = torch_spyre._C.SymbolicArgPayload(
+                [
+                    torch_spyre._C.SymbolicArg(
+                        kind=torch_spyre._C.SymbolicArgKind.kAddress,
+                        tensor_id=5,
+                    )
+                ]
+            )
+
+            stream = torch.Stream("spyre")
+            with stream:
+                with pytest.raises(
+                    RuntimeError, match="symbolic_args tensor_id out of range"
+                ):
+                    torch_spyre._C.launch_jobplan(job_plan, [t], payload)
+
+    def test_kdimension_entry_through_bound_payload(self):
+        """A kDimension entry gives the same outcome bound as in a list.
+
+        Launches the same entry once as a list and once as a bound
+        SymbolicArgPayload, and requires the two outcomes to match: both
+        succeed, or both raise the same RuntimeError. An environment failure
+        on its own no longer passes this test unless the list form fails the
+        same way. As in test_kdimension_entry_is_no_longer_refused, the old
+        refusal is a regression on either path.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spyrecode_dir = tpk().create_mock_spyrecode(
+                tmpdir, exec_command="ComputeOnHost"
+            )
+            job_plan = torch_spyre._C.prepare_kernel(spyrecode_dir)
+
+            t = torch.zeros(64, dtype=torch.float16, device="spyre")
+
+            def entry():
+                return torch_spyre._C.SymbolicArg(
+                    kind=torch_spyre._C.SymbolicArgKind.kDimension,
+                    tensor_id=0,
+                    dim_index=0,
+                )
+
+            def outcome(symbolic_args):
+                try:
+                    torch_spyre._C.launch_jobplan(
+                        job_plan, [t], symbolic_args=symbolic_args
+                    )
+                except RuntimeError as exc:
+                    return str(exc)
+                return None
+
+            stream = torch.Stream("spyre")
+            with stream:
+                from_list = outcome([entry()])
+                bound = outcome(torch_spyre._C.SymbolicArgPayload([entry()]))
+
+            self.assertEqual(bound, from_list)
+            if bound is not None:
+                self.assertNotIn("kDimension is not yet implemented", bound)
+
     def test_kaddress_ordering_forward_and_reversed_differ(self):
         """Forward and reversed payloads over two tensors produce different
         resolved vectors, each matching the expected per-slot address.
