@@ -19,8 +19,13 @@ per-file detail lives in the source, linked throughout.
 The Spyre 1p5 memory architecture gives each core its own addressable
 allocation. Sharded tensors are the smallest faithful implementation of that model:
 
-* **Equal split.** The sharded dimension divides into exactly `num_shards`
-  (8 or 16) equal, non-empty shards.
+* **PyTorch `Shard` split.** The sharded dimension splits into exactly
+  `num_shards` (8 or 16) shards by `torch.chunk` semantics: equal-sized
+  chunks, the last non-empty shard may be smaller, and trailing shards are
+  empty when the dimension is smaller than the chunk count times the chunk
+  size. Storage, receipts, copies and fills support uneven shards; compiled
+  kernels over uneven shards still fail closed because SuperDSC has no
+  per-core tile-size contract yet (see below).
 * **Identity slot-to-core map.** Shard *i* lives in placement slot *i*, and
   slot *i* backs core *i*. There is no placement freedom yet; the extension
   points for a non-identity map exist but are pinned to identity (see
@@ -129,7 +134,8 @@ everything outside it fails at compile time with a specific message:
   placements named: combining them needs data movement between shards.
   The one exception is the row-parallel matmul (#6175): both operands sharded on
   their own contraction dim (a matched contraction pair, keyed structurally),
-  same shard count, equal shard extents — `x [M, K]` `Shard(1)` with the weight
+  same shard count, equal shard extents (compiled kernels require even shards) —
+  `x [M, K]` `Shard(1)` with the weight
   `w [K, N]` `Shard(0)`, passed to `torch.mm`. The contraction symbol is
   pinned to `num_shards`; each core multiplies its own slices into a partial
   result, the backend combines the partials across cores (as for split-K of an
@@ -250,8 +256,8 @@ DTensor there and a plain `torch.Tensor` here, and sharing the name would
 invite that confusion. `to_sharded` instead follows the `to_sparse` /
 `to_mkldnn` family — a plain tensor with a different storage layout — and the
 docstrings state the divergence at the point of use: no DTensor, no mesh, no
-collectives, no autograd, equal shards only, with every wrong expectation
-failing loudly rather than silently.
+collectives, no autograd, PyTorch `Shard` chunk semantics, with every wrong
+expectation failing loudly rather than silently.
 
 ### `to_sharded`
 
@@ -271,12 +277,18 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
   dimension to split, or the single-element list `[Shard(dim)]`. Exactly one
   placement is admitted (there is no multi-dimensional mesh); `dim` may be
   negative. `Replicate()` (or `[Replicate()]`) is also accepted; see below.
-  The named dimension must divide into `num_shards` equal,
-  non-empty shards: its size must be a multiple of `num_shards`. The shard
-  count is never reduced to fit; an unshardable dimension is rejected before
-  any allocation, and the error lists the dimensions that would divide.
-  For example, `Shard(0)` on a `[3, 32, 64]` tensor with 8 shards is rejected
-  (3 elements cannot split into 8 shards) and suggests dims 1 and 2.
+  The named dimension splits into `num_shards` shards by PyTorch `Shard`
+  (`torch.chunk`) semantics: equal-sized chunks of
+  `ceil(extent / num_shards)` elements, so the last non-empty shard may be
+  smaller and trailing shards are empty when the extent is smaller than the
+  chunk count times the chunk size. The shard count is never reduced to fit.
+  For example, `Shard(0)` on a `[20, 64]` tensor with 8 shards gives seven
+  non-empty shards (six of 3 elements and one of 2) and one empty shard;
+  `[3, 64]` with 8 shards gives three shards of 1 element and five empty
+  shards. Empty shards still own an addressable device chunk. Storage,
+  receipts, copies and fills accept uneven shards; compiling an operation
+  over an uneven sharding fails closed at compile time with a message saying
+  so, because SuperDSC cannot express per-core tile sizes yet.
 * **`num_shards`** — keyword-only. Must be 8 or 16 and must equal the active
   core count (`SENCORES`), so storage and the kernels that consume it agree
   on how many cores participate. Omitted, it defaults to the active core
@@ -285,8 +297,8 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
 
 Returns a plain `torch.Tensor` on the `spyre` device carrying the global
 shape; its storage holds `num_shards` placement slots with shard *i*
-(the *i*-th equal slice along `placement`'s dimension) in slot *i*, bound
-to core *i*.
+(the *i*-th slice along `placement`'s dimension under PyTorch `Shard` chunk
+semantics) in slot *i*, bound to core *i*.
 
 **`Replicate()`.** `to_sharded(x, Replicate())` returns one unified copy that
 every core reads, with a `Replicate()` tag on its storage. Replication is
@@ -350,13 +362,18 @@ torch.spyre.sharding_info(tensor) -> ShardedTensorInfo
 ```
 
 Returns the read-only sharding record of a sharded Spyre tensor: the
-`placement` (`Shard(dim)`), `num_shards`, `shard_device_bytes`, and
-`receipt`. The receipt's entries carry `(shard_ordinal, core_id,
-byte_length)` plus an opaque physical mapping for inspection; the receipt is
-*generation-neutral*: it asserts identity, core binding, and equal shard
-extents, and never exposes backend-specific placement as part of the
-tensor's semantic identity. Raises `TypeError` for anything that is not a
-sharded Spyre tensor.
+`placement` (`Shard(dim)`), `num_shards`, `shard_device_bytes` (the largest
+shard's device allocation size; the common per-shard value when shards are
+equal), and `receipt`. The receipt's entries carry `(shard_ordinal,
+core_id, byte_length, valid_byte_length)` plus an opaque physical mapping
+for inspection: `byte_length` is the shard's device allocation size and
+`valid_byte_length` its logical data size, keeping device and logical
+storage sizes apart (they differ for padded layouts and for empty shards,
+which hold 0 valid bytes in an addressable chunk). The receipt is
+*generation-neutral*: it asserts identity, core binding, per-shard byte
+lengths (uneven shards allowed), and never exposes backend-specific
+placement as part of the tensor's semantic identity. Raises `TypeError` for
+anything that is not a sharded Spyre tensor.
 
 The public functions live in
 [_sharded_api.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_sharded_api.py)
@@ -374,8 +391,9 @@ _sharded_api.py  ──►  _native_placement.py  ──►  sharding.py
 
 * [sharding.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/sharding.py)
   is **decision- and generation-independent**. It defines the
-  `SpyreShardingSpec` (placement + shard count), the equal-shard planner
-  (`plan_equal_shards`, backed by `compute_shard_range` and PyTorch's
+  `SpyreShardingSpec` (placement + shard count), the PyTorch `Shard` chunk
+  semantics planner (`plan_shards`, also available under its historical name
+  `plan_equal_shards`, backed by `compute_shard_range` and PyTorch's
   `Shard.local_shard_size_and_offset` helper), the `ShardRange` value type,
   and the neutral receipt contract (`ShardedReceipt`,
   `ShardPlacementEntry`, `validate_sharded_receipt`). Nothing in it knows
@@ -406,20 +424,23 @@ into `sharding` without creating a cycle.
 The sharded storage lives in the Spyre allocator,
 [spyre_allocator.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_allocator.cpp):
 
-* `allocateShardedStorage(shard_dim, num_shards, shard_device_bytes)`
-  allocates **one owning plain allocation per shard** and returns a `DataPtr`
-  whose context is a `SharedOwnerCtx`.
+* `allocateShardedStorage(ShardedStorageInfo)` allocates **one owning plain
+  allocation per shard**, sized from the per-shard allocation byte lengths,
+  and returns a `DataPtr` whose context is a `SharedOwnerCtx`.
 * `SharedOwnerCtx` carries the per-shard allocations in `shard_addrs`
   (indexed by shard ordinal: shard *i* backs core *i*) and a hand-built,
   **non-owning** `composite_addr` spanning all shards' chunks, so the
   whole-storage view reports a total size without ever freeing anything in
-  its destructor. A `sharding` record (`ShardedStorageInfo`: shard dim,
-  shard count, per-shard bytes, the global shape the storage was allocated
-  for) marks the storage as sharded; a `shard_view`
-  back-pointer lets a view's `DataPtr` deleter free its enclosing
-  `ShardViewCtx`. Each shard's allocation is placed round-robin: shard *i*
-  is bound to Flex memory domain `i % num_memory_domains()`, spreading the
-  shards across the device's domains.
+  its destructor. A `sharding` record (`ShardedStorageInfo`) marks the
+  storage as sharded and holds per-shard geometry indexed by shard ordinal:
+  logical offsets and extents along the shard dim, device-layout bytes
+  (stick padded; 0 for an empty shard), allocation bytes (device aligned,
+  nonzero even for an empty shard, which gets a minimum placeholder chunk),
+  and logical valid byte lengths, plus the global shape and dtype. A
+  `shard_view` back-pointer lets a view's `DataPtr` deleter free its
+  enclosing `ShardViewCtx`. Each shard's allocation is placed round-robin:
+  shard *i* is bound to Flex memory domain `i % num_memory_domains()`,
+  spreading the shards across the device's domains.
 
 On top of that,
 [spyre_mem.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_mem.cpp)
@@ -428,8 +449,10 @@ implements:
 * `spyre_empty_sharded` — builds the tensor with the global shape, the
   shard-local `SpyreTensorLayout`, and contiguous global strides.
 * `copy_sharded` — host↔device copy, one shard at a time through
-  `spyre_shard_view`, a single-chunk view of one shard's allocation that
-  keeps the parent storage alive. Copies are blocking by contract. A
+  `spyre_shard_view`, a single-chunk view of one shard's allocation (with
+  that shard's own logical shape and layout) that keeps the parent storage
+  alive. Host slices use each shard's logical offset and extent; empty
+  shards issue no DMA. Copies are blocking by contract. A
   whole-tensor copy avoids waiting on each shard in turn:
   host-to-device, every shard's DMA is enqueued before one synchronize;
   for each shard whose host slice needs repacking, the strided gather
@@ -462,16 +485,17 @@ implements:
   views are rejected.
 * `shard_device_address` — the launch-time resolver: given a sharded
   tensor and a shard index, returns the device address of that shard's
-  allocation. It cross-checks the tensor's actual shard count and
+  allocation. It cross-checks the tensor's actual shard count and equal
   per-shard bytes against what the kernel was compiled for, so a stale
-  kernel or a differently-sharded tensor fails at launch, not silently. It
+  kernel, an uneven sharding, or a differently-sharded tensor fails at
+  launch, not silently. It
   also requires the whole tensor: a box view starts elsewhere in the shards.
 * `resize_` / `set_` semantics (#5825): `resize_` to the same shape is a
   no-op. Any other shape reallocates as sharded storage with the same
-  placement (shard dim and count) and a recomputed shard-local layout,
+  placement (shard dim and count) and a recomputed per-shard layout under
+  PyTorch `Shard` chunk semantics (uneven new shapes are admitted),
   provided the new shape keeps the tensor's rank, has no zero-sized dim,
-  still divides into non-empty shards along the shard dim, and the tensor
-  is the whole base (not a view). Two deviations
+  and the tensor is the whole base (not a view). Two deviations
   from PyTorch's `resize_` contract, deliberate: contents are undefined
   (PyTorch preserves existing elements in flat order and keeps the
   storage when shrinking; per-shard allocations cannot honor either),
@@ -571,7 +595,12 @@ shard:
 * [compute_ops.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/codegen/compute_ops.py)
   builds the non-unified kernel form for sharded consumption and verifies
   (via `verify_non_unified_split` in `sharded_hbm.py`) that each core's
-  slice is exactly one shard of every sharded argument. A box read
+  slice is exactly one shard of every sharded argument. Compiled kernels
+  require equal shard extents today: `placement_from_tensor` and
+  `_check_shard_layout` reject uneven shardings at compile time, since
+  SuperDSC's per-core data stage carries one uniform tile size per dimension
+  (`N_ / numWkSlicesPerDim_`); expressing per-core extents needs a new
+  per-core work-slice extent contract in SuperDSC. A box read
   (`TensorArg.non_unified_offset_bytes`, non-zero) starts each core at that
   offset into its chunk: a derived address on top of the core's
   shard-address arg, which `bundle.py` emits as an `arith.addi`.
@@ -610,8 +639,9 @@ load-bearing contracts, and where they are pinned:
 * **The adapter proves disjointness.** Per-segment extent overlap is
   rejected in `sharded_receipt_from_native` — the only place it is
   checked (`tests/sharding/test_segment_emulated_receipt.py`).
-* **The neutral receipt contract holds for every backend**
-  (`tests/sharding/test_sharding_spec.py`).
+* **The neutral receipt contract holds for every backend**, including
+  uneven shards and the per-shard `byte_length` / `valid_byte_length`
+  split (`tests/sharding/test_sharding_spec.py`).
 * **The compiled path is correct and isolated**: one shard per core,
   each core writes only its own shard, a sharded and an unsharded tensor
   of the same shape never share a cache entry, sharded operands mix with

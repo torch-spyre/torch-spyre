@@ -115,15 +115,31 @@ class ReplicatedPlacement:
 
 
 def placement_from_tensor(tensor: torch.Tensor) -> ShardedPlacement | None:
-    """The sharding of a real (non-fake) Spyre tensor, or None if unsharded."""
+    """The sharding of a real (non-fake) Spyre tensor, or None if unsharded.
+
+    Uneven shards (PyTorch Shard chunk semantics) are admitted for storage
+    and copies, but compiled kernels need every core's tile to have the same
+    extent: SuperDSC has no per-core tile-size contract yet, so compiling an
+    op over an uneven sharding fails closed here.
+    """
     from torch_spyre import _C
 
     if not _C._spyre_is_sharded(tensor):
         return None
     info = _C._spyre_sharding_info(tensor)
+    shard_dim = _require_exact_int("shard_dim", info["shard_dim"])
+    num_shards = _require_exact_int("num_shards", info["num_shards"])
+    extents = _require_int_list("shard_extents", info["shard_extents"])
+    if len(set(extents)) > 1:
+        raise Unsupported(
+            f"non-unified kernels need equal-sized shards, but this sharded "
+            f"input has uneven shard extents {extents} on dim {shard_dim} "
+            f"({num_shards} shards); per-core tile sizes are not expressible "
+            "in SuperDSC yet (#5828)"
+        )
     return ShardedPlacement(
-        shard_dim=_require_exact_int("shard_dim", info["shard_dim"]),
-        num_shards=_require_exact_int("num_shards", info["num_shards"]),
+        shard_dim=shard_dim,
+        num_shards=num_shards,
         shard_device_bytes=_require_exact_int(
             "shard_device_bytes", info["shard_device_bytes"]
         ),
@@ -411,6 +427,13 @@ def _check_shard_layout(
     """
     from torch_spyre._C import SpyreTensorLayout
 
+    if size[placement.shard_dim] % placement.num_shards:
+        raise Unsupported(
+            f"{name}: non-unified kernels need the shard dim "
+            f"{placement.shard_dim} of shape {size} to divide evenly into "
+            f"{placement.num_shards} shards; uneven shards need per-core tile "
+            "sizes, which SuperDSC cannot express yet (#5828)"
+        )
     local_size = list(size)
     local_size[placement.shard_dim] //= placement.num_shards
     global_dev = list(SpyreTensorLayout(size, dtype).device_size)
@@ -830,7 +853,10 @@ def _plan_row_parallel_matmul(
             )
         if in_size[placement.shard_dim] % placement.num_shards:
             raise Unsupported(
-                f"{name}: non-unified kernels need the shard dim to divide evenly"
+                f"{name}: non-unified kernels need the shard dim to divide "
+                f"evenly into {placement.num_shards} shards; uneven shards "
+                "need per-core tile sizes, which SuperDSC cannot express "
+                "yet (#5828)"
             )
         # The stick-dim rule lives here: the contraction dim may be an
         # operand's innermost (stick) dim -- x's columns -- as long as the
@@ -975,7 +1001,10 @@ def _plan_shard_local_reduction(
             )
         if in_size[s] % placement.num_shards:
             raise Unsupported(
-                f"{name}: non-unified kernels need the shard dim to divide evenly"
+                f"{name}: non-unified kernels need the shard dim to divide "
+                f"evenly into {placement.num_shards} shards; uneven shards "
+                "need per-core tile sizes, which SuperDSC cannot express "
+                "yet (#5828)"
             )
         reduced, kept, dim_symbol = _reduced_input_dims(
             name, read, write, in_size, len(reads) + len(unsharded_reads) > 1
@@ -1745,7 +1774,10 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         op_shard_dim = placement.shard_dim
         if len(size) == 0 or size[op_shard_dim] % placement.num_shards:
             raise Unsupported(
-                f"{name}: non-unified kernels need the shard dim to divide evenly"
+                f"{name}: non-unified kernels need the shard dim to divide "
+                f"evenly into {placement.num_shards} shards; uneven shards "
+                "need per-core tile sizes, which SuperDSC cannot express "
+                "yet (#5828)"
             )
         # The result's own placement: its shard dim, and the per-shard bytes
         # of its own shape (a broadcast or unit-dim operand's differ).

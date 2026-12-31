@@ -28,7 +28,7 @@ from torch_spyre._native_placement import (
 _CHUNK_BYTES = 256
 
 
-def _native(count=8, chunk_bytes=_CHUNK_BYTES):
+def _native(count=8, chunk_bytes=_CHUNK_BYTES, valid_byte_lengths=None):
     chunks = []
     for chunk_id in range(count):
         segment = DISPATCHABLE_TENSOR_SEGMENTS[chunk_id % 6]
@@ -41,14 +41,23 @@ def _native(count=8, chunk_bytes=_CHUNK_BYTES):
                 "segment_id": segment,
                 "segment_offset_bytes": (chunk_id // 6) * chunk_bytes,
                 "size_bytes": chunk_bytes,
+                "valid_byte_length": (
+                    chunk_bytes
+                    if valid_byte_lengths is None
+                    else valid_byte_lengths[chunk_id]
+                ),
                 "is_device_addressable": True,
             }
         )
     return chunks
 
 
-def _receipt(native, count=8, chunk_bytes=_CHUNK_BYTES):
-    return sharded_receipt_from_native(native, count, chunk_bytes, count * chunk_bytes)
+def _receipt(native, count=8, shard_device_bytes=None, total_bytes=None):
+    if shard_device_bytes is None:
+        shard_device_bytes = max(chunk["size_bytes"] for chunk in native)
+    if total_bytes is None:
+        total_bytes = sum(chunk["size_bytes"] for chunk in native)
+    return sharded_receipt_from_native(native, count, shard_device_bytes, total_bytes)
 
 
 @pytest.mark.parametrize("count", [8, 16])
@@ -113,7 +122,10 @@ def _mutate(path, value):
         (_mutate((1, "segment_id"), 7), ValueError, "dispatchable"),
         (_mutate((3, "is_device_addressable"), False), ValueError, "addressable"),
         (_mutate((3, "is_device_addressable"), 1), TypeError, "bool"),
-        (_mutate((4, "size_bytes"), 128), ValueError, "equal-sized"),
+        (_mutate((4, "size_bytes"), 0), ValueError, "positive"),
+        (_mutate((4, "size_bytes"), 200), ValueError, "aligned"),
+        (_mutate((4, "valid_byte_length"), -1), ValueError, "valid_byte_length"),
+        (_mutate((4, "valid_byte_length"), 257), ValueError, "valid_byte_length"),
         (_mutate((4, "segment_offset_bytes"), 64), ValueError, "aligned"),
         (_mutate((4, "segment_offset_bytes"), -128), ValueError, "negative"),
         (_mutate((6, "segment_offset_bytes"), 0), ValueError, "overlap"),
@@ -130,6 +142,10 @@ def test_missing_fields_fail_closed():
     del native[0]["segment_id"]
     with pytest.raises(ValueError, match="segment_id"):
         _receipt(native)
+    native = _native(8)
+    del native[0]["valid_byte_length"]
+    with pytest.raises(ValueError, match="valid_byte_length"):
+        _receipt(native)
 
 
 def test_wrong_chunk_count_fails_closed():
@@ -141,12 +157,34 @@ def test_wrong_chunk_count_fails_closed():
 
 def test_non_sequence_chunks_fail_closed():
     with pytest.raises(TypeError, match="sequence"):
-        _receipt("chunks")
+        sharded_receipt_from_native("chunks", 8, _CHUNK_BYTES, 8 * _CHUNK_BYTES)
 
 
 def test_wrong_total_bytes_fails_closed():
     with pytest.raises(ValueError, match="total_bytes"):
         sharded_receipt_from_native(_native(8), 8, _CHUNK_BYTES, 8 * _CHUNK_BYTES + 1)
+
+
+def test_wrong_largest_shard_bytes_fails_closed():
+    with pytest.raises(ValueError, match="largest"):
+        sharded_receipt_from_native(_native(8), 8, _CHUNK_BYTES + 128, 8 * _CHUNK_BYTES)
+
+
+def test_uneven_and_empty_shards_map_to_neutral_receipt():
+    """Uneven shards carry per-shard device byte lengths; empty shards keep
+    an addressable placeholder chunk with zero valid bytes."""
+    sizes = [384] * 6 + [256, 128]
+    valid = [384] * 6 + [256, 0]
+    native = _native(8, chunk_bytes=384, valid_byte_lengths=valid)
+    for chunk, size in zip(native, sizes):
+        chunk["size_bytes"] = size
+    receipt = _receipt(native)
+
+    assert receipt.shard_device_bytes == 384
+    assert receipt.total_bytes == sum(sizes)
+    assert [e.byte_length for e in receipt.entries] == sizes
+    assert [e.valid_byte_length for e in receipt.entries] == valid
+    assert sum(e.valid_byte_length for e in receipt.entries) == sum(valid)
 
 
 def test_native_chunks_are_not_mutated_by_validation():
@@ -179,6 +217,7 @@ def test_neutral_receipt_maps_every_field(count):
     assert [e.shard_ordinal for e in receipt.entries] == list(range(count))
     assert [e.core_id for e in receipt.entries] == list(range(count))
     assert {e.byte_length for e in receipt.entries} == {_CHUNK_BYTES}
+    assert {e.valid_byte_length for e in receipt.entries} == {_CHUNK_BYTES}
     for native_chunk, entry in zip(native, receipt.entries):
         assert entry.physical == {
             "physical_domain_id": native_chunk["physical_domain_id"],

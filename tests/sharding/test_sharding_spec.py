@@ -32,7 +32,7 @@ from torch_spyre.sharding import (
     ShardedReceipt,
     ShardPlacementEntry,
     SpyreShardingSpec,
-    plan_equal_shards,
+    plan_shards,
     validate_sharded_receipt,
 )
 
@@ -77,7 +77,29 @@ def test_bindings_carry_no_physical_placement():
 def test_plan_matches_planner(num_shards):
     spec = SpyreShardingSpec(Shard(-1), num_shards)
 
-    assert spec.plan((3, 32)) == plan_equal_shards((3, 32), Shard(-1), num_shards)
+    assert spec.plan((3, 33)) == plan_shards((3, 33), Shard(-1), num_shards)
+
+
+@pytest.mark.parametrize("num_shards", SUPPORTED_SHARD_COUNTS)
+def test_bindings_follow_pytorch_shard_chunk_geometry(num_shards):
+    spec = SpyreShardingSpec(Shard(0), num_shards)
+    extent = 4 * num_shards + 3
+    bindings = spec.bindings((extent, 2))
+
+    assert len(bindings) == num_shards
+    expected_offset = 0
+    for ordinal, binding in enumerate(bindings):
+        want_extent, want_offset = Shard(0).local_shard_size_and_offset(
+            extent, num_shards, ordinal
+        )
+        assert binding.shard_range.logical_offset == want_offset
+        assert binding.shard_range.logical_extent == want_extent
+        assert want_offset == expected_offset
+        expected_offset += want_extent
+        # Identity slot-to-core map; shard identity is the ordinal.
+        assert binding.placement_slot_id == ordinal
+        assert binding.core_id == ordinal
+    assert expected_offset == extent
 
 
 @pytest.mark.parametrize("placement", [Replicate(), object(), None])
@@ -92,9 +114,11 @@ def test_shard_count_must_be_concrete_int(num_shards):
         SpyreShardingSpec(Shard(0), num_shards)
 
 
-def test_sixteen_shards_require_divisible_extent():
-    with pytest.raises(ValueError, match="equal|cover|non-empty"):
-        SpyreShardingSpec(Shard(0), 16).plan((24,))
+def test_sixteen_shards_admit_chunk_semantics_with_trailing_empty_shards():
+    ranges = SpyreShardingSpec(Shard(0), 16).plan((24,))
+
+    assert [r.logical_extent for r in ranges] == [2] * 12 + [0] * 4
+    assert [r.logical_offset for r in ranges] == [2 * i for i in range(12)] + [24] * 4
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +137,7 @@ def _receipt(
     ordinals=None,
     cores=None,
     lengths=None,
+    valid_lengths=None,
     addressable=None,
     total_bytes=None,
 ):
@@ -120,27 +145,36 @@ def _receipt(
 
     Note: ``zip`` truncates to the shortest override list; the entry-count
     test below relies on that (7-long ordinals/cores vs 8-long defaults).
+    ``shard_device_bytes`` is the largest per-entry device length.
     """
 
     ordinals = ordinals if ordinals is not None else list(range(num_shards))
     cores = cores if cores is not None else list(range(num_shards))
     lengths = lengths if lengths is not None else [shard_bytes] * num_shards
+    valid_lengths = (
+        valid_lengths
+        if valid_lengths is not None
+        else [max(length, 0) for length in lengths]
+    )
     addressable = addressable if addressable is not None else [True] * num_shards
     entries = tuple(
         ShardPlacementEntry(
             shard_ordinal=ordinal,
             core_id=core,
             byte_length=length,
+            valid_byte_length=valid,
             is_device_addressable=flag,
             physical={"segment_id": ordinal % 6 + 1},
         )
-        for ordinal, core, length, flag in zip(ordinals, cores, lengths, addressable)
+        for ordinal, core, length, valid, flag in zip(
+            ordinals, cores, lengths, valid_lengths, addressable
+        )
     )
     if total_bytes is None:
-        total_bytes = shard_bytes * num_shards
+        total_bytes = sum(max(length, 0) for length in lengths)
     return ShardedReceipt(
         num_shards=num_shards,
-        shard_device_bytes=shard_bytes,
+        shard_device_bytes=max((length for length in lengths if length > 0), default=0),
         total_bytes=total_bytes,
         entries=entries,
     )
@@ -179,11 +213,46 @@ def test_receipt_needs_one_core_per_shard():
         validate_sharded_receipt(receipt, 8, 128)
 
 
-def test_receipt_shards_must_be_equal_sized():
+def test_receipt_admits_uneven_shards_with_per_shard_lengths():
+    # PyTorch Shard semantics admit uneven shards: here shard 7 is the
+    # largest (256 bytes vs 128; the lengths are hand-built, not sorted),
+    # and valid lengths differ too.
+    receipt = _receipt(lengths=[128] * 7 + [256], valid_lengths=[64] * 7 + [128])
+
+    validate_sharded_receipt(receipt, 8, 256)
+
+    assert [e.byte_length for e in receipt.entries] == [128] * 7 + [256]
+    assert [e.valid_byte_length for e in receipt.entries] == [64] * 7 + [128]
+
+
+def test_receipt_largest_shard_bytes_must_match_shard_device_bytes():
     receipt = _receipt(lengths=[128] * 7 + [256])
 
-    with pytest.raises(ValueError, match="equal-sized"):
+    with pytest.raises(ValueError, match="largest shard"):
         validate_sharded_receipt(receipt, 8, 128)
+
+
+def test_receipt_valid_byte_length_must_be_nonnegative_and_bounded():
+    receipt = _receipt(valid_lengths=[128] * 7 + [-1])
+    with pytest.raises(ValueError, match="nonnegative"):
+        validate_sharded_receipt(receipt, 8, 128)
+
+    receipt = _receipt(valid_lengths=[128] * 7 + [129])
+    with pytest.raises(ValueError, match="must not exceed"):
+        validate_sharded_receipt(receipt, 8, 128)
+
+
+def test_receipt_admits_empty_shard_with_addressable_placeholder_chunk():
+    # An empty shard holds no valid bytes but still owns an addressable
+    # device chunk, so device and logical sizes stay distinct.
+    receipt = _receipt(
+        lengths=[128] * 4 + [128] * 4,
+        valid_lengths=[128] * 3 + [0] * 5,
+    )
+
+    validate_sharded_receipt(receipt, 8, 128)
+
+    assert sum(e.valid_byte_length for e in receipt.entries) == 3 * 128
 
 
 def test_receipt_shards_must_be_device_addressable():
@@ -206,7 +275,12 @@ def test_receipt_rejects_zero_shards():
 
 
 def test_receipt_rejects_nonpositive_shard_bytes():
-    receipt = _receipt(shard_bytes=-128, lengths=[-128] * 8, total_bytes=-128 * 8)
+    receipt = _receipt(
+        shard_bytes=-128,
+        lengths=[-128] * 8,
+        valid_lengths=[-128] * 8,
+        total_bytes=-128 * 8,
+    )
 
     with pytest.raises(ValueError, match="positive"):
         validate_sharded_receipt(receipt, 8, -128)

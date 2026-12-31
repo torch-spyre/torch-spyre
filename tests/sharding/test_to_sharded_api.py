@@ -284,9 +284,6 @@ def test_parameter_without_grad_reaches_runtime(no_runtime):
 @pytest.mark.parametrize(
     "shape,dim,num_shards,message",
     [
-        ((3, 2), 0, 8, "non-empty|equal|cover"),
-        ((10, 2), 0, 8, "equal|cover"),
-        ((24,), 0, 16, "equal|cover"),
         ((16, 2), 2, 8, "outside"),
         ((16, 2), -3, 8, "outside"),
     ],
@@ -298,6 +295,27 @@ def test_planning_failures_precede_runtime(
     with pytest.raises(ValueError, match=message):
         to_sharded(torch.empty(shape), Shard(dim), num_shards=num_shards)
     assert no_runtime == []
+
+
+@pytest.mark.parametrize(
+    "shape,dim,num_shards",
+    [
+        # Smaller non-empty tail shards.
+        ((10, 2), 0, 8),
+        ((24,), 0, 16),
+        # Fewer elements than shards: trailing shards are empty.
+        ((3, 2), 0, 8),
+        ((5,), 0, 16),
+    ],
+)
+def test_uneven_requests_reach_the_runtime(
+    no_runtime, active_cores, shape, dim, num_shards
+):
+    """PyTorch Shard chunk semantics admit uneven (and empty-tail) shards."""
+    active_cores["cores"] = num_shards
+    with pytest.raises(_NativeCalled):
+        to_sharded(_source(shape), Shard(dim), num_shards=num_shards)
+    assert no_runtime == ["init"]
 
 
 def test_is_sharded_is_false_for_non_spyre_values():
@@ -346,13 +364,95 @@ def test_device_result_is_a_sharded_tensor(active_cores, shape, dim, dtype, num_
     assert info.placement == Shard(dim % len(shape))
     assert info.num_shards == num_shards
     # The public receipt is generation-neutral: identity, core binding, and
-    # equal shard extents. The adapter's mapping of the opaque physical
-    # fields is covered on CPU in test_segment_emulated_receipt; the device's
-    # physical placement itself is not asserted here.
+    # per-shard device and valid byte lengths. The adapter's mapping of the
+    # opaque physical fields is covered on CPU in
+    # test_segment_emulated_receipt; the device's physical placement itself
+    # is not asserted here.
     assert [e.shard_ordinal for e in info.receipt.entries] == list(range(num_shards))
     assert [e.core_id for e in info.receipt.entries] == list(range(num_shards))
     assert {e.byte_length for e in info.receipt.entries} == {info.shard_device_bytes}
     assert torch.equal(result.to("cpu"), _expected_round_trip(source))
+
+
+def _expected_shard_geometry(shape, dim, dtype, num_shards):
+    """Per-shard (logical shard extent, valid_bytes) from PyTorch's helper."""
+    extent = shape[dim]
+    local_extents = [
+        Shard(dim).local_shard_size_and_offset(extent, num_shards, ordinal)
+        for ordinal in range(num_shards)
+    ]
+    element_size = torch.empty((), dtype=dtype).element_size()
+    return [
+        (shard_extent, torch.Size(local_shape).numel() * element_size)
+        for shard_extent, _logical_offset in local_extents
+        for local_shape in [
+            [shard_extent if d == dim else shape[d] for d in range(len(shape))]
+        ]
+    ]
+
+
+@_requires_spyre
+@pytest.mark.parametrize("num_shards", [8, 16])
+@pytest.mark.parametrize(
+    "shape_fn,dim,dtype",
+    [
+        # Smaller non-empty tail plus trailing empty shards.
+        (lambda n: (4 * n + 5, 64), 0, torch.float16),
+        # Fewer elements than shards: every trailing shard is empty.
+        (lambda n: (3, 64), 0, torch.float16),
+        # Shard on the stick dim, not dividing whole sticks: device padding
+        # and logical (valid) bytes differ per shard.
+        (lambda n: (32, 64 * n + 5), 1, torch.float32),
+        # Empty trailing shards along the stick dim itself.
+        (lambda n: (16, 3), 1, torch.float16),
+    ],
+    ids=["smaller-tail", "empty-tail", "padded-stick-dim", "empty-tail-stick-dim"],
+)
+def test_device_uneven_shards_round_trip_and_receipt(
+    active_cores, shape_fn, dim, dtype, num_shards
+):
+    active_cores["cores"] = num_shards
+    shape = shape_fn(num_shards)
+    source = _source(shape, dtype)
+
+    result = torch.spyre.to_sharded(source, Shard(dim), num_shards=num_shards)
+
+    assert result.shape == source.shape and result.dtype == dtype
+    assert torch.spyre.is_sharded(result)
+    info = torch.spyre.sharding_info(result)
+    assert info.placement == Shard(dim % len(shape))
+    assert info.num_shards == num_shards
+    expected = _expected_shard_geometry(shape, dim, dtype, num_shards)
+    device_lengths = []
+    for ordinal, (shard_extent, valid_bytes) in enumerate(expected):
+        entry = info.receipt.entry(ordinal)
+        assert entry.core_id == ordinal
+        assert entry.byte_length > 0 and entry.byte_length % 128 == 0
+        assert entry.valid_byte_length == valid_bytes
+        if shard_extent == 0:
+            # Empty shard: no logical bytes, still an addressable chunk.
+            assert valid_bytes == 0 and entry.byte_length >= 128
+        else:
+            assert entry.byte_length >= valid_bytes
+        device_lengths.append(entry.byte_length)
+    assert info.shard_device_bytes == max(device_lengths)
+    assert info.receipt.total_bytes >= sum(device_lengths)
+    assert (
+        sum(e.valid_byte_length for e in info.receipt.entries)
+        == source.numel() * source.element_size()
+    )
+
+    assert torch.equal(result.cpu(), _expected_round_trip(source))
+    # Box view of an uneven sharding: overlaps a smaller/empty tail.
+    if shape[dim] >= 5:
+        box = [slice(None)] * len(shape)
+        box[dim] = slice(1, 5)
+        assert torch.equal(result[tuple(box)].cpu(), source[tuple(box)])
+    # fill_/zero_ skip empty shards and cover every element of the rest.
+    result.fill_(5)
+    assert torch.equal(result.cpu(), torch.full(shape, 5, dtype=dtype))
+    result.zero_()
+    assert torch.equal(result.cpu(), torch.zeros(shape, dtype=dtype))
 
 
 @_requires_spyre

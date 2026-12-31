@@ -2480,11 +2480,53 @@ def test_resize_of_sharded_tensor_on_stick_dim():
 
 
 @requires_emulation
+def test_resize_of_sharded_tensor_admits_uneven_shape():
+    """resize_ to a shape whose shard dim does not divide evenly reallocates
+    with PyTorch Shard chunk semantics: smaller tail and empty trailing
+    shards, each with its own device chunk."""
+    n = num_shards()
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    shape = (4 * n + 5, 64)
+
+    a.resize_(*shape)
+
+    assert torch.spyre.is_sharded(a)
+    assert tuple(a.shape) == shape
+    info = torch.spyre.sharding_info(a)
+    assert info.placement == Shard(0) and info.num_shards == n
+    expected = [
+        Shard(0).local_shard_size_and_offset(shape[0], n, ordinal)
+        for ordinal in range(n)
+    ]
+    assert [e.valid_byte_length for e in info.receipt.entries] == [
+        extent * 64 * 2 for extent, _ in expected
+    ]
+    refill = (
+        (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.float16)
+    )
+    a.copy_(refill)
+    assert torch.equal(a.cpu(), refill)
+
+
+@requires_emulation
+@expects_raise
+def test_compiled_op_on_uneven_sharded_input_fails_closed():
+    """Uneven shards are storage/copy-only for now: SuperDSC has no per-core
+    tile-size contract, so compilation fails closed before allocation."""
+    n = num_shards()
+    a = _sharded(torch.randn(4 * n + 5, 64, dtype=torch.float16), 0, n)
+    before = a.cpu()
+
+    with pytest.raises(RuntimeError, match="uneven shard extents"):
+        torch.compile(lambda x: x + x, dynamic=False)(a)
+    assert torch.equal(a.cpu(), before)
+
+
+@requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "mode",
     [
-        "non_dividing_shard_dim",
         "rank_change",
         "shard_dim_removed",
         "zero_non_shard_dim",
@@ -2493,19 +2535,15 @@ def test_resize_of_sharded_tensor_on_stick_dim():
     ],
 )
 def test_resize_of_sharded_tensor_fails_closed(mode):
-    """A new shape that does not divide into non-empty shards along the
-    shard dim, changes the rank (the recorded shard dim then names a
-    different axis, or none), or zeroes a non-shard dim keeps failing
+    """A new shape that changes the rank (the recorded shard dim then names
+    a different axis, or none), or zeroes a non-shard dim keeps failing
     closed; the tensor is left unchanged. So does resize_ of a VIEW of
     sharded storage: a box view (x[8:16]) and an empty view (x[5:5])
     fail the whole-base gate -- the reallocation addresses fresh storage
     as the base (offset 0), so a view carrying an offset would read and
     write at its old offset into storage that no longer contains it."""
     n = num_shards()
-    if mode == "non_dividing_shard_dim":
-        a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
-        shape, match = (4 * n + 3, 64), "shards along dim"
-    elif mode == "rank_change":
+    if mode == "rank_change":
         # Rank 3 -> 2 with the shard dim still in range: the old code
         # accepted this and re-sharded on the wrong axis.
         a = _sharded(torch.randn(4, 8 * n, 64, dtype=torch.float16), 1, n)
@@ -2625,6 +2663,28 @@ def test_set_of_sharded_storage_with_matching_geometry():
     plain_tensor.set_(b, 0, b.shape)
     assert torch.spyre.is_sharded(plain_tensor)
     assert torch.equal(plain_tensor.cpu(), b.cpu())
+
+    # Uneven shards: the shard-local layout set_ rebuilds must come from
+    # shard 0's real extent (ceil(extent / n)), not extent // n floor.
+    uneven_shape = (4 * n + 5, 64)
+    u = _sharded(torch.randn(*uneven_shape, dtype=torch.float16), 0, n)
+    v = _sharded(torch.randn(*uneven_shape, dtype=torch.float16), 0, n)
+    u_values, v_values = u.cpu(), v.cpu()
+    assert u.device_tensor_layout() == v.device_tensor_layout()
+    u.set_(u)
+    assert torch.spyre.is_sharded(u)
+    assert u.device_tensor_layout() == v.device_tensor_layout()
+    assert torch.equal(u.cpu(), u_values)
+    u.set_(v)
+    assert torch.spyre.is_sharded(u)
+    assert u.storage().data_ptr() == v.storage().data_ptr()
+    assert u.device_tensor_layout() == v.device_tensor_layout()
+    assert torch.equal(u.cpu(), v_values)
+    plain_uneven = torch.randn(*uneven_shape, dtype=torch.float16).to("spyre")
+    plain_uneven.set_(v)
+    assert torch.spyre.is_sharded(plain_uneven)
+    assert plain_uneven.device_tensor_layout() == v.device_tensor_layout()
+    assert torch.equal(plain_uneven.cpu(), v_values)
 
 
 @requires_emulation

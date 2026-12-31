@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -158,7 +159,11 @@ def _validate_sharding_request(
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ShardedTensorInfo:
-    """Read-only sharding record of a sharded Spyre tensor."""
+    """Read-only sharding record of a sharded Spyre tensor.
+
+    ``shard_device_bytes`` is the largest shard's device allocation size; the
+    per-shard device and logical byte lengths are on the receipt entries.
+    """
 
     placement: Shard
     num_shards: int
@@ -217,7 +222,34 @@ def sharding_info(tensor: torch.Tensor) -> ShardedTensorInfo:
         shard_device_bytes,
         _require_exact_int("total_bytes", native["total_bytes"]),
     )
+    # Prove the native placement against the semantic plan for this tensor's
+    # shape: logical offsets/extents and per-shard valid (logical) byte
+    # lengths must match PyTorch's Shard geometry, and the logical sizes must
+    # sum to the global tensor's logical size (device byte lengths differ).
+    native_offsets = _require_int_list("shard_offsets", native["shard_offsets"])
+    native_extents = _require_int_list("shard_extents", native["shard_extents"])
     from torch.distributed.tensor import Shard
+
+    plan = SpyreShardingSpec(Shard(shard_dim), num_shards).plan(global_shape)
+    if native_offsets != [r.logical_offset for r in plan] or native_extents != [
+        r.logical_extent for r in plan
+    ]:
+        raise ValueError(
+            "native shard geometry does not match the PyTorch Shard plan for "
+            f"shape {global_shape} along dim {shard_dim}"
+        )
+    element_size = tensor.element_size()
+    for shard_range in plan:
+        entry = receipt.entry(shard_range.shard_ordinal)
+        local_shape = list(global_shape)
+        local_shape[shard_dim] = shard_range.logical_extent
+        expected_valid = math.prod(local_shape) * element_size
+        if entry.valid_byte_length != expected_valid:
+            raise ValueError(
+                f"shard {shard_range.shard_ordinal} valid_byte_length "
+                f"{entry.valid_byte_length} does not match its logical size "
+                f"{expected_valid}"
+            )
 
     return ShardedTensorInfo(
         placement=Shard(shard_dim),
@@ -281,9 +313,13 @@ def to_sharded(
     The result is a plain ``torch.Tensor`` on the ``spyre`` device whose
     storage is split across the device's cores — the same relationship
     ``to_sparse()`` bears to strided storage, not a DTensor: there is no
-    mesh, no collectives and no autograd, and shards must be equal. The
-    name deliberately avoids ``torch.distributed.tensor.distribute_tensor``,
-    which returns a DTensor.
+    mesh, no collectives and no autograd. Shards follow PyTorch ``Shard``
+    (``torch.chunk``) semantics: the shard dim is cut into equal-sized
+    chunks, so the last non-empty shard may be smaller and trailing shards
+    are empty when the dimension is smaller than the shard count. Compiled
+    kernels over uneven shards still fail closed at compile time (SuperDSC
+    cannot express per-core tile sizes yet). The name deliberately avoids
+    ``torch.distributed.tensor.distribute_tensor``, which returns a DTensor.
 
     ``placement`` is a ``Shard(dim)`` or the single-element list
     ``[Shard(dim)]``. ``num_shards`` must be 8 or 16 and must equal the
@@ -293,11 +329,12 @@ def to_sharded(
     must set ``SENCORES`` to 8 or 16 first.
 
     The result carries the global shape and dtype of ``tensor``. Its storage
-    holds ``num_shards`` (8 or 16) backend
-    placement slots; shard *i* (the *i*-th equal slice along the ``Shard``
-    dimension) lives in slot *i*. In the current backend each slot is also
-    bound to core *i* (an identity slot-to-core map); the placement receipt
-    records the actual binding.
+    holds ``num_shards`` (8 or 16) backend placement slots; shard *i* (the
+    *i*-th slice along the ``Shard`` dimension under PyTorch ``Shard``
+    chunk semantics) lives in slot *i*. In the current backend each slot is
+    also bound to core *i* (an identity slot-to-core map); the placement
+    receipt records the actual binding and each shard's device and logical
+    byte lengths.
 
     ``.to("cpu")`` / ``.cpu()`` gathers every shard back. Operations that do
     not support sharded storage raise instead of reading part of the tensor.

@@ -33,9 +33,15 @@ namespace spyre {
 // SharedOwnerCtx below. Forward-declared so the ctx can point back at it.
 struct ShardViewCtx;
 
-// Sharding of a tensor's storage: shard i (the i-th equal slice along
-// shard_dim) lives in that shard's own allocation, encoded in the
-// shard-local device layout (shard_device_bytes). Address-free.
+// Sharding of a tensor's storage: shard i lives in that shard's own
+// allocation, following PyTorch Shard (torch.chunk) semantics along
+// shard_dim: equal chunks, last non-empty shard possibly smaller, trailing
+// shards empty. Per-shard geometry lives in the vectors below, indexed by
+// shard ordinal (shard i backs core i). Device and logical sizes are kept
+// apart: shard_device_bytes is the device-layout size (stick padded; 0 for
+// an empty shard), shard_alloc_bytes the allocated chunk (device aligned,
+// nonzero even for an empty shard), and shard_valid_bytes the logical bytes
+// of valid elements. Address-free.
 //
 // resize_ / set_ semantics for sharded storage (#5825), enforced against
 // these fields:
@@ -66,15 +72,30 @@ struct ShardViewCtx;
 // identity: shard i backs core i. Nothing may treat sharded storage as
 // one linear pointer or embed live addresses in compiled artifacts.
 struct ShardedStorageInfo {
-  int64_t shard_dim;
-  uint32_t num_shards;
-  uint64_t shard_device_bytes;
+  int64_t shard_dim = 0;
+  uint32_t num_shards = 0;
+  // Per shard, indexed by shard ordinal.
+  std::vector<int64_t> shard_offsets;        // logical offset along shard_dim
+  std::vector<int64_t> shard_extents;        // logical extent along shard_dim
+  std::vector<uint64_t> shard_device_bytes;  // device-layout bytes (0 if empty)
+  std::vector<uint64_t> shard_alloc_bytes;   // allocated chunk bytes
+  std::vector<uint64_t> shard_valid_bytes;   // logical element bytes
   // Shape and dtype the storage was allocated for; the copy path checks
   // tensor metadata against them. Filled in by spyre_empty_sharded; the
   // dtype default makes a future caller that forgets to set it fail the
   // copy check instead of reading an indeterminate value.
   std::vector<int64_t> global_shape;
   c10::ScalarType dtype = c10::ScalarType::Undefined;
+
+  // Device bytes of the largest shard allocation (the common value when
+  // shards are equal).
+  uint64_t max_alloc_bytes() const {
+    uint64_t largest = 0;
+    for (uint64_t bytes : shard_alloc_bytes) {
+      if (bytes > largest) largest = bytes;
+    }
+    return largest;
+  }
 };
 
 struct SharedOwnerCtx {
@@ -150,13 +171,11 @@ struct SpyreAllocator final : public c10::DeviceAllocator {
   c10::DataPtr allocate(size_t nbytes,
                         const flex::AllocationDirective& directive);
 
-  // Allocate sharded storage: num_shards plain per-shard allocations of
-  // shard_device_bytes, shard i bound to Flex memory domain
+  // Allocate sharded storage: one plain allocation per shard, sized by
+  // info.shard_alloc_bytes, shard i bound to Flex memory domain
   // i % num_memory_domains, tagged with the sharding record. The returned
   // DataPtr owns them through a SharedOwnerCtx.
-  static c10::DataPtr allocateShardedStorage(int64_t shard_dim,
-                                             uint32_t logical_chunks,
-                                             uint64_t shard_device_bytes);
+  static c10::DataPtr allocateShardedStorage(const ShardedStorageInfo& info);
 
   static void ReportAndDelete(void* ctx_void);
 

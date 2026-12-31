@@ -27,6 +27,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -43,12 +44,19 @@ namespace spyre {
 namespace {
 
 // _sharding_key's tuple: ("replicate", 1) for a Replicate()-tagged tensor,
-// which is never sharded, else (shard_dim, num_shards, shard_device_bytes).
+// which is never sharded, else the shard dim, shard count and per-shard
+// geometry (logical extents, device byte lengths and logical valid byte
+// lengths), so uneven shardings are distinguished too.
 struct ShardingKey {
+  // num_shards is 8 or 16; fixed arrays keep the hot guard path allocation
+  // free.
+  static constexpr size_t kMaxShards = 16;
   bool replicated = false;
   int64_t shard_dim = 0;
   uint32_t num_shards = 0;
-  uint64_t shard_device_bytes = 0;
+  std::array<int64_t, kMaxShards> shard_extents{};
+  std::array<uint64_t, kMaxShards> shard_device_bytes{};
+  std::array<uint64_t, kMaxShards> shard_valid_bytes{};
   bool operator==(const ShardingKey&) const = default;
 };
 
@@ -71,9 +79,19 @@ std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
   const auto* ctx = static_cast<const SharedOwnerCtx*>(
       tensor.storage().data_ptr().get_context());
   const auto& info = *ctx->sharding;
-  return ShardingKey{.shard_dim = info.shard_dim,
-                     .num_shards = info.num_shards,
-                     .shard_device_bytes = info.shard_device_bytes};
+  ShardingKey key;
+  key.shard_dim = info.shard_dim;
+  key.num_shards = info.num_shards;
+  TORCH_CHECK(info.shard_extents.size() <= ShardingKey::kMaxShards &&
+                  info.shard_extents.size() == info.shard_device_bytes.size() &&
+                  info.shard_extents.size() == info.shard_valid_bytes.size(),
+              "malformed sharded storage geometry");
+  for (size_t i = 0; i < info.shard_extents.size(); ++i) {
+    key.shard_extents[i] = info.shard_extents[i];
+    key.shard_device_bytes[i] = info.shard_device_bytes[i];
+    key.shard_valid_bytes[i] = info.shard_valid_bytes[i];
+  }
+  return key;
 }
 
 class LayoutGuard {
@@ -108,8 +126,24 @@ class LayoutGuard {
     if (sharding_.has_value() && sharding_->replicated) {
       out << "('replicate', 1)";
     } else if (sharding_.has_value()) {
+      const size_t n = sharding_->num_shards;
       out << "(" << sharding_->shard_dim << ", " << sharding_->num_shards
-          << ", " << sharding_->shard_device_bytes << ")";
+          << ", extents=[";
+      for (size_t i = 0; i < n; ++i) {
+        if (i) out << ", ";
+        out << sharding_->shard_extents[i];
+      }
+      out << "], device_bytes=[";
+      for (size_t i = 0; i < n; ++i) {
+        if (i) out << ", ";
+        out << sharding_->shard_device_bytes[i];
+      }
+      out << "], valid_bytes=[";
+      for (size_t i = 0; i < n; ++i) {
+        if (i) out << ", ";
+        out << sharding_->shard_valid_bytes[i];
+      }
+      out << "])";
     } else {
       out << "None";
     }

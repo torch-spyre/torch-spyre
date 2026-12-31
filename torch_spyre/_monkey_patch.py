@@ -309,10 +309,11 @@ def _sharding_key(tensor) -> tuple | None:
 
     Part of guards and the FX graph cache key: a sharded input compiles to a
     non-unified kernel, so it must never reuse an unsharded kernel (or one
-    with another sharding), and vice versa. A ``Replicate()``-tagged tensor
-    has its own signature, so its placement is part of what a kernel was
-    compiled for and a replicated tensor never shares an entry with a plain
-    unified one.
+    with another sharding), and vice versa. The per-shard geometry is in the
+    key (logical extents plus device and valid byte lengths) so uneven
+    shardings are distinguished too. A ``Replicate()``-tagged tensor has its
+    own signature, so its placement is part of what a kernel was compiled for
+    and a replicated tensor never shares an entry with a plain unified one.
     """
     import torch
 
@@ -331,8 +332,32 @@ def _sharding_key(tensor) -> tuple | None:
         return ("replicate", 1)
     if not _C._spyre_is_sharded(tensor):
         return None
+    from torch_spyre.sharding import _require_exact_int, _require_int_list
+
     info = _C._spyre_sharding_info(tensor)
-    return (info["shard_dim"], info["num_shards"], info["shard_device_bytes"])
+    num_shards = _require_exact_int("num_shards", info["num_shards"])
+    chunks = info["chunks"]
+    if not isinstance(chunks, (list, tuple)):
+        raise TypeError("native sharding chunks must be a sequence")
+    # Index by shard ordinal, never by chunk-list position.
+    by_ordinal: dict[int, tuple[int, int]] = {}
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            raise TypeError("native sharding chunk must be a mapping")
+        ordinal = _require_exact_int("logical_chunk_id", chunk["logical_chunk_id"])
+        by_ordinal[ordinal] = (
+            _require_exact_int("size_bytes", chunk["size_bytes"]),
+            _require_exact_int("valid_byte_length", chunk["valid_byte_length"]),
+        )
+    if set(by_ordinal) != set(range(num_shards)):
+        raise ValueError("native sharding chunks must cover shards 0..N-1")
+    return (
+        _require_exact_int("shard_dim", info["shard_dim"]),
+        num_shards,
+        tuple(_require_int_list("shard_extents", info["shard_extents"])),
+        tuple(by_ordinal[i][0] for i in range(num_shards)),
+        tuple(by_ordinal[i][1] for i in range(num_shards)),
+    )
 
 
 def _patch_tensor_for_spyre():
