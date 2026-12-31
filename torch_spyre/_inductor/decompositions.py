@@ -4325,11 +4325,20 @@ def _both_bool(input1, input2) -> bool:
     )
 
 
+# A bool scalar decides the result without a device op. As an operand it would be a
+# constant whose bool format can differ from the tensor's, and the bitwise ops need
+# the formats to match.
+def _bool_with_bool_scalar(input1, input2) -> bool:
+    return isinstance(input2, bool) and input1.dtype is torch.bool
+
+
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
 def bitwise_and(input1: torch.Tensor, input2) -> torch.Tensor:
     """``x & y``: bool takes ``logical_and``; int32 lowers to the native op."""
     if _both_bool(input1, input2):
         return torch.ops.aten.logical_and(input1, input2)
+    if _bool_with_bool_scalar(input1, input2):
+        return input1.clone() if input2 else torch.full_like(input1, False)
     return NotImplemented
 
 
@@ -4338,6 +4347,8 @@ def bitwise_or(input1: torch.Tensor, input2) -> torch.Tensor:
     """``x | y``: bool takes ``logical_or``; int32 lowers to the native op."""
     if _both_bool(input1, input2):
         return torch.ops.aten.logical_or(input1, input2)
+    if _bool_with_bool_scalar(input1, input2):
+        return torch.full_like(input1, True) if input2 else input1.clone()
     return NotImplemented
 
 
@@ -4346,6 +4357,8 @@ def bitwise_xor(input1: torch.Tensor, input2) -> torch.Tensor:
     """``x ^ y``: bool takes ``ne``, as ``logical_xor`` has no device op (#7136)."""
     if _both_bool(input1, input2):
         return torch.ops.aten.ne(input1, input2)
+    if _bool_with_bool_scalar(input1, input2):
+        return torch.logical_not(input1) if input2 else input1.clone()
     return NotImplemented
 
 

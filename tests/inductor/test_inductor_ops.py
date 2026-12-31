@@ -7653,6 +7653,27 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
+            "test_bitwise_bool_scalar",
+            "test_bitwise_unary_op",
+        ): {
+            # Masks from fp16 compares and from fp32 and int32 compares, which hold
+            # bool in different formats.
+            "ops_dict": {
+                "and_true": lambda x: (x > 0) & True,
+                "and_false": lambda x: (x > 0) & False,
+                "or_true": lambda x: (x > 0) | True,
+                "or_false": lambda x: (x > 0) | False,
+                "xor_true": lambda x: (x > 0) ^ True,
+                "xor_false": lambda x: (x > 0) ^ False,
+                "true_and": lambda x: True & (x > 0),
+            },
+            "param_sets": {
+                "fp16": (cached_randn((128, 256), dtype=torch.float16),),
+                "fp32": (cached_randn((128, 256), dtype=torch.float32),),
+                "int32": (_cached_int32_bits((128, 256)),),
+            },
+        },
+        (
             "test_bitwise_int32",
             "test_bitwise_binary_op",
         ): {
