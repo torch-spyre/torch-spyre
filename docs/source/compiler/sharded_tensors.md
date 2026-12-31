@@ -204,9 +204,24 @@ everything outside it fails at compile time with a specific message:
   sticks), and `verify_non_unified_split` in `sharded_hbm.py` checks that
   the committed work split lands on the shard dim, so core *c* works
   exactly on shard *c*.
-* Static shapes only (`dynamic=False`), one dtype across operands and
-  output, and `BUNDLE_SYMBOLIC_ARGS=1` (each core's start address is a
-  bundle `input_arg`).
+* One dtype across operands and output, and `BUNDLE_SYMBOLIC_ARGS=1`
+  (each core's start address is a bundle `input_arg`).
+* **Dynamic shapes:** a dimension made symbolic by
+  `torch._dynamo.mark_dynamic` or by Dynamo's automatic dynamic shapes (a
+  second size of the same compiled function) is admitted when it is a
+  **non-shard** dim. The undeclared symbol resolves to the compile's size,
+  as layout propagation and SDSC codegen already do, and the Spyre layout
+  guard -- including the per-shard byte count in the sharding key --
+  recompiles the graph for every size, so no binary serves another size. A
+  symbolic **shard** dim fails closed at compile: the shard extent is what
+  every core's chunk and the pinned work split divide, which would need the
+  per-shard extent as a runtime argument that non-unified kernels do not
+  pass. A declared `tensor.to("spyre", dynamic=...)` range shared with a
+  sharded operand also fails closed: a declared size is a `for_each_tile`
+  trip count and sharded storage has no per-maximum reservation. A
+  `mark_dynamic(max=...)` non-shard dim (finite maximum, undeclared) is
+  refused by the existing SDSC gate. Compile with `dynamic=False` for one
+  fixed-shape binary.
 * Each sharded input must be a base tensor (`check_sharded_input` in
   `sharded_hbm.py`) whose kernel-argument layout is the shard-local
   `SpyreTensorLayout`. The committed device layout depends on who reads
@@ -535,8 +550,10 @@ whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
    `_plan_shard_local_reduction`), are admitted; pointwise ops run over
    sharded operands of the op's shape or broadcast to it along non-shard
    dims (the op-kind check is generic — not limited to `add`); mixed
-   dtypes, dynamic shapes, and views of sharded inputs other than a box
-   (above) are rejected with specific messages. Each sharded read must be
+   dtypes, a symbolic shard dim, a declared `dynamic=` range, and views of
+   sharded inputs other than a box (above) are rejected with specific
+   messages; a symbolic non-shard dim is resolved to the compile's size.
+   Each sharded read must be
    the plain contiguous walk of its own shape, or of a box of it
    (`_box_pointwise_index`), with the write's own iteration symbols
    (`_require_sharded_pointwise_read`):
@@ -618,6 +635,11 @@ load-bearing contracts, and where they are pinned:
   unsharded read-only replicas, a pointwise chain compiles as one graph, and
   unsupported ops/shardings fail at compile with
   stable messages (`tests/sharding/test_sharded_add.py`).
+* **Dynamic shapes**: a symbolic non-shard dim is admitted and matches the
+  static sharded result at 8 and 16 shards, auto-dynamic recompiles per
+  size rather than reusing a binary, and a symbolic shard dim, a
+  declared `dynamic=` range and a bounded undeclared non-shard dim fail
+  closed with named messages (`tests/sharding/test_sharded_dynamic.py`).
 
 `test_sharded_add.py` needs a device or the emulation shape (`SENCORES`
 in (8, 16) and a Flex device mode that admits sharded allocations —

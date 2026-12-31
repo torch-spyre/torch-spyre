@@ -86,7 +86,12 @@ from .lx_read_contracts import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .padding import write_group_elems
-from .sharded_hbm import placement_of, shard_box_offset_bytes
+from .sharded_hbm import (
+    _concrete_size,
+    _concretize_size_expr,
+    placement_of,
+    shard_box_offset_bytes,
+)
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -946,12 +951,12 @@ def _committed_layout_addresses_default_bytes(
         or stl.element_arrangement != default.element_arrangement
     ):
         return False
-    try:
-        size = [int(s) for s in layout.size]
-        stride = [int(s) for s in layout.stride]
-    except (TypeError, ValueError):
-        # A symbolic size or stride cannot be proven byte-equivalent.
-        return False
+    # An undeclared dynamic symbol (mark_dynamic or auto-dynamic) resolves to
+    # this compile's hint, the size the layout was built at; the layout guard
+    # recompiles every size. An unbacked symbol has no compile-time size and
+    # raises (see _concretize_size_expr).
+    size = [_concretize_size_expr(s) for s in layout.size]
+    stride = [_concretize_size_expr(s) for s in layout.stride]
 
     # The host strides must be the default contiguous ones: a transpose or
     # an expand is not admitted even when its device dims are a bijection
@@ -1117,7 +1122,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
         return 0
     from torch_spyre._C import SpyreTensorLayout
 
-    size = [int(s) for s in layout.size]
+    size = _concrete_size(layout.size)
     default = SpyreTensorLayout(size, layout.dtype)
     if _is_internal_computed_buffer(name):
         if not _committed_layout_addresses_default_bytes(layout, default):
@@ -1150,8 +1155,10 @@ def _non_unified_offset_bytes(
     placement = placement_of(name)
     if placement is None:
         return 0
+    # Keep the size symbolic: shard_box_offset_bytes needs the size symbols to
+    # tell iteration symbols from size symbols in the index, then concretizes.
     return shard_box_offset_bytes(
-        name, [int(s) for s in layout.size], layout.dtype, placement, index
+        name, list(layout.size), layout.dtype, placement, index
     )
 
 
@@ -1178,15 +1185,19 @@ def _non_unified_shard_dim(
     placement = placement_of(name)
     if placement is None:
         return None
-    size = [int(s) for s in layout.size]
+    size = _concrete_size(layout.size)
     s = placement.shard_dim
     if not 0 <= s < len(size):
         raise Unsupported(f"{name}: shard dim {s} out of range for shape {size}")
     stride = sympy.Integer(math.prod(size[s + 1 :]))
+    # An undeclared dynamic non-shard dim resolves to this compile's hint here,
+    # matching the concretization the planner used and the SDSC boundary does;
+    # the layout guard recompiles every size.
     matches = [
         sym
         for sym, extent in it_space.items()
-        if index.coeff(sym) == stride and int(extent) == size[s]
+        if sympy.simplify(_concretize_size_expr(index.coeff(sym)) - stride) == 0
+        and _concretize_size_expr(extent) == size[s]
     ]
     if len(matches) != 1:
         raise Unsupported(
