@@ -248,6 +248,41 @@ class TestRestickifyInputLoop(unittest.TestCase):
                     )
                     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
 
+    def test_padded_input_clone_keeps_an_undeclared_size(self) -> None:
+        """A padding clone sized by an undeclared symbol keeps its size.
+
+        Under automatic dynamic shapes the second call compiles with a symbolic
+        batch that no ``dynamic=`` declaration covers, so the graph-input clone
+        that pads ``w``'s 48-row dim is sized by it. Only a declared dimension
+        has a reserved maximum to pin the clone to; this one is specialised to
+        the call's size, as before.
+        """
+
+        def fn(a, w):
+            return torch.matmul(a, w.transpose(-2, -1))
+
+        a_cpu = cached_randn((512, 32, 64), differentiation="undeclared_clone")
+        w_cpu = cached_randn(
+            (512, 48, 64), differentiation="undeclared_clone", scale=0.125
+        )
+        torch.compiler.reset()
+        with t_inductor_config.patch(force_disable_caches=True):
+            compiled = torch.compile(fn, fullgraph=True, dynamic=None)
+            a, w = a_cpu.to("spyre"), w_cpu.to("spyre")
+            # The second size turns the batch into an undeclared symbol.
+            for rows in (512, 256, 384):
+                with self.subTest(rows=rows):
+                    a.resize_(rows, 32, 64)
+                    w.resize_(rows, 48, 64)
+                    a.copy_(a_cpu[:rows])
+                    w.copy_(w_cpu[:rows])
+                    expected = fn(a_cpu[:rows].float(), w_cpu[:rows].float())
+                    # fp16 against an fp32 reference with K = 64, the tolerance
+                    # tests/dynamic_shapes/test_compile_matmul.py measured.
+                    torch.testing.assert_close(
+                        compiled(a, w).cpu().float(), expected, atol=2e-2, rtol=2e-2
+                    )
+
 
 class TestRestickifyInputCatOutput(unittest.TestCase):
     """A restickify reading a ``cat`` output pads that output in place.

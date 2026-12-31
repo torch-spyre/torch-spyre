@@ -155,10 +155,6 @@ _SIGLIP_ENCODER_REJECT = (
     "#6556",
     r"Unexpected stick expression",
 )
-_YOLO_BN_FAIL = (
-    "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
-    InductorError,
-)
 _YOLO_MAXPOOL_FAIL = (
     "AssertionError _delinearize_index: recovered coordinate is out of bounds in for_each_tile, #6492",
     InductorError,
@@ -170,11 +166,6 @@ _YOLO_UPSAMPLE_REJECT = (
 _YOLO_SPPF_FAIL = (
     "RuntimeError Cannot resolve target for 'index_expr' in split_multi_ops, #4502",
     InductorError,
-)
-# An identity copy of the declared input sits outside the for_each_tile loop (#7304).
-_YOLO_C3K_REJECT = (
-    "#7304",
-    r"does not support: identity .* outside any for_each_tile loop",
 )
 
 
@@ -2151,7 +2142,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="norm",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
     ),
     Case(
         "yolo26_SiLU",
@@ -2205,7 +2195,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_C3K_REJECT,
     ),
     Case(
         "yolo26_Sequential",
@@ -2220,7 +2209,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
     ),
     Case(
         "yolo26_SPPF",
