@@ -6304,6 +6304,43 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     },
                     0.01,
                 ),
+                # The runtime primitive returns non-finite values for |x| >= 2048
+                # (#7409); GELU there is x or 0. Every 0.125 step up to |x| = 8192.
+                **{
+                    f"2d_wide_range_{approximate}_{dtype_name}": (
+                        torch.linspace(-8192, 8192, 128 * 1024)
+                        .to(dtype)
+                        .view(128, 1024),
+                        {
+                            "approximate": approximate,
+                        },
+                        0.01,
+                    )
+                    for approximate in ("none", "tanh")
+                    for dtype_name, dtype in (
+                        ("fp16", torch.float16),
+                        ("bf16", torch.bfloat16),
+                    )
+                },
+                # Both sides of the decomposition's input bound (10) and of the
+                # primitive's failure point (2048).
+                **{
+                    f"2d_bounds_{approximate}": (
+                        torch.tensor(
+                            [
+                                v
+                                for m in (2056.0, 2048.0, 2040.0, 10.5, 10.0, 9.5, 3.0)
+                                for v in (-m, m)
+                            ],
+                            dtype=torch.float16,
+                        ).repeat(4, 1),
+                        {
+                            "approximate": approximate,
+                        },
+                        0.01,
+                    )
+                    for approximate in ("none", "tanh")
+                },
             },
         },
         (
