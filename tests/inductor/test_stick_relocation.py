@@ -468,16 +468,23 @@ class TestStickRelocation(unittest.TestCase):
                 out, ref = _upcast_random_values(shape, fn)
                 _check_padded_pair_copies(out, ref)
 
-    @expects_raise
-    def test_odd_stick_count_on_an_outer_host_dim_into_gapped_host_view_raises(self):
-        # TODO(#6648, #6932): positive once the pair boundary walks a host view
-        # with gaps between rows at its own strides.
+    def test_odd_stick_count_on_an_outer_host_dim_gapped_host_view(self):
+        # #6648, #6932: the pair boundary walks a gapped host view at its own strides.
         for name, (shape, fn) in self._ODD_STICKS_ON_AN_OUTER_HOST_DIM.items():
             with self.subTest(name):
                 out, ref = _upcast_random_values(shape, fn)
-                gapped = torch.zeros(*ref.shape[:-1], 2 * ref.shape[-1])
-                with pytest.raises(RuntimeError, match="odd number of sticks"):
-                    gapped[..., : ref.shape[-1]].copy_(out)
+                width = ref.shape[-1]
+                gapped = torch.full((*ref.shape[:-1], 2 * width), -7.0)
+                gapped[..., :width].copy_(out)
+                torch.testing.assert_close(
+                    gapped[..., :width], ref, atol=5e-3, rtol=5e-3
+                )
+                self.assertTrue(bool((gapped[..., width:] == -7.0).all()))
+                new_values = ref.flip(-1) + 0.5
+                src = torch.full_like(gapped, -7.0)
+                src[..., :width] = new_values
+                out.copy_(src[..., :width])
+                torch.testing.assert_close(out.cpu(), new_values, atol=0, rtol=0)
 
     def test_stick_size_change_after_reshape_with_no_free_dim(self):
         # #6557 for a reshape that leaves no dim alone: no dim can take the
