@@ -71,7 +71,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
     relayout_copy_name,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,

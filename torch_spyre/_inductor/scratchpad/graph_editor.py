@@ -20,6 +20,7 @@ from torch.fx.graph import Graph
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ops_handler import WrapperHandler
+from torch_spyre._inductor.optimizer.work_division import CoreDivision
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     commit_iteration_space_ownership,
@@ -56,7 +57,7 @@ from torch_spyre._inductor.loop_node import (
     move_before,
     top_level_entry,
 )
-from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.op_spec import AssignedCoreDivision
 from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
 
 # Stands in for the name an LX input clone gets when it is registered, so that
@@ -91,7 +92,7 @@ def _unregistered_clone(
 
 def input_clone_ownership(
     clone: ComputedBuffer, lx_view: PerCoreView
-) -> TensorWorkDivision:
+) -> AssignedCoreDivision:
     """The work division under which ``clone`` writes its LX copy as ``lx_view``.
 
     ``lx_view`` is accepted from the input's readers, each through its own loop.
@@ -384,7 +385,9 @@ class GraphEditor:
             }
             # unallocated_copy preserves device layout and index coefficients,
             # so the producer's accepted splits stay representable on this clone.
-            commit_iteration_space_ownership(new_com_buf, clone_splits)
+            commit_iteration_space_ownership(
+                new_com_buf, CoreDivision.create(clone_splits)
+            )
 
         if input:
             source_users = []

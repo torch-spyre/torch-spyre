@@ -56,7 +56,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 
@@ -69,12 +69,12 @@ def _trivial() -> CoreDivisionAndTiling:
 
 def _osplit(k: int) -> CoreDivisionAndTiling:
     """An output split by ``k`` on dim 1 (output_partition == k)."""
-    return CoreDivisionAndTiling(splits={1: k})
+    return CoreDivisionAndTiling.create(splits={1: k})
 
 
 def _rsplit(k: int) -> CoreDivisionAndTiling:
     """A reduction (K) split by ``k`` -- output_partition stays 1."""
-    return CoreDivisionAndTiling(splits={1: k}, reduction_syms=frozenset({1}))
+    return CoreDivisionAndTiling.create(splits={1: k}, reduction_syms=frozenset({1}))
 
 
 # The standard three-entry output menu shared by most synthetic ops: index 0

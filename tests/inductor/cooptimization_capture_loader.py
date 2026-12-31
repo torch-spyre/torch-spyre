@@ -47,7 +47,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
@@ -69,7 +69,7 @@ def _cd(d: dict) -> CoreDivisionAndTiling:
     # Keys serialize as strings; the real substrate keys them by int stride.
     output = {int(k): v for k, v in d["output_splits"].items()}
     reduction = {int(k): v for k, v in d["reduction_splits"].items()}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits={**output, **reduction}, reduction_syms=frozenset(reduction)
     )
 

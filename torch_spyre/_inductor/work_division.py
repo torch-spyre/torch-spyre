@@ -93,7 +93,12 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
+from .optimizer.work_division import (
+    CoreDivision,
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
+)
 from .work_division_constraints import (
     ConstraintResult,
     WorkDivConstraintContext,
@@ -1003,17 +1008,18 @@ class Axis:
 
 
 @dataclasses.dataclass(frozen=True)
-class CoreDivision:
+class OpCoreDivision:
     """How an op's work divides across cores (parallelism only): a factor above 1
-    per split axis, in the op's axis order (:func:`op_axes`). Tiling is a separate
-    choice; the solver's candidate pairs the two as ``CoreDivisionAndTiling``."""
+    per split axis, in the op's axis order (:func:`op_axes`). ``CoreDivision`` is
+    the same division keyed by symbol alone, as the solver's candidate and the IR
+    hold it."""
 
     factors: tuple[tuple[Axis, int], ...] = ()
 
     @classmethod
     def over(
         cls, axes: Iterable[Axis], factors: Mapping[Symbol, int]
-    ) -> "CoreDivision":
+    ) -> "OpCoreDivision":
         """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
         A symbol with no factor, or a factor of 1, stays whole. Raises
         ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
@@ -1052,12 +1058,7 @@ def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     )
 
 
-def op_core_division(op: ComputedBuffer, splits: dict[Symbol, int]) -> CoreDivision:
-    """The :class:`CoreDivision` that symbol-keyed ``splits`` makes of ``op``."""
-    return CoreDivision.over(op_axes(op), splits)
-
-
-def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
+def apply_splits(op: ComputedBuffer, split: OpCoreDivision) -> None:
     """Commit ``op``'s work division; scheduler transport is finalized later.
 
     The gate the default greedy distributor, the cost-model matmul
@@ -1079,7 +1080,7 @@ def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
     work_division_transport_indexes(
         op, op_read_writes(op), iteration_space_from_op(op), splits
     )
-    commit_iteration_space_ownership(op, splits)
+    commit_iteration_space_ownership(op, CoreDivision.create(splits))
 
 
 @dataclasses.dataclass
@@ -1294,7 +1295,7 @@ def work_division_context_for_op(
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
-    When ``tiling`` is a non-empty :class:`~.optimizer.tiling.TileSpec`
+    When ``tiling`` is a non-empty :class:`~.optimizer.work_division.TileSpec`
     the context describes the *per-tile* frame: each tiled dim's iteration
     extent is divided by its tile count, so factor domains and per-core spans
     are the tiled op's, not the whole op's. A division is only meaningful
@@ -1336,7 +1337,7 @@ def enumerate_work_division_candidates(
     max_cores: int,
     tiling: "TileSpec | None" = None,
 ) -> list[dict[Symbol, int]]:
-    """Every split (``dict[Symbol, int]``, as :func:`op_core_division` takes) that
+    """Every split (``dict[Symbol, int]``, as :meth:`OpCoreDivision.over` takes) that
     :meth:`WorkDivisionContext.is_legal` admits under ``max_cores``, drawn from
     each axis's :meth:`~WorkDivisionContext.factor_domain`. A factor of ``1``
     leaves its dim unsplit. Both halves are the context's, leaving only
@@ -1433,10 +1434,10 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivisionAndTiling(
+    return CoreDivisionAndTiling.create(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
-        tiling=tiling if tiling is not None else TileSpec(),
+        tiling=tiling,
         tile_splits=tile_splits,
     )
 
@@ -1568,7 +1569,7 @@ class OpSplitSpace:
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivisionAndTiling(
+        return CoreDivisionAndTiling.create(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes
@@ -2267,7 +2268,7 @@ def _apply_user_hint(
 
 
 def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
 
 
 def _compute_span_floors(
@@ -2549,7 +2550,7 @@ def work_distribution_pass(
         allowed_splits,
     )
 
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -3401,7 +3402,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if splits == default_splits:
         return False
 
-    apply_splits(op, op_core_division(op, splits))
+    apply_splits(op, OpCoreDivision.over(op_axes(op), splits))
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):

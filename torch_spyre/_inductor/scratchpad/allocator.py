@@ -94,7 +94,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
+    CoreDivision,
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -196,7 +197,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     work_division_from_view,
 )
 from torch_spyre._inductor.cost_model import CostParams
-from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.op_spec import AssignedCoreDivision
 from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
 from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
 from torch_spyre._inductor.wsr.tile_prediction import predict_frame
@@ -3553,7 +3554,7 @@ def commit_divisions(
             )
         commits.append((op, op_splits))
     for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_splits)
+        commit_iteration_space_ownership(op, CoreDivision.create(op_splits))
         deferred.discard(op.name)
 
 
@@ -4288,7 +4289,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.create(
             splits=buffer.sym_core_divs,
             reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
         )
@@ -5898,7 +5899,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     read_syms = read_dep.index.free_symbols
                     k = len(clone_divs)
                     clone_divs.append(
-                        CoreDivisionAndTiling(
+                        CoreDivisionAndTiling.create(
                             splits={
                                 sym: split
                                 for sym, split in per_sym.items()
@@ -6263,9 +6264,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # several candidates often induce the same view. The projected
             # division is kept (not just a bool) because the transition gate
             # below compares source and destination divisions for equality.
-            projected: dict[tuple, Optional[TensorWorkDivision]] = {}
+            projected: dict[tuple, Optional[AssignedCoreDivision]] = {}
 
-            def _projected(view, coords, space, frame) -> Optional[TensorWorkDivision]:
+            def _projected(
+                view, coords, space, frame
+            ) -> Optional[AssignedCoreDivision]:
                 key = (view, frame)
                 if key not in projected:
                     try:
