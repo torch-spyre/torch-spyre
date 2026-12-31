@@ -1,0 +1,11 @@
+# Gemma 4 for_each_tile shard: nested gate_up tiling and the full MoE block.
+test_suite_config:
+  labels: [regression, integration]
+  files:
+    - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_for_each_tile_gemma4.py
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - TestGemma4ForEachTileModules::test_experts_gate_up_proj_nested_tiling_gemma4_26b_outer\d+_inner\d+
+            - TestGemma4ForEachTileModules::test_moe_block_full_routing_gather_gemma4_26b_tile\d+
+          mode: mandatory_success
