@@ -833,6 +833,12 @@ COMPILED_OPS = [
     aten.any.dim,
     aten.any.dims,
     aten.repeat,
+    # scatter_(dim, index, <scalar>, reduce=) (#4552); register_inplace_kernels
+    # derives scatter_.value_reduce from the functional overload. Eager now fails
+    # like compiled: add stores a Constant (#4472), multiply and int64 reach a
+    # mutating fallback with no Spyre kernel (#4361).
+    aten.scatter.value_reduce,
+    aten.scatter.value_reduce_out,
 ]
 
 register_torch_compile_kernel(COMPILED_OPS)

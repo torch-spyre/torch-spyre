@@ -138,6 +138,14 @@ _SCATTER_REDUCE_OUT_EAGER = rejection(
     r"Could not run 'aten::scatter.reduce_out'",
 )
 _SCATTER_REDUCE_FALLBACK = _scatter_fallback(4413, "scatter_(reduce=)")
+# Eager scatter_(value=, reduce=) runs the compiled kernel (#4552), so both modes
+# fail the same way.
+_SCATTER_VALUE_REDUCE_CONSTANT = rejection(
+    4472,
+    "scatter_(value=, reduce='add') stores the scalar as a rank-0 Constant.",
+    r"store value of unexpected type <class '[\w.]*Constant'>",
+)
+_SCATTER_VALUE_REDUCE_FALLBACK = _scatter_fallback(4361, "scatter_(value=, reduce=)")
 
 
 # Eager kernels that are not registered and compile lowerings that are refused:
@@ -982,6 +990,50 @@ class TestScatterReduceLegacyGroupedMm:
             return out
 
         compare_mode(execution_mode, fn, dst, idx, src, atol=_TOL_F16, rtol=_TOL_F16)
+
+
+@_IGNORE_FALLBACK_WARNING
+class TestScatterValueReduce:
+    """Tensor.scatter_(dim, index, <scalar>, reduce=) — aten::scatter.value_reduce.
+
+    Eager routes through the compiled kernel (#4552), so eager and compiled raise
+    the same error until the scalar store (#4472) and the scatter_reduce_ kernel
+    (#4361) land. Each (row, col) target is hit once, so the result does not
+    depend on write order.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype, reduce, spec",
+        [
+            pytest.param(
+                torch.float16, "add", _SCATTER_VALUE_REDUCE_CONSTANT, id="fp16_add"
+            ),
+            pytest.param(
+                torch.float16,
+                "multiply",
+                _SCATTER_VALUE_REDUCE_FALLBACK,
+                id="fp16_multiply",
+            ),
+            pytest.param(
+                torch.int64, "add", _SCATTER_VALUE_REDUCE_FALLBACK, id="int64_add"
+            ),
+        ],
+    )
+    def test_scatter_value_reduce(self, execution_mode, dtype, reduce, spec):
+        """scatter_(0, idx, 2.0, reduce=) onto a (4, 64) dest, rows 0 and 2."""
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4472
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4361
+        _xfail_existing(execution_mode, eager=spec, compiled=spec)
+        dst = (torch.arange(4 * 64) % 7).reshape(4, 64).to(dtype)
+        idx = torch.zeros(2, 64, dtype=torch.int64)
+        idx[1] = 2
+
+        def fn(d, i):
+            out = d.clone()
+            out.scatter_(0, i, 2.0, reduce=reduce)
+            return out
+
+        compare_mode(execution_mode, fn, dst, idx, atol=0, rtol=0)
 
 
 @_IGNORE_FALLBACK_WARNING

@@ -230,13 +230,14 @@ test_suite_config:
           mode: xfail  # xfail: aten::index_fill_.int_Scalar not registered
 
         # ---------------------------------------------------------------------------
-        # Tensor.scatter_(value=, reduce=) — unique abort is
-        # aten::scatter.value_reduce_out (eager).
-        # https://github.com/torch-spyre/torch-spyre/issues/4552
+        # Tensor.scatter_(value=, reduce=) — eager runs the compiled kernel
+        # (#4552); add stores the scalar as a Constant (#4472), multiply reaches
+        # a mutating fallback with no Spyre kernel (#4361).
+        # https://github.com/torch-spyre/torch-spyre/issues/4472
         # ---------------------------------------------------------------------------
         - names:
-            - TestTorchDeviceType::test_scatter_reduce_scalar  # issue 4552
-          mode: xfail  # xfail: aten::scatter.value_reduce_out not registered
+            - TestTorchDeviceType::test_scatter_reduce_scalar  # issue 4472
+          mode: xfail  # xfail: store value of unexpected type Constant
 
         # ---------------------------------------------------------------------------
         # int16 DMA — unique abort is Unsupported DCI
