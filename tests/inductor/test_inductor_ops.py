@@ -8072,8 +8072,39 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         ("test_rmsnorm", "test_rmsnorm_cpu"): {
             "param_sets": {
                 "2d": (cached_randn((256, 128), dtype=torch.float16),),
+                "2d_bf16": (cached_randn((256, 128), dtype=torch.bfloat16),),
                 "3d": (cached_randn((64, 256, 128), dtype=torch.float16),),
                 "4d": (cached_randn((4, 17, 256, 128), dtype=torch.float16),),
+            },
+        },
+        ("test_rmsnorm_weight", "test_rmsnorm_weight_cpu"): {
+            "param_sets": {
+                "fp16_w_fp16": (
+                    cached_randn((64, 256), dtype=torch.float16),
+                    cached_randn((256,), dtype=torch.float16, differentiation=1),
+                ),
+                "fp16_w_fp32": (
+                    cached_randn((64, 256), dtype=torch.float16, differentiation=2),
+                    cached_randn((256,), dtype=torch.float32, differentiation=3),
+                ),
+                "bf16_w_bf16": (
+                    cached_randn((64, 256), dtype=torch.bfloat16, differentiation=4),
+                    cached_randn((256,), dtype=torch.bfloat16, differentiation=5),
+                ),
+                "bf16_w_fp32": (
+                    cached_randn((64, 256), dtype=torch.bfloat16, differentiation=6),
+                    cached_randn((256,), dtype=torch.float32, differentiation=7),
+                ),
+                "3d_fp16_w_fp32": (
+                    cached_randn((4, 64, 256), dtype=torch.float16, differentiation=8),
+                    cached_randn((256,), dtype=torch.float32, differentiation=9),
+                ),
+                "4d_fp16_w_fp32": (
+                    cached_randn(
+                        (2, 4, 64, 256), dtype=torch.float16, differentiation=10
+                    ),
+                    cached_randn((256,), dtype=torch.float32, differentiation=11),
+                ),
             },
         },
         ("test_layernorm_functional", "test_layernorm_functional_cpu"): {
@@ -17553,6 +17584,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return torch.nn.functional.rms_norm(input, [input.shape[-1]], eps=1e-6)
 
         self.compare_with_cpu(fn, x)
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_rmsnorm_weight_cpu(self, x, weight):
+        # aten.rms_norm returns the input dtype even when the weight dtype
+        # differs; compare_with_cpu checks the dtype as well as the values.
+        def fn(input, w):
+            return torch.nn.functional.rms_norm(
+                input, [input.shape[-1]], weight=w, eps=1e-6
+            )
+
+        self.compare_with_cpu(fn, x, weight)
 
     def test_softplus_cpu(self, x, beta=1.0):
         threshold = 20.0

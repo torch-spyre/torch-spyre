@@ -1858,6 +1858,12 @@ def spyre_rms_norm(
     rsqrt_inp = torch.rsqrt(mean + eps)
     output = input * rsqrt_inp
     if weight is not None:
+        # aten.rms_norm returns the input dtype even when the weight's differs
+        # (rms_norm_composite: type_as(input)), and so does the spyre::rms_norm
+        # fake. This decomposition computes in the input dtype, so bring the
+        # weight to it rather than promoting the product to the weight's dtype.
+        if weight.dtype != input.dtype:
+            weight = weight.to(input.dtype)
         output = output * weight
     return output
 
