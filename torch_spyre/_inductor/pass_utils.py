@@ -3686,6 +3686,16 @@ def stick_compatible(
     return len(stick_vars) <= max_stick_dims and stick_vars.isdisjoint(nonstick_vars)
 
 
+def is_broadcast_along_stick(target_stick: sympy.Expr, in_dep: MemoryDep) -> bool:
+    """Return True if the input is broadcast along the output's stick dimension.
+
+    The output stick coordinate depends on loop variables (a constant stick is
+    not a broadcast), and none of them appear in the input's index.
+    """
+    stick_vars = target_stick.free_symbols
+    return bool(stick_vars) and stick_vars.isdisjoint(in_dep.index.free_symbols)
+
+
 def is_sparse_stl(stl) -> bool:
     """Return True if stl has the stride_map pattern of a sparse Spyre layout.
 
@@ -4418,6 +4428,23 @@ def compute_restickify_needed(
             ):
                 return True, expanded_stl
             sparse_target = expanded_stl
+
+    if (
+        is_broadcast_along_stick(target_stick, in_dep)
+        # An input stick with an offset is restickified to remove the offset.
+        and in_stick_offset_free
+        # A sparse input is handled by the expand_sparse path above.
+        and not is_sparse_stl(in_stl)
+        # A matmul input never has the output's generated N variable, so it would
+        # look broadcast; matmul is handled by its own branches above.
+        and not _is_matmul_op(op)
+    ):
+        # The input has no dim for the output's stick variable (the output stick is
+        # a broadcast dim), so the stick cannot move there. Retarget to a size-1
+        # stick: target_stick = 0 is not the output's stick but the size-1 request
+        # that compute_restickify_target_layout handles. It is stick-compatible with
+        # the output since that variable is absent from the input.
+        target_stick = sympy.S.Zero
 
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
