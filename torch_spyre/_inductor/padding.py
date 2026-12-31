@@ -112,6 +112,7 @@ from torch._inductor.ir import (
     ReinterpretView,
     Scan,
     TorchBindObject,
+    ops_wrapper,
 )
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
 from torch._inductor.utils import ceildiv, sympy_product
@@ -176,6 +177,7 @@ from .pass_utils import (
     patch_env,
     prepend_dim_valid_elements,
     redirect_computed_buffer_reads,
+    reduced_loop_vars,
     replace_computed_buffer_body,
     try_device_coordinates,
 )
@@ -195,6 +197,181 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
     """Round ``cur_size`` up to the next whole stick for ``dtype`` (no-op when
     already a stick multiple)."""
     return cur_size + compute_padding(cur_size, dtype)
+
+
+def _qfp8wt_input(name: str) -> object:
+    """The FX input of the ``spyre.qfp8wt`` that writes buffer ``name``, or
+    ``None`` if no qfp8wt writes it.
+
+    Read from the graph, not from a mark on the buffer.  This is the one place to
+    follow FP8 data-movement ops between a qfp8wt and its matmul; none can sit
+    there today (Inductor drops an aten.clone in the graph as a no-op).
+    """
+    q_fx = find_fx_node(name, V.graph)
+    if q_fx is None or q_fx.target is not torch.ops.spyre.qfp8wt.default:
+        return None
+    return q_fx.args[0]
+
+
+def _is_constant_pad(node: object) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.target is torch.ops.aten.constant_pad_nd.default
+    )
+
+
+def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
+    """Whether buffer ``name`` is an FP8 matmul RHS that already holds K rounded up
+    to a stick, with zero rows past ``k_val``: a ``spyre.qfp8wt`` over a zero
+    ``constant_pad_nd`` of dim -2 from ``k_val`` rows (``_pad_fp8_matmul_rhs``
+    builds these, #2831)."""
+    pad_fx = _qfp8wt_input(name)
+    if not _is_constant_pad(pad_fx):
+        return False
+    assert isinstance(pad_fx, torch.fx.Node)
+    pads, fill = pad_fx.args[1], pad_fx.args[2] if len(pad_fx.args) > 2 else 0
+    # (before, after) pairs from the last dim back: dim -2 is the second pair.
+    k_pad = round_up_to_stick(k_val, torch.float8_e4m3fn)
+    expected = [0, 0, 0, k_pad - k_val] + [0] * (len(pads) - 4)
+    return fill == 0 and list(pads) == expected
+
+
+def _reads_k_on_dim0(matmul: ComputedBuffer, name: str, row_stride: int) -> bool:
+    """Whether FP8 matmul ``matmul`` reads its K along dim 0 of row-major ``name``."""
+    rw = matmul.get_read_writes()
+    deps = [d for d in rw.reads if isinstance(d, MemoryDep) and d.name == name]
+    k = reduced_loop_vars(deps, next(iter(rw.writes)))
+    return len(deps) == len(k) == 1 and deps[0].index.coeff(k.pop()) == row_stride
+
+
+def _pad_fp8_matmul_rhs(graph: GraphLowering) -> None:
+    """Pad K (dim -2) of every rank-2 FP8 matmul RHS at its producer (#2831).
+
+    The RHS of an FP8 matmul is whatever a ``spyre.qfp8wt`` writes: a weight, or
+    a tensor computed in the graph.  Its QFP8WT buffer cannot be padded itself
+    (#4308), but zero fp16 rows convert to zero fp8 rows, so the qfp8wt's fp16
+    input is padded along K and the RHS is quantized once at [K_pad, N], however
+    many ops read it.  The qfp8wt is rewritten in place: a rank-2 RHS keeps its
+    row stride, so the index each reader built at lowering still holds.  An RHS
+    the graph returns keeps its [K, N] shape, as a padded one reads back wrong
+    (#6213), and so does one an extern kernel or fallback reads; the other
+    readers then read one padded copy.  insert_bmm_padding skips a padded RHS
+    (``_qfp8wt_padded_k``).
+
+    Only a static, row-major, rank-2 RHS that no for_each_tile loop produces, and
+    that every FP8 matmul reading it reads with K along dim 0 (not transposed, as
+    in ``qfp8wt(w).t()``), is padded here; the others keep the generic path
+    (#7422, #7423, #7424).  An
+    RHS with N > stick off a stick multiple is not padded: an FP8 matmul that
+    would need its K padded refuses it (#5924).
+    """
+    patch_env(V.graph)
+    stick = get_elem_in_stick(torch.float8_e4m3fn)
+    for op in list(flat_view(graph.operations)):
+        if not isinstance(op, ComputedBuffer):
+            continue
+        name = op.get_name()
+        q_fx = find_fx_node(name, V.graph)
+        if not (
+            q_fx is not None
+            and q_fx.target is torch.ops.spyre.qfp8wt.default
+            # Pad and qfp8wt would run on every trip of the loop (#7424).
+            and not is_looped(op)
+            # Padding dim -2 of rank > 2 changes the batch stride (#7422).
+            and len(op.get_size()) == 2  # noqa: PLR2004
+            # A symbolic K would pad from its declared maximum (#7423).
+            and all(sympy.sympify(s).is_Integer for s in op.get_size())
+        ):
+            continue
+        k, n = (int(s) for s in op.get_size())
+        if (
+            compute_padding(k, torch.float8_e4m3fn) == 0
+            or (n > stick and n % stick != 0)
+            or [concretize_expr(s) for s in op.get_layout().stride] != [n, 1]
+        ):
+            continue
+        readers = [r for r in flat_view(graph.operations) if name in r.get_read_names()]
+        # Pad only for FP8 matmuls that all read K along dim 0. A qfp8wt no FP8
+        # matmul reads (an index_copy_ source), or one read transposed
+        # (qfp8wt(w).t()), keeps its shape.
+        matmuls = [
+            r
+            for r in readers
+            if isinstance(r, ComputedBuffer)
+            and isinstance(r.data, Reduction)
+            and r.data.reduction_type == BATCH_MATMUL_FP8_OP
+        ]
+        if not matmuls or not all(_reads_k_on_dim0(m, name, n) for m in matmuls):
+            continue
+        # An extern kernel or fallback reads the buffer as it is: keep it [K, N],
+        # like a graph output, and give the other readers the padded copy.
+        keep = name in graph.get_output_names() or any(
+            not isinstance(r, ComputedBuffer) for r in readers
+        )
+        readers = [r for r in readers if isinstance(r, ComputedBuffer)]
+        if keep and not readers:
+            continue
+        size = [round_up_to_stick(k, torch.float8_e4m3fn), n]
+        logger.debug(
+            "insert_bmm_padding: padding FP8 matmul RHS %s K=%d -> K=%d (%s)",
+            name,
+            k,
+            size[0],
+            "padded copy" if keep else "in place",
+        )
+        device, src = op.get_device(), q_fx.args[0]
+        assert isinstance(src, torch.fx.Node)
+        padded, new_ops = lower_pad_sequence(
+            src, size, device, V.graph.env[src].get_dtype(), 0, insert_before=q_fx
+        )
+        pad_fx = find_fx_node(padded.get_name(), V.graph)
+        fp8 = torch.empty(size, dtype=torch.float8_e4m3fn, device=device)
+        if keep:
+            # Lower a qfp8wt FX node, as lower_pad_sequence does for the pad, so
+            # the copy has origins and layout propagation gives it QFP8WT.
+            with V.graph.graph.inserting_before(q_fx):
+                copy_fx = V.graph.graph.call_function(
+                    torch.ops.spyre.qfp8wt.default, (pad_fx,)
+                )
+                copy_fx.meta["val"] = fp8
+            ops_before = len(graph.operations)
+            V.graph.env[copy_fx] = copy_tb = V.graph.run_node(copy_fx)
+            new_ops += graph.operations[ops_before:]
+            _move_ops_before(flat_view(graph.operations), new_ops, op)
+            # Same row stride, so each reader's index holds in the copy.
+            for reader in readers:
+                redirect_computed_buffer_reads(
+                    reader,
+                    {name: copy_tb.data.data.get_name()},
+                    flat_view(graph.operations),
+                    pass_name="insert_bmm_padding",
+                    reason="read the padded copy of a kept FP8 matmul RHS (#2831)",
+                )
+            continue
+        _move_ops_before(flat_view(graph.operations), new_ops, op)
+        q_fx.replace_input_with(src, pad_fx)
+        q_fx.meta["val"] = fp8
+
+        # lower_qfp8wt's body over the padded input, read at the qfp8wt's own
+        # index. Renaming the old body's read would not do: it indexes the
+        # source (w.t(), a slice, 2 * w), not the padded rows. The defaults
+        # bind this RHS's loader, not the last one of the loop.
+        def inner_fn(index, _load=padded.make_loader(), _q=ops_wrapper("qfp8wt")):
+            return _q(_load(index))
+
+        body = dataclasses.replace(
+            op.data, ranges=[sympy.Integer(s) for s in size], inner_fn=inner_fn
+        )
+        op.layout = FixedLayout(
+            device, op.get_dtype(), body.ranges, [sympy.Integer(n), sympy.S.One]
+        )
+        replace_computed_buffer_body(
+            op,
+            body,
+            flat_view(graph.operations),
+            pass_name="insert_bmm_padding",
+            reason="pad the FP8 matmul RHS's K (#2831)",
+        )
 
 
 def _padded_extent(
@@ -754,6 +931,9 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     """
     Pad y's K (row) dimension for each BATCH_MATMUL_OP to a stick boundary.
 
+    An FP8 matmul RHS is first padded at its ``spyre.qfp8wt`` producer
+    (``_pad_fp8_matmul_rhs``); the matmuls that read it padded are skipped here.
+
     Mutates ``operations`` in place.  New buffers for y are inserted immediately
     before the matmul that consumes them to preserve topological order.
 
@@ -775,6 +955,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
     """
+    _pad_fp8_matmul_rhs(graph)
     operations = flat_view(graph.operations)
     for op in list(operations):
         if not isinstance(op, ComputedBuffer):
@@ -826,6 +1007,19 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
                 ),
                 None,
             )
+        if y_host_k_dim == 0 and _qfp8wt_padded_k(y_dep.name, k_val):
+            continue  # padded at its producer by _pad_fp8_matmul_rhs
+        y_q_src = _qfp8wt_input(y_dep.name) if y_host_k_dim == 0 else None
+        if y_q_src is not None and not _is_constant_pad(y_q_src):
+            assert y_buf_tmp is not None
+            y_size, stick = y_buf_tmp.get_size(), get_elem_in_stick(torch.float8_e4m3fn)
+            y_n = concretize_expr(y_size[-1])
+            if len(y_size) == 2 and y_n > stick and y_n % stick != 0:  # noqa: PLR2004
+                # The FP8 matmul gives wrong values at this N (#5924); padding K
+                # would not change that.
+                raise Unsupported(
+                    f"FP8 matmul RHS with N={y_n}: N > {stick} must be a multiple of {stick} (#5924)"
+                )
 
         # When y's buffer does not hold K as one whole host dim, pad a copy of what
         # the matmul reads instead.  A read that a loop moves every trip keeps the
