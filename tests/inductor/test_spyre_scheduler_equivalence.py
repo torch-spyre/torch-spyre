@@ -51,6 +51,9 @@ from test_loop_scheduler_review import (
     _deterministic_algorithms,
     _mask,
 )
+from test_active_count_e2e import C as _AC_C
+from test_active_count_e2e import G as _AC_G
+from test_active_count_e2e import _count_rows, _flat, _nested
 from test_moe_gemma4 import DECODE_T, EXPERTS, HIDDEN, K8, _hf_dispatch
 
 from torch_spyre._inductor import config
@@ -111,14 +114,60 @@ def _f16(*shape):
     return make
 
 
+def _active_count_args(counts, trips):
+    def make():
+        torch.manual_seed(0)
+        x = torch.randn(len(counts) * trips * _AC_G, _AC_C)
+        return x, _count_rows(counts)
+
+    return make
+
+
+def _ran(trips):
+    """``out`` with the tiles past the count (clamped to [1, trips]) zeroed: the
+    loop never writes them, so they hold whatever the allocation held, which
+    ``test_active_count_e2e`` does not check either."""
+
+    def defined(out, x, cnt):
+        groups = cnt.shape[0]
+        kept = torch.zeros_like(out).view(groups, trips, _AC_G, _AC_C)
+        tiles = out.view(groups, trips, _AC_G, _AC_C)
+        for g in range(groups):
+            ran = min(max(int(cnt[g, 0].abs()), 1), trips)
+            kept[g, :ran] = tiles[g, :ran]
+        return kept.view_as(out)
+
+    return defined
+
+
+def _active_count_reference(trips):
+    """``test_active_count_e2e``'s tiles: each run tile is ``x + 1``."""
+
+    def reference(x, cnt):
+        return _ran(trips)(x + 1, x, cnt)
+
+    return reference
+
+
 _EXTRA = {
     "pointwise_reduction": (_pointwise_reduction, _f16(64, 128), None),
     "extern_fallback": (_void_inplace, lambda: (torch.full((4,), 5.0).half(),), None),
     "cpu_roundtrip": (_cpu_roundtrip, _f16(16, 256), None),
+    # A device-read trip count written in the graph and read only by the loop:
+    # SpyreScheduler orders it as a StarDep on the loop's first leaf.
+    "active_count_flat": (_flat, _active_count_args([3], 16), None),
+    "active_count_nested": (_nested(32), _active_count_args([1, 4, 32], 32), None),
 }
 
-# The CPU reference of a case whose fn names the device.
-_REFERENCE = {"cpu_roundtrip": _cpu_roundtrip_reference}
+# The CPU reference of a case whose fn names the device or runs a device loop.
+_REFERENCE = {
+    "cpu_roundtrip": _cpu_roundtrip_reference,
+    "active_count_flat": _active_count_reference(16),
+    "active_count_nested": _active_count_reference(32),
+}
+
+# What of the output is defined, for a case that leaves part of it unwritten.
+_DEFINED = {"active_count_flat": _ran(16), "active_count_nested": _ran(32)}
 
 
 @pytest.mark.parametrize("case", list(_CASES) + list(_EXTRA))
@@ -137,8 +186,10 @@ def test_same_code_structure_and_answer(case):
     )
     assert new["pre_fusion"] == old["pre_fusion"]
     assert new["scheduler_loops"] == old["scheduler_loops"]
-    torch.testing.assert_close(new["out"], old["out"])
-    _assert_matches_cpu(_REFERENCE.get(case, fn), args, new["out"])
+    defined = _DEFINED.get(case, lambda out, *args: out)
+    new_out, old_out = defined(new["out"], *args), defined(old["out"], *args)
+    torch.testing.assert_close(new_out, old_out)
+    _assert_matches_cpu(_REFERENCE.get(case, fn), args, new_out)
 
 
 def _sort_dispatch_args(T):
