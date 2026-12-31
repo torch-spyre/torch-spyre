@@ -473,6 +473,34 @@ def _share_read_only_loop_inputs():
         ir.WhileLoop._clone_aliased_inputs = staticmethod(original)  # type: ignore[method-assign]
 
 
+# The joint-graph PatternMatcherPass holding mul_softmax_pattern and
+# div_softmax_pattern (torch/_inductor/fx_passes/joint_graph.py registers both
+# with pass_dict=pass_patterns[1]). Captured on the first entry of
+# enable_spyre_context, while pass_patterns is still upstream's list.
+_joint_graph_softmax_pass = None
+
+
+def _softmax_joint_graph_pass(joint_graph):
+    """The softmax pass Spyre disables: found once by position, then by identity.
+
+    enable_spyre_context can be entered twice for one compile: compile_fx calls
+    the (Spyre-wrapped) global compile_fx again under config.patch when it gets
+    config_patches, i.e. for torch.compile(options=...) or mode=. A positional
+    pop() on that second entry removed joint_graph.patterns, the main pass.
+    """
+    global _joint_graph_softmax_pass
+    if _joint_graph_softmax_pass is None:
+        passes = joint_graph.pass_patterns
+        if len(passes) != 2 or passes[0] is not joint_graph.patterns:
+            raise RuntimeError(
+                "torch._inductor.fx_passes.joint_graph.pass_patterns is not "
+                "[patterns, <softmax pass>] in this torch release; review which "
+                "joint-graph pass torch-spyre disables in enable_spyre_context."
+            )
+        _joint_graph_softmax_pass = passes[1]
+    return _joint_graph_softmax_pass
+
+
 @contextmanager
 def enable_spyre_context(
     example_inputs: list[InputType],
@@ -552,17 +580,24 @@ def enable_spyre_context(
         "loop_reindexing_after_fusion": False,
     }
 
+    from torch._inductor.fx_passes import joint_graph
+
+    # Looked up before any global below is patched: it raises on an unexpected
+    # pass layout, and nothing is restored before the ``try``.
+    softmax_pass = _softmax_joint_graph_pass(joint_graph)
+
     from torch._inductor.ir import Loops
 
     # Force all operations to be realized when LoopLevel IR is initially constructed
     old_loop = Loops.has_large_inner_fn
     Loops.has_large_inner_fn = lambda self, threshold=None: True
 
-    from torch._inductor.fx_passes import joint_graph
-
     origin_pass = list(joint_graph.pass_patterns)
-    # disable mul_softmax_pattern and div_softmax_pattern for now
-    joint_graph.pass_patterns.pop()
+    # Disable mul_softmax_pattern and div_softmax_pattern for now. Removed by
+    # identity, so a nested entry for the same compile keeps the main pass.
+    joint_graph.pass_patterns[:] = [
+        p for p in joint_graph.pass_patterns if p is not softmax_pass
+    ]
 
     old_update_scheduler = GraphLowering._update_scheduler
 
