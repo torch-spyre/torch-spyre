@@ -486,6 +486,29 @@ def clear_constant_tensor_cache():
     _CONSTANT_TENSOR_CACHE.clear()
 
 
+def scalar_fill_key(value):
+    """Hashable identity of a scalar fill value, for constant caches and dedup.
+
+    Python float equality is not value identity in two places: ``-0.0 == 0.0``
+    (and they hash equal), so a key built on the float hands a ``-0.0``
+    constant the ``0.0`` buffer, or the reverse; and ``nan != nan``, so a NaN
+    key finds its own entry only when it is the same object. Both are mapped to
+    marker strings here. Every NaN gets one key: the generated wrapper renders
+    any NaN as ``nan`` (``generate_const_tensor_fallback``), so NaN buffers with
+    different payloads would hold the same bits at run time anyway.
+
+    Every other value is returned unchanged; distinct floats already compare
+    unequal. Mirrors upstream's bit-pattern CSE key (pytorch/pytorch@4352a63),
+    except that NaN payloads are not kept apart.
+    """
+    if isinstance(value, float):  # also numpy.float64, a float subclass
+        if math.isnan(value):
+            return "nan"
+        if value == 0.0 and math.copysign(1.0, value) < 0.0:
+            return "-0.0"
+    return value
+
+
 @dataclasses.dataclass
 class UnimplementedOp:
     op: str
@@ -624,10 +647,8 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
         For non-Spyre devices (e.g., CPU), uses standard torch.tensor path
         without caching as these tensors are cheap to create.
 
-        float(const_val) makes NaN values always miss the cache because
-        float('nan') != float('nan'). This is intentional - it falls back to
-        creating a fresh tensor for each NaN request rather than attempting
-        cache matching.
+        The cache key comes from ``scalar_fill_key``: ``-0.0`` and ``0.0`` get
+        separate entries, and every NaN shares one entry.
     """
     # Normalize device to torch.device object if string is passed
     if isinstance(device, str):
@@ -639,7 +660,7 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
 
     # Create cache key with normalized device (device.type, device.index)
     device_key = (device.type, device.index)
-    cache_key = (float(const_val), device_key, dtype)
+    cache_key = (scalar_fill_key(float(const_val)), device_key, dtype)
 
     # Thread-safe cache lookup and insertion with LRU eviction
     with _CACHE_LOCK:

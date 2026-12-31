@@ -345,6 +345,37 @@ class TestDedupConstants(_DedupTestBase):
             f"Expected 2 SpyreConstantFallback (one per dtype), got {len(constants)}",
         )
 
+    def test_signed_zero_constants_not_merged(self) -> None:
+        """A 0.0 and a -0.0 constant of one dtype are not merged by dedup.
+
+        -0.0 == 0.0 and they hash equal, so a key on the raw float kept only the
+        first of the two and the -0.0 output read the 0.0 buffer.
+        """
+        import math
+
+        x = torch.randn(4, 64, dtype=torch.float16, device="spyre")
+
+        def fn(x):
+            return (
+                x * 1,
+                torch.full((64,), 0.0, dtype=x.dtype, device=x.device),
+                torch.full((64,), -0.0, dtype=x.dtype, device=x.device),
+            )
+
+        with fresh_cache():
+            self.captured_operations = []
+            out = torch.compile(fn, fullgraph=True, dynamic=False)(x)
+            ops = self.captured_operations
+        self.assertTrue(ops, "the pre-scheduling passes did not run")
+        signs = {
+            math.copysign(1.0, c.constant_args[0])
+            for c in self._constants(ops)
+            if c.layout.dtype == torch.float16 and c.constant_args[0] == 0.0
+        }
+        self.assertEqual(signs, {1.0, -1.0}, "both signed-zero constants survive")
+        self.assertFalse(torch.signbit(out[1].cpu()).any().item())
+        self.assertTrue(torch.signbit(out[2].cpu()).all().item())
+
     def test_no_orphans_in_name_to_buffer(self) -> None:
         """After dedup, name_to_buffer contains no key for removed constants.
 
@@ -1384,6 +1415,27 @@ class TestBuildReverseConsumerIndex(unittest.TestCase):
             _ = idx["absent"]
         _ = idx.get("absent")
         self.assertNotIn("absent", idx)
+
+
+class TestConstantKey(unittest.TestCase):
+    """_constant_key on mock constants. No Spyre device required."""
+
+    def test_constant_key_separates_signed_zero(self) -> None:
+        from types import SimpleNamespace
+
+        from torch_spyre._inductor.dedup_constants import _constant_key
+
+        def fake(v: float) -> Any:
+            layout = SimpleNamespace(dtype=torch.float16, device=torch.device("cpu"))
+            return SimpleNamespace(constant_args=(v,), layout=layout)
+
+        values = (0.0, -0.0, float("nan"), float("nan"))
+        keys = {_constant_key(fake(v)) for v in values}
+        self.assertEqual(len(keys), 3, f"expected 0.0, -0.0 and one NaN key: {keys}")
+        self.assertNotEqual(_constant_key(fake(0.0)), _constant_key(fake(-0.0)))
+        self.assertEqual(
+            _constant_key(fake(float("nan"))), _constant_key(fake(float("nan")))
+        )
 
 
 # ===========================================================================

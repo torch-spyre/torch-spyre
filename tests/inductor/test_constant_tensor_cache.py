@@ -21,18 +21,48 @@ Tests verify:
 4. Cache clearing: Manual clear_constant_tensor_cache() for test isolation
 5. CPU device: Not cached (uses standard torch.tensor path)
 6. Thread safety: Concurrent access works correctly
+7. Key identity: -0.0 and 0.0 get separate entries; every NaN shares one entry
 """
 
+import math
 import threading
 import unittest
 
+import numpy as np
 import torch
+from torch._inductor.utils import fresh_cache, run_and_get_code
 
 from torch_spyre._inductor.op_spec import (
     _CONSTANT_TENSOR_CACHE,
     clear_constant_tensor_cache,
+    scalar_fill_key,
     spyre_constant_tensor,
 )
+
+
+class TestScalarFillKey(unittest.TestCase):
+    """scalar_fill_key: the value identity used by the constant caches (no device)."""
+
+    def test_negative_zero_is_distinct(self):
+        self.assertNotEqual(scalar_fill_key(-0.0), scalar_fill_key(0.0))
+        self.assertIsNone({scalar_fill_key(0.0): 1}.get(scalar_fill_key(-0.0)))
+        self.assertIsNone({scalar_fill_key(-0.0): 1}.get(scalar_fill_key(0.0)))
+        self.assertEqual(scalar_fill_key(-0.0), scalar_fill_key(float("-0.0")))
+
+    def test_nan_is_self_equal_across_objects(self):
+        nan_a, nan_b = float("nan"), float("nan")
+        self.assertEqual(scalar_fill_key(nan_a), scalar_fill_key(nan_b))
+        self.assertEqual({scalar_fill_key(nan_a): 1}.get(scalar_fill_key(nan_b)), 1)
+        # Payload and sign are merged by design: the wrapper renders any NaN as `nan`.
+        self.assertEqual(scalar_fill_key(math.nan), scalar_fill_key(-math.nan))
+
+    def test_other_values_unchanged(self):
+        for v in (1.5, 0.0, -1e4, math.inf, -math.inf, 3, True):
+            with self.subTest(v=v):
+                self.assertEqual(scalar_fill_key(v), v)
+                self.assertIs(type(scalar_fill_key(v)), type(v))
+        self.assertEqual(scalar_fill_key(np.float64(-0.0)), "-0.0")
+        self.assertEqual(scalar_fill_key(np.float64("nan")), "nan")
 
 
 class TestConstantTensorCache(unittest.TestCase):
@@ -205,6 +235,67 @@ class TestConstantTensorCache(unittest.TestCase):
         # Check all values are correct
         for val, retrieved in results:
             self.assertAlmostEqual(val, retrieved, places=3)
+
+    def test_signed_zero_gets_its_own_entry(self):
+        """-0.0 and 0.0 never share a cached tensor, in either request order."""
+        dev = torch.device("spyre")
+        for first, second in ((0.0, -0.0), (-0.0, 0.0)):
+            with self.subTest(first=first, second=second):
+                clear_constant_tensor_cache()
+                a = spyre_constant_tensor(first, dev, torch.float16)
+                b = spyre_constant_tensor(second, dev, torch.float16)
+                self.assertIsNot(a, b)
+                self.assertEqual(len(_CONSTANT_TENSOR_CACHE), 2)
+                for val, t in ((first, a), (second, b)):
+                    self.assertEqual(
+                        torch.signbit(t.cpu()).item(),
+                        math.copysign(1.0, val) < 0,
+                        msg=f"sign of cached {val!r}",
+                    )
+
+    def test_compiled_full_keeps_negative_zero_across_graphs(self):
+        """A compiled full(-0.0) after a full(0.0) gets its own -0.0 constant."""
+
+        def pos():
+            return torch.full((64,), 0.0, dtype=torch.float16, device="spyre")
+
+        def neg():
+            return torch.full((64,), -0.0, dtype=torch.float16, device="spyre")
+
+        with fresh_cache():
+            pos_out = torch.compile(pos, dynamic=False)()
+            neg_out, codes = run_and_get_code(torch.compile(neg, dynamic=False))
+        self.assertTrue(
+            any("spyre_constant_tensor(-0.0," in c for c in codes),
+            "generated code should pass -0.0 to spyre_constant_tensor",
+        )
+        self.assertFalse(torch.signbit(pos_out.cpu()).any().item())
+        self.assertTrue(torch.signbit(neg_out.cpu()).all().item())
+
+    def test_nan_constant_reused_across_calls(self):
+        """NaN constants hit the cache, for fresh NaN objects and for generated code."""
+        dev = torch.device("spyre")
+        # (a) direct calls with two distinct NaN objects
+        t1 = spyre_constant_tensor(float("nan"), dev, torch.float16)
+        t2 = spyre_constant_tensor(float("nan"), dev, torch.float16)
+        self.assertIs(t1, t2)
+        self.assertEqual(len(_CONSTANT_TENSOR_CACHE), 1)
+        self.assertTrue(torch.isnan(t1.cpu()).item())
+
+        # (b) compiled: the second call must not add a cache entry
+        clear_constant_tensor_cache()
+
+        def nan_full():
+            return torch.full((64,), float("nan"), dtype=torch.float16, device="spyre")
+
+        with fresh_cache():
+            f = torch.compile(nan_full, dynamic=False)
+            out1 = f()
+            size_after_first = len(_CONSTANT_TENSOR_CACHE)
+            out2 = f()
+        self.assertEqual(len(_CONSTANT_TENSOR_CACHE), size_after_first)
+        self.assertTrue(torch.isnan(out1.cpu()).all().item())
+        self.assertTrue(torch.isnan(out2.cpu()).all().item())
 
 
 if __name__ == "__main__":
