@@ -1711,7 +1711,7 @@ def test_attention_cache_transpose_handoff(monkeypatch, rows, later_write):
     key_arg = _pnd.name_tensor_dims(keys.to("spyre"), ["KV", "R", "D"])
     query_arg = _pnd.name_tensor_dims((-query).to("spyre"), ["KV", "G", "R", "D"])
     other_arg = _pnd.name_tensor_dims(other_query.to("spyre"), ["KV", "G", "R", "D"])
-    with config.patch({**_COOPT, "sencores": 32}):
+    with config.patch({**_COOPT, "sencores": 32, "spyre_kernel_cache": False}):
         result, other, alias = torch.compile(fn, dynamic=False, fullgraph=True)(
             cache_arg,
             indices.to("spyre"),
@@ -1829,7 +1829,7 @@ def test_v_projection_cache_handoff_preserves_persistent_alias(
     )
     cache = cache_host.to("spyre", device_layout=cache_layout)
     alias = cache
-    with config.patch({**_COOPT, "sencores": 32}):
+    with config.patch({**_COOPT, "sencores": 32, "spyre_kernel_cache": False}):
         out, side = torch.compile(fn, dynamic=False, fullgraph=True)(
             x, w, cache, index.to("spyre")
         )
