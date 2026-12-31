@@ -922,7 +922,8 @@ Environment Variables
        to compute the key when a cached wrapper is loaded (default ``0``; set
        ``1``, ``true`` or ``yes`` to enable). Needs ``SPYRE_KERNEL_CACHE=1``.
        The stored key is used only when its fingerprint (versions, config,
-       torch-spyre sources and ``_C`` file) matches the running process;
+       backend compiler environment, torch-spyre sources and ``_C`` file)
+       matches the running process;
        otherwise the key is computed as usual. Any edit under
        ``torch_spyre/_inductor`` changes the fingerprint, so a build with
        local edits computes its keys again. ``verify`` computes both and

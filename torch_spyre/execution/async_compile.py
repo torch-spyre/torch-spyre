@@ -56,6 +56,7 @@ from .kernel_runner import (
 from .kernel_cache import (
     PrecomputedKernelKeyMismatch,
     allocate_compile_dir,
+    backend_compile_env,
     commit_compile_dir,
     compute_specs_hash,
     get_cached_kernel_dir,
@@ -511,8 +512,9 @@ def _run_backend_compiler(
     generation remains in the parent process; workers only invoke the backend
     compiler and never construct a runner or touch the device runtime.
 
-    ``env`` is the parent's os.environ snapshot, so PATH reaches the worker and
-    the dbo-opt lookup below resolves the same binary the parent would.
+    ``env`` is the parent's backend_compile_env() snapshot (its os.environ), so
+    PATH reaches the worker and the dbo-opt lookup below resolves the same binary
+    the parent would; the kernel-cache key hashes the same snapshot.
     ``backend_loop_unroll`` is the resolved parent config used for the cache key;
     workers must not re-read it from their own config or environment.
     ``ktir_device_mlir`` is the same parent-side device override used for the key.
@@ -759,7 +761,7 @@ class SpyreAsyncCompile(AsyncCompile):
                     _run_backend_compiler,
                     kernel_name,
                     compile_dir,
-                    dict(os.environ),
+                    backend_compile_env(),
                     backend_loop_unroll,
                     ktir_device_mlir,
                     timeout,
@@ -770,7 +772,7 @@ class SpyreAsyncCompile(AsyncCompile):
             _run_backend_compiler(
                 kernel_name,
                 compile_dir,
-                dict(os.environ),
+                backend_compile_env(),
                 backend_loop_unroll,
                 ktir_device_mlir,
                 timeout,

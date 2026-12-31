@@ -273,6 +273,59 @@ _SPEC_COMPILE_CONFIG = (
     "disable_conv2d_spatial_split",
 )
 
+# Environment variables that dbo-opt reads and that change its output
+# (spyrecode.json / init_binary.bin). The backend records none of them in its
+# artifacts, so the key must. torch-spyre passes no
+# --backend, so FLEX_COMPUTE selects it. Logging and verifier variables
+# (DBO_DEBUG, DTLOG_*, SKIP_VERIFY, ...) do not change the artifact and are left
+# out; DEEPTOOLS_PATH is left out because the deeptools version is already part
+# of the key and the path differs between machines. Add a name here when
+# deeptools starts reading a new one.
+_BACKEND_ENV_VARS = tuple(
+    sorted(
+        (
+            "COMPILATION_MODE",
+            "DBO_DATA_DEBUG",
+            "DBO_DATA_DEBUG_FILTER",
+            "DEEPTOOLS_HBM_SEG_SIZE",
+            "DIP_HOSTSTALL",
+            "DIP_NEWLRFPKT",
+            "DIP_SET_L0TETHERING",
+            "DIP_UNITSTALL",
+            "DISABLE_ABOVE_LX_CHUNK_EXPLORE",
+            "DISCARD_ABOVE_LX_SCHEDULE",
+            "DT_OPT",
+            "DXP_LX_FRAC_AVAIL",
+            "FLEX_COMPUTE",
+            "FORCE_XRF_ROWS",
+            "HMI_DRM",
+            "L3_LX_OUTPUT_RING_TRANSFER",
+            "MACHINE_CHECK_ENABLED_UNIT",
+            "PRODUCTION_MODE",
+            "SENARCH",
+            "SENCORELETS",
+            "SENCORES",
+            "SENPERFORMANCE",
+            "SENULATOR_DISABLE_INIT_PACKET",
+            "SENULATOR_VERBOSE",
+            "SET_IFIFO_CONVERT",
+            "USE_FIXED_GRP_ID",
+        )
+    )
+)
+
+
+def backend_compile_env() -> dict[str, str]:
+    """The environment dbo-opt runs with; the kernel-cache key hashes it too.
+
+    async_compile passes it to every cached dbo-opt run, and _key_context()
+    hashes the _BACKEND_ENV_VARS from it, so the key and the backend read the
+    environment through one function. Anything that changes dbo-opt's environment
+    (for example a config value forwarded as an env var) belongs here, not at
+    the call site, so that it is keyed as well.
+    """
+    return dict(os.environ)
+
 
 def _key_context(
     pool_size: int, backend_loop_unroll: bool, ktir_device_mlir: str
@@ -283,6 +336,12 @@ def _key_context(
     the hashed content and passes ``versions`` to code_hash() as ``extra``.
     kernel_key_fingerprint() hashes the same two lists, so an input added here
     is part of both the key and the fingerprint of a stored key.
+
+    ``fields`` ends with one ``env:<NAME>=<value>`` entry per name in
+    _BACKEND_ENV_VARS (``<unset>`` when absent), read from
+    backend_compile_env(), the same snapshot dbo-opt runs with. Raw strings
+    are hashed, so a variable set to dbo-opt's default keys differently from
+    an unset one: an extra miss, never a wrong hit.
     """
     from torch_spyre._inductor import config as _spyre_config
 
@@ -299,6 +358,8 @@ def _key_context(
         f"loop_unroll:{int(backend_loop_unroll)}",
         f"ktir_device_mlir:{ktir_device_mlir}",
     ]
+    env = backend_compile_env()
+    fields += [f"env:{name}={env.get(name, '<unset>')}" for name in _BACKEND_ENV_VARS]
     versions = [
         torch.__version__,
         _get_torch_spyre_version(),

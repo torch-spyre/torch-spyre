@@ -140,6 +140,24 @@ def _env(**config):
         yield
 
 
+# Logging and debug variables dbo-opt reads that do not change its artifact.
+_NON_ARTIFACT_ENV_VARS = ("DBO_DEBUG", "DTLOG_LEVEL")
+
+
+@contextlib.contextmanager
+def _backend_env(**values):
+    """os.environ with every keyed backend variable unset except ``values``.
+
+    Clearing the rest keeps the assertions meaningful when the CI environment
+    already exports one of them (SENCORES, DT_OPT, ...).
+    """
+    with patch.dict(os.environ, clear=False):
+        for name in (*kernel_cache._BACKEND_ENV_VARS, *_NON_ARTIFACT_ENV_VARS):
+            os.environ.pop(name, None)
+        os.environ.update(values)
+        yield
+
+
 def _runtime_key(src: str, pool_size: int) -> str:
     """What sdsc() computes today for the specs the wrapper module builds."""
     specs = eval(src, spec_eval_namespace())  # noqa: S307
@@ -229,7 +247,7 @@ class TestPrecomputeKernelKey(unittest.TestCase):
 
 class TestFingerprint(unittest.TestCase):
     def test_every_input_changes_it(self):
-        with _env():
+        with _env(), _backend_env():
             base = kernel_key_fingerprint(0)
             self.assertEqual(base, kernel_key_fingerprint(0))
             changed = {
@@ -279,6 +297,15 @@ class TestFingerprint(unittest.TestCase):
                 changed["native_extension"] = kernel_key_fingerprint(0)
             with patch.object(sympy, "__version__", "0.0.other"):
                 changed["sympy"] = kernel_key_fingerprint(0)
+            for name, value in (
+                ("DXP_LX_FRAC_AVAIL", "0.5"),
+                ("SENARCH", "sen1p5"),
+                ("SENCORES", "8"),
+                ("DT_OPT", "lxopt=0"),
+                ("FLEX_COMPUTE", "SENTIENT"),
+            ):
+                with _backend_env(**{name: value}):
+                    changed[f"env:{name}"] = kernel_key_fingerprint(0)
         for field, value in changed.items():
             self.assertNotEqual(value, base, field)
 
@@ -297,6 +324,47 @@ class TestFingerprint(unittest.TestCase):
             with patch.object(kernel_cache, "_key_context", side_effect=with_probe):
                 self.assertNotEqual(compute_specs_hash(specs, kernel_name="k"), key)
                 self.assertNotEqual(kernel_key_fingerprint(0), fingerprint)
+
+    def test_backend_env_changes_key(self):
+        specs = _spec_sets()["single"]
+
+        def key(**values):
+            with _backend_env(**values):
+                return compute_specs_hash(specs, kernel_name="k")
+
+        with _env():
+            lx = [key(), key(DXP_LX_FRAC_AVAIL="0.1"), key(DXP_LX_FRAC_AVAIL="0.5")]
+            self.assertEqual(len(set(lx)), 3, lx)
+            self.assertNotEqual(key(), key(SENARCH="sen1p5"))
+            # Same environment, same key: the cache still hits.
+            self.assertEqual(key(DXP_LX_FRAC_AVAIL="0.1"), lx[1])
+            self.assertEqual(key(SENARCH="sen1p5"), key(SENARCH="sen1p5"))
+
+    def test_stored_key_from_other_backend_env_is_not_used(self):
+        # A key generated under one DXP_LX_FRAC_AVAIL must not be served under
+        # another: the fingerprint differs, so sdsc() hashes instead.
+        with _env():
+            with _backend_env(DXP_LX_FRAC_AVAIL="0.5"):
+                stored = f"k|{kernel_key_fingerprint(0)}"
+                self.assertEqual(resolve_precomputed_key(stored, 0), "k")
+            with _backend_env(DXP_LX_FRAC_AVAIL="0.1"):
+                self.assertIsNone(resolve_precomputed_key(stored, 0))
+
+    def test_non_artifact_env_does_not_change_key(self):
+        specs = _spec_sets()["single"]
+        with _env():
+            with _backend_env():
+                key = compute_specs_hash(specs, kernel_name="k")
+                fingerprint = kernel_key_fingerprint(0)
+            with _backend_env(DBO_DEBUG="1", DTLOG_LEVEL="debug"):
+                self.assertEqual(compute_specs_hash(specs, kernel_name="k"), key)
+                self.assertEqual(kernel_key_fingerprint(0), fingerprint)
+
+    def test_backend_env_names_are_sorted_and_unique(self):
+        names = kernel_cache._BACKEND_ENV_VARS
+        self.assertEqual(names, tuple(sorted(set(names))))
+        for name in _NON_ARTIFACT_ENV_VARS:
+            self.assertNotIn(name, names)
 
     def test_unreadable_source_falls_back_without_raising(self):
         with _env():
@@ -439,6 +507,14 @@ class TestSdscPrecomputedKey(unittest.TestCase):
     @staticmethod
     def _stored(key="pkey", pool_size=0):
         return lambda: f"{key}|{kernel_key_fingerprint(pool_size)}"
+
+    def test_backend_compiler_gets_the_keyed_environment(self):
+        # dbo-opt must run with the snapshot the key hashes, not its own copy.
+        env = {"DXP_LX_FRAC_AVAIL": "0.3", "PATH": os.environ.get("PATH", "")}
+        with patch.object(async_compile_mod, "backend_compile_env", return_value=env):
+            _, mocks, _ = self._sdsc("1", None, cached_dir=None)
+        mocks["_run_backend_compiler"].assert_called_once()
+        self.assertIs(mocks["_run_backend_compiler"].call_args.args[2], env)
 
     def test_hit_uses_stored_key_without_hashing(self):
         runner, mocks, registry = self._sdsc(
