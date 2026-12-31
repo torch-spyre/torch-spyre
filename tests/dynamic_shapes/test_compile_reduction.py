@@ -24,9 +24,6 @@ to differ from the reference of the complete input.
 import functools
 import hashlib
 import math
-import os
-import subprocess
-import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -35,7 +32,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
-from torch._inductor.exc import InductorError
 from inductor.utils_inductor import (  # type: ignore[attr-defined]
     cached_randn,
     compare_with_cpu,
@@ -802,10 +798,6 @@ class CpuMismatch(AssertionError):
     """The Spyre result differs from the CPU reference."""
 
 
-class LoopStructureCompileError(Exception):
-    """Compiling the case failed with ``LoopStructureError``."""
-
-
 def _mismatch_xfail(issue: int):
     """Strict xfail for a result that differs from the CPU."""
     return pytest.mark.xfail(
@@ -818,27 +810,10 @@ def _mismatch_xfail(issue: int):
     )
 
 
-def _loop_structure_xfail(issue: int):
-    """Strict xfail for a ``LoopStructureError`` at compile."""
-    return pytest.mark.xfail(
-        strict=True,
-        raises=LoopStructureCompileError,
-        reason=(
-            f"compile fails with LoopStructureError, #{issue}: "
-            f"https://github.com/torch-spyre/torch-spyre/issues/{issue}"
-        ),
-    )
-
-
 # Cases that fail while the issue is open, one strict xfail per issue.
 _ISSUE_6497_XFAIL = _mismatch_xfail(6497)
 _ISSUE_6497_CASES = {
     "b2_sum_r6_d0_1_2_3_4_5_fp32",
-}
-
-_ISSUE_6487_XFAIL = _loop_structure_xfail(6487)
-_ISSUE_6487_CASES = {
-    "d1_prod_r4_d1_3_kd_false_fp32",
 }
 
 _ISSUE_6898_XFAIL = _mismatch_xfail(6898)
@@ -856,7 +831,6 @@ def _dynamic_batch_params():
                 mark
                 for names, mark in (
                     (_ISSUE_6497_CASES, _ISSUE_6497_XFAIL),
-                    (_ISSUE_6487_CASES, _ISSUE_6487_XFAIL),
                     (_ISSUE_6898_CASES, _ISSUE_6898_XFAIL),
                 )
                 if c.name in names
@@ -872,38 +846,6 @@ def test_dynamic_batch_one_compile_matches_cpu(case: Case):
 
     The run must raise no FallbackWarning and produce one Dynamo graph.
     """
-    # #6487: d1_prod_r4_d1_3_kd_false_fp32 only triggers LoopStructureError under
-    # specific dictionary/set iteration order produced by PYTHONHASHSEED=1.
-    # Re-run in a subprocess with PYTHONHASHSEED=1 to ensure the failure reproduces
-    # deterministically for strict xfail.
-    if (
-        case.name == "d1_prod_r4_d1_3_kd_false_fp32"
-        and os.environ.get("PYTHONHASHSEED") != "1"
-    ):
-        env = os.environ.copy()
-        env["PYTHONHASHSEED"] = "1"
-        test_id = f"{__file__}::test_dynamic_batch_one_compile_matches_cpu[{case.name}]"
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", test_id, "--runxfail", "-v"],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        if (
-            "LoopStructureCompileError" in proc.stdout
-            or "LoopStructureError" in proc.stdout
-            or "LoopStructureCompileError" in proc.stderr
-            or "LoopStructureError" in proc.stderr
-        ):
-            raise LoopStructureCompileError(
-                f"Subprocess under PYTHONHASHSEED=1 failed with LoopStructureError:\n{proc.stdout}"
-            )
-        if proc.returncode != 0:
-            pytest.fail(
-                f"Subprocess under PYTHONHASHSEED=1 failed with unexpected error:\n{proc.stdout}\n{proc.stderr}"
-            )
-        return
-
     _assert_declared_range_is_valid(case)
     counters.clear()
     dyn_cpu, static_cpu = make_inputs(case, case.hi)
@@ -920,12 +862,7 @@ def test_dynamic_batch_one_compile_matches_cpu(case: Case):
                 on_device.resize_((rows, *on_host.shape[1:]))
         with warnings.catch_warnings():
             warnings.simplefilter("error", FallbackWarning)  # no CPU fallback
-            try:
-                out = _to_cpu_f32(compiled(*dyn, *static))
-            except InductorError as err:
-                if "LoopStructureError" not in str(err):
-                    raise
-                raise LoopStructureCompileError(str(err)) from err
+            out = _to_cpu_f32(compiled(*dyn, *static))
 
         cpu_args = [t[:rows] for t in dyn_cpu] + list(static_cpu)
         try:
@@ -985,7 +922,7 @@ def _remove_input_tile(tensors, target_tile: int, tile_size: int):
 
 # Cases whose device run is an expected failure while their issue is open: a
 # dropped-tile check on them would only re-test the known bug.
-_XFAIL_CASES = _ISSUE_6497_CASES | _ISSUE_6487_CASES | _ISSUE_6898_CASES
+_XFAIL_CASES = _ISSUE_6497_CASES | _ISSUE_6898_CASES
 
 
 def _dropped_tile_params():
