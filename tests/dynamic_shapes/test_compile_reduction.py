@@ -841,11 +841,6 @@ _ISSUE_6487_CASES = {
     "d1_prod_r4_d1_3_kd_false_fp32",
 }
 
-_ISSUE_6898_XFAIL = _mismatch_xfail(6898)
-_ISSUE_6898_CASES = {
-    "d1_mean_r2_d1_kd_false_fp16",
-}
-
 
 def _dynamic_batch_params():
     return [
@@ -857,7 +852,6 @@ def _dynamic_batch_params():
                 for names, mark in (
                     (_ISSUE_6497_CASES, _ISSUE_6497_XFAIL),
                     (_ISSUE_6487_CASES, _ISSUE_6487_XFAIL),
-                    (_ISSUE_6898_CASES, _ISSUE_6898_XFAIL),
                 )
                 if c.name in names
             ],
@@ -985,7 +979,7 @@ def _remove_input_tile(tensors, target_tile: int, tile_size: int):
 
 # Cases whose device run is an expected failure while their issue is open: a
 # dropped-tile check on them would only re-test the known bug.
-_XFAIL_CASES = _ISSUE_6497_CASES | _ISSUE_6487_CASES | _ISSUE_6898_CASES
+_XFAIL_CASES = _ISSUE_6497_CASES | _ISSUE_6487_CASES
 
 
 def _dropped_tile_params():
