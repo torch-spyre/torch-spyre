@@ -1933,7 +1933,7 @@ def _create_sdsc_tensors(
             if pitch is not None and not (_is_conv(op_spec.op) or _is_pool(op_spec.op)):
                 num, den = pitch
                 if strides[dim] % den or dim_device_stride % den:
-                    raise ValueError(
+                    raise Unsupported(
                         f"pitch scale {num}/{den} does not divide the strides "
                         f"{strides[dim]}, {dim_device_stride} of dim {dim}"
                     )

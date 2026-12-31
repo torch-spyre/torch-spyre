@@ -2002,7 +2002,7 @@ def _view_groups(
     while i < len(ins) and k < len(outs):
         group_in, group_out = [ins[i]], [outs[k]]
         p_in, p_out = in_size[ins[i]], out_size[outs[k]]
-        while sympy.simplify(p_in - p_out) != 0:
+        while not V.graph.sizevars.statically_known_equals(p_in, p_out):
             a, b = _as_int(p_in), _as_int(p_out)
             if a is None or b is None:
                 return None  # symbolic and unequal: no exact pairing
@@ -2045,9 +2045,12 @@ def _cores_to_read_view_in_place(x, sizes) -> float:
     the split (``pitched_split_domains``), and SuperDSC writes each core's
     start address from the dim's true extent.  Every other dim of the buffer
     counts at most once per value (a row once per stick), which bounds the
-    cores that division can need.  ``math.inf`` when no division can: the
-    split is of the stick dim, the last stick is partly filled, or a dim the
-    bound needs is symbolic.
+    cores that division can need.  A dim inside the split dim counts too: a
+    split read with one is wrong in place unless each core also takes a single
+    value of it (the ``[160, 32, 128]`` attention read in the tests).  Every
+    split group of the view counts, and the largest need wins.  ``math.inf``
+    when no division can: the split is of the stick dim, the last stick is
+    partly filled, or a dim the bound needs is symbolic.
     """
     if not isinstance(x, ir.TensorBox) or not isinstance(x.data, ir.ReinterpretView):
         return 0
@@ -2072,6 +2075,7 @@ def _cores_to_read_view_in_place(x, sizes) -> float:
         return 0
     sizevars = V.graph.sizevars
     eps = get_elem_in_stick(base_layout.dtype)
+    need: float = 0
     for group_in, group_out in groups:
         if len(group_in) != 1 or len(group_out) < 2:
             continue  # not a split of one dim
@@ -2079,7 +2083,8 @@ def _cores_to_read_view_in_place(x, sizes) -> float:
         owners = [
             j
             for j in range(len(base_size))
-            if base_size[j] != 1 and sympy.simplify(base_stride[j] - in_stride[d]) == 0
+            if base_size[j] != 1
+            and sizevars.statically_known_equals(base_stride[j], in_stride[d])
         ]
         if len(owners) != 1:
             continue  # ambiguous
@@ -2128,8 +2133,8 @@ def _cores_to_read_view_in_place(x, sizes) -> float:
                     return math.inf
                 other //= eps
             cores *= other
-        return cores
-    return 0
+        need = max(need, cores)
+    return need
 
 
 # Views that a read of an uneven slice split may pass through on its way to
@@ -2147,17 +2152,15 @@ _VIEW_OPS = {
     torch.ops.aten.squeeze.dim,
     torch.ops.aten.squeeze.dims,
 }
-# Reductions and scans that keep a single-axis form: one split reduction var,
-# which pitched_split_domains may split.
+# Reductions that keep a single-axis form: one split reduction var, which
+# pitched_split_domains may split.  (cumsum, max.dim and min.dim are
+# decomposed before lowering, so their readers are what this sees.)
 _ONE_AXIS_REDUCTIONS = {
     torch.ops.aten.sum.dim_IntList,
     torch.ops.aten.mean.dim,
     torch.ops.aten.amax.default,
     torch.ops.aten.amin.default,
     torch.ops.aten.prod.dim_int,
-    torch.ops.aten.cumsum.default,
-    torch.ops.aten.max.dim,
-    torch.ops.aten.min.dim,
 }
 
 

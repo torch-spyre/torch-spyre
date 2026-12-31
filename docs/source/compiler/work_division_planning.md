@@ -454,7 +454,7 @@ exactly, when:
 - the split is of the stick dimension itself, or a dimension the core count
   depends on is symbolic;
 - a reader of the view cannot be divided that way. Pointwise ops, copies and
-  single-axis reductions or scans can. A reduction over several axes cannot,
+  single-axis reductions can. A reduction over several axes cannot,
   because `plain_reduction_k_split_domains` keeps all its reduction variables
   on one core, and neither can a convolution or pool, which describe their
   windows through fields of their own.

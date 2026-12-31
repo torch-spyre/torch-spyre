@@ -3015,8 +3015,9 @@ def test_reshape_of_stick_slice_of_merged_view_6738(shape, dtype, h, c):
             lambda t: t[:256].view(4, 64, 100) * 2,
             id="partial_stick_100_f16",
         ),
-        # A reduction over several axes, or a scan, cannot give each core one
-        # device column: the slice is copied first.
+        # A reduction over several axes cannot give each core one device
+        # column: the slice is copied first.  cumsum is decomposed into a
+        # transpose and a copy before it reaches the view.
         pytest.param(
             (272, 64),
             torch.float32,
@@ -3034,6 +3035,21 @@ def test_reshape_of_stick_slice_of_merged_view_6738(shape, dtype, h, c):
             torch.float32,
             lambda t: t[:256].view(4, 64, 64).cumsum(-1),
             id="cumsum_last_f32",
+        ),
+        # A dim inside the split rows: 40 of it and 2 sticks need more cores
+        # than there are, so the slice is copied first.  And a view with two
+        # uneven splits.
+        pytest.param(
+            (272, 40, 128),
+            torch.float16,
+            lambda t: t[:256].view(4, 64, 40, 128) * 2,
+            id="inner_dim_f16",
+        ),
+        pytest.param(
+            (272, 320),
+            torch.float16,
+            lambda t: t[:256, :256].view(4, 64, 2, 128) * 2,
+            id="two_splits_f16",
         ),
         # Two split views of the same buffer, and a permute after the split.
         pytest.param(
