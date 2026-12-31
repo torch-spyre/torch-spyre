@@ -216,6 +216,12 @@ std::vector<flex::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArgs(
         resolved[i] = static_cast<int64_t>(shard_device_address(
             tensors[arg.tensor_id], arg.dim_index, arg.num_shards, arg.value));
         break;
+      case SymbolicArgKind::kReplicaAddress:
+        // dim_index = copy, value = expected per-copy bytes, num_shards =
+        // expected copy count; all checked against the tensor.
+        resolved[i] = static_cast<int64_t>(replica_device_address(
+            tensors[arg.tensor_id], arg.dim_index, arg.num_shards, arg.value));
+        break;
       case SymbolicArgKind::kDimension: {
         // A varying dimension behind a symbolic loop bound. The bundle
         // declares it as

@@ -29,6 +29,12 @@
 
 namespace spyre {
 
+// The core counts sharded and localized-replica storage is allocated for.
+// Mirrors SUPPORTED_SHARD_COUNTS in torch_spyre/sharding.py: change both.
+inline bool is_supported_shard_count(int64_t count) {
+  return count == 8 || count == 16;
+}
+
 // Defined in spyre_mem.cpp: a single-shard view whose DataPtr context is the
 // SharedOwnerCtx below. Forward-declared so the ctx can point back at it.
 struct ShardViewCtx;
@@ -60,7 +66,10 @@ struct ShardViewCtx;
 //   strides (an omitted stride means contiguous), and the recorded dtype.
 //   Anything else fails closed, as does
 //   setting non-sharded storage onto a sharded tensor (a silent
-//   conversion to unified storage).
+//   conversion to unified storage). Localized replicated storage follows
+//   the same rule against ReplicatedStorageInfo (offset 0, global_shape,
+//   contiguous strides, dtype); a replicated tensor set onto other storage,
+//   or a sharded tensor set onto replicated storage, fails closed too.
 //
 // The shard table, not chunk position in some composite, defines shard
 // identity: shard i backs core i. Nothing may treat sharded storage as
@@ -77,6 +86,30 @@ struct ShardedStorageInfo {
   c10::ScalarType dtype = c10::ScalarType::Undefined;
 };
 
+// Where the copies of a Replicate() tensor live. Values match the Python
+// ReplicaLocality strings returned by _spyre_replication_info.
+enum class ReplicaLocality : uint8_t {
+  kUnified = 0,   // one copy that every core reads (ordinary unified storage)
+  kHbmGroup = 1,  // one copy per memory domain
+  kCore = 2,      // one copy per core
+};
+
+// Replicate() placement of a tensor's storage. Address-free. A unified
+// replica is ordinary unified storage: one copy, no core map, any core count.
+struct ReplicatedStorageInfo {
+  ReplicaLocality locality = ReplicaLocality::kUnified;
+  uint32_t num_copies = 1;
+  // Device bytes of one copy: the default layout of global_shape.
+  uint64_t copy_device_bytes = 0;
+  // Localized replicas only: core c reads copy core_to_replica[c]. Empty for
+  // kUnified.
+  std::vector<uint32_t> core_to_replica;
+  std::vector<int64_t> global_shape;
+  c10::ScalarType dtype = c10::ScalarType::Undefined;
+};
+
+const char* replica_locality_name(ReplicaLocality locality);
+
 struct SharedOwnerCtx {
   // Non-sharded storage: the owning allocation. Sharded storage: a non-owning
   // whole-storage view over the shards' chunks (hand-built, so its destructor
@@ -89,11 +122,16 @@ struct SharedOwnerCtx {
   flex::MemoryType memory_type;
   // Set only for sharded storage.
   std::optional<ShardedStorageInfo> sharding;
-  // Declared Replicate() placement: ordinary unified storage (one copy that
-  // every core reads) that the user asked to be treated as replicated. A
-  // placement tag only; it changes neither the layout nor the addressing, and
-  // it is never set together with `sharding`.
-  bool replicated = false;
+  // Localized replicas only (kHbmGroup, kCore): one owning plain allocation
+  // per copy, indexed by replica ordinal. Empty otherwise. composite_addr is
+  // then a non-owning single-chunk view of copy 0, so every unified read
+  // path sees one whole, correct tensor.
+  std::vector<flex::CompositeAddress> replica_addrs;
+  // Declared Replicate() placement, the record the placement receipt is
+  // built from. Never set together with `sharding`. A kUnified replica is
+  // ordinary unified storage that the user asked to be treated as
+  // replicated: the record changes neither its layout nor its addressing.
+  std::optional<ReplicatedStorageInfo> replication;
   // Set only on the SharedOwnerCtx embedded in a ShardViewCtx: points back
   // at the enclosing view so the view's DataPtr deleter can free it.
   ShardViewCtx* shard_view = nullptr;
@@ -157,6 +195,16 @@ struct SpyreAllocator final : public c10::DeviceAllocator {
   static c10::DataPtr allocateShardedStorage(int64_t shard_dim,
                                              uint32_t logical_chunks,
                                              uint64_t shard_device_bytes);
+
+  // Allocate localized replica storage: one plain allocation of
+  // copy_device_bytes per copy, tagged with the replication record. kCore
+  // keeps num_cores copies, copy c bound to memory domain c % num_domains
+  // (the domain of shard c); kHbmGroup keeps one copy per domain, copy g
+  // bound to domain g, and core c reads copy c % num_domains. The returned
+  // DataPtr owns the copies through a SharedOwnerCtx.
+  static c10::DataPtr allocateReplicatedStorage(ReplicaLocality locality,
+                                                uint32_t num_cores,
+                                                uint64_t copy_device_bytes);
 
   static void ReportAndDelete(void* ctx_void);
 
