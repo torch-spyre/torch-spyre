@@ -339,7 +339,13 @@ class TestDetectionHelpers(IndirectAccessTestCase):
 
 
 class TestIndirectAllocationBounds(IndirectAccessTestCase):
-    def test_index_table_singleton_uses_per_trip_extent(self):
+    def test_index_table_dims_are_bounded_at_one(self):
+        """Each value dim an index drives is bounded at one index entry per step.
+
+        A larger bound is read by the backend as a page of that many steps per
+        index entry (#7395), so the bound stays 1 whether the index table has
+        one row or many.
+        """
         row, width, visit = sympy.symbols("row width visit")
         mb, x, out = sympy.symbols("mb x out")
         mapping = {row: mb, width: x, visit: out}
@@ -381,18 +387,13 @@ class TestIndirectAllocationBounds(IndirectAccessTestCase):
                         op_info={},
                     )
                     self.assertEqual(
-                        compute_indirect_max_dim_sizes(
-                            1, out, x, 1, 1, op, mapping, {0}, {}, None
-                        ),
+                        compute_indirect_max_dim_sizes(1, out, x, 1, op, mapping),
                         1,
                     )
-                    # A real multi-row index dimension must retain its bound.
                     op.iteration_space[visit] = (capacity, 1)
                     self.assertEqual(
-                        compute_indirect_max_dim_sizes(
-                            1, out, x, 1, capacity, op, mapping, {0}, {}, None
-                        ),
-                        capacity,
+                        compute_indirect_max_dim_sizes(1, out, x, 1, op, mapping),
+                        1,
                     )
 
 

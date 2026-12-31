@@ -398,9 +398,9 @@ class _GatherScenarios:
 
     @pytest.mark.skip(
         reason=(
-            "backend compiler SIGABRT: std::fmod(dsDim, size) == 0 in "
-            "GatherIndexConversion.cpp — torch.gather with a 2-D index "
-            "tensor is not yet supported by the backend"
+            "backend compiler SIGABRT: 'Expect index stick dim to be innermost "
+            "in chunk loop order' in the scheduler, #4409; torch.gather with "
+            "a 2-D index tensor is not yet supported by the backend"
         )
     )
     def test_torch_gather(self):
@@ -1250,7 +1250,7 @@ class _GatherMulticoreScenarios:
         """A prime entry count (Q=37) has no divisor but 1 within any core count, so
         spreading its index would add no core: the index gets no relayout copy, and
         the partial-stick entry dim stays on one core."""
-        from torch_spyre._inductor import enforce_indirect_access_layout as eial
+        from torch_spyre._inductor import pass_utils
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1258,19 +1258,23 @@ class _GatherMulticoreScenarios:
             return x, i
 
         fn = self._gather_fn
-        with patch.object(
-            eial, "_insert_relayout_copy", wraps=eial._insert_relayout_copy
-        ) as relayout:
+        real_spread = pass_utils.index_core_spread
+        spreads = []
+
+        def record(*args, **kwargs):
+            spreads.append(real_spread(*args, **kwargs))
+            return spreads[-1]
+
+        with patch.object(pass_utils, "index_core_spread", side_effect=record):
             _, source_codes = run_and_get_code(
                 torch.compile(fn, dynamic=False), *make()
             )
-        # The value table may be relaid out too; only the index is int32.
-        index_copies = [
-            c.args[2].get_name()
-            for c in relayout.call_args_list
-            if c.args[2].get_dtype() == torch.int32
-        ]
-        self.assertEqual(index_copies, [], "the 37-entry index must not be spread")
+        self.assertTrue(spreads, "restickify planning must ask for a spread")
+        self.assertEqual(
+            [s for s in spreads if s is not None],
+            [],
+            "the 37-entry index must not be spread",
+        )
         self.assert_entry_dim_unsplit(source_codes[0], index_size=37, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
@@ -1375,9 +1379,8 @@ class _GatherMulticoreScenarios:
             return_value=ConstraintResult(),
         )
         no_spread = patch(
-            "torch_spyre._inductor.enforce_indirect_access_layout."
-            "_spread_small_gather_index",
-            side_effect=lambda graph, op: op,
+            "torch_spyre._inductor.pass_utils.index_core_spread",
+            return_value=None,
         )
         with no_restickify_rule, no_spread:
             _, source_codes = run_and_get_code(
@@ -2004,6 +2007,31 @@ def test_embedding_plain_tensor_table(seq_len):
         ids.to("spyre"), weight.to("spyre")
     )
     torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+def test_gather_by_index_spread_over_two_device_dims():
+    """A flattened per-row topk index plus row offsets gathers the right rows.
+
+    topk lays its ``[32, 32]`` index out one entry per stick with the rows on
+    an outer dim. Flattened to 1,024 entries, the gather walks both dims, 32
+    entries per core, and reads every entry as an index of its own (#7395).
+    """
+    rows, groups, group = 32, 32, 32
+
+    def fn(x):
+        top = torch.topk(x.view(rows, groups, group).amax(-1), groups, dim=-1)
+        row_base = torch.arange(rows, device=x.device)[:, None] * groups
+        flat = (top.indices.long() + row_base).reshape(-1)
+        return x.reshape(rows * groups, group)[flat]
+
+    gen = torch.Generator().manual_seed(7)
+    # Distinct values per row, exact in float32, so topk has no ties.
+    x = torch.stack(
+        [torch.randperm(groups * group, generator=gen) for _ in range(rows)]
+    ).float()
+    torch._dynamo.reset()
+    out = torch.compile(fn, dynamic=False)(x.to("spyre"))
+    torch.testing.assert_close(out.cpu(), fn(x), atol=0, rtol=0)
 
 
 if __name__ == "__main__":

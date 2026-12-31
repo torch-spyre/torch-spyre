@@ -890,7 +890,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         """A packed per-trip index (`K=8` entries sharing a stick, unlike
         `test_gather_by_body_index_tiled`'s `amax`-derived one, which already
         lands one entry per stick without this pass's help) is short enough for
-        `_spread_small_gather_index` to spread it one entry per stick, so the
+        `index_core_spread` to spread it one entry per stick, so the
         gather's entry dim splits across cores inside the loop body instead of
         running on one core every trip.
         """
@@ -934,7 +934,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
     def test_gather_by_loop_invariant_index_tiled(self):
         """A loop-invariant gather index inside `for_each_tile` -- not computed
         inside the loop and not sliced per trip -- must keep compiling and stay
-        correct. `_spread_small_gather_index` must leave it alone rather than try
+        correct. `index_core_spread` must leave it alone rather than try
         to spread it, or the restickify-padding clone in front of the copy fails
         to join the loop (issue #7037).
         """

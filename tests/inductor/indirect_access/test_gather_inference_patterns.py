@@ -58,11 +58,6 @@ _CAST_STICK_INCOMPATIBLE = rejection(
     "Eager topk of an fp16 tensor cast to fp32 on device: the topk reduction of the small fp32 tensor raises 'no mechanism to resolve stick incompatibility'.",
     r"no mechanism to resolve stick incompatibility",
 )
-_WEIGHTED_NO_LAYOUT = rejection(
-    6390,
-    "compile gather followed by a broadcast multiply by a size-1-last-dim tensor: Multi-arg pointwise has no supported output layout.",
-    r"Multi-arg pointwise \(buf\d+\): no supported output layout found",
-)
 _TOPK_K_PER_CORE = rejection(
     4716,
     "topk(k=16): no chunk size in [16, 128] splits across 1 cores.",
@@ -507,12 +502,7 @@ class TestGatherInferencePatternsEagerCompile:
     def test_topk_moe_weighted_routing(self, execution_mode):
         """MoE top-2 weighted: topk scores × gathered expert outputs → weighted sum."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6390
-        _xfail_existing(
-            execution_mode,
-            eager=_CAST_STICK_INCOMPATIBLE,
-            compiled=_WEIGHTED_NO_LAYOUT,
-        )
+        _xfail_existing(execution_mode, eager=_CAST_STICK_INCOMPATIBLE)
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 64), differentiation="topk03", dtype=torch.float16
