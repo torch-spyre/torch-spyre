@@ -312,8 +312,8 @@ struct LaunchContext {
    * for existing callers that pass no payload.
    */
   std::vector<SymbolicArg> symbolic_args;
-  bool batch_program_corrections = false;
-  std::vector<flex::ProgramCorrection> program_corrections;
+  std::optional<flex::CorrectionPreparation> correction_preparation;
+  std::shared_ptr<const void> correction_owners;
 
   /**
    * @brief Device memory for the job's dynamic region (optional)
@@ -444,11 +444,9 @@ inline std::ostream& operator<<(std::ostream& os, const JobPlanStep& step) {
  * All fields resolved during PrepareKernel. construct() produces a
  * RuntimeOperationH2D.
  *
- * When used for correction tensor DMA, the host_address points into a pinned
- * host buffer allocated during PrepareKernel and shared with the
- * JobPlanStepHostCompute that writes into it. The buffer is allocated once and
- * reused across launches — FIFO ordering within a stream guarantees the
- * HostCompute callback writes the buffer before the H2D reads it.
+ * This step transfers plan-owned static host data. Dynamic corrections are
+ * produced by JobPlanStepHostCompute into a fresh per-launch arena lease;
+ * that step creates an owned H2D or attaches the buffer to a compound Compute.
  */
 class JobPlanStepH2D final : public JobPlanStep {
  public:
@@ -589,13 +587,15 @@ class JobPlanStepCompute final : public JobPlanStep {
  * @brief Host-side computation step (e.g., program correction)
  *
  * Stores compiler metadata (deeptools::Hcm) and the destination device address
- * for the correction blob.  construct() builds a producer lambda (one of four
- * cases depending on input source), calls it to allocate + fill a RaiiBuffer,
- * then launches the correction H2D — both produce and transfer happen in one
- * step, retiring the shared output_buffer_ pin.
+ * for the correction blob. construct() selects the input source (a pre-filled
+ * buffer, fake symbols, typed symbolic args, or legacy tensor addresses),
+ * builds flex::HostComputeParams, and calls SpyreStream::launchHostCompute(),
+ * which forwards to flex::RuntimeStream::launchOperation().
  *
- * The RaiiBuffer produced at launch time carries the correction bytes; the
- * adjacent DataTransfer H2D is collapsed into this step by the builder.
+ * Consecutive HostCompute steps immediately preceding Compute describe their
+ * producers and destinations in ComputeParams. Flex validates the group,
+ * reserves storage, produces corrections, and chooses compound or separate
+ * uploads. Flex orders overlapping correction destinations through completion.
  */
 class JobPlanStepHostCompute final : public JobPlanStep {
  public:
@@ -673,6 +673,24 @@ class JobPlanStepHostCompute final : public JobPlanStep {
       const std::vector<at::Tensor>& tensors,
       const std::vector<SymbolicArg>& symbolic_args);
 
+  flex::CorrectionProducer describeCorrection(const LaunchContext& ctx) const;
+
+  /// Exact number of correction bytes this step produces.
+  size_t correctionSize() const {
+    return correction_size_;
+  }
+
+  /**
+   * @brief Stable identity of the destination allocation: (region id, offset).
+   *
+   * Launches of the same plan share this device storage, so SpyreStream uses
+   * it to serialize their upload and consumer admission.
+   */
+  std::pair<uint64_t, uint64_t> destinationKey() const;
+
+  /// Throws if the correction size does not match the destination allocation.
+  void validateDestination() const;
+
  private:
   /**
    * @brief The bytes of this correction the device reads at this launch.
@@ -717,7 +735,7 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   /// at or below it faster at every count (declared at 256 pages, 852 KB).
   /// TODO(#3629): goes with the cut once the correction arena lands.
   static constexpr size_t kMaxPrefixCorrectionBytes = size_t{1} << 20;
-  std::unique_ptr<flex::HostComputeHandle>
+  std::shared_ptr<flex::HostComputeHandle>
       handle_;  ///< handle to the host compute operation
 };
 
@@ -743,9 +761,9 @@ CorrectionUploadStats correction_upload_stats();
  * translates each step into flex operation params and submits them via its
  * typed launchXXX() methods.
  *
- * A JobPlan is self-contained: if a compute requires program correction, the
- * correction callback, the correction tensor DMA, and the device compute are
- * all separate steps in the same JobPlan. For pure data movement (e.g., tensor
+ * A JobPlan is self-contained: HostCompute steps produce corrections using
+ * per-launch leases and submit separate uploads or attach the owners to the
+ * consuming Compute. For pure data movement (e.g., tensor
  * .to(device) or binary loading), a JobPlan with only DMA steps is used.
  *
  * Producers:
@@ -778,8 +796,8 @@ struct JobPlan {
    * correction data and spillover tensor data, and the rest being the
    * non-owning CompositeAddress of each program.
    *
-   * The JobPlan owns this address and is responsible for its lifetime. When the
-   * JobPlan is destroyed, the memory is freed.
+   * These are non-owning views into allocation_owner. In-flight correction
+   * preparations keep that owner alive after the JobPlan is destroyed.
    *
    * Set during PrepareKernel when it's loaded to device memory. Empty for pure
    * DMA JobPlans (e.g., tensor .to(device)) that don't involve compute
@@ -822,6 +840,9 @@ struct JobPlan {
    * Allocated and deallocated per JobPlan execution.
    */
   size_t dynamic_size = 0;
+  // Owns the allocations behind job_allocation's non-owning views. Submitted
+  // correction preparations share this owner through hardware retirement.
+  std::shared_ptr<std::vector<flex::CompositeAddress>> allocation_owner;
 };
 
 /**
