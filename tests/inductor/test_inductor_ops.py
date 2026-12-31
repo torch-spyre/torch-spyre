@@ -13982,6 +13982,35 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # fp16 true division by an exact zero: the device divider returns NaN
+        # where eager gives +-inf (#6325). Rows of y cover a zero and a non-zero
+        # divisor; x covers positive, negative and zero numerators, so +inf,
+        # -inf and 0/0 -> NaN are all checked.
+        ("test_div_zero_divisor", "test_div_zero_divisor_cpu"): {
+            "param_sets": {
+                "fp16_2d_broadcast": (
+                    torch.tensor(
+                        [[1.0, -1.0, 0.0, 3.0] * 16] * 2
+                        + [[2.0, -4.0, 0.0, 5.0] * 16] * 2,
+                        dtype=torch.float16,
+                    ),
+                    torch.tensor([[0.0], [2.0], [0.0], [4.0]], dtype=torch.float16),
+                ),
+            },
+        },
+        # Same select for bf16, where the device saturates infinities to 2**32.
+        ("test_div_zero_divisor_bf16", "test_div_zero_divisor_bf16_cpu"): {
+            "param_sets": {
+                "bf16_2d_broadcast": (
+                    torch.tensor(
+                        [[1.0, -1.0, 0.0, 3.0] * 16] * 2
+                        + [[2.0, -4.0, 0.0, 5.0] * 16] * 2,
+                        dtype=torch.bfloat16,
+                    ),
+                    torch.tensor([[0.0], [2.0], [0.0], [4.0]], dtype=torch.bfloat16),
+                ),
+            },
+        },
         # remainder with a Python scalar dividend (aten.remainder.Scalar_Tensor,
         # ``5 % y``). fmod has no such overload. The divisors mix signs, so the
         # result takes the sign of y; integer-valued fp16 keeps it exact.
@@ -21167,6 +21196,96 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.compare_with_cpu(
             lambda t: op(scalar, t), y, **_div_tol_kwargs(op, scalar, y)
         )
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_div_zero_divisor_cpu(self, x, y):
+        """Tensor / tensor true division by zero matches eager: +-inf, 0/0 -> NaN."""
+        self.compare_with_cpu(torch.div, x, y, atol=0, rtol=0)
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_div_zero_divisor_bf16_cpu(self, x, y):
+        """bf16 x / 0 gives +-2**32 on the device, 0/0 -> NaN, exact elsewhere."""
+        ref = torch.div(x, y)
+        ref = torch.where(ref.isinf(), torch.sign(ref) * 2.0**32, ref)
+        self.compare_with_cpu(
+            torch.div,
+            x,
+            y,
+            atol=0,
+            rtol=0,
+            cpu_eager_result=ref,
+            cpu_compile_result=ref,
+        )
+
+    def test_div_zero_divisor_softmax_denominator_exempt(self):
+        """sum(exp(x - amax(x))) is >= 1, so only that divisor skips the select."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from torch_spyre._inductor.lowering import (
+            _DIV_OVERLOADS,
+            _is_max_stabilised_exp_sum,
+        )
+
+        def softmax(s):
+            e = torch.exp(s - torch.amax(s, dim=-1, keepdim=True))
+            return e / e.sum(-1, keepdim=True)
+
+        def sdpa_tail(s, v):
+            e = torch.exp(s - torch.amax(s, dim=-1).unsqueeze(-1))
+            return torch.matmul(e, v) / e.sum(dim=-1).unsqueeze(-1)
+
+        def bare_exp(s):
+            e = torch.exp(s)
+            return e / e.sum(-1, keepdim=True)
+
+        def other_max(s, t):
+            e = torch.exp(s - torch.amax(t, dim=-1, keepdim=True))
+            return e / e.sum(-1, keepdim=True)
+
+        def sum_over_other_dim(s):
+            e = torch.exp(s - torch.amax(s, dim=-1, keepdim=True))
+            return e / e.sum(-2, keepdim=True)
+
+        def tensor_tensor(a, b):
+            return a / b
+
+        def sub_with_alpha(s):
+            # exp(x - 2 * max) underflows to 0 in fp16, so the sum can be 0.
+            e = torch.exp(torch.sub(s, torch.amax(s, dim=-1, keepdim=True), alpha=2))
+            return e / e.sum(-1, keepdim=True)
+
+        def misaligned_max(s):
+            # amax without keepdim broadcasts against the wrong dim of a square
+            # tensor, so the subtracted value is not the max of its own slice.
+            e = torch.exp(s - torch.amax(s, dim=-1))
+            return e / e.sum(-1, keepdim=True)
+
+        def max_over_wider_dims(s):
+            e = torch.exp(s - torch.amax(s, dim=(-1, -2), keepdim=True))
+            return e / e.sum(-1, keepdim=True)
+
+        h = torch.randn(2, 4, 8, 8).half()
+        square = torch.randn(8, 8).half()
+        cases = (
+            (softmax, (h,), True),
+            (sdpa_tail, (h, h.clone()), True),
+            (bare_exp, (h,), False),
+            (other_max, (h, h.clone()), False),
+            (sum_over_other_dim, (h,), False),
+            (tensor_tensor, (h, h.clone()), False),
+            (sub_with_alpha, (h,), False),
+            (misaligned_max, (square,), False),
+            (max_over_wider_dims, (h,), False),
+        )
+        for fn, args, exempt in cases:
+            with self.subTest(fn=fn.__name__):
+                gm = make_fx(fn, tracing_mode="fake")(*args)
+                (div,) = [
+                    n
+                    for n in gm.graph.nodes
+                    if n.op == "call_function" and n.target in _DIV_OVERLOADS
+                ]
+                self.assertEqual(_is_max_stabilised_exp_sum(div.args[1]), exempt)
 
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_floor_divide_eager_cpu(self, x, y, fn):

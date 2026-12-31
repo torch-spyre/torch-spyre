@@ -3311,6 +3311,124 @@ def _div_operand_dtypes(x, y):
     return comp_dtype, result_dtype
 
 
+# Ops that leave the set of values in a tensor unchanged. They may follow the
+# reduction (the divisor) or follow amax before it is subtracted.
+_VALUE_PRESERVING_OPS = frozenset(
+    {
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten._unsafe_view.default,
+        torch.ops.aten.clone.default,
+        torch.ops.aten.alias.default,
+    }
+)
+# Ops that also keep the shape, so reduction dims keep their meaning across
+# them. Only these may sit between sum / exp / sub / the source tensor.
+_SHAPE_PRESERVING_OPS = frozenset(
+    {torch.ops.aten.clone.default, torch.ops.aten.alias.default}
+)
+_DIV_OVERLOADS = frozenset(
+    {
+        torch.ops.aten.div.Tensor,
+        torch.ops.aten.div.Tensor_mode,
+        torch.ops.aten.true_divide.Tensor,
+    }
+)
+
+
+def _skip_ops(node, ops):
+    while (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target in ops
+    ):
+        node = node.args[0]
+    return node
+
+
+def _is_call(node, target):
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target == target
+    )
+
+
+def _reduced_dims(node, val):
+    """Non-negative dims reduced by an amax/sum node over a tensor of ``val``."""
+    dims = node.args[1] if len(node.args) > 1 else None
+    if (
+        not isinstance(dims, (list, tuple))
+        or not dims
+        or not isinstance(val, torch.Tensor)
+        or val.ndim == 0
+    ):
+        return None
+    return frozenset(d % val.ndim for d in dims)
+
+
+def _is_max_stabilised_exp_sum(node):
+    """True if ``node`` is ``sum(exp(x - amax(x)))`` with the max per summed slice.
+
+    Subtracting the max makes the largest element of each reduced slice exp(0),
+    so the sum is >= 1 and the division by it never sees a zero divisor. The
+    match is strict, because a false positive drops the zero-divisor select
+    where the divisor can be zero:
+      * ``sub`` must be a plain subtraction (no ``alpha``);
+      * ``amax`` must be taken over the same tensor it is subtracted from, and
+        reach ``sub`` with exactly the keepdim shape, so each element is paired
+        with the max of its own slice;
+      * every ``amax`` dim must be summed, so each summed slice contains a max;
+      * only shape-preserving ops may sit between sum, exp, sub and the source
+        (the sum dims must mean the same dims as the amax dims).
+    Anything else, including a bare exp (it can underflow to 0 in fp16), is not
+    recognised.
+    """
+    total = _skip_ops(node, _VALUE_PRESERVING_OPS)
+    if not _is_call(total, torch.ops.aten.sum.dim_IntList):
+        return False
+    exp = _skip_ops(total.args[0], _SHAPE_PRESERVING_OPS)
+    if not _is_call(exp, torch.ops.aten.exp.default):
+        return False
+    sub = _skip_ops(exp.args[0], _SHAPE_PRESERVING_OPS)
+    if not _is_call(sub, torch.ops.aten.sub.Tensor) or sub.kwargs:
+        return False
+    src = _skip_ops(sub.args[0], _SHAPE_PRESERVING_OPS)
+    max_in = _skip_ops(sub.args[1], _VALUE_PRESERVING_OPS)
+    if not _is_call(max_in, torch.ops.aten.amax.default):
+        return False
+    if _skip_ops(max_in.args[0], _SHAPE_PRESERVING_OPS) is not src:
+        return False
+    src_val = getattr(src, "meta", {}).get("val")
+    max_val = getattr(sub.args[1], "meta", {}).get("val")
+    max_dims = _reduced_dims(max_in, src_val)
+    sum_dims = _reduced_dims(total, src_val)
+    if max_dims is None or sum_dims is None or not isinstance(max_val, torch.Tensor):
+        return False
+    keepdim_shape = [1 if i in max_dims else n for i, n in enumerate(src_val.shape)]
+    return list(max_val.shape) == keepdim_shape and max_dims <= sum_dims
+
+
+def _divisor_is_nonzero_softmax_denominator() -> bool:
+    """True if the division being lowered has a ``sum(exp(x - amax(x)))`` divisor.
+
+    Reads the FX node being lowered, so anything that cannot be inspected
+    (no current node, a lowering reached from another lowering) reports False
+    and the caller keeps the zero-divisor select.
+    """
+    node = getattr(V.graph, "current_node", None)
+    if (
+        node is None
+        or node.op != "call_function"
+        or node.target not in _DIV_OVERLOADS
+        or len(node.args) < 2
+    ):
+        return False
+    return _is_max_stabilised_exp_sum(node.args[1])
+
+
 def _lower_div_impl(x, y, *, rounding_mode=None):
     """Shared implementation for lower_div and lower_floor_divide.
 
@@ -3340,6 +3458,19 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
     concrete Python int or float; sympy/symbolic scalars are not supported.
     """
     comp_dtype, result_dtype = _div_operand_dtypes(x, y)
+
+    # Operands that already share one 16-bit float dtype need no cast. Only these
+    # get the zero-divisor fix below: a cast operand (e.g. int32 -> fp16) lives
+    # in a different device format, and Spyre rejects comparisons across formats.
+    # fp32 is excluded: its device compares order NaN by sign bit, so the select
+    # would turn NaN / 0 into +-inf, and the extra compare on the softmax
+    # denominator breaks compilation of the gemma4 router.
+    same_float_dtype = (
+        hasattr(x, "get_dtype")
+        and hasattr(y, "get_dtype")
+        and x.get_dtype() == y.get_dtype()
+        and x.get_dtype() in (torch.float16, torch.bfloat16)
+    )
 
     if comp_dtype is not None:
         x = _convert_to_dtype(x, comp_dtype)
@@ -3498,7 +3629,37 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         # rounding_mode=None (true division): result is always comp_dtype (float),
         # even for integer inputs — consistent with PyTorch semantics.
         # Inputs are already at comp_dtype; call lowering.div directly.
-        return lowering.div(x, y)
+        if not same_float_dtype:
+            return lowering.div(x, y)
+
+        # A softmax denominator sum(exp(x - amax(x))) is >= 1, so it needs no
+        # zero-divisor select; skipping it keeps the hot attention divisions at
+        # a single op.
+        if _divisor_is_nonzero_softmax_denominator():
+            return lowering.div(x, y)
+
+        # TODO(#5365): drop this select once the device divider overflows to
+        # inf instead of NaN.
+        # The device divider returns NaN where IEEE (and eager) give +-inf for
+        # a zero divisor (#6325); #5365 is the underlying fp16 overflow-to-NaN
+        # bug. Select the IEEE result explicitly: x / 0 is -inf for x < 0 and
+        # +inf for x > 0; 0 / 0 keeps the divider's NaN. Each step is realized
+        # because Spyre requires one op per SDSC. That makes seven ops (div,
+        # three compares, three selects), which can still be fused into one
+        # kernel launch. A -0.0 divisor is treated as +0.0.
+        # Limitations: an overflow through a tiny non-zero divisor (e.g.
+        # 4 / 1e-5 in fp16) still gives NaN, and bf16 infinities saturate on
+        # the device, so bf16 x / 0 gives +-2**32 rather than +-inf.
+        aten_eq = lowering.lowerings[torch.ops.aten.eq.Tensor]
+        aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
+        aten_gt = lowering.lowerings[torch.ops.aten.gt.Tensor]
+        quotient = _realized(lowering.div(x, y))
+        y_zero = _realized(aten_eq(y, 0.0))
+        x_neg = _realized(aten_lt(x, 0.0))
+        x_pos = _realized(aten_gt(x, 0.0))
+        zero_div = _realized(lowering.where(x_neg, -math.inf, quotient))
+        zero_div = _realized(lowering.where(x_pos, math.inf, zero_div))
+        return lowering.where(y_zero, zero_div, quotient)
 
 
 @register_spyre_lowering(
