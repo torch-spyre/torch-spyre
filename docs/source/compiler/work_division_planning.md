@@ -433,6 +433,32 @@ fits the core budget, compilation raises `Unsupported` rather than emitting
 an incorrectly addressed read. A symbolic inner window extent is rejected
 until the planner can prove a safe bound for every runtime size.
 
+A view that splits a sliced dimension unevenly imposes a third
+(`pitched_split_domains`). `x[:256].view(4, 64, 64)` of a `[272, 64]`
+float32 tensor reads device row `64*g + h` of a 272-row axis, and a float32
+row is two sticks. The backend builds every in-core stride from the
+dimension sizes (with gaps only in whole units of a dimension), so the
+second stick is reached 4 x 64 = 256 rows on instead of 272: 272 is not a
+whole number of 64-row groups (issue #6738). Each core's start address is
+exact, though, and SuperDSC writes it from the axis's true extent
+(`TensorArg.pitch_scale`). So the planner gives each core a single value of
+every device dimension outside such a split. Here that is one stick column
+per core, and no core steps across the short stride. The rule covers the
+op's output as well as its inputs. The `view`/`reshape` lowering copies the
+slice into a buffer of its own first, where the parts cover the dimension
+exactly, when:
+
+- the core budget cannot cover that (a single core, or more stick columns
+  than cores);
+- the last stick column is only partly filled;
+- the split is of the stick dimension itself, or a dimension the core count
+  depends on is symbolic;
+- a reader of the view cannot be divided that way. Pointwise ops, copies and
+  single-axis reductions can. A reduction over several axes cannot,
+  because `plain_reduction_k_split_domains` keeps all its reduction variables
+  on one core, and neither can a convolution or pool, which describe their
+  windows through fields of their own.
+
 :::{admonition} What gets written to `iteration_space_ownership`
 :class: note
 

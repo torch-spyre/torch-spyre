@@ -92,6 +92,8 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "non_unified_offset_bytes": "int",
     "stride_map": "list[int] | None",
     "mask_value": "float | None",
+    "pitch_scale": "dict[int, tuple[int, int]] | None",
+    "split_start_axes": "frozenset[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
     "work_slices": "dict[Symbol, int]",
@@ -384,6 +386,13 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # different offsets are different kernels.
     if arg.non_unified_offset_bytes:
         result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
+    # Same rule: set only where a view's split does not cover its dim (#6738).
+    # It scales the emitted strides, so it belongs in the identity.
+    if arg.pitch_scale:
+        result["pitch_scale"] = _canonical_value(arg.pitch_scale)
+    # It decides which start offsets are emitted, so it is in the identity too.
+    if arg.split_start_axes:
+        result["split_start_axes"] = sorted(arg.split_start_axes)
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result

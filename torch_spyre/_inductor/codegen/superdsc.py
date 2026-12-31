@@ -1917,6 +1917,29 @@ def _create_sdsc_tensors(
                 dim_device_stride = math.prod(arg.device_size[-stride_idx - 1 :])
             offsets[dim] = 0
 
+            # A view split a device dim inside this axis into parts that cover
+            # less than the dim holds (x[:256].view(4, 64, 64) of a 272-row
+            # dim), so the stride built from the sizes inside comes out short;
+            # scale it to the dim's true extent (issue #6738).  The backend
+            # builds in-core strides from the sizes alone, so this is exact only
+            # in the per-core start addresses; work division gives each core a
+            # single value of every such dim (pitched_split_domains).
+            pitch_axis = (
+                physical_axis
+                if physical_axis is not None
+                else len(arg.device_size) - stride_idx - 2
+            )
+            pitch = (arg.pitch_scale or {}).get(pitch_axis)
+            if pitch is not None and not (_is_conv(op_spec.op) or _is_pool(op_spec.op)):
+                num, den = pitch
+                if strides[dim] % den or dim_device_stride % den:
+                    raise Unsupported(
+                        f"pitch scale {num}/{den} does not divide the strides "
+                        f"{strides[dim]}, {dim_device_stride} of dim {dim}"
+                    )
+                strides[dim] = strides[dim] // den * num
+                dim_device_stride = dim_device_stride // den * num
+
             if dim == stick_dim and dim in sdsc_dim_advance:
                 # Authoritative fact from coarse_tile.py: the stick dim's
                 # iteration-0 tile is tile_size elements out of
@@ -1990,6 +2013,25 @@ def _create_sdsc_tensors(
                 )
                 else None
             )
+            if (
+                dim_coord is not None
+                and not isinstance(dim_coord, IndirectAccess)
+                and dev_dim_size == it_dim_size
+                and dim != stick_dim
+                and pitch_axis in (arg.split_start_axes or ())
+                and not (_is_conv(op_spec.op) or _is_pool(op_spec.op))
+                # A restickify places a sliced read's start itself.
+                and op_spec.op != RESTICKIFY_OP
+            ):
+                # The loop covers the whole dim, yet the read starts inside it:
+                # a slice start that a view handed to an inner part of a split
+                # dim (x[16:272].view(4, 64, 64) reads row c1 + 16 of each
+                # 64-row group).  The rows past the dim's end are the next
+                # group's, so the start is a plain address offset; dropping it
+                # read every element from row 0 (issue #6738).
+                dim_offset = int(dim_coord.as_coeff_Add()[0])
+                if dim_offset:
+                    offsets[dim] = dim_offset * dim_device_stride
             if (
                 dim_coord is not None
                 and not isinstance(dim_coord, IndirectAccess)

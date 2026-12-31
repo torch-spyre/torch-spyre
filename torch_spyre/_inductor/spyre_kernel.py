@@ -2832,6 +2832,12 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline("kernel_local=True,")
                             if arg.replicated_scalar:
                                 buf.writeline("replicated_scalar=True,")
+                            if arg.pitch_scale:
+                                buf.writeline(f"pitch_scale={arg.pitch_scale!r},")
+                            if arg.split_start_axes:
+                                buf.writeline(
+                                    f"split_start_axes={arg.split_start_axes!r},"
+                                )
                             if arg.non_unified_shard_bytes:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
@@ -3292,6 +3298,8 @@ def simplify_op_spec(
             )
         arg.device_size = t["size"]
         arg.device_coordinates = t["coordinates"]
+        arg.pitch_scale = t.get("pitch_scale")
+        arg.split_start_axes = t.get("split_start_axes")
 
         # Apply indirect_access_subs after align_tensors, so that indirect symbols
         # are decomposed as regular variables before substitution.
