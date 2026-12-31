@@ -1969,15 +1969,169 @@ def test_identity_views_of_sharded_keep_round_trip():
     assert torch.equal(x.to("cpu"), expected)
 
 
+# Mixed dtypes: type promotion inside non-unified kernels. A cast lowers to
+# its own pointwise op reading one dtype and writing another; its staggered
+# output (DL16_TO_FP32 / FP32_TO_DL16) is chunk-addressed internally through
+# its committed layout and shuffled to STANDARD when it leaves the graph.
+# Small dyadic values keep both dtypes exact, so the unsharded device run is
+# an exact reference for the sharded one.
+def _mixed_dtype_source(shape, dtype):
+    values = (
+        torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape) % 32
+    ) / 4
+    return values.to(dtype)
+
+
+# name -> (fn, [spec(n) -> (shape, dtype, shard_dim), ...])
+_MIXED_DTYPE_CASES = {
+    "fp16_to_fp32_output": (
+        lambda a: a.float(),
+        [lambda n: ((4 * n, 64), torch.float16, 0)],
+    ),
+    "add_then_fp32_output": (
+        lambda a: (a + a).float(),
+        [lambda n: ((4 * n, 64), torch.float16, 0)],
+    ),
+    "fp16_plus_fp32": (
+        lambda a, b: a + b,
+        [
+            lambda n: ((4 * n, 64), torch.float16, 0),
+            lambda n: ((4 * n, 64), torch.float32, 0),
+        ],
+    ),
+    "fp32_to_fp16_output": (
+        lambda a: a.half(),
+        [lambda n: ((4 * n, 64), torch.float32, 0)],
+    ),
+    "fp16_cast_then_add_fp32": (
+        lambda a, b: a.float() + b,
+        [
+            lambda n: ((4 * n, 64), torch.float16, 0),
+            lambda n: ((4 * n, 64), torch.float32, 0),
+        ],
+    ),
+    "column_shard_fp16_to_fp32": (
+        lambda a: a.float(),
+        [lambda n: ((2, 64 * n), torch.float16, 1)],
+    ),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", list(_MIXED_DTYPE_CASES))
+def test_mixed_dtype_promotion_matches_unsharded(case):
+    fn, specs = _MIXED_DTYPE_CASES[case]
+    n = num_shards()
+    resolved = [spec(n) for spec in specs]
+    inputs_cpu = [_mixed_dtype_source(shape, dtype) for shape, dtype, _ in resolved]
+    sharded_inputs = [
+        _sharded(cpu, dim, n) for cpu, (_, _, dim) in zip(inputs_cpu, resolved)
+    ]
+    compiled = torch.compile(fn, dynamic=False)
+
+    out = compiled(*sharded_inputs)
+    expected = compiled(*(cpu.to("spyre") for cpu in inputs_cpu))
+
+    assert out.dtype == expected.dtype
+    assert torch.spyre.is_sharded(out)
+    info = torch.spyre.sharding_info(out)
+    assert info.placement == Shard(resolved[0][2]) and info.num_shards == n
+    assert torch.equal(out.cpu(), expected.cpu())
+
+
 @requires_emulation
 @expects_raise
-def test_mixed_dtypes_fail_at_compile():
+def test_mixed_dtype_odd_stick_width_fails_at_compile():
+    """A staggered conversion output whose row width is not a whole number of
+    write groups is padded to one, so its device geometry no longer matches
+    the default layout's and it stays rejected rather than addressing a chunk
+    at the wrong bytes."""
     n = num_shards()
-    torch.manual_seed(0)
-    x = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    x = _sharded(_mixed_dtype_source((4 * n, 96), torch.float16), 0, n)
 
-    with pytest.raises(RuntimeError, match="operands and result of one dtype"):
-        torch.compile(lambda a, b: (a + b).float(), dynamic=False)(x, x)
+    with pytest.raises(RuntimeError, match="addresses the same bytes as the default"):
+        torch.compile(lambda a: (a + a).float(), dynamic=False)(x)
+
+
+@requires_emulation
+def test_box_read_of_staggered_conversion_matches_unsharded():
+    """A slice of a sharded fp16->fp32 conversion reads a box of its output.
+    The EA shuffle restores the whole staggered buffer to STANDARD first, so
+    the box is cut on a standard layout and stays chunk-local."""
+    n = num_shards()
+    x_cpu = _mixed_dtype_source((4 * n, 64), torch.float16)
+    y_cpu = _mixed_dtype_source((4 * n, 32), torch.float32)
+    x, y = _sharded(x_cpu, 0, n), _sharded(y_cpu, 0, n)
+    compiled = torch.compile(lambda a, b: a.float()[:, :32] + b, dynamic=False)
+
+    out = compiled(x, y)
+    expected = compiled(x_cpu.to("spyre"), y_cpu.to("spyre"))
+
+    assert torch.spyre.is_sharded(out)
+    assert torch.equal(out.cpu(), expected.cpu())
+
+
+def _real_pointwise_gate_inputs(inner_fn, read_dtypes, out_dtype=torch.float32):
+    """A real Pointwise op and fake graph for ``_check_pointwise_dtypes``."""
+    from types import SimpleNamespace
+
+    from torch._inductor.ir import Pointwise
+
+    graph = SimpleNamespace(
+        get_buffer=lambda name: SimpleNamespace(get_dtype=lambda: read_dtypes[name])
+    )
+    data = Pointwise(
+        device=torch.device("spyre"),
+        dtype=out_dtype,
+        inner_fn=inner_fn,
+        ranges=[4],
+    )
+    op = SimpleNamespace(data=data, get_dtype=lambda: out_dtype)
+    reads = [SimpleNamespace(name=name) for name in read_dtypes]
+    return graph, op, reads
+
+
+def test_pointwise_dtype_gate_admits_a_lone_real_cast():
+    from torch._inductor.virtualized import V, ops
+    from torch_spyre._inductor.sharded_hbm import _check_pointwise_dtypes
+
+    def inner_fn(index):
+        return ops.to_dtype(
+            ops.load("a", index[0]), torch.float32, src_dtype=torch.float16
+        )
+
+    graph, op, reads = _real_pointwise_gate_inputs(inner_fn, {"a": torch.float16})
+    with V.set_graph_handler(graph):
+        _check_pointwise_dtypes(graph, "cast", op, reads)
+
+
+@expects_raise
+def test_pointwise_dtype_gate_rejects_non_conversion_mixed_dtypes():
+    """The one-dtype gate stays closed for a real pointwise body that is not a
+    lone dtype conversion, and for a cast reading two different dtypes."""
+    from torch._inductor.virtualized import V, ops
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _check_pointwise_dtypes
+
+    def add_fn(index):
+        return ops.load("a", index[0]) + ops.load("b", index[0])
+
+    graph, op, reads = _real_pointwise_gate_inputs(add_fn, {"a": torch.float16})
+    with V.set_graph_handler(graph):
+        with pytest.raises(Unsupported, match="except a lone dtype conversion"):
+            _check_pointwise_dtypes(graph, "mixed", op, reads)
+
+    def cast_fn(index):
+        return ops.to_dtype(
+            ops.load("a", index[0]), torch.float32, src_dtype=torch.float16
+        )
+
+    graph, op, reads = _real_pointwise_gate_inputs(
+        cast_fn, {"a": torch.float16, "b": torch.float32}
+    )
+    with V.set_graph_handler(graph):
+        with pytest.raises(Unsupported, match="except a lone dtype conversion"):
+            _check_pointwise_dtypes(graph, "mixed", op, reads)
 
 
 @requires_emulation

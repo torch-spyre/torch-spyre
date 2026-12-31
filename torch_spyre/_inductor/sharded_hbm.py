@@ -80,7 +80,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from . import config
-from .constants import BATCH_MATMUL_OP
+from .constants import BATCH_MATMUL_OP, STAGGERED_EAS
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .loop_node import all_ops
@@ -1490,6 +1490,22 @@ def _require_sharded_pointwise_read(
     """
     buf = graph.get_buffer(dep.name)
     in_size = [int(s) for s in buf.get_size()] if buf is not None else None
+    layout = (
+        buf.get_layout() if buf is not None and hasattr(buf, "get_layout") else None
+    )
+    stl = getattr(layout, "device_layout", None)
+    if (
+        stl is not None
+        and stl.element_arrangement in STAGGERED_EAS
+        and (in_size != size or len(in_size) != len(size))
+    ):
+        # A staggered layout permutes elements across a whole write group, so
+        # only a whole-tensor read addresses the bytes chunk-locally.
+        raise Unsupported(
+            f"{name}: non-unified kernels read a staggered sharded operand "
+            f"({dep.name}) only whole, with the op's own shape; got shape "
+            f"{in_size} for op shape {size}"
+        )
     s = placement.shard_dim
     if in_size is not None and len(in_size) != len(size):
         op_s = _pointwise_shard_dim(name, dep.name, in_size, size, s, buf.get_dtype())
@@ -1555,6 +1571,31 @@ def _require_sharded_pointwise_read(
         )
     _check_shard_layout(
         f"{name} (operand {dep.name})", in_size, buf.get_dtype(), placement
+    )
+
+
+def _check_pointwise_dtypes(
+    graph: GraphLowering, name: str, op: ComputedBuffer, reads: list[MemoryDep]
+) -> None:
+    """Require one operand/result dtype, except for a lone dtype conversion.
+
+    Type promotion lowers each cast to its own pointwise op reading the source
+    dtype and writing the result dtype. The backend binds every SDSC argument
+    in its own format, so such a conversion is admitted with its operands and
+    result of different dtypes. Any other op with mixed dtypes stays rejected:
+    its compute format comes from its first operand, so it cannot mix formats.
+    """
+    dtypes = {graph.get_buffer(d.name).get_dtype() for d in reads}
+    if dtypes == {op.get_dtype()}:
+        return
+    from .split_multi_ops import lone_cast_target
+
+    if len(dtypes) == 1 and lone_cast_target(op) is not None:
+        return
+    raise Unsupported(
+        f"{name}: non-unified kernels need operands and result of one "
+        f"dtype (except a lone dtype conversion); got "
+        f"{sorted(map(str, dtypes))} -> {op.get_dtype()}"
     )
 
 
@@ -1785,12 +1826,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 sym,
                 op_shard_dim,
             )
-        dtypes = {graph.get_buffer(d.name).get_dtype() for d in reads}
-        if dtypes != {op.get_dtype()}:
-            raise Unsupported(
-                f"{name}: non-unified kernels need operands and result of one "
-                f"dtype; got {sorted(map(str, dtypes))} -> {op.get_dtype()}"
-            )
+        _check_pointwise_dtypes(graph, name, op, reads)
         _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
             _require_replica_read(graph, name, dep, write, size)

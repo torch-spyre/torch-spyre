@@ -152,6 +152,51 @@ def test_batch_sharded_bmm_matches_cpu(launched, expert_per_shard, t, d, out):
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "expert_per_shard, t, d, out",
+    [
+        (2, 64, 64, 64),  # width 64 = a whole write group in both dtypes
+        (2, 32, 128, 64),  # K spans two sticks
+    ],
+    ids=["smoke_shape", "asymmetric"],
+)
+def test_batch_sharded_bmm_with_fp32_cast_operand_matches_cpu(
+    expert_per_shard, t, d, out
+):
+    """An fp32 operand cast to fp16 feeds a batch-sharded bmm (#5828): the
+    cast's staggered output stays internal (chunk-addressed, then shuffled to
+    STANDARD for the reduction), and the result is bit-exact."""
+    n = num_shards()
+    x_shape, w_shape = _bmm_shapes(expert_per_shard, t, d, out)
+    x_cpu = _small_ints(x_shape)
+    w_cpu = _small_ints(w_shape, seed=1).to(torch.float32)
+    x, w = _sharded(x_cpu, 0, n), _sharded(w_cpu, 0, n)
+
+    y = torch.compile(lambda a, b: torch.bmm(a, b.half()), dynamic=False)(x, w)
+
+    assert torch.spyre.is_sharded(y)
+    info = torch.spyre.sharding_info(y)
+    assert info.placement == Shard(0) and info.num_shards == n
+    assert torch.equal(y.cpu(), torch.bmm(x_cpu, w_cpu.half()))
+
+
+@requires_emulation
+@expects_raise
+def test_batch_sharded_bmm_cast_operand_narrow_output_fails_closed():
+    """The fp32->fp16 cast whose output row is a partial write group (32 fp16
+    elements, half a stick) is padded to a whole stick pair, changing its
+    device geometry from the default's, so the sharded gate rejects it."""
+    n = num_shards()
+    x_shape, w_shape = _bmm_shapes(1, 64, 64, 32)
+    x_cpu = _small_ints(x_shape)
+    w_cpu = _small_ints(w_shape, seed=1).to(torch.float32)
+    x, w = _sharded(x_cpu, 0, n), _sharded(w_cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match="addresses the same bytes as the default"):
+        torch.compile(lambda a, b: torch.bmm(a, b.half()), dynamic=False)(x, w)
+
+
+@requires_emulation
 def test_batch_sharded_bmm_feeds_a_sharded_pointwise_op(launched):
     """The sharded bmm result is a valid input to a later compiled call."""
     n = num_shards()
@@ -591,24 +636,18 @@ def test_batch_sharded_bmm_rejects_sub_stick_dims(expert_per_shard, t, d, out, m
 @requires_emulation
 @expects_raise
 def test_mm_with_other_dtype_plain_weight_fails_at_compile():
-    """Mixed-dtype mm is rejected by the pointwise cast, not the
-    reduction's unsharded-read check (#6855).
-
-    With fp16 x and fp32 w, type promotion inserts a pointwise fp16->fp32
-    cast of the sharded x, and the pointwise path's dtype check rejects
-    that cast first -- the mm reduction is never planned, so the
-    unsharded-read dtype check is not reached (it is effectively
-    unreachable today; see the review response on #6702). This test pins
-    the rejection that actually fires, matching the pointwise check's
-    list-form message so it cannot pass for the wrong reason."""
+    """Mixed-dtype mm now passes the sharding dtype gate (#5828): type
+    promotion's fp16->fp32 cast of the sharded x is admitted as a lone
+    conversion, and its staggered output is shuffled to STANDARD for the
+    reduction. The mm then fails closed in the backend, which has no
+    ``batchmatmul`` SDSC op for IEEE_FP32 operands. The unsharded-read
+    dtype check (#6855) is still not what fires: the promoted weight is
+    fp32 by the time the reduction is planned."""
     n = num_shards()
     x = _sharded(_small_ints((64 * n, 64)), 0, n)
     w = _small_ints((64, 64), seed=11).to(torch.float32).to("spyre")
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"one dtype; got \['torch.float16'\] -> torch.float32",
-    ):
+    with pytest.raises(RuntimeError, match="batchmatmul on DataFormats.IEEE_FP32"):
         torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
 
 

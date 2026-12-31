@@ -1082,6 +1082,47 @@ def _is_internal_computed_buffer(name: str) -> bool:
     return True
 
 
+def _internal_staggered_addresses_chunks(layout, default, placement) -> bool:
+    """Whether a staggered internal buffer may use chunk addressing.
+
+    A dtype conversion writes its result in a staggered arrangement
+    (``DL16_TO_FP32`` / ``FP32_TO_DL16``): the default device geometry of its
+    shape with elements reordered within a write group of whole sticks. Both
+    the writer and every in-graph reader address it through that committed
+    layout, so each chunk matches its shard as long as the shard cut falls on
+    whole write groups (``write_group_elems``) -- then no reordering crosses a
+    chunk. The device dims must be the default's in order, not a permutation,
+    so the host last dim is the stick dim the write group is measured along.
+    """
+    stl = layout.device_layout
+    if stl.element_arrangement not in STAGGERED_EAS:
+        return False
+    normalized = stl.with_element_arrangement(default.element_arrangement)
+    if not _layout_addresses_same_bytes(normalized, default):
+        return False
+    try:
+        size = [int(s) for s in layout.size]
+        stride = [int(s) for s in layout.stride]
+    except (TypeError, ValueError):
+        return False
+    # Host strides must be the default contiguous ones, as in
+    # ``_committed_layout_addresses_default_bytes``.
+    inner = 1
+    for dim in reversed(range(len(size))):
+        if size[dim] == 1:
+            continue
+        if stride[dim] != inner:
+            return False
+        inner *= size[dim]
+    group = write_group_elems(
+        (stl.element_arrangement,), (int(default.device_size[-1]),)
+    )
+    last = size[-1]
+    if placement.shard_dim == len(size) - 1:
+        last //= placement.num_shards
+    return last % group == 0
+
+
 def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     """Per-shard device bytes of a sharded kernel tensor, else 0.
 
@@ -1120,7 +1161,9 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     size = [int(s) for s in layout.size]
     default = SpyreTensorLayout(size, layout.dtype)
     if _is_internal_computed_buffer(name):
-        if not _committed_layout_addresses_default_bytes(layout, default):
+        if not _committed_layout_addresses_default_bytes(
+            layout, default
+        ) and not _internal_staggered_addresses_chunks(layout, default, placement):
             raise Unsupported(
                 f"{name}: non-unified kernels need sharded tensors whose device "
                 f"layout addresses the same bytes as the default layout of their "
