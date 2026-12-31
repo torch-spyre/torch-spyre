@@ -354,10 +354,10 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
   // Kernel name surfaces in profiler events (PendingRequest::node_name →
   // aiupti activity name, FLEX JSON CBName). Prefer an explicit name from
   // SpyreCode if present; otherwise fall back to
-  // "<sdsc_dir>/<inner_dir>/bundle.mlir#<step_idx>" — the last two components
-  // of spyrecode_dir_ plus bundle.mlir, which is enough to identify the SDSC
-  // in the trace without dragging the full /tmp/torchinductor_*/... prefix.
-  // The step index disambiguates multi-compute plans.
+  // "<sdsc_dir>/bundle.mlir#<step_idx>" — the SDSC directory (the parent of
+  // spyrecode_dir_, which is where bundle.mlir lives) plus bundle.mlir, which
+  // is enough to identify the SDSC in the trace without dragging the full
+  // /tmp/torchinductor_*/... prefix.
   std::string name;
   // A compiler provenance name deliberately overrides any backend-emitted
   // label: every compute step needs the same stable bundle join key. Without a
@@ -370,11 +370,9 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
   } else if (cmd.contains("name") && cmd["name"].is_string()) {
     name = cmd["name"].get<std::string>();
   } else {
-    auto inner = spyrecode_dir_.filename();  // spyreCodeDir
     auto sdsc =
         spyrecode_dir_.parent_path().filename();  // sdsc_fused_..._vx...
-    name = (sdsc / inner / "bundle.mlir").string() + "#" +
-           std::to_string(step_idx);
+    name = (sdsc / "bundle.mlir").string() + "#" + std::to_string(step_idx);
   }
 
   const auto [segment_id, segment_offset, segment_type] =
@@ -406,8 +404,12 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
   // Remember the activity name base. build() registers the SDSC bundle
   // directory prefix under it once the whole plan is validated. Keying on the
   // final activity name keeps the registry in step with every naming branch
-  // above whether or not provenance is present.
-  activity_name_bases_.insert(spyre::activityNameBase(name));
+  // above whether or not provenance is present. AIUPTI truncates activity
+  // names to kAIUptiActivityNameMaxBytes therefore key on the truncated name.
+  // The profiler handler looks the prefix up by the (already truncated)
+  // activity->name.
+  activity_name_bases_.insert(
+      spyre::activityNameBase(name.substr(0, kAIUptiActivityNameMaxBytes)));
 
   return std::make_unique<JobPlanStepCompute>(std::move(program_address),
                                               bind_io_addresses_,

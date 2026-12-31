@@ -470,7 +470,6 @@ class TestPrepareKernel:
 
             expected = os.path.join(
                 os.path.basename(tmpdir),
-                "spyreCodeDir",
                 "bundle.mlir#0",
             )
             assert len(expected) > torch_spyre._C.AIUPTI_ACTIVITY_NAME_MAX_BYTES
@@ -485,7 +484,6 @@ class TestPrepareKernel:
 
             expected = os.path.join(
                 os.path.basename(tmpdir),
-                "spyreCodeDir",
                 "bundle.mlir#0",
             )
             assert job_plan.get_step_name(0) == expected
@@ -1128,11 +1126,32 @@ class TestPrepareKernel:
                 sdsc_bundle_dir_prefix=sdsc_bundle_dir_prefix,
             )
             # The name_base used by JobPlanBuilder mirrors the directory fallback
-            # in translateComputeOnDevice: <sdsc_dir>/<spyreCodeDir>/bundle.mlir
+            # in translateComputeOnDevice: <sdsc_dir>/bundle.mlir
             sdsc_dir = os.path.basename(tmpdir)
-            expected_name_base = os.path.join(sdsc_dir, "spyreCodeDir", "bundle.mlir")
+            expected_name_base = os.path.join(sdsc_dir, "bundle.mlir")
             assert (
                 torch_spyre._C.lookup_bundle_dir_prefix(expected_name_base)
+                == sdsc_bundle_dir_prefix
+            )
+
+    def test_sdsc_bundle_dir_prefix_registered_under_truncated_activity_name(self):
+        """AIUPTI truncates activity names to AIUPTI_ACTIVITY_NAME_MAX_BYTES so
+        the prefix must be registered under the truncated name base which is
+        what the profiler activity handler looks up."""
+        sdsc_bundle_dir_prefix = uuid.uuid4().hex[:8]
+        long_prefix = "k" * torch_spyre._C.AIUPTI_ACTIVITY_NAME_MAX_BYTES
+        with tempfile.TemporaryDirectory(prefix=long_prefix) as tmpdir:
+            spyrecode_dir = self.create_mock_spyrecode(tmpdir)
+            torch_spyre._C.prepare_kernel(
+                spyrecode_dir,
+                sdsc_bundle_dir_prefix=sdsc_bundle_dir_prefix,
+            )
+            full_name = os.path.join(os.path.basename(tmpdir), "bundle.mlir#0")
+            assert len(full_name) > torch_spyre._C.AIUPTI_ACTIVITY_NAME_MAX_BYTES
+            truncated = full_name[: torch_spyre._C.AIUPTI_ACTIVITY_NAME_MAX_BYTES]
+            name_base = torch_spyre._C.activity_name_base(truncated)
+            assert (
+                torch_spyre._C.lookup_bundle_dir_prefix(name_base)
                 == sdsc_bundle_dir_prefix
             )
 
@@ -1159,9 +1178,7 @@ class TestPrepareKernel:
                 spyrecode_dir,
                 sdsc_bundle_dir_prefix=sdsc_bundle_dir_prefix,
             )
-            fallback_name_base = os.path.join(
-                os.path.basename(tmpdir), "spyreCodeDir", "bundle.mlir"
-            )
+            fallback_name_base = os.path.join(os.path.basename(tmpdir), "bundle.mlir")
             assert (
                 torch_spyre._C.lookup_bundle_dir_prefix(backend_name)
                 == sdsc_bundle_dir_prefix
@@ -1189,8 +1206,8 @@ class TestPrepareKernel:
             "spyre_kernel_v1_fused_scaled_dot_product_fused_attention_overrideable_aaaaaaaaaaaaaaaa",
         ),
         (
-            "deadbeef_sdsc_fused_linear/spyreCodeDir/bundle.mlir#2",
-            "deadbeef_sdsc_fused_linear/spyreCodeDir/bundle.mlir",
+            "deadbeef_sdsc_fused_linear/bundle.mlir#2",
+            "deadbeef_sdsc_fused_linear/bundle.mlir",
         ),
     ],
 )
