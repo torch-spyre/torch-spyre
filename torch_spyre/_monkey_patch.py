@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 # this module's patch functions actually run).
 _UNSET = object()
 
+# How the safetensors hook lays out a 2D float8_e4m3fn Linear weight (see
+# _spyre_tensor_from_safetensors): "default" keeps the checkpoint shape,
+# "kernel" returns it transposed to [K, N] in the QFP8WT layout.
+_FP8_WEIGHT_LAYOUTS = ("default", "kernel")
+
 _DynamicSpec = namedtuple("_DynamicSpec", "dim min max granularity")
 
 _DYNAMIC_SPEC_KEYS = frozenset({"min", "max", "granularity"})
@@ -1235,6 +1240,14 @@ def _patch_while_loop_additional_input_mutation() -> bool:
 #
 #   Everything else  – bias, layer-norm params, 1-D buffers, etc.
 #                      → _dma_to_spyre_default (stickify last dim).
+#
+#   FP8 tensors      – 1-byte float codes (float8_e4m3fn) from a pre-quantized
+#                      checkpoint. Never cast to target_dtype: DCI has no
+#                      fp8 → fp16 conversion, and the codes mean nothing
+#                      without their scale. They take the default layout,
+#                      except a Linear weight read with
+#                      fp8_weight_layout="kernel"
+#                      → _dma_to_spyre_fp8_kernel (QFP8WT, returned as [K, N]).
 # ─────────────────────────────────────────────────────────────────────────────
 
 _EMBEDDING_MODULE_NAMES: tuple = (
@@ -1269,11 +1282,25 @@ def _classify_safetensors_key(name: str, ndim: int) -> str:
     return "other"
 
 
+def _is_fp8_dtype(dtype: "torch.dtype") -> bool:
+    """True for the 1-byte float dtypes (``float8_e4m3fn``, ``float8_e5m2``, ...)."""
+    return dtype.is_floating_point and dtype.itemsize == 1
+
+
+def _check_fp8_weight_layout(fp8_weight_layout: str) -> None:
+    if fp8_weight_layout not in _FP8_WEIGHT_LAYOUTS:
+        raise ValueError(
+            f"fp8_weight_layout must be one of {_FP8_WEIGHT_LAYOUTS}, "
+            f"got {fp8_weight_layout!r}"
+        )
+
+
 def _spyre_tensor_from_safetensors(
     cpu_tensor: "torch.Tensor",
     name: str,
     device,  # str | torch.device — honoured by forward-compat; index unused for now
     target_dtype=_UNSET,
+    fp8_weight_layout: str = "default",
 ) -> "torch.Tensor":
     """Spyre device-transfer hook for safetensors.
 
@@ -1285,6 +1312,7 @@ def _spyre_tensor_from_safetensors(
         Falls back to default if ``hidden_dim % elems_per_stick != 0``.
       - 2D Linear weight           → ``dim_order=[1, 0]`` (matmul-optimal).
       - Everything else            → default Spyre layout (stickify last dim).
+      - FP8 tensor (any role)      → default Spyre layout, FP8 kept; see below.
 
     ``target_dtype`` selects the on-device float dtype for floating-point
     tensors, threaded through to the ``_dma_to_spyre_*`` helpers in
@@ -1294,24 +1322,46 @@ def _spyre_tensor_from_safetensors(
     coercion and keep the checkpoint's own dtype (e.g. for CPU-stub tests
     with no hardware DMA constraint). Non-floating-point tensors (e.g. int
     buffers) are never coerced, regardless of ``target_dtype``.
+
+    FP8 tensors (``float8_e4m3fn`` and the other 1-byte floats) are never
+    coerced either: they are the quantized codes of a pre-quantized
+    checkpoint, which only mean something next to their scale, and DCI has
+    no fp8 → fp16 conversion (it fails with "Unsupported DCI data format
+    conversion"). Scales are ordinary float tensors and follow
+    ``target_dtype``. An FP8 tensor takes the default layout, because the
+    embedding and ``dim_order=[1, 0]`` layouts serve fp16 gathers and matmuls,
+    which an FP8 weight does not feed.
+
+    ``fp8_weight_layout="kernel"`` instead sends a 2D ``float8_e4m3fn``
+    Linear weight, stored ``[N, K]`` (out, in), through
+    ``_dma_to_spyre_fp8_kernel``: the result is ``[K, N]`` in the QFP8WT
+    KERNEL layout that ``_scaled_mm`` reads, as
+    ``load_model_to_spyre(use_fp8_weights=True)`` produces. Its shape is the
+    transpose of the checkpoint's, so only a caller that expects ``[K, N]``
+    should ask for it. ``K`` must be divisible by 2 and ``N`` by 64.
     """
     from torch_spyre.model_utils import (
         _dma_to_spyre_default,
         _dma_to_spyre_dim_order_swapped,
+        _dma_to_spyre_fp8_kernel,
         _dma_to_spyre_indirect_access,
     )
     from torch_spyre._inductor.logging_utils import get_inductor_logger
 
+    import torch
+
     logger = get_inductor_logger("model_utils")
+    _check_fp8_weight_layout(fp8_weight_layout)
 
     if target_dtype is _UNSET:
-        import torch
-
         target_dtype = torch.float16
 
+    is_fp8 = _is_fp8_dtype(cpu_tensor.dtype)
     # Only floating-point tensors are eligible for coercion — an int buffer
-    # (e.g. position ids) must never be cast to a float dtype.
-    dma_target_dtype = target_dtype if cpu_tensor.dtype.is_floating_point else None
+    # (e.g. position ids) must never be cast to a float dtype, nor FP8 codes.
+    dma_target_dtype = (
+        target_dtype if cpu_tensor.dtype.is_floating_point and not is_fp8 else None
+    )
 
     # The mmap fast-path in safetensors gives us a memoryview-backed
     # frombuffer view. Make it contiguous before any Spyre DMA call.
@@ -1319,6 +1369,36 @@ def _spyre_tensor_from_safetensors(
         cpu_tensor = cpu_tensor.contiguous()
 
     kind = _classify_safetensors_key(name, cpu_tensor.ndim)
+
+    if is_fp8:
+        if (
+            fp8_weight_layout == "kernel"
+            and kind == "linear"
+            and cpu_tensor.dtype == torch.float8_e4m3fn
+        ):
+            n, k = cpu_tensor.shape
+            if k % 2 != 0 or n % 64 != 0:
+                raise ValueError(
+                    f"safetensors: {name} shape [N, K]=[{n}, {k}] cannot take "
+                    "the FP8 KERNEL (QFP8WT) layout: K must be divisible by 2 "
+                    "and N by 64. Read it with fp8_weight_layout='default'."
+                )
+            logger.debug(
+                "safetensors: %s shape=%s -> Spyre FP8 KERNEL layout (QFP8WT) "
+                "[transposed to K,N]",
+                name,
+                list(cpu_tensor.shape),
+            )
+            # The QFP8WT DMA reads the host view's own strides, so the
+            # transposed view needs no CPU copy.
+            return _dma_to_spyre_fp8_kernel(cpu_tensor.t())
+        logger.debug(
+            "safetensors: %s shape=%s dtype=%s -> Spyre default layout (FP8 kept)",
+            name,
+            list(cpu_tensor.shape),
+            cpu_tensor.dtype,
+        )
+        return _dma_to_spyre_default(cpu_tensor, target_dtype=None)
 
     if kind == "embedding":
         result = _dma_to_spyre_indirect_access(
@@ -1379,6 +1459,10 @@ class _SpyreSafeOpen:
     meaning "resolve to fp16 at DMA time") rather than an actual
     ``torch.dtype``.  Inspect ``_target_dtype is _UNSET`` rather than
     comparing it to a dtype in any code that reads this attribute.
+
+    ``fp8_weight_layout`` (``"default"`` or ``"kernel"``) is threaded through
+    the same way; ``"kernel"`` returns each 2D ``float8_e4m3fn`` Linear weight
+    as ``[K, N]`` in the QFP8WT layout (see ``_spyre_tensor_from_safetensors``).
     """
 
     def __init__(
@@ -1387,14 +1471,18 @@ class _SpyreSafeOpen:
         framework: str,
         backend: str = "mmap",
         target_dtype=_UNSET,
+        fp8_weight_layout: str = "default",
     ):
         import safetensors as _st_mod
 
+        # Checked before the file opens, so a bad value fails here, not per key.
+        _check_fp8_weight_layout(fp8_weight_layout)
         # Open on CPU so the Rust core handles mmap / pread normally.
         self._handle = _st_mod._orig_safe_open(
             filename, framework=framework, device="cpu", backend=backend
         )
         self._target_dtype = target_dtype
+        self._fp8_weight_layout = fp8_weight_layout
 
     def __enter__(self) -> "_SpyreSafeOpen":
         self._handle.__enter__()
@@ -1421,7 +1509,11 @@ class _SpyreSafeOpen:
         """Load ``key`` on CPU then DMA to Spyre with the optimal layout."""
         cpu_tensor = self._handle.get_tensor(key)
         return _spyre_tensor_from_safetensors(
-            cpu_tensor, key, DEVICE_NAME, target_dtype=self._target_dtype
+            cpu_tensor,
+            key,
+            DEVICE_NAME,
+            target_dtype=self._target_dtype,
+            fp8_weight_layout=self._fp8_weight_layout,
         )
 
     def get_tensors(self) -> Dict[str, "torch.Tensor"]:
@@ -1434,7 +1526,10 @@ class _SpyreSafeOpen:
     def get_slice(self, key: str) -> "_SpyreSafeSlice":
         """Return a ``_SpyreSafeSlice`` that applies the Spyre hook on indexing."""
         return _SpyreSafeSlice(
-            self._handle.get_slice(key), key, target_dtype=self._target_dtype
+            self._handle.get_slice(key),
+            key,
+            target_dtype=self._target_dtype,
+            fp8_weight_layout=self._fp8_weight_layout,
         )
 
     def __getattr__(self, name):
@@ -1450,16 +1545,27 @@ class _SpyreSafeSlice:
     the Rust slice path (Spyre → Spyre copy).
     """
 
-    def __init__(self, cpu_slice, name: str, target_dtype=_UNSET):
+    def __init__(
+        self,
+        cpu_slice,
+        name: str,
+        target_dtype=_UNSET,
+        fp8_weight_layout: str = "default",
+    ):
         self._cpu_slice = cpu_slice
         self._name = name
         self._target_dtype = target_dtype
+        self._fp8_weight_layout = fp8_weight_layout
 
     def __getitem__(self, slices) -> "torch.Tensor":
         # The underlying CPU slice gives us a contiguous CPU tensor.
         cpu_tensor = self._cpu_slice[slices]
         return _spyre_tensor_from_safetensors(
-            cpu_tensor, self._name, DEVICE_NAME, target_dtype=self._target_dtype
+            cpu_tensor,
+            self._name,
+            DEVICE_NAME,
+            target_dtype=self._target_dtype,
+            fp8_weight_layout=self._fp8_weight_layout,
         )
 
 
@@ -1550,6 +1656,7 @@ def _patch_safetensors_for_spyre() -> None:
                 device=None,
                 backend: str = "mmap",
                 target_dtype=_UNSET,
+                fp8_weight_layout: str = "default",
             ):
                 if (
                     device is not None
@@ -1561,9 +1668,10 @@ def _patch_safetensors_for_spyre() -> None:
                         framework=framework,
                         backend=backend,
                         target_dtype=target_dtype,
+                        fp8_weight_layout=fp8_weight_layout,
                     )
-                # Non-Spyre device: the original safe_open has no
-                # target_dtype concept, so it is intentionally not forwarded.
+                # Non-Spyre device: the original safe_open has no target_dtype
+                # or fp8_weight_layout concept, so neither is forwarded.
                 return _orig(
                     filename, framework=framework, device=device, backend=backend
                 )
@@ -1584,6 +1692,7 @@ def _patch_safetensors_for_spyre() -> None:
             *,
             backend: str = "mmap",
             target_dtype=_UNSET,
+            fp8_weight_layout: str = "default",
         ) -> Dict[str, "torch.Tensor"]:
             if str(device).split(":")[0] != DEVICE_NAME:
                 return _unpatched_load_file(filename, device=device, backend=backend)
@@ -1595,6 +1704,7 @@ def _patch_safetensors_for_spyre() -> None:
                 device=DEVICE_NAME,
                 backend=backend,
                 target_dtype=target_dtype,
+                fp8_weight_layout=fp8_weight_layout,
             ) as f:
                 return f.get_tensors()
 

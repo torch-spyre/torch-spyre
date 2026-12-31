@@ -275,6 +275,8 @@ def _dma_to_spyre_indirect_access(
 
 def _dma_to_spyre_fp8_kernel(
     weight: torch.Tensor,
+    *,
+    device: torch.device | str | int | None = None,
 ) -> torch.Tensor:
     """Transfer a pre-quantized FP8 weight to Spyre with KERNEL layout.
 
@@ -285,6 +287,9 @@ def _dma_to_spyre_fp8_kernel(
     model checkpoints (e.g. ``granite-3.3-8b-instruct-fp8``).  It creates
     the optimal device layout for FP8 matrix multiplication without requiring
     any runtime ``qfp8wt`` quantization overhead.
+
+    ``weight`` is ``[K, N]`` (in, out): pass ``linear.weight.t()``. The
+    safetensors hook does the same for ``fp8_weight_layout="kernel"``.
 
     Caller must ensure ``weight.ndim == 2`` and
     ``weight.dtype == torch.float8_e4m3fn``.
@@ -300,12 +305,12 @@ def _dma_to_spyre_fp8_kernel(
         f"FP8 KERNEL N={weight.shape[1]} must be divisible by 64 (so=64)"
     )
 
-    _ensure_spyre_runtime()
+    device = _normalize_spyre_device(device)
 
     # Note: contiguity is NOT required here. The QFP8WT branch in generate_dci
-    # (spyre_mem.cpp) derives host strides analytically from K and N — it does
-    # not use the CPU tensor's actual strides. This means a non-contiguous view
-    # (e.g. p.t()) is safe to pass directly, avoiding a CPU memcpy.
+    # (spyre_mem.cpp) reads each host element through the CPU tensor's own
+    # strides, so a non-contiguous view (e.g. p.t()) is safe to pass directly,
+    # avoiding a CPU memcpy.
     layout = SpyreTensorLayout(
         list(weight.shape),  # host_size: [K, N] = [in_features, out_features]
         list(weight.stride()),  # host_strides: row-major [N, 1]
@@ -314,7 +319,7 @@ def _dma_to_spyre_fp8_kernel(
         ElementArrangement.QFP8WT,  # 2D stick [2, 64] for KERNEL tensor
     )
     dst = spyre_empty_with_layout(
-        weight.size(), weight.stride(), torch.float8_e4m3fn, layout
+        weight.size(), weight.stride(), torch.float8_e4m3fn, layout, device=device
     )
     copy_tensor(weight, dst, non_blocking=False)
     return dst
@@ -613,7 +618,7 @@ def _upload_parameter(
         # nn.Linear stores weight as [out_features, in_features] = [N, K].
         # The fp8_linear_kernel expects [K, N] on Spyre (see _kernel_weight_splits).
         # Pass p.t() directly — no .contiguous() needed since the QFP8WT DMA
-        # path ignores the CPU tensor's actual strides (see _dma_to_spyre_fp8_kernel).
+        # reads the CPU view's own strides (see _dma_to_spyre_fp8_kernel).
         return _dma_to_spyre_fp8_kernel(p.t()), "fp8_kernel"
     if is_linear and name == "weight" and p.ndim == 2:
         logger.debug(
