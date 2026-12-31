@@ -26,10 +26,18 @@ import importlib
 import torch
 
 from torch._inductor import scheduler as scheduler_module
-from torch._inductor.scheduler import FusedSchedulerNode, Scheduler
+from torch._inductor.dependencies import StarDep
+from torch._inductor.scheduler import (
+    FusedSchedulerNode,
+    NopKernelSchedulerNode,
+    Scheduler,
+)
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_node import LoopCountSource
+from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
 from torch_spyre._inductor.spyre_scheduler import (
     ALLOWED_MISSING,
     UPSTREAM_SURFACE,
@@ -158,3 +166,191 @@ class TestUpstreamSurface(_Graph):
         for entry in UPSTREAM_SURFACE:
             owner, name = entry.split(" ")[0].split(".")
             self.assertTrue(hasattr(owners[owner], name), entry)
+
+
+def _names(nodes):
+    return [n.get_name() for n in nodes]
+
+
+class TestEmissionOrder(_Graph):
+    def test_nop_in_body_lands_immediately_before_its_loop(self):
+        pre = self._buf("pre", reads="x")
+        ext = self._nop("ext", reads="x")
+        t = self._buf("t", reads="pre")
+        self.outputs = ["t", "ext"]
+        sched = SpyreScheduler([pre, self._loop("loopnode0", [ext, t])])
+        self.assertEqual(_names(sched.nodes), ["pre", "ext", "loopnode0"])
+        self.assertIsInstance(sched.nodes[1], NopKernelSchedulerNode)
+        self.assertEqual(_names(sched.nodes[2].get_nodes()), ["t"])
+
+    def test_each_loops_hoisted_op_lands_before_its_own_loop(self):
+        e0 = self._nop("e0", reads="x")
+        t0 = self._buf("t0", reads="x")
+        mid = self._buf("mid", reads="t0")
+        e1 = self._nop("e1", reads="mid")
+        t1 = self._buf("t1", reads="mid")
+        self.outputs = ["t1", "e0", "e1"]
+        ops = [self._loop("loopnode0", [e0, t0]), mid]
+        ops.append(self._loop("loopnode1", [e1, t1]))
+        sched = SpyreScheduler(ops)
+        self.assertEqual(
+            _names(sched.nodes), ["e0", "loopnode0", "mid", "e1", "loopnode1"]
+        )
+
+    def test_nop_in_nested_body_lands_before_the_outermost_loop(self):
+        ext = self._nop("ext", reads="x")
+        a = self._buf("a", reads="x")
+        b = self._buf("b", reads="a")
+        self.outputs = ["b", "ext"]
+        outer = self._loop("loopnode0", [a, self._loop("loopnode1", [ext, b])])
+        sched = SpyreScheduler([outer])
+        self.assertEqual(_names(sched.nodes), ["ext", "loopnode0"])
+        inner = sched.nodes[1].get_nodes()[1]
+        self.assertIsInstance(inner, LoopSchedulerNode)
+        self.assertEqual(_names(inner.get_nodes()), ["b"])
+
+    def test_an_extern_on_another_device_in_a_body_is_still_hoisted(self):
+        t = self._buf("t", reads="x")
+        ext = self._extern("ext", reads="x", device="cpu")
+        self.outputs = ["t", "ext"]
+        sched = SpyreScheduler([self._loop("loopnode0", [ext, t])])
+        self.assertEqual(_names(sched.nodes), ["ext", "loopnode0"])
+
+    def test_a_spyre_extern_in_a_body_raises_runtime_error(self):
+        t = self._buf("t", reads="x")
+        ext = self._extern("ext", reads="x", device="spyre")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "extern kernel .* in the body of .*: the IR places it before the loop",
+        ):
+            SpyreScheduler([self._loop("loopnode0", [ext, t])])
+
+    def test_hoisted_op_reading_a_loop_buffer_is_refused(self):
+        t = self._buf("t", reads="x")
+        ext = self._nop("ext", reads="t")
+        with self.assertRaisesRegex(Unsupported, "ext"):
+            SpyreScheduler([self._loop("loopnode0", [t, ext])])
+
+    def test_body_with_no_kernel_is_refused(self):
+        ext = self._nop("ext", reads="x")
+        with self.assertRaises(Unsupported):
+            SpyreScheduler([self._loop("loopnode0", [ext])])
+
+    def test_graph_operations_is_the_leaf_list_after_build(self):
+        pre = self._buf("pre", reads="x")
+        t = self._buf("t", reads="pre")
+        u = self._buf("u", reads="t")
+        self.outputs = ["u"]
+        V.graph.operations = [pre, self._loop("loopnode0", [t, u])]
+        SpyreScheduler(V.graph.operations)
+        self.assertEqual(_names(V.graph.operations), ["pre", "t", "u"])
+
+
+class TestGrouping(_Graph):
+    def _nested(self):
+        a = self._buf("a", reads="x")
+        b = self._buf("b", reads="a")
+        c = self._buf("c", reads="b")
+        post = self._buf("post", reads="c")
+        self.outputs = ["post"]
+        inner = self._loop("loopnode1", [b])
+        return SpyreScheduler([self._loop("loopnode0", [a, inner, c]), post])
+
+    def test_a_loop_becomes_one_node_with_a_nested_one(self):
+        sched = self._nested()
+        self.assertEqual(_names(sched.nodes), ["loopnode0", "post"])
+        outer = sched.nodes[0]
+        self.assertIsInstance(outer, LoopSchedulerNode)
+        self.assertEqual(_names(outer.get_nodes()), ["a", "loopnode1", "c"])
+        self.assertEqual(outer.loop_count, 4)
+
+    def test_external_reads_exclude_the_loops_own_buffers(self):
+        outer = self._nested().nodes[0]
+        self.assertEqual({d.name for d in outer.read_writes.reads}, {"x"})
+        self.assertEqual({d.name for d in outer.unmet_dependencies}, set())
+
+    def test_body_buffer_defining_op_is_the_outermost_loop(self):
+        sched = self._nested()
+        for name in ("a", "b", "c"):
+            self.assertIs(sched.name_to_buf[name].defining_op, sched.nodes[0])
+
+    def test_name_to_fused_node_maps_every_descendant_to_the_outermost_loop(self):
+        sched = self._nested()
+        for name in ("a", "b", "c", "loopnode0", "loopnode1"):
+            self.assertIs(sched.name_to_fused_node[name], sched.nodes[0])
+
+    def test_order_fields_are_set_on_leaves_and_loops(self):
+        sched = self._nested()
+        outer, post = sched.nodes
+        self.assertEqual((outer.min_order, outer.max_order), (0, 2))
+        self.assertEqual((post.min_order, post.max_order), (3, 3))
+        inner = outer.get_nodes()[1]
+        self.assertEqual((inner.min_order, inner.max_order), (1, 1))
+
+    def test_count_source_buffer_is_a_live_dependency(self):
+        cnt = self._buf("cnt", reads="x")
+        t = self._buf("t", reads="x")
+        self.outputs = ["t"]
+        loop = self._loop("loopnode0", [t])
+        loop.count_source = LoopCountSource(buffer="cnt", index=0, max_value=4)
+        sched = SpyreScheduler([cnt, loop])
+        self.assertEqual(_names(sched.nodes), ["cnt", "loopnode0"])
+        loop_snode = sched.nodes[1]
+        self.assertIn(StarDep("cnt"), loop_snode.read_writes.reads)
+        self.assertIn("cnt", {d.name for d in loop_snode.unmet_dependencies})
+        users = {u.get_name() for u in sched.name_to_buf["cnt"].users}
+        self.assertIn("t", users)
+
+
+class TestLoopDependencies(_Graph):
+    def test_child_mutating_an_internal_buffer_is_no_self_dependency(self):
+        t = self._buf("t", reads="x")
+        upd = self._buf("upd", reads="t", mutates="t")
+        out = self._buf("out", reads="t")
+        self.outputs = ["out"]
+        sched = SpyreScheduler([self._loop("loopnode0", [t, upd, out])])
+        loop_snode = sched.nodes[0]
+        self.assertEqual(
+            {d.name for d in loop_snode.unmet_dependencies}
+            & set(loop_snode.get_buffer_names()),
+            set(),
+        )
+
+    def test_child_mutates_external_buffer_later_child_reads_it(self):
+        acc = self._buf("acc", reads="x")
+        upd = self._buf("upd", reads="acc", mutates="acc")
+        rd = self._buf("rd", reads="acc")
+        post = self._buf("post", reads="rd")
+        self.outputs = ["post", "acc"]
+        sched = SpyreScheduler([acc, self._loop("loopnode0", [upd, rd]), post])
+        self.assertEqual(_names(sched.nodes), ["acc", "loopnode0", "post"])
+        leaves = {n.get_name(): n for n in sched.nodes[1].get_nodes()}
+        # rd reads the value upd wrote: its dependency names upd's buffer.
+        self.assertIn("upd", {d.name for d in leaves["rd"].unmet_dependencies})
+        self.assertIn("acc", {d.name for d in sched.nodes[1].unmet_dependencies})
+
+    def test_loop_reading_a_mutated_input_runs_after_the_mutator(self):
+        a = self._buf("a", reads="x")
+        mut = self._buf("mut", reads="x", mutates="a")
+        t = self._buf("t", reads="a")
+        self.outputs = ["t", "a"]
+        sched = SpyreScheduler([a, mut, self._loop("loopnode0", [t])])
+        self.assertEqual(_names(sched.nodes), ["a", "mut", "loopnode0"])
+        self.assertIn("mut", {d.name for d in sched.nodes[2].unmet_dependencies})
+
+    def test_reader_after_loop_sees_body_mutation(self):
+        pre = self._buf("pre", reads="x")
+        upd = self._buf("upd", reads="pre", mutates="pre")
+        post = self._buf("post", reads="pre")
+        self.outputs = ["post"]
+        sched = SpyreScheduler([pre, self._loop("loopnode0", [upd]), post])
+        self.assertEqual(_names(sched.nodes), ["pre", "loopnode0", "post"])
+        self.assertIn("upd", {d.name for d in sched.nodes[2].unmet_dependencies})
+
+    def test_additional_deps_of_a_child_reach_the_loop(self):
+        side = self._buf("side", reads="x")
+        t = self._buf("t", reads="x")
+        self.outputs = ["t", "side"]
+        V.graph.additional_star_deps["t"].add("side")
+        sched = SpyreScheduler([side, self._loop("loopnode0", [t])])
+        self.assertIn("side", {d.name for d in sched.nodes[1].unmet_dependencies})

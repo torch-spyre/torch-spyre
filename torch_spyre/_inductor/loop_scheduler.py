@@ -171,6 +171,8 @@ class LoopSchedulerNode(CountedLoopSchedulerNode):
         snodes: Sequence[BaseSchedulerNode],
         loop_node: LoopNode,
         hoisted: Sequence[BaseSchedulerNode] = (),
+        *,
+        count_dep: bool = True,
     ) -> None:
         if not snodes:
             raise Unsupported(
@@ -203,12 +205,30 @@ class LoopSchedulerNode(CountedLoopSchedulerNode):
         # A loop whose trip count is read on the device reads its count buffer
         # itself (no body op does): a fake dependency, so it survives a rebuild
         # from the children. Skipped by add_fake_dep when the loop writes it.
-        if loop_node.count_source is not None:
+        if count_dep and loop_node.count_source is not None:
             self.add_fake_dep(dependencies.StarDep(loop_node.count_source.buffer))
         self.outputs_by_name = {buf.get_name(): buf for buf in self.get_outputs()}
         self.group = max(self.snodes, key=lambda x: int(x.is_reduction())).group
         for buf in self.get_outputs():
             buf.defining_op = self
+
+    @classmethod
+    def from_dependent_children(
+        cls,
+        scheduler: Scheduler,
+        snodes: Sequence[BaseSchedulerNode],
+        loop_node: LoopNode,
+    ) -> "LoopSchedulerNode":
+        """The node ``SpyreScheduler`` builds: its children's dependencies were
+        computed on the flat list, so the loop's are their union, narrowed to
+        external reads. A device-read trip count is already a dependency of the
+        loop's first leaf, so no fake dependency is added. The order fields span
+        the children's (``init_group_node`` reads them when ``spyre_fuse_nodes``
+        bundles the loop)."""
+        node = cls(scheduler, snodes, loop_node, count_dep=False)
+        node.min_order = min(child.min_order for child in snodes)
+        node.max_order = max(child.max_order for child in snodes)
+        return node
 
     def _external(self, rw: dependencies.ReadWrites) -> dependencies.ReadWrites:
         inner = self.get_buffer_names()

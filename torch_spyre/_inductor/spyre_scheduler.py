@@ -24,13 +24,24 @@ The pipeline, in order:
 
 1. Codegen state: every attribute upstream codegen reads, with Spyre's values
    (``_init_codegen_state``).
-2. One scheduler node per leaf operation, in emission order.
+2. One scheduler node per leaf operation, in emission order: a loop body's
+   no-op allocations and non-Spyre extern kernels come immediately before its
+   outermost loop, everything else in program order (``_build_leaves``).
+   ``graph.operations`` becomes the leaf list (``expand``).
 3. Upstream bookkeeping: zero-dim CPU inputs, ``prune_deps``, donated buffers,
    the name tables, the traced order of collectives.
-4. ``compute_dependencies`` (upstream) on the flat list.
+4. ``compute_dependencies`` (upstream) on the flat list, with each device-read
+   trip count filed as a dependency of its loop's first leaf.
 5. Order fields on every node (``init_group_node`` reads them when
    ``spyre_fuse_nodes`` builds a bundle).
-6. ``compute_last_usage`` (upstream).
+6. Each ``LoopNode`` becomes one ``LoopSchedulerNode``, built bottom-up from the
+   loop tree after dependency analysis (``_group_loops``).
+7. ``compute_last_usage`` (upstream).
+
+Building the loop nodes after dependency analysis is what lets the dependency
+code be upstream's unchanged: renames, users and mutation ordering are computed
+the way Inductor computes them for any flat list, and the loop's dependencies are
+its children's union.
 
 Design: ``docs/superpowers/specs/2026-12-31-spyre-scheduler-subclass-design.md``
 (local) and ``docs/source/compiler/inductor_frontend.md``.
@@ -38,17 +49,27 @@ Design: ``docs/superpowers/specs/2026-12-31-spyre-scheduler-subclass-design.md``
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from typing import Any
 
 import torch
 from torch._inductor import comms, ir
 from torch._inductor import scheduler as scheduler_module
-from torch._inductor.scheduler import BaseScheduling, BaseSchedulerNode, Scheduler
+from torch._inductor.scheduler import (
+    BaseScheduling,
+    BaseSchedulerNode,
+    ExternKernelSchedulerNode,
+    NopKernelSchedulerNode,
+    Scheduler,
+)
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
-from .loop_node import top_level
+from .errors import Unsupported
+from .loop_facts import runs_once_outside_loops
+from .loop_node import LoopNode, expand, top_level
+from .loop_scheduler import LoopSchedulerNode, _check_members, _descendants
 
 # Attributes stock ``Scheduler._init`` sets that SpyreScheduler does not, each
 # with why: only a stage SpyreScheduler does not run reads it. The attribute test
@@ -76,7 +97,31 @@ UPSTREAM_SURFACE: tuple[str, ...] = (
     "Scheduler.get_buf_mempool -- defaults to None for an unknown name",
     "BaseSchedulerNode.prune_deps -- called on every node after creation",
     "comms.decide_global_ordering_of_comms -- keeps traced collective order",
+    "scheduler.refresh_group_node_dependencies -- a loop node's dependencies "
+    "are its children's union, unmet ones minus the loop's own buffers",
+    "FusedSchedulerNode.get_nodes -- a loop node's children, inherited",
 )
+
+
+@dataclasses.dataclass
+class _LoopShape:
+    """The loop tree of the graph, over scheduler nodes.
+
+    ``top``: the top-level entries in emission order, a ``LoopNode`` standing for
+    its whole loop. ``children``: each loop's direct children in body order (leaf
+    scheduler nodes and nested ``LoopNode``s; hoisted ops are not children).
+    ``outermost``: each body leaf's name to its outermost loop. ``leaves``: every
+    leaf under each loop, nested ones included, in body order.
+    """
+
+    top: list[BaseSchedulerNode | LoopNode] = dataclasses.field(default_factory=list)
+    children: dict[LoopNode, list[BaseSchedulerNode | LoopNode]] = dataclasses.field(
+        default_factory=dict
+    )
+    outermost: dict[str, LoopNode] = dataclasses.field(default_factory=dict)
+    leaves: dict[LoopNode, list[BaseSchedulerNode]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 class SpyreScheduler(Scheduler):
@@ -87,7 +132,10 @@ class SpyreScheduler(Scheduler):
 
     def _init(self, nodes: list[ir.Operation]) -> None:
         self._init_codegen_state()
-        self.nodes = [self.create_scheduler_node(op) for op in top_level(nodes)]
+        self.nodes, self._loop_shape = self._build_leaves(nodes)
+        # Scheduler-time readers of graph.operations (kernel preparation's LX
+        # read contracts) expect leaf ops; each LoopNode keeps its body.
+        expand(V.graph)
         self.update_zero_dim_cpu_tensor()
         # Creating nodes can add constants, as upstream notes.
         self.available_buffer_names.update(V.graph.constants.keys())
@@ -102,10 +150,128 @@ class SpyreScheduler(Scheduler):
         self.nodes = comms.decide_global_ordering_of_comms(
             self.nodes, self.name_to_buf, self.name_to_fused_node
         )
+        self._add_count_source_deps(self._loop_shape)
         self.compute_dependencies()
         _set_order_fields(self.nodes)
         self.num_orig_nodes = len(self.nodes)
+        self.nodes = self._group_loops(self._loop_shape)
         self.compute_last_usage()
+
+    def _build_leaves(
+        self, operations: list[ir.Operation]
+    ) -> tuple[list[BaseSchedulerNode], _LoopShape]:
+        """One scheduler node per leaf op, in emission order, and the loop tree.
+
+        The checks are the ones ``loop_scheduler._build_loop_scheduler_node``
+        makes on the patched path, with the same messages; that copy goes when
+        the patched path is deleted.
+        """
+        shape = _LoopShape()
+        flat: list[BaseSchedulerNode] = []
+        for op in top_level(operations):
+            if not isinstance(op, LoopNode):
+                node = self.create_scheduler_node(op)
+                flat.append(node)
+                shape.top.append(node)
+                continue
+            hoisted: list[BaseSchedulerNode] = []
+            leaves: list[BaseSchedulerNode] = []
+            self._build_loop(op, op, shape, hoisted, leaves)
+            written = {name for leaf in leaves for name in leaf.get_buffer_names()}
+            for snode in hoisted:
+                produced = {d.name for d in snode.read_writes.reads} & written
+                if produced:
+                    raise Unsupported(
+                        f"{type(snode.node).__name__} {snode.get_name()} in counted "
+                        f"loop {op.get_name()} reads {sorted(produced)}, which the "
+                        "loop writes, so it cannot be placed before the loop"
+                    )
+            flat.extend(hoisted)
+            flat.extend(leaves)
+            shape.top.extend(hoisted)
+            shape.top.append(op)
+        return flat, shape
+
+    def _build_loop(
+        self,
+        loop: LoopNode,
+        outermost: LoopNode,
+        shape: _LoopShape,
+        hoisted: list[BaseSchedulerNode],
+        leaves: list[BaseSchedulerNode],
+    ) -> None:
+        """Create ``loop``'s body nodes: leaves go to ``leaves`` (in body order,
+        nested loops' included), no-ops and non-Spyre extern kernels to
+        ``hoisted``. A Spyre extern kernel in a body is a pass bug: the IR places
+        it before the loop."""
+        start = len(leaves)
+        children: list[BaseSchedulerNode | LoopNode] = []
+        kernels: list[ir.Operation] = []
+        for op in loop.body:
+            if isinstance(op, LoopNode):
+                self._build_loop(op, outermost, shape, hoisted, leaves)
+                children.append(op)
+                continue
+            snode = self.create_scheduler_node(op)
+            if isinstance(snode, ExternKernelSchedulerNode) and (
+                runs_once_outside_loops(op)
+            ):
+                raise RuntimeError(
+                    f"extern kernel {snode.get_name()} in the body of "
+                    f"{loop.get_name()}: the IR places it before the loop"
+                )
+            if isinstance(snode, (NopKernelSchedulerNode, ExternKernelSchedulerNode)):
+                hoisted.append(snode)
+                continue
+            children.append(snode)
+            kernels.append(op)
+            leaves.append(snode)
+            shape.outermost[snode.get_name()] = outermost
+        if not children:
+            raise Unsupported(
+                f"counted loop {loop.get_name()} whose body has no kernel"
+            )
+        _check_members(loop, kernels)
+        shape.children[loop] = children
+        shape.leaves[loop] = leaves[start:]
+
+    @staticmethod
+    def _add_count_source_deps(shape: _LoopShape) -> None:
+        """A loop whose trip count is read on the device reads its count buffer
+        at entry, before any body op: file the buffer as a dependency of the
+        loop's first leaf, so ``compute_dependencies`` orders and keeps its
+        writer like any other read. Skipped when the loop writes the buffer."""
+        for loop, leaves in shape.leaves.items():
+            source = loop.count_source
+            if source is None:
+                continue
+            if any(source.buffer in leaf.get_buffer_names() for leaf in leaves):
+                continue
+            V.graph.additional_star_deps[leaves[0].get_name()].add(source.buffer)
+
+    def _group_loops(self, shape: _LoopShape) -> list[BaseSchedulerNode]:
+        """Each top-level ``LoopNode`` as one ``LoopSchedulerNode``, nested loops
+        nested, built bottom-up from the tree; every member's name maps to the
+        outermost loop node, as a fused group's members do."""
+
+        def build(loop: LoopNode) -> LoopSchedulerNode:
+            kids = [
+                build(child) if isinstance(child, LoopNode) else child
+                for child in shape.children[loop]
+            ]
+            return LoopSchedulerNode.from_dependent_children(self, kids, loop)
+
+        top: list[BaseSchedulerNode] = []
+        for entry in shape.top:
+            if not isinstance(entry, LoopNode):
+                top.append(entry)
+                continue
+            group = build(entry)
+            self.name_to_fused_node[group.get_name()] = group
+            for inner in _descendants(group):
+                self.name_to_fused_node[inner.get_name()] = group
+            top.append(group)
+        return top
 
     def _init_codegen_state(self) -> None:
         """Every attribute upstream code generation and the wrapper read.
