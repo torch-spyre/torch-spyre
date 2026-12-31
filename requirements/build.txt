@@ -66,7 +66,7 @@ packaging==26.2
     #   torch-spyre
     #   vcs-versioning
     #   wheel
-pandas==3.0.5 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
+pandas==3.1.2 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via ortools
 pathspec==1.1.1
     # via mypy
