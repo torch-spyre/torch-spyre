@@ -1312,7 +1312,7 @@ source = { editable = "." }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "ortools", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'" },
+    { name = "ortools" },
     { name = "psutil" },
     { name = "regex" },
     { name = "torch", version = "2.14.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
@@ -1338,7 +1338,7 @@ build = [
     { name = "wheel" },
 ]
 cpsat = [
-    { name = "ortools", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'" },
+    { name = "ortools" },
 ]
 lint = [
     { name = "mypy" },
@@ -1371,8 +1371,8 @@ requires-dist = [
     { name = "ninja", marker = "extra == 'build'" },
     { name = "numpy" },
     { name = "numpy", marker = "extra == 'build'" },
-    { name = "ortools", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'", specifier = ">=9.0" },
-    { name = "ortools", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x' and extra == 'cpsat'", specifier = ">=9.0" },
+    { name = "ortools", specifier = ">=9.0" },
+    { name = "ortools", marker = "extra == 'cpsat'", specifier = ">=9.0" },
     { name = "packaging", marker = "extra == 'build'" },
     { name = "pandas", marker = "extra == 'ortools-oob'", specifier = "<3.1.0" },
     { name = "pre-commit", marker = "extra == 'lint'", specifier = "~=4.6.0" },
