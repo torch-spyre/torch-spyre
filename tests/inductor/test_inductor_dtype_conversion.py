@@ -24,6 +24,7 @@ Organized by coverage area:
 
 import functools
 import unittest
+import unittest.mock
 import warnings
 
 import pytest
@@ -145,6 +146,191 @@ class TestExplicitConversion(unittest.TestCase):
         assert result.device.type == "spyre"
         expected = x.cpu().to(torch.float16)
         assert torch.allclose(result.cpu(), expected, atol=1e-2, rtol=1e-2)
+
+    def _check_eager_cast(self, x, fn):
+        """Run ``fn`` eagerly on ``x`` moved to Spyre and compare with the CPU."""
+        result = fn(x.to("spyre"))
+        expected = fn(x)
+        self.assertEqual(result.dtype, expected.dtype)
+        self.assertEqual(result.device.type, "spyre")
+        torch.testing.assert_close(
+            result.cpu().float(), expected.float(), atol=1e-2, rtol=1e-2
+        )
+
+    def test_eager_cast_of_a_view_that_cuts_the_stick_dim(self):
+        """An eager cast of a reshaped view whose reshape cuts the stick dim (#6659).
+
+        The view shares its base's device layout, which cannot express a read of
+        the new shape (stick expression ``Mod(160*d1 + d2, 64)``, ``Mod(d1, 40)``,
+        ...), so it is copied before the conversion, as for every other eager op.
+        It raised "Unexpected stick expression". The ``(2,8,40)`` copy keeps its
+        stick on the 2 rows, one fp32 stick after ``.float()``, so it is
+        restickified to the canonical layout first ("requires whole stick pairs"
+        otherwise); the 64-row one is not.
+        """
+        f16, bf16, f32 = torch.float16, torch.bfloat16, torch.float32
+        cases = {
+            "fp16 (64,8,40) to (64,320), 64 rows": (
+                torch.randn(64, 8, 40, dtype=f16),
+                lambda t: t.reshape(64, 320).float(),
+            ),
+            "bf16 (2,8,40) to (2,320)": (
+                torch.randn(2, 8, 40, dtype=bf16),
+                lambda t: t.reshape(2, 320).float(),
+            ),
+            "int32 (2,8,40) to (2,320) .half()": (
+                torch.randint(-50, 50, (2, 8, 40), dtype=torch.int32),
+                lambda t: t.reshape(2, 320).half(),
+            ),
+            "int64 (2,8,40) to (2,320) .half()": (
+                torch.randint(-50, 50, (2, 8, 40), dtype=torch.int64),
+                lambda t: t.reshape(2, 320).half(),
+            ),
+            "fp16 (1,64,25600) to (1,64,160,160) .float()": (
+                torch.randn(1, 64, 25600, dtype=f16),
+                lambda t: t.reshape(1, 64, 160, 160).float(),
+            ),
+            "fp16 (1,64,25600) to (1,64,160,160) .to(fp32)": (
+                torch.randn(1, 64, 25600, dtype=f16),
+                lambda t: t.reshape(1, 64, 160, 160).to(f32),
+            ),
+            "fp16 (2,8,40) to (2,320)": (
+                torch.randn(2, 8, 40, dtype=f16),
+                lambda t: t.reshape(2, 320).float(),
+            ),
+            "fp16 (1,2,4,8,7) to (1,8,56), no free dim": (
+                torch.randn(1, 2, 4, 8, 7, dtype=f16),
+                lambda t: t.reshape(1, 8, 56).float(),
+            ),
+            "bool (64,) to (8,8)": (
+                torch.rand(64) > 0.5,
+                lambda t: t.reshape(8, 8).float(),
+            ),
+            # A bool view is rebuilt as float16 with one conversion; its
+            # logical_not rebuild reads these two views wrong.
+            "bool (2,320) to (2,8,40) .half()": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).half(),
+            ),
+            "bool (2,320) to (2,8,40) .float()": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).float(),
+            ),
+            "bool (2,3,4,50) to (2,3,200) .half()": (
+                torch.rand(2, 3, 4, 50) > 0.5,
+                lambda t: t.reshape(2, 3, 200).half(),
+            ),
+            "bool (2,3,4,50) to (2,3,200) .float()": (
+                torch.rand(2, 3, 4, 50) > 0.5,
+                lambda t: t.reshape(2, 3, 200).float(),
+            ),
+            "bool (1,64,25600) to (1,64,160,160) .float()": (
+                torch.rand(1, 64, 25600) > 0.5,
+                lambda t: t.reshape(1, 64, 160, 160).float(),
+            ),
+            "bf16 (1,64,25600) to (1,64,160,160)": (
+                torch.randn(1, 64, 25600, dtype=bf16),
+                lambda t: t.reshape(1, 64, 160, 160).float(),
+            ),
+            "fp32 (2,8,40) to (2,320) .half()": (
+                torch.randn(2, 8, 40, dtype=f32),
+                lambda t: t.reshape(2, 320).half(),
+            ),
+            "fp16 (8,65) flatten": (
+                torch.randn(8, 65, dtype=f16),
+                lambda t: t.flatten().float(),
+            ),
+        }
+        for name, (x, fn) in cases.items():
+            with self.subTest(name):
+                self._check_eager_cast(x, fn)
+
+    def test_eager_cast_entry_points_of_a_view_that_cuts_the_stick_dim(self):
+        """Every eager cast entry point copies such a view first (#6659):
+        ``.float()`` / ``.bfloat16()`` / ``.type()`` reach ``aten::_to_copy``,
+        ``.to(...)`` the patched ``Tensor.to``; both run ``spyre::to_dtype_d2d``."""
+        f32 = torch.float32
+        x = torch.randn(2, 8, 40, dtype=torch.float16)
+        cases = {
+            ".float()": lambda t: t.reshape(2, 320).float(),
+            ".to(dtype)": lambda t: t.reshape(2, 320).to(f32),
+            ".to(dtype=)": lambda t: t.reshape(2, 320).to(dtype=f32),
+            ".to(device, dtype)": lambda t: t.reshape(2, 320).to(t.device, f32),
+            ".type(dtype)": lambda t: t.reshape(2, 320).type(f32),
+            ".bfloat16()": lambda t: t.reshape(2, 320).bfloat16(),
+        }
+        for name, fn in cases.items():
+            with self.subTest(name):
+                self._check_eager_cast(x, fn)
+
+    def test_eager_cast_copies_only_a_view_its_layout_cannot_serve(self):
+        """The copy is made once for a view whose layout cannot serve its shape,
+        and never for a view it can serve or a plain tensor (#6659)."""
+        import torch_spyre.ops.eager as eager
+
+        f16 = torch.float16
+        cases = {
+            "reshape that cuts the stick dim": (
+                torch.randn(2, 8, 40, dtype=f16),
+                lambda t: t.reshape(2, 320).float(),
+                1,
+            ),
+            "stick-aligned reshape": (
+                torch.randn(4, 128, dtype=f16),
+                lambda t: t.reshape(4, 2, 64).float(),
+                0,
+            ),
+            "stick-aligned slice": (
+                torch.randn(4, 128, dtype=f16),
+                lambda t: t[:, 64:].float(),
+                0,
+            ),
+            "bool view, rebuilt as float16": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).float(),
+                1,
+            ),
+            "plain tensor": (torch.randn(2, 320, dtype=f16), lambda t: t.float(), 0),
+        }
+        rebuild = eager._rebuild_view_on_device
+        for name, (x, fn, copies) in cases.items():
+            with self.subTest(name):
+                calls = []
+
+                def counting(view, *args, calls=calls, **kwargs):
+                    calls.append(view)
+                    return rebuild(view, *args, **kwargs)
+
+                with unittest.mock.patch.object(
+                    eager, "_rebuild_view_on_device", counting
+                ):
+                    self._check_eager_cast(x, fn)
+                self.assertEqual(len(calls), copies)
+
+    @_rejected("Unexpected stick expression", 6795)
+    def test_eager_cast_of_a_row_slice_of_a_view_that_cuts_the_stick_dim(self):
+        """A view at a storage offset whose layout cannot serve it is cloned first,
+        as for every other eager op, and the clone reads it through its base's
+        layout, which is rejected; ``* 2`` raises the same. The offset (640) is a
+        whole number of sticks. TODO(#6795): a positive test once such a view can
+        be rebuilt on the device (its compiled read is wrong today)."""
+        x = torch.randn(4, 8, 40, dtype=torch.float16)
+        self._check_eager_cast(x, lambda t: t.reshape(4, 320)[2:].float())
+
+    @_rejected("Unexpected stick expression", 6795)
+    def test_eager_cast_of_a_stick_slice_of_a_view_that_cuts_the_stick_dim(self):
+        """As above, for a slice along the stick dim of the reshape (offset 64).
+        TODO(#6795): a positive test when it is fixed."""
+        x = torch.randn(2, 8, 40, dtype=torch.float16)
+        self._check_eager_cast(x, lambda t: t.reshape(2, 320)[:, 64:].float())
+
+    @_rejected("Unable to determine the stick dimension for DL16_TO_FP32", 6797)
+    def test_eager_cast_of_a_stick_aligned_reshape_with_a_size1_dim(self):
+        """The reshape does not cut the stick dim, so the view is not copied; the
+        fp32 result's stick dim is found twice by the read-back. Without the size-1
+        dim, or compiled, it is right. TODO(#6797): a positive test when fixed."""
+        x = torch.randn(1, 64, 128, dtype=torch.float16)
+        self._check_eager_cast(x, lambda t: t.reshape(1, 64, 2, 64).float())
 
     def test_to_dtype_transposed_fp16_to_fp32(self):
         """fp16->fp32 on a transposed (non-contiguous) tensor."""
