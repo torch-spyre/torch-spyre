@@ -25,6 +25,15 @@ reads those lines back and writes the trace description `trace_bundle` ingests.
         --out BUNDLE --artifact-id UUID --arch ARCH
     python -m spyre_clickhouse_ingest results --from-bundle BUNDLE
 
+TWO inputs, one description. vLLM times an iteration with CUDA events only
+(`VllmConfig.gpu_iteration_timing` ends in `device_type == "cuda"`), so off cuda
+the logged line carries no elapsed time at all and the log route has nothing to
+store. spyre-inference therefore times each step in the worker and appends
+`step_trace.rank<N>.<pid>.jsonl` beside the server log, which this reads instead
+when the path holds such files. The sidecar also carries every rank, where the
+log carries the one engine process that wrote it; the two routes are told apart
+downstream by `reporter_version`.
+
 LINKED to the measured run, never sharing its id. The bundle lands under a run
 of its own -- the measured run already carries a verdict, so `bundle` refuses a
 second bundle against it -- and `--measured-run-id` records which run that was
@@ -34,8 +43,9 @@ one to the other is the reader's job; see docs/trace-views.md.
 Why the engine loop and not a profiler: it needs no profiling build, costs a
 log line per step, and is not subject to the AIUPTI trace-buffer ceiling that
 truncates a device row part way through a serve-length run. What it buys is the
-step axis only -- one engine process reports it, so a run has rank 0 and no
-straggler picture. The per-rank, per-kernel half needs real traces.
+step axis only: the log route has rank 0 alone and no straggler picture, the
+sidecar route every rank of the world but still no kernel inside a step. The
+per-kernel half needs real traces.
 
 ONE signal, named for what it measures. `step_ms` is the engine iteration, host
 and device together; it is deliberately NOT called `torch_spyre_ms`, which in
@@ -75,6 +85,7 @@ appears only with encoder inputs.
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -85,6 +96,7 @@ from .trace_bundle import TraceError, run_id, validate
 COMPONENT = "spyre-inference"
 OUT_NAME = "trace.json"
 GLOB = "*_server.log"
+SIDECAR_GLOB = "step_trace.rank*.jsonl"
 RECORD_KIND_PREFILL = "ttft"
 RECORD_KIND_DECODE = "itl"
 
@@ -97,6 +109,8 @@ COUNT_SIGNALS = ("ctx_requests", "ctx_tokens", "gen_requests", "gen_tokens")
 
 # The grammar below, not a version the log declares: hence `inferred`.
 REPORTER_VERSION = "engine-iteration-details-1"
+# The worker's row shape, likewise undeclared in the file it writes.
+SIDECAR_REPORTER_VERSION = "spyre-worker-step-trace-1"
 REPORTER_VERSION_SOURCE = "inferred"
 
 MAX_LOG_BYTES = 512 * 1024 * 1024
@@ -114,6 +128,9 @@ _LINE = re.compile(
     r"[ \t]*(?P<elapsed_ms>\d+(?:\.\d+)?)[ \t]*ms)?"
     r"(?P<dummy>[ \t]*\(dummy\))?"
 )
+
+# The name the worker appends to: step_trace.rank<N>.<pid>.jsonl.
+_SIDECAR = re.compile(r"^step_trace\.rank(?P<rank>\d+)\.(?P<pid>\d+)\.jsonl$")
 
 
 class StepTraceError(ValueError):
@@ -234,6 +251,135 @@ def read_log(path: Path, case=None):
     return records, {**counts, "log": str(log)}
 
 
+def _number(value) -> bool:
+    """A finite number the step rows can carry, `bool` and `None` excluded."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _rows(path: Path) -> int:
+    with path.open(errors="replace") as fh:
+        return sum(1 for _ in fh)
+
+
+def sidecar_files(path: Path) -> list:
+    """The `step_trace.rank<N>.<pid>.jsonl` files at or under `path`, if any."""
+    path = Path(path)
+    if not path.is_dir():
+        return [path] if _SIDECAR.match(path.name) else []
+    found = sorted(path.glob(f"**/{SIDECAR_GLOB}"))
+    return [f for f in found if _SIDECAR.match(f.name)]
+
+
+def pick_sidecars(path: Path) -> dict:
+    """{rank: file} for the one server start under `path`, every rank of it.
+
+    Mirrors `pick_log`: a file is taken as it stands, a directory is searched,
+    and sidecars in two directories are two repeats and are refused.
+
+    Within a rank the pid with the most rows wins, ties going to the newest. A
+    cold-warm case starts the server twice into one directory, and the cold
+    start serves no request, so its file holds a handful of rows or none. The
+    choice is per rank because the ranks are separate processes with pids of
+    their own, which no cross-rank check could match up.
+    """
+    found = sidecar_files(path)
+    if not found:
+        raise StepTraceError(f"no {SIDECAR_GLOB} under {path}")
+    dirs = sorted({f.parent for f in found})
+    if len(dirs) > 1:
+        raise StepTraceError(
+            f"{SIDECAR_GLOB} files in {len(dirs)} directories under {path} "
+            f"({', '.join(str(d) for d in dirs)}): one server run is one trace, "
+            "name the run's own directory"
+        )
+    by_rank: dict = {}
+    for f in found:
+        by_rank.setdefault(int(_SIDECAR.match(f.name).group("rank")), []).append(f)
+    return {
+        rank: max(files, key=lambda f: (_rows(f), f.stat().st_mtime))
+        for rank, files in sorted(by_rank.items())
+    }
+
+
+def _sidecar_records(lines, name):
+    """([records], counts) for one rank's rows, in the shape `_records` returns.
+
+    A row the writer tore off part way, or one whose fields are not what the
+    shape says, is dropped and counted. There is no untimed half here: the
+    worker writes a row only for a step it timed, and no dummy either, since a
+    step the scheduler synthesised never reaches the worker.
+
+    The index must climb, as the engine's own counter must: the pid separates
+    one server start from the next, so a file whose index restarts was appended
+    to by two runs.
+    """
+    out, counts = [], {"rows": 0, "malformed": 0}
+    last = -1
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            counts["malformed"] += 1
+            continue
+        if not isinstance(row, dict):
+            counts["malformed"] += 1
+            continue
+        index = row.get("index")
+        if (
+            row.get("kind") not in (RECORD_KIND_PREFILL, RECORD_KIND_DECODE)
+            or not isinstance(index, int)
+            or isinstance(index, bool)
+            or index < 0
+            or not _number(row.get(TOTAL_SIGNAL))
+            or not all(_number(row.get(k)) for k in COUNT_SIGNALS)
+        ):
+            counts["malformed"] += 1
+            continue
+        if index <= last:
+            raise StepTraceError(
+                f"{name} records step {index} after {last}: the file holds more "
+                "than one server run, ingest each run's own file"
+            )
+        last = index
+        counts["rows"] += 1
+        out.append(
+            {
+                "engine": None,
+                "index": index,
+                "kind": row["kind"],
+                "elapsed_ms": float(row[TOTAL_SIGNAL]),
+                "counts": {k: float(row[k]) for k in COUNT_SIGNALS},
+                "dummy": False,
+            }
+        )
+        if len(out) > MAX_STEPS:
+            raise StepTraceError(
+                f"more than {MAX_STEPS} rows in {name}: narrow the profiled window"
+            )
+    return out, counts
+
+
+def read_sidecars(path: Path):
+    """({rank: records}, counts) from one server run's per-rank sidecars."""
+    files = pick_sidecars(Path(path))
+    per_rank, counts = {}, {"rows": 0, "malformed": 0}
+    for rank, f in files.items():
+        if f.stat().st_size > MAX_LOG_BYTES:
+            raise StepTraceError(f"{f} is larger than {MAX_LOG_BYTES} bytes")
+        with f.open(errors="replace") as fh:
+            per_rank[rank], got = _sidecar_records(fh, f.name)
+        counts["rows"] += got["rows"]
+        counts["malformed"] += got["malformed"]
+    return per_rank, {**counts, "files": [str(f) for f in files.values()]}
+
+
 def steps(records):
     """The trace's steps: dummies dropped, re-indexed per kind, first of each cold.
 
@@ -267,13 +413,18 @@ def steps(records):
     return out
 
 
-def emit(records, case, world_size, backend="", trace_uri="", measured_run_id=""):
-    """The `trace.json` description for one serve case, as one rank.
+def emit(records, case, world_size, backend="", trace_uri="", measured_run_id="",
+         reporter_version=REPORTER_VERSION):  # fmt: skip
+    """The `trace.json` description for one serve case.
 
-    One rank because one engine process logs these, whatever the tensor
-    parallelism: `world_size` is recorded so a reader can see how many cards ran,
-    and `v_bench_rank_coverage` will correctly report the run as incomplete
-    against it. That is the honest state, not a gap to paper over.
+    `records` is one engine's records, stored as rank 0 -- one engine process
+    logs them, whatever the tensor parallelism, so `v_bench_rank_coverage` will
+    correctly report a `tp4` case as 1 of 4 against `world_size` -- or
+    `{rank: records}` from the sidecars, which has every rank of the world.
+
+    Ranks are cut to the shortest of them: they step in lockstep behind the same
+    scheduler, so a short rank lost its buffered tail when the server was killed,
+    and `trace_bundle` wants one (kind, index) set across the ranks of a repeat.
 
     `measured_run_id` names the run whose verdict measured this serve case, and
     is omitted when the caller passes none, so a trace without it is unchanged.
@@ -290,25 +441,36 @@ def emit(records, case, world_size, backend="", trace_uri="", measured_run_id=""
         raise StepTraceError(
             f"--measured-run-id must be a UUID, got {measured_run_id!r}"
         )
-    got = steps(records)
-    if not got:
+    per_rank = records if isinstance(records, dict) else {0: records}
+    got = {rank: steps(recs) for rank, recs in sorted(per_rank.items())}
+    if not any(got.values()):
         raise StepTraceError(
             "no timed engine iteration was logged (is "
             "--enable-logging-iteration-details on?)"
         )
+    silent = [rank for rank, s in got.items() if not s]
+    if silent:
+        raise StepTraceError(
+            f"rank(s) {silent} recorded no step while the others did: the files "
+            "are not one server run's"
+        )
+    kept = min(len(s) for s in got.values())
     trace = {
         "component": COMPONENT,
         "backend": backend,
         "case": {"name": case, "props": {"world_size": world_size}},
         "roles": {"total": TOTAL_SIGNAL},
-        # The engine reports one step's elapsed time once; with a single rank the
-        # cross-rank rule never fires, and `max` is what a total means anyway.
+        # A step is one iteration the ranks ran together, so the slowest rank is
+        # what it cost; `max` is what a total means anyway.
         "rank_rules": {TOTAL_SIGNAL: "max"},
-        "reporter_version": REPORTER_VERSION,
+        "reporter_version": reporter_version,
         "reporter_version_source": REPORTER_VERSION_SOURCE,
         **({"trace_uri": trace_uri} if trace_uri else {}),
         **({"measured_run_id": run_id(measured_run_id)} if measured_run_id else {}),
-        "ranks": [{"rank": 0, "prompt": "", "repeat": 0, "steps": got}],
+        "ranks": [
+            {"rank": rank, "prompt": "", "repeat": 0, "steps": s[:kept]}
+            for rank, s in got.items()
+        ],
     }
     try:
         validate(trace)
@@ -330,10 +492,11 @@ def write(trace, out: Path, force=False) -> Path:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="step_trace", description=__doc__.split("\n")[0])
-    ap.add_argument("log", type=Path, help=f"a server log, or a directory of {GLOB}")
+    ap.add_argument("path", type=Path, help=f"a server log or sidecar, or a directory of {GLOB} / {SIDECAR_GLOB}")  # fmt: skip
     ap.add_argument("--out", type=Path, required=True, help=f"directory to write {OUT_NAME} in")  # fmt: skip
     ap.add_argument("--case", required=True, help="the benchmark case name")
     ap.add_argument("--world-size", type=int, default=1, help="cards the case ran on")
+    ap.add_argument("--source", choices=("auto", "log", "sidecar"), default="auto", help="which input to read; auto prefers the sidecars when the path holds them")  # fmt: skip
     ap.add_argument(
         "--engine", type=int, help="engine index, when the log holds several"
     )
@@ -342,38 +505,64 @@ def main(argv=None) -> int:
     ap.add_argument("--measured-run-id", default="", help="run_id of the run this serve case was measured by")  # fmt: skip
     ap.add_argument("--force", action="store_true", help=f"overwrite an existing {OUT_NAME}")  # fmt: skip
     args = ap.parse_args(argv)
+    source, untimed = args.source, 0
     try:
-        records, counts = read_log(args.log, args.case)
-        records = one_engine(records, args.engine)
-        trace = emit(records, args.case, args.world_size, args.backend,
-                     args.trace_uri, args.measured_run_id)  # fmt: skip
+        if source == "auto":
+            # The sidecars win: off cuda the log route has no step to store.
+            source = "sidecar" if sidecar_files(args.path) else "log"
+        if source == "sidecar":
+            records, counts = read_sidecars(args.path)
+            trace = emit(records, args.case, args.world_size, args.backend,
+                         args.trace_uri, args.measured_run_id,
+                         SIDECAR_REPORTER_VERSION)  # fmt: skip
+        else:
+            records, counts = read_log(args.path, args.case)
+            records = one_engine(records, args.engine)
+            trace = emit(records, args.case, args.world_size, args.backend,
+                         args.trace_uri, args.measured_run_id)  # fmt: skip
         target = write(trace, args.out, args.force)
     except (StepTraceError, OSError) as err:
         print(f"step_trace: {err}", file=sys.stderr)
         return 2
+    # Per rank: the ranks of a repeat carry one step set, cut to the shortest.
     got = trace["ranks"][0]["steps"]
-    # Counted over the engine that was kept, so the report describes the trace.
-    dummy = sum(1 for r in records if r["dummy"])
-    untimed = sum(1 for r in records if not r["dummy"] and r["elapsed_ms"] is None)
-    print(
-        json.dumps(
-            {
-                "out": str(target),
-                "steps": len(got),
-                "prefill": sum(1 for s in got if s["kind"] == RECORD_KIND_PREFILL),
-                "decode": sum(1 for s in got if s["kind"] == RECORD_KIND_DECODE),
-                "dropped_dummy": dummy,
-                "dropped_untimed": untimed,
-                "iterations": len(records),
-                "log": counts["log"],
-            }
-        )
-    )
+    report = {
+        "out": str(target),
+        "source": source,
+        "steps": len(got),
+        "prefill": sum(1 for s in got if s["kind"] == RECORD_KIND_PREFILL),
+        "decode": sum(1 for s in got if s["kind"] == RECORD_KIND_DECODE),
+    }
+    if source == "sidecar":
+        kept = sum(len(rk["steps"]) for rk in trace["ranks"])
+        report |= {
+            "ranks": [rk["rank"] for rk in trace["ranks"]],
+            "rows": counts["rows"],
+            "dropped_malformed": counts["malformed"],
+            "trimmed": counts["rows"] - kept,
+            "files": counts["files"],
+        }
+    else:
+        # Counted over the engine kept, so the report describes the trace.
+        untimed = sum(1 for r in records if not r["dummy"] and r["elapsed_ms"] is None)
+        report |= {
+            "dropped_dummy": sum(1 for r in records if r["dummy"]),
+            "dropped_untimed": untimed,
+            "iterations": len(records),
+            "log": counts["log"],
+        }
+    print(json.dumps(report))
     if untimed:
         # vLLM's timing half is conditional; say so rather than lose the count.
         print(
             f"step_trace: {untimed} iteration(s) carried no elapsed "
             "time and are not steps",
+            file=sys.stderr,
+        )
+    if source == "sidecar" and (report["dropped_malformed"] or report["trimmed"]):
+        print(
+            f"step_trace: dropped {report['dropped_malformed']} unreadable row(s) "
+            f"and {report['trimmed']} step(s) past the shortest rank",
             file=sys.stderr,
         )
     return 0
