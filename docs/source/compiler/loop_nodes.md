@@ -435,8 +435,10 @@ is not the number of loops it runs in.
 A read's advance at a level is the coefficient of that level's loop variable in the
 read's index. `read_advance` pairs each variable with its level through the op's
 `dim_hints` (the entries with a `loop_var_range`, outermost first) and reads the
-coefficient with `_loop_coefficient`, which refuses a non-affine use of the
-variable with `Unsupported`. The kernel projects that host advance onto the device
+coefficient with `loop_coefficient`. Its step is the index's change over one
+trip, which must be a number, so the index minus the loop term holds no trace of
+the variable. Any other use of the variable (`floor(u0/3)`, `Mod(u0, 3)`) is
+refused with `Unsupported`, even one that is affine over the trips that run. The kernel projects that host advance onto the device
 layout (`SpyreKernel._index_tile_advance`) to get each `TensorArg`'s
 `device_tile_advance_expr`. An op of a `for_each_tile` loop that lists no loop
 variable does not move with the loop: its advance is zero at every level. An op

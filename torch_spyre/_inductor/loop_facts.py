@@ -249,39 +249,39 @@ def _memory_reads(op) -> list[MemoryDep]:
     return [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
 
 
-def _loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
-    """The coefficient of the loop variable ``variable`` in ``index``.
+def loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
+    """The coefficient of the loop variable ``variable`` in ``index``: how far one
+    trip moves the access.
 
     (The lowering computes the step it writes into the index separately, as the delta
     of the undivided index over one trip: ``wsr.loop_tiling_lowering._tile_step``. This
-    reads that term back from the final index.)
+    reads that term back from the final index, by the same rule.)
 
-    ``Expr.coeff`` is not a safe reading of "how far one trip moves this access": it
-    returns 0 for an unexpanded product (``32*(u0 + 1)``) and for any use of the
-    variable it cannot see through (``floor(u0/2)``, ``Mod(u0, 2)``). Read as "no
-    advance", those would be silently wrong once the stored record, which makes such
-    a disagreement loud, is deleted. So the index is evaluated at 0, 1 and 2:
+    ``Expr.coeff`` is not a safe reading: it returns 0 for an unexpanded product
+    (``32*(u0 + 1)``) and for any use of the variable it cannot see through
+    (``floor(u0/2)``, ``Mod(u0, 2)``). Nor is sampling a few trips: ``floor(u0/3)``,
+    ``Mod(u0, 3)`` and ``Min(u0, 2)`` look affine at 0, 1 and 2 (#7384). So the step
+    is the delta ``index(u + 1) - index(u)``, which must not depend on ``u``. That
+    holds for every integer ``u``, so ``index - step*u`` is free of ``u``: what
+    ``loop_term`` and ``moved_loop_term`` take out leaves no trace of the loop. An
+    index that is affine only over the trips that run (``Mod(u0, 4)`` over 4 trips)
+    is refused too, since that remainder would still hold ``u``. A step that is not a
+    number cannot be projected to device elements. Both raise ``Unsupported``.
 
-    * it must be affine in the variable (the second difference is zero), and
-    * the step must be a number (a symbolic step cannot be projected to device
-      elements),
-
-    otherwise this raises ``Unsupported``. A variable that does not occur in the
-    index has coefficient 0. The loop variable is an integer, so ``floor(8*u0)`` is
-    ``8*u0`` and has coefficient 8.
-
-    Lives here (``spyre_kernel`` imports it) because the advance accessors below
-    read a shim op's advances with it.
+    A variable that does not occur in the index has coefficient 0. The loop variable
+    is an integer, so ``floor(8*u0)`` is ``8*u0`` and has coefficient 8.
     """
     if variable not in index.free_symbols:
         return sympy.S.Zero
-    at = [sympy.expand(index.xreplace({variable: k})) for k in (0, 1, 2)]
-    if sympy.simplify(at[2] - 2 * at[1] + at[0]) != 0:
+    # expand first: it settles the usual affine index, and simplify is slow.
+    step = sympy.expand(index.xreplace({variable: variable + 1}) - index)
+    if variable in step.free_symbols:
+        step = sympy.simplify(step)
+    if variable in step.free_symbols:
         raise Unsupported(
             f"the loop variable {variable} is used non-affinely in the index "
             f"{index}; a per-trip advance cannot be read from it"
         )
-    step = sympy.simplify(at[1] - at[0])
     if not step.is_number:
         raise Unsupported(
             f"the loop variable {variable} has the symbolic step {step} in the "
@@ -336,7 +336,7 @@ def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
             f"has {depth} loop level(s) but {len(variables)} loop variable "
             "hint(s): its advances cannot be read from the index"
         )
-    return tuple(_loop_coefficient(dep.index, v) for v in variables)
+    return tuple(loop_coefficient(dep.index, v) for v in variables)
 
 
 def _first_memory_write(op) -> MemoryDep | None:
@@ -353,7 +353,7 @@ def read_advance(op: Operation, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     The value is in host elements: projecting it to the device
     (``views.tiling_expr_to_device_expr``) needs a concrete layout and stays with
     the caller. Read from the index: the coefficient of the level's loop variable
-    (``_loop_coefficient``, which refuses a non-affine use).
+    (``loop_coefficient``, which refuses a non-affine use).
     """
     if not is_looped(op) or not isinstance(dep, MemoryDep):
         return ()

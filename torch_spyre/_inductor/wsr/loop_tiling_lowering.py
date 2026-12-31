@@ -535,7 +535,7 @@ def _tile_step(
     # coefficient at one point is not the step of an index that is only partly affine
     # in the symbol (``d0 + 7*floor(d0/8)``), and a symbolic one (``d0*d1``) has none.
     # The kernel reads the same advance back from the final index
-    # (``loop_facts._loop_coefficient``, which evaluates it at u = 0, 1, 2); for the
+    # (``loop_facts.loop_coefficient``, by the same delta over one trip); for the
     # ``step * u`` term added here the two agree by construction, and
     # ``test_loop_index_advance`` checks that they agree on real graphs.
     delta = sympy.simplify(dep.index.xreplace({symbol: symbol + extent}) - dep.index)

@@ -375,15 +375,15 @@ def test_a_contiguous_layout_never_gives_a_step_two_readings():
                 restride_loop_step(sympy.Integer(step), size, stride, stride, "w")
 
 
-def test_loop_induction_symbols_is_the_unbacked_non_iteration_non_indirect_set():
+def test_non_iteration_unbacked_symbols_is_the_set_concretize_index_keeps():
     """``concretize_index`` keeps a loop variable symbolic because it is an unbacked
-    symbol that is not an iteration variable; ``loop_induction_symbols`` must name
-    the same set, so this pins the three-way split between a loop variable, a size
-    symbol and an indirect symbol."""
+    symbol that is not an iteration variable; ``non_iteration_unbacked_symbols``
+    must name the same set, so this pins the three-way split between a loop
+    variable, a size symbol and an indirect symbol."""
     from torch._inductor.utils import sympy_index_symbol
     from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
-    from torch_spyre._inductor.pass_utils import loop_induction_symbols
+    from torch_spyre._inductor.pass_utils import non_iteration_unbacked_symbols
 
     d0 = sympy_index_symbol("d0")
     u0 = sympy.Symbol("u0", integer=True)
@@ -391,11 +391,11 @@ def test_loop_induction_symbols_is_the_unbacked_non_iteration_non_indirect_set()
     tmp0 = sympy_index_symbol("tmp0")
     index = 64 * d0 + 128 * u0 + s0 + tmp0
     assert free_unbacked_symbols(index) == {u0}
-    assert loop_induction_symbols(index, {d0}) == [u0]
+    assert non_iteration_unbacked_symbols(index, {d0}) == [u0]
     # an iteration variable is never a loop variable, even if it is unbacked
-    assert loop_induction_symbols(index, {d0, u0}) == []
+    assert non_iteration_unbacked_symbols(index, {d0, u0}) == []
     # not a sympy expression: nothing to find
-    assert loop_induction_symbols(0, set()) == []
+    assert non_iteration_unbacked_symbols(0, set()) == []
 
 
 def _one_level_loop_info():
