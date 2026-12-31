@@ -2982,7 +2982,7 @@ class TestCoarseTile(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
         from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
@@ -3032,7 +3032,7 @@ class TestCoarseTile(unittest.TestCase):
         self.assertEqual(lifetimes["local"], (1, 3))
 
         def interval(name, uses, lifetime=None):
-            buffer = LifetimeBoundBuffer(
+            buffer = MemoryBlock(
                 name=name,
                 size=64,
                 uses=uses,
@@ -8024,7 +8024,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertEqual(r.label, "d0:4/~d2:3")
 
     def test_core_division_tiling_defaults_untiled_and_inert(self):
-        cd = CoreDivisionAndTiling(splits={0: 2})
+        cd = CoreDivisionAndTiling.create(splits={0: 2})
         self.assertEqual(cd.tiling, TileSpec())
         self.assertTrue(cd.tiling.is_untiled)
         # Distinct CoreDivisions do not share one mutable default.
@@ -8035,7 +8035,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="x",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2})],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2))
 
@@ -8045,7 +8045,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="y",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -8056,7 +8056,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="z",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -9080,7 +9080,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
-        divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
+        divisions = {op.name: [CoreDivisionAndTiling.create(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -9698,7 +9698,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.ir import FixedTiledLayout
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9752,7 +9752,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             else op
             for op in operations
         ]
-        buffer = LifetimeBoundBuffer("result", 64, [0, 1])
+        buffer = MemoryBlock("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         gap_solver = MagicMock()
@@ -9826,12 +9826,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_staging_switch_declines_before_placement(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         allocator._collective_output_stages = {"stale": object()}
-        held = LifetimeBoundBuffer("held", 128, [0], address=64)
+        held = MemoryBlock("held", 128, [0], address=64)
         with (
             allocator_module.config.patch(lx_collective_output_staging=False),
             patch.object(allocator_module, "liveness", return_value={}) as live,
@@ -9914,8 +9914,8 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
+        from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            LifetimeBoundBuffer,
             RelayoutCopyBuffer,
         )
 
@@ -9927,7 +9927,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 [90],
                 address=0,
                 core_divisions=[
-                    CoreDivisionAndTiling(
+                    CoreDivisionAndTiling.create(
                         splits={out: 2, reduction: 4},
                         reduction_syms=frozenset({reduction}),
                     )
@@ -9942,7 +9942,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
-            LifetimeBoundBuffer("late", 256, [92], address=768),
+            MemoryBlock("late", 256, [92], address=768),
         ]
         # Reduction cores retain the full output part. Lifetimes do not
         # overlap the candidate, but staging must still avoid every span.
@@ -9996,7 +9996,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.optimizer.memory_block import MemoryBlock
 
         c10d = torch.ops._c10d_functional
 
@@ -10069,7 +10069,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             allocator._push_allocation(
                 graph,
                 [
-                    LifetimeBoundBuffer(
+                    MemoryBlock(
                         source.get_name(),
                         1024,
                         [0, 1],
@@ -10635,7 +10635,7 @@ class TestHoistedInputClone(unittest.TestCase):
             size=0x4000,
             uses=[3],
             in_place_parents=["x"],
-            core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
+            core_divisions=[CoreDivisionAndTiling.create(splits={0: 16})],
             address=0x5000,
         )
         reader.chosen_division = 0

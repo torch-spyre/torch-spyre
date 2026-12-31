@@ -70,7 +70,7 @@ class CandidateDivisionTest(TestCase):
         """SA feature extraction neither encodes nor mutates Scheduler transport."""
         m, n, kk = sympy.symbols("m n kk")
         op = object()
-        division = CoreDivisionAndTiling(
+        division = CoreDivisionAndTiling.create(
             splits={m: 8, kk: 2}, reduction_syms=frozenset({kk})
         )
         expected = {m: 8, n: 1, kk: 2}
@@ -86,8 +86,8 @@ class CandidateDivisionTest(TestCase):
         m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
         divisions = [
-            CoreDivisionAndTiling(splits={m: 16}),
-            CoreDivisionAndTiling(splits={m: 8, n: 2}),
+            CoreDivisionAndTiling.create(splits={m: 16}),
+            CoreDivisionAndTiling.create(splits={m: 8, n: 2}),
         ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
         buffers = {
@@ -356,7 +356,7 @@ class SymbolicTiledFeatureTest(TestCase):
             **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
-    #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
+    #: One residency symbol PER BUFFER NAME, matching ``MemoryBlock.sym_is_lx``
     #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
     #: own buffer name up in the co-optimizer's buffer map --
     #: two different buffers get two DIFFERENT symbols, not one shared symbol.
