@@ -1,3 +1,10 @@
+#%%% start parameters
+#parameters : {
+# batch_size : 1
+# input_token_length : 11
+# output_token_length : 20
+#}
+#%%% end parameters
 model: gpt-oss-20b
 defaults:
   dtype: fp16
@@ -7,6 +14,7 @@ defaults:
 dtypes:
   - name: bfloat16
     precision:
+      atol: 0.005
       # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
       # device results, computed via DLFloat16, can differ from the CPU reference
       # by one bf16 step.
@@ -31,80 +39,18 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: 199999
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L459 in forward, code: inputs_embeds
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L451 in forward, code: inputs_embeds
       = self.embed_tokens(input_ids)'
     marks:
       - bf16operation
       - constant
   - name: torch.getitem.1
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [32]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - py: (None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: inv_freq_expanded
-      = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.float.1
-    op: torch.float
-    inputs:
-      - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: inv_freq_expanded
-      = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-    marks: fp32operation
-  - name: torch.Tensor.expand.1
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: -1
-      - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: inv_freq_expanded
-      = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.to.1
-    op: torch.to
-    inputs:
-      - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: inv_freq_expanded
-      = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.getitem.2
     op: torch.getitem
     inputs:
       - tensor:
@@ -116,99 +62,85 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L191 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
-  - name: torch.float.2
+  - name: torch.float.1
     op: torch.float
     inputs:
       - tensor:
-          shape: [1, 1, 11]
-          stride: [11, 11, 1]
+          shape: [1, 11, 1]
+          stride: [11, 1, 1]
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L191 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
-  - name: torch.float.3
-    op: torch.float
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.to.1
+    op: torch.to
     inputs:
       - tensor:
-          shape: [1, 1, 11]
-          stride: [11, 11, 1]
+          shape: [32]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
     marks: fp32operation
-  - name: torch.matmul.1
-    op: torch.matmul
+    kwmap:
+      device: cuda:0
+      dtype: torch.float32
+  - name: torch.mul.1
+    op: torch.mul
     inputs:
       - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-      - tensor:
-          shape: [1, 1, 11]
-          stride: [11, 11, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.1
-    op: torch.transpose
-    inputs:
-      - tensor:
-          shape: [1, 32, 11]
-          stride: [352, 11, 1]
+          shape: [1, 11, 1]
+          stride: [11, 1, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+      - tensor:
+          shape: [32]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cos.1
     op: torch.cos
     inputs:
       - tensor:
           shape: [1, 11, 32]
-          stride: [352, 1, 11]
+          stride: [352, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L197 in forward, code: cos
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L189 in forward, code: cos
       = emb.cos() * self.attention_scaling'
     marks: fp32operation
-  - name: torch.mul.1
+  - name: torch.mul.2
     op: torch.mul
     inputs:
       - tensor:
           shape: [1, 11, 32]
-          stride: [352, 1, 11]
+          stride: [352, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
       - value: 1.3465735902799727
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L197 in forward, code: cos
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L189 in forward, code: cos
       = emb.cos() * self.attention_scaling'
     marks:
       - fp32operation
@@ -218,12 +150,12 @@ cases:
     inputs:
       - tensor:
           shape: [1, 11, 32]
-          stride: [352, 1, 11]
+          stride: [352, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L198 in forward, code: sin
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: sin
       = emb.sin() * self.attention_scaling'
     marks: fp32operation
   - name: torch.to.2
@@ -231,13 +163,13 @@ cases:
     inputs:
       - tensor:
           shape: [1, 11, 32]
-          stride: [352, 1, 11]
+          stride: [352, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L200 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L192 in forward, code: return
       cos.to(x.dtype), sin.to(x.dtype)'
     marks:
       - fp32operation
@@ -253,7 +185,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.float32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L58 in forward, code: hidden_states
       = hidden_states.to(torch.float32)'
     marks:
       - bf16operation
@@ -269,7 +201,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -285,7 +217,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -303,7 +235,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-05
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks:
       - fp32operation
@@ -318,10 +250,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.2
+  - name: torch.mul.3
     op: torch.mul
     inputs:
       - tensor:
@@ -338,10 +270,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.3
+  - name: torch.mul.4
     op: torch.mul
     inputs:
       - tensor:
@@ -358,7 +290,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L62 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: return
       (self.weight * hidden_states).to(input_dtype)  # main diff with Llama'
     marks:
       - fp32operation
@@ -374,7 +306,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L62 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: return
       (self.weight * hidden_states).to(input_dtype)  # main diff with Llama'
     marks:
       - fp32operation
@@ -396,6 +328,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [4096]
           stride: [1]
@@ -403,7 +336,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks: bf16operation
   - name: torch.Tensor.view.1
@@ -417,12 +350,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 11, -1, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.2
+  - name: torch.transpose.1
     op: torch.transpose
     inputs:
       - tensor:
@@ -434,7 +367,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -456,6 +389,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [512]
           stride: [1]
@@ -463,7 +397,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks: bf16operation
   - name: torch.Tensor.view.2
@@ -477,12 +411,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 11, -1, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.3
+  - name: torch.transpose.2
     op: torch.transpose
     inputs:
       - tensor:
@@ -494,7 +428,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -504,13 +438,13 @@ cases:
     inputs:
       - tensor:
           shape: [1, 11, 32]
-          stride: [352, 1, 11]
+          stride: [352, 32, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L228 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
@@ -526,14 +460,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.3
+  - name: torch.getitem.2
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -550,12 +484,12 @@ cases:
             device: cuda:0
             init: rand
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.4
+  - name: torch.mul.5
     op: torch.mul
     inputs:
       - tensor:
@@ -567,15 +501,15 @@ cases:
           init: rand
       - tensor:
           shape: [1, 1, 11, 32]
-          stride: [352, 11, 1, 11]
+          stride: [352, 352, 32, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
-  - name: torch.mul.5
+  - name: torch.mul.6
     op: torch.mul
     inputs:
       - tensor:
@@ -587,12 +521,12 @@ cases:
           init: rand
       - tensor:
           shape: [1, 1, 11, 32]
-          stride: [352, 11, 1, 11]
+          stride: [352, 352, 32, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.sub.1
@@ -612,7 +546,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.add.2
@@ -632,7 +566,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L222 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L214 in _apply_rotary_emb,
       code: second_ = second_half * cos + first_half * sin'
     marks: bf16operation
   - name: torch.cat.1
@@ -651,7 +585,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L223 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L215 in _apply_rotary_emb,
       code: return torch.cat((first_, second_), dim=-1)'
     marks:
       - bf16operation
@@ -669,14 +603,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.4
+  - name: torch.getitem.3
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -693,12 +627,12 @@ cases:
             device: cuda:0
             init: rand
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.6
+  - name: torch.mul.7
     op: torch.mul
     inputs:
       - tensor:
@@ -710,15 +644,15 @@ cases:
           init: rand
       - tensor:
           shape: [1, 1, 11, 32]
-          stride: [352, 11, 1, 11]
+          stride: [352, 352, 32, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
-  - name: torch.mul.7
+  - name: torch.mul.8
     op: torch.mul
     inputs:
       - tensor:
@@ -730,12 +664,12 @@ cases:
           init: rand
       - tensor:
           shape: [1, 1, 11, 32]
-          stride: [352, 11, 1, 11]
+          stride: [352, 352, 32, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.sub.2
@@ -755,7 +689,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.add.3
@@ -775,7 +709,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L222 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L214 in _apply_rotary_emb,
       code: second_ = second_half * cos + first_half * sin'
     marks: bf16operation
   - name: torch.cat.2
@@ -794,7 +728,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L223 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L215 in _apply_rotary_emb,
       code: return torch.cat((first_, second_), dim=-1)'
     marks:
       - bf16operation
@@ -805,7 +739,7 @@ cases:
     op: torch.zeros
     inputs:
       - value: (1, 8, 128, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code: self.keys
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code: self.keys
       = torch.zeros('
     marks: constant
     kwmap:
@@ -824,7 +758,7 @@ cases:
           init_args:
             high: 1000
       - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L442 in lazy_initialization, code: self.cumulative_length
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L448 in lazy_initialization, code: self.cumulative_length
       = self.cumulative_length.to(self.device)'
     marks:
       - constant
@@ -833,7 +767,7 @@ cases:
     op: torch.arange
     inputs:
       - value: 11
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
     marks: constant
     kwmap:
@@ -859,7 +793,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.index_copy_.1
     op: torch.index_copy_
@@ -889,7 +823,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L585 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L591 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -922,7 +856,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L586 in update, code: self.values.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L592 in update, code: self.values.index_copy_(2,
       cache_position, value_states)'
     marks:
       - bf16operation
@@ -940,9 +874,9 @@ cases:
           init_args:
             high: 1000
       - value: 11
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L593 in update, code: self.cumulative_length.add_(kv_length)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L599 in update, code: self.cumulative_length.add_(kv_length)'
     marks: constant
-  - name: torch.getitem.5
+  - name: torch.getitem.4
     op: torch.getitem
     inputs:
       - tensor:
@@ -953,12 +887,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(None, None, None), None, slice(None, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L211 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L203 in repeat_kv, code:
       hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.Tensor.expand.2
+  - name: torch.Tensor.expand.1
     op: torch.Tensor.expand
     inputs:
       - tensor:
@@ -973,7 +907,7 @@ cases:
       - value: 8
       - value: 128
       - value: 64
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L211 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L203 in repeat_kv, code:
       hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
@@ -989,12 +923,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 64, 128, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L204 in repeat_kv, code:
       return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.4
+  - name: torch.transpose.3
     op: torch.transpose
     inputs:
       - tensor:
@@ -1006,12 +940,12 @@ cases:
           init: rand
       - value: 2
       - value: 3
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.2
+  - name: torch.matmul.1
     op: torch.matmul
     inputs:
       - tensor:
@@ -1028,10 +962,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks: bf16operation
-  - name: torch.mul.8
+  - name: torch.mul.9
     op: torch.mul
     inputs:
       - tensor:
@@ -1042,7 +976,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 0.125
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
@@ -1064,7 +998,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L241 in eager_attention_forward,
       code: attn_weights = attn_weights + attention_mask'
     marks: bf16operation
   - name: torch.reshape.2
@@ -1078,12 +1012,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, -1, 1, 1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L243 in eager_attention_forward,
       code: sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)'
     marks:
       - bf16operation
       - constant
-  - name: torch.Tensor.expand.3
+  - name: torch.Tensor.expand.2
     op: torch.Tensor.expand
     inputs:
       - tensor:
@@ -1097,7 +1031,7 @@ cases:
       - value: -1
       - value: 11
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L243 in eager_attention_forward,
       code: sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)'
     marks:
       - bf16operation
@@ -1118,7 +1052,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L244 in eager_attention_forward,
       code: combined_logits = torch.cat([attn_weights, sinks], dim=-1)'
     marks: bf16operation
     kwmap:
@@ -1133,13 +1067,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
     kwmap:
       dim: -1
       keepdim: true
-  - name: torch.getitem.6
+  - name: torch.getitem.5
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -1158,7 +1092,7 @@ cases:
             init_args:
               high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: constant
   - name: torch.sub.3
@@ -1178,7 +1112,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
   - name: torch.nn.functional.softmax.1
@@ -1191,13 +1125,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L258 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L250 in eager_attention_forward,
       code: probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)'
     marks: bf16operation
     kwmap:
       dim: -1
       dtype: torch.bfloat16
-  - name: torch.getitem.7
+  - name: torch.getitem.6
     op: torch.getitem
     inputs:
       - tensor:
@@ -1208,7 +1142,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, -1, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L259 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
       code: scores = probs[..., :-1]  # we drop the sink here'
     marks:
       - bf16operation
@@ -1223,7 +1157,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks: bf16operation
     kwmap:
@@ -1240,12 +1174,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.3
+  - name: torch.matmul.2
     op: torch.matmul
     inputs:
       - tensor:
@@ -1262,10 +1196,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L261 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L253 in eager_attention_forward,
       code: attn_output = torch.matmul(attn_weights, value_states)'
     marks: bf16operation
-  - name: torch.transpose.5
+  - name: torch.transpose.4
     op: torch.transpose
     inputs:
       - tensor:
@@ -1277,7 +1211,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L262 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L254 in eager_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -1292,7 +1226,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L262 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L254 in eager_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
   - name: torch.reshape.3
@@ -1306,7 +1240,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 11, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L333 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L325 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -1321,7 +1255,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L333 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L325 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.3
@@ -1341,6 +1275,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [2880]
           stride: [1]
@@ -1348,7 +1283,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L334 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L326 in forward, code: attn_output
       = self.o_proj(attn_output)'
     marks: bf16operation
   - name: torch.add.6
@@ -1368,7 +1303,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L369 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L361 in forward, code: hidden_states
       = residual + hidden_states'
     marks: bf16operation
   - name: torch.reshape.4
@@ -1382,7 +1317,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (-1, 2880)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L142 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L141 in forward, code: hidden_states
       = hidden_states.reshape(-1, hidden_dim)'
     marks:
       - bf16operation
@@ -1411,7 +1346,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_logits
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L126 in forward, code: router_logits
       = F.linear(hidden_states, self.weight, self.bias)  # (num_tokens, num_experts)'
     marks: bf16operation
   - name: torch.topk.1
@@ -1425,14 +1360,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 4
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_top_value,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_top_value,
       router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (num_tokens, top_k)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.8
+  - name: torch.getitem.7
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -1451,7 +1386,7 @@ cases:
             init_args:
               high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_top_value,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_top_value,
       router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (num_tokens, top_k)'
     marks: constant
   - name: torch.nn.functional.softmax.2
@@ -1464,7 +1399,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L129 in forward, code: router_scores
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_scores
       = torch.nn.functional.softmax(router_top_value, dim=1, dtype=router_top_value.dtype)'
     marks: bf16operation
     kwmap:
@@ -1481,7 +1416,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 4
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L124 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L124 in batched_mm_experts_forward, code:
       selected_hidden_states = hidden_states.repeat_interleave(num_top_k, dim=0)'
     marks:
       - bf16operation
@@ -1499,7 +1434,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (-1,)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L125 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L125 in batched_mm_experts_forward, code:
       sample_weights = top_k_weights.reshape(-1)  # (S,)'
     marks:
       - bf16operation
@@ -1517,27 +1452,10 @@ cases:
           init_args:
             high: 1000
       - value: (-1,)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L126 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L126 in batched_mm_experts_forward, code:
       expert_ids = top_k_index.reshape(-1)  # (S,)'
     marks: constant
-  - name: torch.clamp.1
-    op: torch.clamp
-    inputs:
-      - tensor:
-          shape: [44]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - value: 0
-      - value: 31
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L132 in batched_mm_experts_forward, code:
-      expert_ids = expert_ids.clamp(0, self.num_experts - 1)'
-    marks: constant
-  - name: torch.getitem.9
+  - name: torch.getitem.8
     op: torch.getitem
     inputs:
       - tensor:
@@ -1556,10 +1474,10 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L136 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L139 in batched_mm_experts_forward, code:
       selected_weights = self.gate_up_proj[expert_ids]'
     marks: bf16operation
-  - name: torch.getitem.10
+  - name: torch.getitem.9
     op: torch.getitem
     inputs:
       - tensor:
@@ -1578,7 +1496,7 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L137 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L140 in batched_mm_experts_forward, code:
       selected_biases = self.gate_up_proj_bias[expert_ids] if self.has_bias else None'
     marks: bf16operation
   - name: torch.unsqueeze.2
@@ -1592,7 +1510,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -1614,7 +1532,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks: bf16operation
   - name: torch.squeeze.1
@@ -1628,7 +1546,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -1650,9 +1568,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
     marks: bf16operation
-  - name: torch.getitem.11
+  - name: torch.getitem.10
     op: torch.getitem
     inputs:
       - tensor:
@@ -1663,12 +1581,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, None, 2))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L83 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L82 in _apply_gate, code:
       gate, up = gate_up[..., ::2], gate_up[..., 1::2]'
     marks:
       - bf16operation
       - constant
-  - name: torch.clamp.2
+  - name: torch.clamp.1
     op: torch.clamp
     inputs:
       - tensor:
@@ -1678,13 +1596,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L84 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L83 in _apply_gate, code:
       gate = gate.clamp(min=None, max=self.limit)'
     marks: bf16operation
     kwmap:
       min: None
       max: 7.0
-  - name: torch.clamp.3
+  - name: torch.clamp.2
     op: torch.clamp
     inputs:
       - tensor:
@@ -1694,13 +1612,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L84 in _apply_gate, code:
       up = up.clamp(min=-self.limit, max=self.limit)'
     marks: bf16operation
     kwmap:
       min: -7.0
       max: 7.0
-  - name: torch.mul.9
+  - name: torch.mul.10
     op: torch.mul
     inputs:
       - tensor:
@@ -1711,7 +1629,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.702
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks:
       - bf16operation
@@ -1726,10 +1644,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks: bf16operation
-  - name: torch.mul.10
+  - name: torch.mul.11
     op: torch.mul
     inputs:
       - tensor:
@@ -1746,7 +1664,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks: bf16operation
   - name: torch.add.7
@@ -1760,12 +1678,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L87 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
       gated_output = (up + 1) * glu'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.12
+  - name: torch.getitem.11
     op: torch.getitem
     inputs:
       - tensor:
@@ -1784,10 +1702,10 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L156 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L159 in batched_mm_experts_forward, code:
       selected_weights = self.down_proj[expert_ids]'
     marks: bf16operation
-  - name: torch.getitem.13
+  - name: torch.getitem.12
     op: torch.getitem
     inputs:
       - tensor:
@@ -1806,7 +1724,7 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L157 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L160 in batched_mm_experts_forward, code:
       selected_biases = self.down_proj_bias[expert_ids] if self.has_bias else None'
     marks: bf16operation
   - name: torch.bmm.2
@@ -1826,7 +1744,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks: bf16operation
   - name: torch.squeeze.2
@@ -1840,7 +1758,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -1862,7 +1780,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
     marks: bf16operation
   - name: torch.unsqueeze.3
     op: torch.unsqueeze
@@ -1875,12 +1793,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L165 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L175 in batched_mm_experts_forward, code:
       weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.11
+  - name: torch.mul.12
     op: torch.mul
     inputs:
       - tensor:
@@ -1897,7 +1815,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L165 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L175 in batched_mm_experts_forward, code:
       weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)'
     marks: bf16operation
   - name: torch.Tensor.view.3
@@ -1913,7 +1831,7 @@ cases:
       - value: 11
       - value: 4
       - value: 2880
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L171 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L181 in batched_mm_experts_forward, code:
       final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)'
     marks:
       - bf16operation
@@ -1928,7 +1846,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L171 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L181 in batched_mm_experts_forward, code:
       final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)'
     marks: bf16operation
     kwmap:
@@ -1944,7 +1862,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L173 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L183 in batched_mm_experts_forward, code:
       return final_hidden_states.to(hidden_states.dtype)'
     marks:
       - bf16operation
@@ -1960,7 +1878,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 11, 2880)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L145 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L144 in forward, code: hidden_states
       = hidden_states.reshape(batch_size, sequence_length, hidden_dim)'
     marks:
       - bf16operation
@@ -1969,7 +1887,7 @@ cases:
     op: torch.zeros
     inputs:
       - value: (1, 8, 2048, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code: self.keys
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code: self.keys
       = torch.zeros('
     marks: constant
     kwmap:
@@ -2003,7 +1921,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -2036,12 +1954,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L481 in update, code: self.values.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L487 in update, code: self.values.index_copy_(2,
       cache_position, value_states)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.14
+  - name: torch.getitem.13
     op: torch.getitem
     inputs:
       - tensor:
@@ -2052,12 +1970,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(None, None, None), None, slice(None, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L211 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L203 in repeat_kv, code:
       hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.Tensor.expand.4
+  - name: torch.Tensor.expand.3
     op: torch.Tensor.expand
     inputs:
       - tensor:
@@ -2072,7 +1990,7 @@ cases:
       - value: 8
       - value: 2048
       - value: 64
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L211 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L203 in repeat_kv, code:
       hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
@@ -2088,12 +2006,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 64, 2048, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in repeat_kv, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L204 in repeat_kv, code:
       return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.6
+  - name: torch.transpose.5
     op: torch.transpose
     inputs:
       - tensor:
@@ -2105,12 +2023,12 @@ cases:
           init: rand
       - value: 2
       - value: 3
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.4
+  - name: torch.matmul.3
     op: torch.matmul
     inputs:
       - tensor:
@@ -2127,10 +2045,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks: bf16operation
-  - name: torch.mul.12
+  - name: torch.mul.13
     op: torch.mul
     inputs:
       - tensor:
@@ -2141,7 +2059,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 0.125
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
@@ -2163,7 +2081,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L241 in eager_attention_forward,
       code: attn_weights = attn_weights + attention_mask'
     marks: bf16operation
   - name: torch.cat.4
@@ -2182,7 +2100,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L244 in eager_attention_forward,
       code: combined_logits = torch.cat([attn_weights, sinks], dim=-1)'
     marks: bf16operation
     kwmap:
@@ -2197,7 +2115,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
     kwmap:
@@ -2220,7 +2138,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
   - name: torch.nn.functional.softmax.3
@@ -2233,13 +2151,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L258 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L250 in eager_attention_forward,
       code: probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)'
     marks: bf16operation
     kwmap:
       dim: -1
       dtype: torch.bfloat16
-  - name: torch.getitem.15
+  - name: torch.getitem.14
     op: torch.getitem
     inputs:
       - tensor:
@@ -2250,7 +2168,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, -1, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L259 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
       code: scores = probs[..., :-1]  # we drop the sink here'
     marks:
       - bf16operation
@@ -2265,7 +2183,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks: bf16operation
     kwmap:
@@ -2282,12 +2200,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.5
+  - name: torch.matmul.4
     op: torch.matmul
     inputs:
       - tensor:
@@ -2304,10 +2222,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L261 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L253 in eager_attention_forward,
       code: attn_output = torch.matmul(attn_weights, value_states)'
     marks: bf16operation
-  - name: torch.getitem.16
+  - name: torch.getitem.15
     op: torch.getitem
     inputs:
       - tensor:
@@ -2318,8 +2236,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L657 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -2340,9 +2258,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L657 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L633 in forward, code: logits
+      = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant
@@ -2365,17 +2284,18 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: 199999
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L459 in forward, code: inputs_embeds
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L451 in forward, code: inputs_embeds
       = self.embed_tokens(input_ids)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.17
+  - name: torch.getitem.16
     op: torch.getitem
     inputs:
       - tensor:
@@ -2387,11 +2307,11 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L191 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
-  - name: torch.float.4
+  - name: torch.float.2
     op: torch.float
     inputs:
       - tensor:
@@ -2403,10 +2323,10 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L191 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
-  - name: torch.float.5
-    op: torch.float
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.mul.14
+    op: torch.mul
     inputs:
       - tensor:
           shape: [1, 1, 1]
@@ -2415,60 +2335,30 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.matmul.6
-    op: torch.matmul
-    inputs:
       - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-      - tensor:
-          shape: [1, 1, 1]
-          stride: [1, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.7
-    op: torch.transpose
-    inputs:
-      - tensor:
-          shape: [1, 32, 1]
-          stride: [32, 1, 1]
+          shape: [32]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L195 in forward, code: freqs
-      = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L187 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cos.2
     op: torch.cos
     inputs:
       - tensor:
           shape: [1, 1, 32]
-          stride: [32, 1, 1]
+          stride: [32, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L197 in forward, code: cos
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L189 in forward, code: cos
       = emb.cos() * self.attention_scaling'
     marks: fp32operation
-  - name: torch.mul.13
+  - name: torch.mul.15
     op: torch.mul
     inputs:
       - tensor:
@@ -2479,7 +2369,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.3465735902799727
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L197 in forward, code: cos
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L189 in forward, code: cos
       = emb.cos() * self.attention_scaling'
     marks:
       - fp32operation
@@ -2489,12 +2379,12 @@ cases:
     inputs:
       - tensor:
           shape: [1, 1, 32]
-          stride: [32, 1, 1]
+          stride: [32, 32, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L198 in forward, code: sin
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L190 in forward, code: sin
       = emb.sin() * self.attention_scaling'
     marks: fp32operation
   - name: torch.to.9
@@ -2508,7 +2398,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L200 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L192 in forward, code: return
       cos.to(x.dtype), sin.to(x.dtype)'
     marks:
       - fp32operation
@@ -2524,7 +2414,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.float32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L58 in forward, code: hidden_states
       = hidden_states.to(torch.float32)'
     marks:
       - bf16operation
@@ -2540,7 +2430,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -2556,7 +2446,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L59 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -2574,7 +2464,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-05
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks:
       - fp32operation
@@ -2589,10 +2479,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.14
+  - name: torch.mul.16
     op: torch.mul
     inputs:
       - tensor:
@@ -2609,10 +2499,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L60 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.15
+  - name: torch.mul.17
     op: torch.mul
     inputs:
       - tensor:
@@ -2629,7 +2519,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L62 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: return
       (self.weight * hidden_states).to(input_dtype)  # main diff with Llama'
     marks:
       - fp32operation
@@ -2645,7 +2535,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L62 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61 in forward, code: return
       (self.weight * hidden_states).to(input_dtype)  # main diff with Llama'
     marks:
       - fp32operation
@@ -2667,6 +2557,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [4096]
           stride: [1]
@@ -2674,7 +2565,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks: bf16operation
   - name: torch.Tensor.view.4
@@ -2688,12 +2579,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.8
+  - name: torch.transpose.6
     op: torch.transpose
     inputs:
       - tensor:
@@ -2705,7 +2596,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L306 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L298 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -2727,6 +2618,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [512]
           stride: [1]
@@ -2734,7 +2626,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks: bf16operation
   - name: torch.Tensor.view.5
@@ -2748,12 +2640,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 64)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.9
+  - name: torch.transpose.7
     op: torch.transpose
     inputs:
       - tensor:
@@ -2765,7 +2657,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L307 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L299 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -2781,7 +2673,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L228 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
@@ -2797,14 +2689,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.18
+  - name: torch.getitem.17
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -2821,12 +2713,12 @@ cases:
             device: cuda:0
             init: rand
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.16
+  - name: torch.mul.18
     op: torch.mul
     inputs:
       - tensor:
@@ -2843,10 +2735,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
-  - name: torch.mul.17
+  - name: torch.mul.19
     op: torch.mul
     inputs:
       - tensor:
@@ -2863,7 +2755,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.sub.5
@@ -2883,7 +2775,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.add.10
@@ -2903,7 +2795,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L222 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L214 in _apply_rotary_emb,
       code: second_ = second_half * cos + first_half * sin'
     marks: bf16operation
   - name: torch.cat.5
@@ -2922,7 +2814,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L223 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L215 in _apply_rotary_emb,
       code: return torch.cat((first_, second_), dim=-1)'
     marks:
       - bf16operation
@@ -2940,14 +2832,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.19
+  - name: torch.getitem.18
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -2964,12 +2856,12 @@ cases:
             device: cuda:0
             init: rand
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L220 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L212 in _apply_rotary_emb,
       code: first_half, second_half = torch.chunk(x, 2, dim=-1)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.18
+  - name: torch.mul.20
     op: torch.mul
     inputs:
       - tensor:
@@ -2986,10 +2878,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
-  - name: torch.mul.19
+  - name: torch.mul.21
     op: torch.mul
     inputs:
       - tensor:
@@ -3006,7 +2898,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.sub.6
@@ -3026,7 +2918,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L221 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L213 in _apply_rotary_emb,
       code: first_ = first_half * cos - second_half * sin'
     marks: bf16operation
   - name: torch.add.11
@@ -3046,7 +2938,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L222 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L214 in _apply_rotary_emb,
       code: second_ = second_half * cos + first_half * sin'
     marks: bf16operation
   - name: torch.cat.6
@@ -3065,7 +2957,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L223 in _apply_rotary_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L215 in _apply_rotary_emb,
       code: return torch.cat((first_, second_), dim=-1)'
     marks:
       - bf16operation
@@ -3093,7 +2985,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.index_copy_.5
     op: torch.index_copy_
@@ -3123,7 +3015,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L585 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L591 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -3156,12 +3048,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L586 in update, code: self.values.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L592 in update, code: self.values.index_copy_(2,
       cache_position, value_states)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.7
+  - name: torch.matmul.5
     op: torch.matmul
     inputs:
       - tensor:
@@ -3178,10 +3070,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks: bf16operation
-  - name: torch.mul.20
+  - name: torch.mul.22
     op: torch.mul
     inputs:
       - tensor:
@@ -3192,7 +3084,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 0.125
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
@@ -3214,7 +3106,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L241 in eager_attention_forward,
       code: attn_weights = attn_weights + attention_mask'
     marks: bf16operation
   - name: torch.cat.7
@@ -3233,7 +3125,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L244 in eager_attention_forward,
       code: combined_logits = torch.cat([attn_weights, sinks], dim=-1)'
     marks: bf16operation
     kwmap:
@@ -3248,13 +3140,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
     kwmap:
       dim: -1
       keepdim: true
-  - name: torch.getitem.20
+  - name: torch.getitem.19
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -3273,7 +3165,7 @@ cases:
             init_args:
               high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: constant
   - name: torch.sub.7
@@ -3293,7 +3185,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
   - name: torch.nn.functional.softmax.4
@@ -3306,13 +3198,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L258 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L250 in eager_attention_forward,
       code: probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)'
     marks: bf16operation
     kwmap:
       dim: -1
       dtype: torch.bfloat16
-  - name: torch.getitem.21
+  - name: torch.getitem.20
     op: torch.getitem
     inputs:
       - tensor:
@@ -3323,7 +3215,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, -1, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L259 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
       code: scores = probs[..., :-1]  # we drop the sink here'
     marks:
       - bf16operation
@@ -3338,7 +3230,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks: bf16operation
     kwmap:
@@ -3355,12 +3247,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.8
+  - name: torch.matmul.6
     op: torch.matmul
     inputs:
       - tensor:
@@ -3377,10 +3269,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L261 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L253 in eager_attention_forward,
       code: attn_output = torch.matmul(attn_weights, value_states)'
     marks: bf16operation
-  - name: torch.transpose.10
+  - name: torch.transpose.8
     op: torch.transpose
     inputs:
       - tensor:
@@ -3392,7 +3284,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L262 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L254 in eager_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -3407,7 +3299,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L262 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L254 in eager_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
   - name: torch.reshape.9
@@ -3421,7 +3313,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L333 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L325 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -3436,7 +3328,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L333 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L325 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.8
@@ -3456,6 +3348,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [2880]
           stride: [1]
@@ -3463,7 +3356,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L334 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L326 in forward, code: attn_output
       = self.o_proj(attn_output)'
     marks: bf16operation
   - name: torch.add.14
@@ -3483,7 +3376,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L369 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L361 in forward, code: hidden_states
       = residual + hidden_states'
     marks: bf16operation
   - name: torch.reshape.10
@@ -3497,7 +3390,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (-1, 2880)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L142 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L141 in forward, code: hidden_states
       = hidden_states.reshape(-1, hidden_dim)'
     marks:
       - bf16operation
@@ -3526,7 +3419,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_logits
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L126 in forward, code: router_logits
       = F.linear(hidden_states, self.weight, self.bias)  # (num_tokens, num_experts)'
     marks: bf16operation
   - name: torch.topk.2
@@ -3540,14 +3433,14 @@ cases:
           device: cuda:0
           init: rand
       - value: 4
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_top_value,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_top_value,
       router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (num_tokens, top_k)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.getitem.22
+  - name: torch.getitem.21
     op: torch.getitem
     inputs:
       - tensor_list:
@@ -3566,7 +3459,7 @@ cases:
             init_args:
               high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_top_value,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L127 in forward, code: router_top_value,
       router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (num_tokens, top_k)'
     marks: constant
   - name: torch.nn.functional.softmax.5
@@ -3579,7 +3472,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L129 in forward, code: router_scores
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L128 in forward, code: router_scores
       = torch.nn.functional.softmax(router_top_value, dim=1, dtype=router_top_value.dtype)'
     marks: bf16operation
     kwmap:
@@ -3596,7 +3489,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 4
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L124 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L124 in batched_mm_experts_forward, code:
       selected_hidden_states = hidden_states.repeat_interleave(num_top_k, dim=0)'
     marks:
       - bf16operation
@@ -3614,7 +3507,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (-1,)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L125 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L125 in batched_mm_experts_forward, code:
       sample_weights = top_k_weights.reshape(-1)  # (S,)'
     marks:
       - bf16operation
@@ -3632,27 +3525,10 @@ cases:
           init_args:
             high: 1000
       - value: (-1,)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L126 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L126 in batched_mm_experts_forward, code:
       expert_ids = top_k_index.reshape(-1)  # (S,)'
     marks: constant
-  - name: torch.clamp.4
-    op: torch.clamp
-    inputs:
-      - tensor:
-          shape: [4]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - value: 0
-      - value: 31
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L132 in batched_mm_experts_forward, code:
-      expert_ids = expert_ids.clamp(0, self.num_experts - 1)'
-    marks: constant
-  - name: torch.getitem.23
+  - name: torch.getitem.22
     op: torch.getitem
     inputs:
       - tensor:
@@ -3671,10 +3547,10 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L136 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L139 in batched_mm_experts_forward, code:
       selected_weights = self.gate_up_proj[expert_ids]'
     marks: bf16operation
-  - name: torch.getitem.24
+  - name: torch.getitem.23
     op: torch.getitem
     inputs:
       - tensor:
@@ -3693,7 +3569,7 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L137 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L140 in batched_mm_experts_forward, code:
       selected_biases = self.gate_up_proj_bias[expert_ids] if self.has_bias else None'
     marks: bf16operation
   - name: torch.unsqueeze.5
@@ -3707,7 +3583,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -3729,7 +3605,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks: bf16operation
   - name: torch.squeeze.3
@@ -3743,7 +3619,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -3765,9 +3641,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
     marks: bf16operation
-  - name: torch.getitem.25
+  - name: torch.getitem.24
     op: torch.getitem
     inputs:
       - tensor:
@@ -3778,12 +3654,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, None, 2))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L83 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L82 in _apply_gate, code:
       gate, up = gate_up[..., ::2], gate_up[..., 1::2]'
     marks:
       - bf16operation
       - constant
-  - name: torch.clamp.5
+  - name: torch.clamp.3
     op: torch.clamp
     inputs:
       - tensor:
@@ -3793,13 +3669,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L84 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L83 in _apply_gate, code:
       gate = gate.clamp(min=None, max=self.limit)'
     marks: bf16operation
     kwmap:
       min: None
       max: 7.0
-  - name: torch.clamp.6
+  - name: torch.clamp.4
     op: torch.clamp
     inputs:
       - tensor:
@@ -3809,13 +3685,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L84 in _apply_gate, code:
       up = up.clamp(min=-self.limit, max=self.limit)'
     marks: bf16operation
     kwmap:
       min: -7.0
       max: 7.0
-  - name: torch.mul.21
+  - name: torch.mul.23
     op: torch.mul
     inputs:
       - tensor:
@@ -3826,7 +3702,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.702
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks:
       - bf16operation
@@ -3841,10 +3717,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks: bf16operation
-  - name: torch.mul.22
+  - name: torch.mul.24
     op: torch.mul
     inputs:
       - tensor:
@@ -3861,7 +3737,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L85 in _apply_gate, code:
       glu = gate * torch.sigmoid(gate * self.alpha)'
     marks: bf16operation
   - name: torch.add.15
@@ -3875,12 +3751,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L87 in _apply_gate, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L86 in _apply_gate, code:
       gated_output = (up + 1) * glu'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.26
+  - name: torch.getitem.25
     op: torch.getitem
     inputs:
       - tensor:
@@ -3899,10 +3775,10 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L156 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L159 in batched_mm_experts_forward, code:
       selected_weights = self.down_proj[expert_ids]'
     marks: bf16operation
-  - name: torch.getitem.27
+  - name: torch.getitem.26
     op: torch.getitem
     inputs:
       - tensor:
@@ -3921,7 +3797,7 @@ cases:
           init: randint
           init_args:
             high: 32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L157 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L160 in batched_mm_experts_forward, code:
       selected_biases = self.down_proj_bias[expert_ids] if self.has_bias else None'
     marks: bf16operation
   - name: torch.bmm.4
@@ -3941,7 +3817,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks: bf16operation
   - name: torch.squeeze.4
@@ -3955,7 +3831,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L101 in _batched_linear, code: out = torch.bmm(input.unsqueeze(1),
       weight).squeeze(1)'
     marks:
       - bf16operation
@@ -3977,7 +3853,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L107 in _batched_linear, code: out.add_(bias)'
     marks: bf16operation
   - name: torch.unsqueeze.6
     op: torch.unsqueeze
@@ -3990,12 +3866,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L165 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L175 in batched_mm_experts_forward, code:
       weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.23
+  - name: torch.mul.25
     op: torch.mul
     inputs:
       - tensor:
@@ -4012,7 +3888,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L165 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L175 in batched_mm_experts_forward, code:
       weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)'
     marks: bf16operation
   - name: torch.Tensor.view.6
@@ -4028,7 +3904,7 @@ cases:
       - value: 1
       - value: 4
       - value: 2880
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L171 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L181 in batched_mm_experts_forward, code:
       final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)'
     marks:
       - bf16operation
@@ -4043,7 +3919,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L171 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L181 in batched_mm_experts_forward, code:
       final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)'
     marks: bf16operation
     kwmap:
@@ -4059,7 +3935,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L173 in batched_mm_experts_forward, code:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/moe.py#L183 in batched_mm_experts_forward, code:
       return final_hidden_states.to(hidden_states.dtype)'
     marks:
       - bf16operation
@@ -4075,7 +3951,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, 2880)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L145 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L144 in forward, code: hidden_states
       = hidden_states.reshape(batch_size, sequence_length, hidden_dim)'
     marks:
       - bf16operation
@@ -4108,7 +3984,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -4141,12 +4017,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L481 in update, code: self.values.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L487 in update, code: self.values.index_copy_(2,
       cache_position, value_states)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.9
+  - name: torch.matmul.7
     op: torch.matmul
     inputs:
       - tensor:
@@ -4163,10 +4039,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks: bf16operation
-  - name: torch.mul.24
+  - name: torch.mul.26
     op: torch.mul
     inputs:
       - tensor:
@@ -4177,7 +4053,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 0.125
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L247 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L239 in eager_attention_forward,
       code: attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling'
     marks:
       - bf16operation
@@ -4199,7 +4075,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L241 in eager_attention_forward,
       code: attn_weights = attn_weights + attention_mask'
     marks: bf16operation
   - name: torch.cat.8
@@ -4218,7 +4094,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L244 in eager_attention_forward,
       code: combined_logits = torch.cat([attn_weights, sinks], dim=-1)'
     marks: bf16operation
     kwmap:
@@ -4233,7 +4109,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
     kwmap:
@@ -4256,7 +4132,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L257 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L249 in eager_attention_forward,
       code: combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values'
     marks: bf16operation
   - name: torch.nn.functional.softmax.6
@@ -4269,13 +4145,13 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L258 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L250 in eager_attention_forward,
       code: probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)'
     marks: bf16operation
     kwmap:
       dim: -1
       dtype: torch.bfloat16
-  - name: torch.getitem.28
+  - name: torch.getitem.27
     op: torch.getitem
     inputs:
       - tensor:
@@ -4286,7 +4162,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, -1, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L259 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L251 in eager_attention_forward,
       code: scores = probs[..., :-1]  # we drop the sink here'
     marks:
       - bf16operation
@@ -4301,7 +4177,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks: bf16operation
     kwmap:
@@ -4318,12 +4194,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L260 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L252 in eager_attention_forward,
       code: attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)'
     marks:
       - bf16operation
       - constant
-  - name: torch.matmul.10
+  - name: torch.matmul.8
     op: torch.matmul
     inputs:
       - tensor:
@@ -4340,10 +4216,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L261 in eager_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L253 in eager_attention_forward,
       code: attn_output = torch.matmul(attn_weights, value_states)'
     marks: bf16operation
-  - name: torch.getitem.29
+  - name: torch.getitem.28
     op: torch.getitem
     inputs:
       - tensor:
@@ -4354,8 +4230,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L657 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -4376,9 +4252,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L657 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L633 in forward, code: logits
+      = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant

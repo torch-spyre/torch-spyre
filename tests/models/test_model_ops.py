@@ -21,13 +21,21 @@ import torch
 import shared_config
 
 from .model_cases_loader import LoadedCase, case_key, load_all_cases
-from .runner import run_test, parse_dtype, make_SampleInput
+from .runner import (
+    has_device_options,
+    input_device_options,
+    make_SampleInput,
+    parse_dtype,
+    run_test,
+    to_test_device,
+)
 from .op_registry import OP_REGISTRY, OpAdapter
 
 from typing import Any, Dict, List, Optional, Tuple
 
 from torch.testing._internal.opinfo.core import (
     OpInfo,
+    SampleInput,
 )
 from torch.testing._internal.common_device_type import (
     ops,
@@ -146,6 +154,9 @@ class TestSpyreModelOps(TestCase):
         device_replace_disabled = bool(
             pytestconfig.getoption("--no-device-replace", default=False)
         )
+        ignore_device_options = bool(
+            pytestconfig.getoption("--ignore-device-options", default=False)
+        )
 
         method_name = self._testMethodName
 
@@ -233,7 +244,27 @@ class TestSpyreModelOps(TestCase):
             else:
                 return arg
 
-        test_sample = cpu_sample.transform(to_spyre)
+        if has_device_options(case) and not ignore_device_options:
+            # Some tensors ask for the model loader's upload layout, so move
+            # each one with its own device_options instead of a plain .to().
+            positional, kw_options = input_device_options(case)
+            cpu_positional = [cpu_sample.input, *cpu_sample.args]
+            test_positional = [
+                to_test_device(
+                    arg, test_device, positional[i] if i < len(positional) else None
+                )
+                for i, arg in enumerate(cpu_positional)
+            ]
+            test_sample = SampleInput(
+                test_positional[0],
+                args=tuple(test_positional[1:]),
+                kwargs={
+                    k: to_test_device(v, test_device, kw_options.get(k))
+                    for k, v in cpu_sample.kwargs.items()
+                },
+            )
+        else:
+            test_sample = cpu_sample.transform(to_spyre)
 
         # run target op
         try:
