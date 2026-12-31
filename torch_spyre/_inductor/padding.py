@@ -125,7 +125,6 @@ from torch_spyre._C import (
     get_elem_in_stick,
 )
 
-from . import config
 from .constants import (
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
@@ -2208,10 +2207,35 @@ def _nan_gives_any_boolean(op):
 
 
 def _user_values():
-    values = S.Reals
-    if config.padding_strict_mode:
-        values = values.union(FiniteSet(_NAN))
-    return values
+    """Values padding of unknown content can hold: any real, or NaN.
+
+    That is anything a tensor's valid elements can hold, which covers both
+    uninitialized memory and valid elements read into padding lanes.
+    """
+    return S.Reals.union(FiniteSet(_NAN))
+
+
+def _extends_k_past_read(op: Operation, dep, graph: GraphLowering) -> bool:
+    """Whether op is a matmul that reads dep as x past the K it was given.
+
+    Codegen rounds a matmul's K up to the stick boundary
+    (_extend_matmul_k_to_padded), so x's lanes from K to the boundary are read
+    and multiplied by y's zero rows.
+    """
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
+        return False
+    if op.data.reduction_type not in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
+        return False
+    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+    if len(reads) != 2:  # noqa: PLR2004
+        return False
+    x_dep, _ = identify_matmul_inputs(reads, next(iter(op.get_read_writes().writes)))
+    if x_dep.name != dep.name:
+        return False
+    k_val = op.data.reduction_ranges[0]
+    if not k_val.is_Integer:
+        return True
+    return compute_padding(int(k_val), graph.get_buffer(dep.name).get_dtype()) != 0
 
 
 class DomainRangeSolver(DefaultHandler):
@@ -2316,7 +2340,7 @@ class DomainRangeSolver(DefaultHandler):
                 if not v.is_subset(required_padding):
                     raise InvalidDomain(required_padding, reduction_type, arg_index)
             # Other reductions can leave anything in the output padding, NaN
-            # included in strict mode.
+            # included.
             return _user_values()
 
     def _unary_op(self, op, x0, image) -> Set:
@@ -2807,7 +2831,15 @@ class DomainRangeTracer(DomainRangeSolver):
             reads_valid_into_padding = is_sliced or (
                 self.buffer_range[dep.name] is EmptySet
             )
-            if padded and reads_valid_into_padding:
+            # A matmul reads x past K even when its own output is not padded:
+            # a slice of x that narrows the stick leaves the source's next
+            # columns in those lanes.
+            # TODO: like is_sliced, this also fires for a slice that does not
+            # narrow the stick, which only costs an unneeded mask.
+            matmul_reads_past_slice = is_sliced and _extends_k_past_read(
+                op, dep, self.graph
+            )
+            if (padded and reads_valid_into_padding) or matmul_reads_past_slice:
                 self.current_reads[dep.name] = self.current_reads[dep.name].union(
                     _user_values()
                 )
@@ -3503,9 +3535,7 @@ def _input_padding_range(layout: SpyreTensorLayout) -> Set:
     return _user_values()
 
 
-# The padding each kind of graph-input producer leaves, as a function so the
-# set is built per lookup: it depends on config.padding_strict_mode, which can
-# change after import.
+# The padding each kind of graph-input producer leaves.
 _ASSUMED_PADDING: dict[type, Callable[[], Set]] = {
     # Graph inputs (InputBuffer) are handled by _input_padding_range.
     # Each collective behaves a bit differently wrt. to padding,

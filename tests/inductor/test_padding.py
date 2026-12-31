@@ -696,10 +696,9 @@ class TestDomainRangeSolver(unittest.TestCase):
         self.assertSetEqual(self.s.to_dtype(FiniteSet(3), torch.float32), FiniteSet(3))
 
     def test_unknown_op_returns_user_values(self) -> None:
-        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
-            self.assertSetEqual(self.s._default("foo", (FiniteSet(0),), {}), S.Reals)
-        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
-            self.assertTrue(self.s._default("foo", (FiniteSet(0),), {}).has(_NAN))
+        self.assertSetEqual(
+            self.s._default("foo", (FiniteSet(0),), {}), padding._user_values()
+        )
 
     # -- domain checks ----------------------------------------------------------
 
@@ -766,7 +765,7 @@ class TestDomainRangeSolver(unittest.TestCase):
     def test_sum_reduction(self) -> None:
         self.assertSetEqual(
             self.s.reduction(torch.float16, torch.float16, "sum", FiniteSet(0)),
-            S.Reals,
+            padding._user_values(),
         )
         self.assertRaisesDomain(
             self.s.reduction,
@@ -800,7 +799,8 @@ class TestDomainRangeSolver(unittest.TestCase):
             domain=FiniteSet(pad),
         )
         self.assertSetEqual(
-            self.s.reduction(dtype, dtype, reduction_type, FiniteSet(pad)), S.Reals
+            self.s.reduction(dtype, dtype, reduction_type, FiniteSet(pad)),
+            padding._user_values(),
         )
 
     def test_batchmatmul_needs_one_zero_padded_operand(self) -> None:
@@ -831,7 +831,7 @@ _NAN_SET = FiniteSet(_NAN)
 
 
 class TestDomainRangeSolverNaN(unittest.TestCase):
-    """In strict mode the padding of unknown memory may hold NaN.
+    """The padding of unknown memory may hold NaN.
 
     NaN is a set element (padding._NAN) that pointwise ops propagate, that
     comparisons turn into either boolean, and that no domain admits.
@@ -843,9 +843,8 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
     def assertSetEqual(self, actual, expected) -> None:  # noqa: N802
         TestDomainRangeSolver.assertSetEqual(self, actual, expected)
 
-    def test_strict_mode_user_values_hold_nan(self) -> None:
-        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
-            values = padding._user_values()
+    def test_user_values_hold_nan(self) -> None:
+        values = padding._user_values()
         self.assertTrue(values.has(_NAN))
         self.assertTrue(values.is_superset(S.Reals))
 
@@ -858,24 +857,17 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
         op = UnlistedKernel.__new__(UnlistedKernel)
         op.name = "buf0"
         tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
-        for strict in (False, True):
-            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
-                with self.assertLogs(padding.logger, "WARNING"):
-                    tracer.handle_graph_input(op, padded=True)
-                self.assertSetEqual(tracer.buffer_range["buf0"], padding._user_values())
+        with self.assertLogs(padding.logger, "WARNING"):
+            tracer.handle_graph_input(op, padded=True)
+        self.assertSetEqual(tracer.buffer_range["buf0"], padding._user_values())
 
-    def test_strict_mode_applies_to_assumed_padding(self) -> None:
-        # The assumed padding of a fallback output follows the flag at trace
-        # time, not at import time.
+    def test_assumed_padding_holds_nan(self) -> None:
+        # The padding of a fallback output is unknown memory.
         op = SpyreEmptyFallback.__new__(SpyreEmptyFallback)
         op.name = "buf0"
         tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
-        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
-            tracer.handle_graph_input(op, padded=True)
+        tracer.handle_graph_input(op, padded=True)
         self.assertTrue(tracer.buffer_range["buf0"].has(_NAN))
-        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
-            tracer.handle_graph_input(op, padded=True)
-        self.assertSetEqual(tracer.buffer_range["buf0"], S.Reals)
 
     def test_nan_mixes_with_numbers(self) -> None:
         # S.NaN cannot share a set with numbers; the marker can.
@@ -990,14 +982,10 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
         # 1 / sqrt(x + eps) of a padding that can be negative.
         self.assertTrue(self.s.layernormscale(S.Reals, 1e-5).has(_NAN))
 
-    def test_strict_mode_reduction_output_padding_holds_nan(self) -> None:
+    def test_reduction_output_padding_holds_nan(self) -> None:
         # A non-matmul reduction leaves unknown values in its output padding.
-        for strict in (False, True):
-            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
-                result = self.s.reduction(
-                    torch.float16, torch.float16, "sum", FiniteSet(0)
-                )
-                self.assertSetEqual(result, padding._user_values())
+        result = self.s.reduction(torch.float16, torch.float16, "sum", FiniteSet(0))
+        self.assertTrue(result.has(_NAN))
 
     def test_nan_reaching_valid_data_raises(self) -> None:
         # Reductions, matmul and gathers would mix NaN into valid lanes.
@@ -1126,7 +1114,7 @@ class TestSetDtypeTracer(unittest.TestCase):
             lambda: ops.reduction(torch.float32, torch.float16, "sum", self._load("x")),
             {"x": (FiniteSet(0), torch.float16)},
         )
-        self.assertEqual(r, SetDtype(S.Reals, torch.float32))
+        self.assertEqual(r, SetDtype(padding._user_values(), torch.float32))
 
     def test_unknown_input_dtype_stays_unknown(self) -> None:
         tracer = SetDtypeTracer(_FixedLoadSolver({}))
@@ -2885,6 +2873,26 @@ class TestMatmulPaddingNaN(unittest.TestCase):
         result = compiled(a_spyre, b_spyre)
         expected = fn(a_cpu, b_cpu)
         self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+    def _check_slice_narrowing_the_stick(self, fn) -> None:
+        # The slice keeps whole sticks, so the dropped columns, NaN here,
+        # become the tail of x that the matmul reads past K.
+        full, half = full_half_stick(self.DTYPE)
+        src_cpu = torch.full((full, full), 0.5, dtype=self.DTYPE)
+        src_cpu[:, half:] = float("nan")
+        y_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(src_cpu.to("spyre"), y_cpu.to("spyre"))
+        self._assert_matches_cpu_and_has_no_nan(result, fn(src_cpu, y_cpu))
+
+    def test_view_of_a_slice_narrowing_the_stick(self) -> None:
+        half = full_half_stick(self.DTYPE)[1]
+        self._check_slice_narrowing_the_stick(lambda s, y: s[:, :half] @ y)
+
+    def test_copy_of_a_slice_narrowing_the_stick(self) -> None:
+        half = full_half_stick(self.DTYPE)[1]
+        self._check_slice_narrowing_the_stick(lambda s, y: s[:, :half].clone() @ y)
 
 
 @instantiate_parametrized_tests
