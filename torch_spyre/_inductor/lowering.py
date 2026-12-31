@@ -2259,6 +2259,25 @@ def _validate_reoffset_supported(layout, offset) -> None:
         )
 
 
+def _is_row_shaped(src, dst) -> bool:
+    """
+    Whether ``src`` has the same elements as ``dst`` in a different shape.
+
+    That is the row shape from ``_row_shaped_view`` (``[64, 8]`` for a ``[512]``
+    dst), which needs a reshape. Otherwise a size mismatch is a broadcast, which
+    needs ``expand``.
+    """
+    src_size, dst_size = list(src.get_size()), list(dst.get_size())
+    product = torch._inductor.utils.sympy_product
+    if product(src_size) != product(dst_size):
+        return False  # fewer elements (a broadcast)
+    if len(src_size) > len(dst_size):
+        return True  # more dims (a broadcast never removes dims)
+    tail = dst_size[len(dst_size) - len(src_size) :]
+    # A broadcast only grows size-1 dims, any other mismatch means a reshape.
+    return any(s != 1 and s != d for s, d in zip(src_size, tail))
+
+
 @register_spyre_lowering(torch.ops.spyre.copy_from_d2d, type_promotion_kind=None)
 def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # A sliced src/dst reaches us as a graph input whose storage_offset was
@@ -2288,6 +2307,11 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
             # order. TODO(#7288): drop the extra buffer and kernel once a staggered
             # cast into a fixed STANDARD layout is shuffled.
             src.realize()
+    if list(src.get_size()) != list(dst.get_size()) and _is_row_shaped(src, dst):
+        # src is the row shape of a flat view (_row_shaped_view).
+        # Flatten it here into a new buffer. It cannot be written straight
+        # into dst, because the flatten moves data between sticks.
+        src = clone(lowering.view(src, dst.get_size()))
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
         if src_off != 0:
