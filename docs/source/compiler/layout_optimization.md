@@ -158,9 +158,9 @@ are not identical layouts.
 
 Restickify runtime is broadly linear in tensor size, so the device size in bytes
 is used as the cost metric, scaled by a per-byte dtype weight
-(`RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT`): 1 for fp16, 2 for 32-bit formats
-(a 32-bit restickify takes 2 passes per stick, so it is 2x slower for the same
-number of bytes). Each input edge carries an `EdgeCostMap` that
+(`RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT`): 1 for 16-bit formats (fp16, int16),
+2 for 32-bit formats (a 32-bit restickify takes 2 passes per stick, so it is 2x
+slower for the same number of bytes). Each input edge carries an `EdgeCostMap` that
 lazily computes the cost of pairing a producer's candidate STL with a
 consumer's candidate STL. The result is one of three values:
 

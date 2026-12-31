@@ -4311,7 +4311,7 @@ def spyre_sin(input: torch.Tensor) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.bitwise_not])
 def bitwise_not(input: torch.Tensor) -> torch.Tensor:
-    """``~x``: bool takes ``logical_not``; int32 lowers to the native op."""
+    """``~x``: bool takes ``logical_not``; int32 and int16 lower to the native op."""
     if input.dtype is torch.bool:
         return torch.logical_not(input)
     return NotImplemented
@@ -4327,7 +4327,7 @@ def _both_bool(input1, input2) -> bool:
 
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
 def bitwise_and(input1: torch.Tensor, input2) -> torch.Tensor:
-    """``x & y``: bool takes ``logical_and``; int32 lowers to the native op."""
+    """``x & y``: bool takes ``logical_and``; int32 and int16 lower to the native op."""
     if _both_bool(input1, input2):
         return torch.ops.aten.logical_and(input1, input2)
     return NotImplemented
@@ -4335,7 +4335,7 @@ def bitwise_and(input1: torch.Tensor, input2) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.bitwise_or])
 def bitwise_or(input1: torch.Tensor, input2) -> torch.Tensor:
-    """``x | y``: bool takes ``logical_or``; int32 lowers to the native op."""
+    """``x | y``: bool takes ``logical_or``; int32 and int16 lower to the native op."""
     if _both_bool(input1, input2):
         return torch.ops.aten.logical_or(input1, input2)
     return NotImplemented
@@ -4349,23 +4349,22 @@ def bitwise_xor(input1: torch.Tensor, input2) -> torch.Tensor:
     return NotImplemented
 
 
-# Lane widths of the integer dtypes a device shift serves; float32 data takes them
-# through a view as int32.
-_SHIFT_LANE_BITS = {torch.int32: 32}
+# Lane widths of the integer dtypes a device shift serves; float data takes them
+# through a view as int32 or int16.
+_SHIFT_LANE_BITS = {torch.int32: 32, torch.int16: 16}
 
 
 def _device_shift(op: str, input: torch.Tensor, other) -> Optional[tuple[int, int]]:
     """``(amount, lane_bits)`` of a shift that runs on device, or None to leave it.
 
-    Host tensors keep the stock path. On device, int32 shifts by a Python int are
-    served: the amount becomes an instruction immediate.
+    Host tensors keep the stock path. On device, int32 and int16 shifts by a
+    Python int are served: the amount becomes an instruction immediate.
     """
     if input.device.type != DEVICE_NAME:
         return None
     if input.dtype not in _SHIFT_LANE_BITS:
         # TODO: int64 lives in 32-bit words on device, so a left shift would drop
-        # bits torch keeps; 8-bit integers have no device shift; int16 waits on
-        # the backend compiler's SENINT16 support.
+        # bits torch keeps; 8-bit integers have no device shift.
         raise Unsupported(f"{op} on {input.dtype}")
     if isinstance(other, bool) or not isinstance(other, int):
         # TODO: a tensor amount (the .Tensor overloads lower to the op handler,
@@ -4378,14 +4377,13 @@ def _device_shift(op: str, input: torch.Tensor, other) -> Optional[tuple[int, in
     [torch.ops.aten.bitwise_left_shift.Tensor_Scalar, torch.ops.aten.__lshift__.Scalar]
 )
 def bitwise_left_shift_by_constant(input: torch.Tensor, other) -> torch.Tensor:
-    """``x << k`` on int32: torch gives 0 for ``k`` outside the lane width."""
+    """``x << k`` on int32 or int16: torch gives 0 for ``k`` outside the lane width."""
     shift = _device_shift("bitwise_left_shift", input, other)
     if shift is None:
         return NotImplemented
     amount, lane_bits = shift
     if not 0 <= amount < lane_bits:
-        # x ^ x rather than zeros_like: it needs no constant fill.
-        return torch.bitwise_xor(input, input)
+        return torch.zeros_like(input)
     return torch.ops.spyre.shift_left(input, amount)
 
 
@@ -4396,7 +4394,7 @@ def bitwise_left_shift_by_constant(input: torch.Tensor, other) -> torch.Tensor:
     ]
 )
 def bitwise_right_shift_by_constant(input: torch.Tensor, other) -> torch.Tensor:
-    """``x >> k`` on int32, sign-filling.
+    """``x >> k`` on int32 or int16, sign-filling.
 
     torch fills with the sign for ``k`` outside the lane width, as a shift by one
     less than the width does.

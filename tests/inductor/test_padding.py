@@ -52,7 +52,12 @@ from torch.testing._internal.common_utils import (
 )
 
 
-from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
+from torch_spyre._C import (
+    DataFormats,
+    encode_constant,
+    get_elem_in_stick,
+    SpyreTensorLayout,
+)
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import nonstick_dim_order, padding, passes
 from torch_spyre._inductor.codegen import superdsc
@@ -695,6 +700,52 @@ class TestDomainRangeSolver(unittest.TestCase):
         self.assertSubset(_NON_NEG, self.s.layernormscale(S.Reals, 1e-5))
         self.assertSetEqual(self.s.to_dtype(FiniteSet(3), torch.float32), FiniteSet(3))
 
+    def test_to_dtype_bitcast_reads_known_bits_as_the_new_dtype(self) -> None:
+        one_bits = 0x3F800000  # 1.0 in float32
+        self.assertSetEqual(
+            self.s.to_dtype_bitcast(FiniteSet(0, one_bits), torch.float32, torch.int32),
+            FiniteSet(0.0, 1.0),
+        )
+        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
+            self.assertSetEqual(
+                self.s.to_dtype_bitcast(S.Reals, torch.float32, torch.int32),
+                S.Reals,
+            )
+
+    def test_to_dtype_bitcast_of_nan_bits_is_nan(self) -> None:
+        self.assertSetEqual(
+            self.s.to_dtype_bitcast(FiniteSet(0x7FC00000), torch.float32, torch.int32),
+            FiniteSet(_NAN),
+        )
+
+    def test_to_dtype_bitcast_of_a_value_int32_cannot_hold_is_unknown(self) -> None:
+        # The device result for such a value depends on the op that produced it.
+        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
+            for value in (2**32 + 5, -(2**31) - 1, 2.5):
+                self.assertSetEqual(
+                    self.s.to_dtype_bitcast(
+                        FiniteSet(value), torch.float32, torch.int32
+                    ),
+                    S.Reals,
+                )
+            self.assertSetEqual(
+                self.s.to_dtype_bitcast(FiniteSet(0.1), torch.int32, torch.float32),
+                S.Reals,
+            )
+
+    def test_to_dtype_bitcast_reads_float16_bits_as_dlfloat16(self) -> None:
+        # The device holds float16 as DLFloat16, whose 1.0 is not IEEE 0x3C00.
+        one_bits = encode_constant(1.0, DataFormats.SEN169_FP16)
+        self.assertNotEqual(one_bits, 0x3C00)
+        self.assertSetEqual(
+            self.s.to_dtype_bitcast(FiniteSet(0, one_bits), torch.float16, torch.int16),
+            FiniteSet(0.0, 1.0),
+        )
+        self.assertSetEqual(
+            self.s.to_dtype_bitcast(FiniteSet(1.0), torch.int16, torch.float16),
+            FiniteSet(one_bits),
+        )
+
     def test_unknown_op_returns_user_values(self) -> None:
         with patch("torch_spyre._inductor.config.padding_strict_mode", False):
             self.assertSetEqual(self.s._default("foo", (FiniteSet(0),), {}), S.Reals)
@@ -1324,6 +1375,33 @@ class TestArgNameToIndexTracer(unittest.TestCase):
             self._trace(
                 lambda: ops.truediv(
                     self._load("a"), ops.to_dtype(self._load("b"), torch.float16)
+                )
+            )
+
+    def test_view_of_a_load_is_that_operand(self) -> None:
+        # A same-width view reads the buffer's bits as another dtype: max
+        # still blames the viewed buffer.
+        self.assertEqual(
+            self._trace(
+                lambda: ops.reduction(
+                    torch.float32,
+                    torch.float32,
+                    "max",
+                    ops.to_dtype_bitcast(self._load("a"), torch.float32, torch.int32),
+                )
+            ),
+            ["a"],
+        )
+
+    def test_view_between_widths_is_refused(self) -> None:
+        # TODO: remove when _device_bits models views between widths.
+        with self.assertRaisesRegex(Unsupported, "padding inference through a view"):
+            self._trace(
+                lambda: ops.reduction(
+                    torch.float16,
+                    torch.float16,
+                    "max",
+                    ops.to_dtype_bitcast(self._load("a"), torch.float16, torch.int32),
                 )
             )
 
@@ -2557,6 +2635,77 @@ class TestCoordinateMasking(unittest.TestCase):
             :, shape[-1] :
         ]
         assert (exposed_padding == 0).all().item()
+
+    @parametrize("reduction", ["amax", "amin", "sum"])
+    @parametrize("width", [200, 1000])
+    def test_reduction_over_a_same_width_view(self, reduction, width) -> None:
+        # int32 data read as float32: the pad is the reduction's identity in
+        # float32, held in the int32 buffer as its bits. All-negative values
+        # for amax and all-positive for amin make any other pad win.
+        values = torch.rand(64, width) + 1
+        if reduction == "amax":
+            values = -values
+        bits = values.view(torch.int32)
+
+        def fn(a):
+            return getattr(a.view(torch.float32), reduction)(dim=-1)
+
+        torch.compiler.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(bits.to("spyre")).cpu()
+        if reduction == "sum":
+            # float32 accumulation differs from the host's order.
+            torch.testing.assert_close(result, fn(bits), rtol=1e-4, atol=1e-3)
+        else:
+            assert torch.equal(result, fn(bits))
+
+    @parametrize("op", ["log", "reciprocal", "rsqrt", "exp", "div"])
+    @parametrize("width", [200, 1000])
+    def test_pointwise_over_a_same_width_view(self, op, width) -> None:
+        # Each op has a padding domain (log > 0, a nonzero divisor, ...), so its
+        # float32 view of int32 data is masked like a float32 input.
+        values = torch.rand(64, width) + 1
+        dividend = torch.rand(64, width) + 1
+        bits = values.view(torch.int32)
+
+        def fn(a, x):
+            viewed = a.view(torch.float32)
+            return x / viewed if op == "div" else getattr(torch, op)(viewed)
+
+        torch.compiler.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(bits.to("spyre"), dividend.to("spyre")).cpu()
+        # The device's float32 exp is about 1e-3 off the host's, with or
+        # without a view.
+        rtol = 1e-3 if op == "exp" else 1e-5
+        torch.testing.assert_close(result, fn(bits, dividend), rtol=rtol, atol=1e-6)
+
+    @parametrize("reduction", ["amax", "amin", "sum"])
+    def test_reduction_over_a_float16_view(self, reduction) -> None:
+        # int16 data read as float16: the device reads DLFloat16, so the int16
+        # buffer holds each value's DLFloat16 bits, and the pad is held the same
+        # way. Small integers are exact in DLFloat16 and in its sums.
+        values = torch.randint(0, 4, (64, 200)).to(torch.float32)
+        if reduction != "sum":
+            values = values + 1
+        if reduction == "amax":
+            values = -values
+        bits = (
+            torch.tensor(
+                [encode_constant(v, DataFormats.SEN169_FP16) for v in values.flatten()],
+                dtype=torch.int32,
+            )
+            .to(torch.int16)
+            .reshape(values.shape)
+        )
+
+        def fn(a):
+            return getattr(a.view(torch.float16), reduction)(dim=-1)
+
+        torch.compiler.reset()
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(bits.to("spyre")).cpu()
+        assert torch.equal(result, getattr(values, reduction)(dim=-1).half())
 
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("broadcast", ["divisor", "dividend"])

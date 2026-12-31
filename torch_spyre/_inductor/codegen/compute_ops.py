@@ -207,7 +207,10 @@ def num_bytes(df: DataFormats) -> int:
 
 
 # The back end reads a shift's shiftAmount as a float of the lane width.
-_SHIFT_AMOUNT_FORMATS = {DataFormats.IEEE_INT32: DataFormats.IEEE_FP32}
+_SHIFT_AMOUNT_FORMATS = {
+    DataFormats.IEEE_INT32: DataFormats.IEEE_FP32,
+    DataFormats.SENINT16: DataFormats.SEN169_FP16,
+}
 
 
 def _constant_format(opfunc: str, data_format: DataFormats) -> DataFormats:

@@ -259,10 +259,9 @@ _RAW_BITS_FORMATS = {
     torch.float16: DataFormats.SEN169_FP16,
     torch.int16: DataFormats.SENINT16,
 }
-# TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
-# backend compiler's SENINT16 restickify and identity; until then they raise.
 _LANE_BITS = {
     DataFormats.IEEE_INT32: 32,
+    DataFormats.SENINT16: 16,
 }
 
 
@@ -272,13 +271,15 @@ def _i16_to_fp32_format(is_input: bool) -> DataFormats:
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
-    """Refuse a bitwise op unless every operand is held as int32 on the device.
+    """Refuse a bitwise op unless its operands are integers of one lane width.
 
-    The back end binds every operand in the op's own format. fp32 data reaches a
-    bitwise op through an int32 view, which reads it as ``IEEE_INT32``; an
-    fp32-held int32 index (``is_fp32_held_index``) is int32 on the host but fp32
-    on the device, so its bits are a float's and it is refused. bool takes the
-    logical ops in the decompositions.
+    The back end binds every operand in the op's own format. Float data reaches
+    a bitwise op through an integer view of its width, which reads it as
+    ``IEEE_INT32`` or ``SENINT16``; an int16 view of fp16 data works on DLFloat16
+    bit patterns, which differ from the IEEE fp16 bits a host view would see. A
+    tensor held in a float format under another dtype is refused: an fp32-held
+    int32 index (``is_fp32_held_index``) has a float's bits, and bool, held as
+    fp16, takes the logical ops in the decompositions.
     """
     # A Python scalar operand (x & 0x7FFFFFFF) arrives as a TensorAccess too:
     # split_multi_ops materializes the constant as a 0-dim buffer before codegen.
@@ -295,8 +296,7 @@ def _require_bitwise_operands(op: str, *operands: RValue) -> None:
         )
     widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
     if None in widths or len(widths) != 1:
-        # TODO: 8-bit integers and mixed formats have no device bitwise op;
-        # 16-bit lanes wait on SENINT16 support (see _LANE_BITS).
+        # TODO: 8-bit integers and mixed formats have no device bitwise op.
         raise Unsupported(f"{op} on operands of formats {[str(k) for k in kinds]}")
 
 
