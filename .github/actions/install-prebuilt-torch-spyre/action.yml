@@ -27,10 +27,45 @@ inputs:
     description: Token used to look up the artifact when run_id is set
     required: false
     default: ''
+  expected_rpm_fingerprint:
+    description: >-
+      RPM-stack fingerprint (gather-runner-info's rpm_fingerprint output) of
+      the runner the wheel was BUILT on. When non-empty, this action first
+      verifies this job's runner has the same fingerprint and fails fast on
+      mismatch. Empty (default) skips the check. Guards against a floating
+      runner image tag being republished between the build and this job:
+      the wheel's _C.so is compiled against the build image's headers
+      (deeptools et al.) but loads the runtime libraries of THIS image, and
+      a layout change between the two segfaults every kernel launch.
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
+    - name: Fail fast when the runner image differs from the wheel-build image
+      if: ${{ inputs.expected_rpm_fingerprint != '' }}
+      shell: bash
+      env:
+        EXPECTED_RPM_FINGERPRINT: ${{ inputs.expected_rpm_fingerprint }}
+      run: |
+        set -uo pipefail
+        if [[ ! -f "$HOME/installed_rpms.txt" ]]; then
+          # No manifest on this image: cannot verify. A manifest-less image
+          # never produced a fingerprint either, so absence is not proof of
+          # skew. Warn and continue.
+          echo "::warning::$HOME/installed_rpms.txt absent; cannot verify" \
+            "that this runner matches the wheel-build image."
+          exit 0
+        fi
+        ACTUAL="$(sort "$HOME/installed_rpms.txt" | sha256sum | cut -d' ' -f1)"
+        echo "wheel-build image RPM fingerprint: $EXPECTED_RPM_FINGERPRINT"
+        echo "this runner's RPM fingerprint:     $ACTUAL"
+        if [[ "$ACTUAL" != "$EXPECTED_RPM_FINGERPRINT" ]]; then
+          echo "::error::Runner image differs from the image the torch-spyre wheel was built on (RPM fingerprints above). The floating runner image tag was likely republished between the build job and this job, so the wheel's compiled _C.so does not match this image's runtime libraries. Do NOT 're-run failed jobs' (it reuses the old wheel); re-run the FULL workflow or push a new commit." >&2
+          exit 1
+        fi
+
     - name: Install uv
       uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       with:

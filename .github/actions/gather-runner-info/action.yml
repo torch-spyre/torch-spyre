@@ -26,10 +26,23 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  rpm_fingerprint:
+    description: |
+      sha256 of the sorted $HOME/installed_rpms.txt manifest baked into the
+      runner image. Identifies the image's RPM stack (deeptools, flex,
+      senlib, ...). Empty when the manifest is absent. Consumed by
+      install-prebuilt-torch-spyre to fail fast when the image a wheel was
+      built on differs from the image a test runs on (a floating
+      spyre-backend:amd64-dev tag resolves per pod, so pods created around
+      a republish can disagree; see PR for the 17 Dec 2026 segfaults).
+    value: ${{ steps.info.outputs.rpm_fingerprint }}
+
 runs:
   using: composite
   steps:
     - name: Gather runner info
+      id: info
       shell: bash
       env:
         VERBOSE: ${{ inputs.verbose }}
@@ -108,6 +121,17 @@ runs:
         ls -la "$HOME"
         ls -la "$HOME/installed_rpms.txt"
         cat "$HOME/installed_rpms.txt"
+        # Fingerprint of the image's RPM stack. -z | sha256sum, not the file
+        # bytes: the manifest order is not guaranteed stable across image
+        # builds. Guarded: an image without the manifest still gets the
+        # diagnostics above, just no fingerprint.
+        if [[ -f "$HOME/installed_rpms.txt" ]]; then
+          RPM_FINGERPRINT="$(sort "$HOME/installed_rpms.txt" | sha256sum | cut -d' ' -f1)"
+        else
+          RPM_FINGERPRINT=""
+        fi
+        echo "RPM_FINGERPRINT ${RPM_FINGERPRINT:-<none>}"
+        echo "rpm_fingerprint=${RPM_FINGERPRINT}" >> "$GITHUB_OUTPUT"
         echo "---------------------------------"
         python3 --version
         python3 -c 'import sys; print(sys.path)'
