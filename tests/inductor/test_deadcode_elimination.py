@@ -41,7 +41,7 @@ from torch_spyre._inductor import deadcode_elimination as dce_module
 from torch_spyre._inductor.ir import AllGatherKernel, AllReduceKernel, WaitKernel
 from torch_spyre._inductor.wsr import for_each_tile_lowering
 from torch_spyre._inductor.deadcode_elimination import deadcode_elimination
-from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.loop_node import flat_view, resolve_ordering_deps
 
 _c10d = torch.ops._c10d_functional
 
@@ -293,17 +293,46 @@ class TestDanglingOrderingDepIsPruned(unittest.TestCase):
         V.graph.get_output_names = lambda: ["live"]
 
     def test_weak_ordering_dep_on_removed_buffer_is_pruned(self):
-        """The removed name goes; a surviving op's buffer and an input stay."""
+        """A removed buffer resolves through its reads; live deps stay."""
         V.graph.additional_buffer_deps["live"] = OrderedSet(
             ["dead_empty", "producer", "in_producer"]
         )
 
         deadcode_elimination(V.graph)
+        resolve_ordering_deps(V.graph)
 
         self.assertIn("dead_empty", V.graph.removed_buffers, "fixture drifted")
         self.assertEqual(
             list(V.graph.additional_buffer_deps["live"]),
-            ["producer", "in_producer"],
+            ["in_dead_empty", "producer", "in_producer"],
+        )
+
+    def test_weak_ordering_dep_on_readless_removed_buffer_is_dropped(self):
+        """A dead op with no reads drops out of the table at resolution."""
+        dead_const = ComputedBuffer(
+            name="dead_readless",
+            layout=FixedLayout(torch.device("cpu"), torch.float32, [8], None),
+            data=Pointwise.create(
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                inner_fn=lambda index: 0.0,
+                ranges=[8],
+            ).data.data,
+        )
+        dead_const.operation_name = "dead_readless"
+        V.graph.name_to_buffer["dead_readless"] = dead_const
+        V.graph.operations.insert(0, dead_const)
+        V.graph.additional_buffer_deps["live"] = OrderedSet(
+            ["dead_readless", "producer"]
+        )
+
+        deadcode_elimination(V.graph)
+        resolve_ordering_deps(V.graph)
+
+        self.assertIn("dead_readless", V.graph.removed_buffers, "fixture drifted")
+        self.assertEqual(
+            list(V.graph.additional_buffer_deps["live"]),
+            ["producer"],
         )
 
 

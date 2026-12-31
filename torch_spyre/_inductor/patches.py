@@ -523,6 +523,7 @@ def enable_spyre_context(
         CustomPreSchedulingPasses,
     )
     from torch_spyre._inductor import timing_recorder
+    from torch_spyre._inductor.loop_node import resolve_ordering_deps
     from torch_spyre._inductor.loop_scheduler import (
         loop_scheduler_patches_for_compile,
     )
@@ -582,6 +583,7 @@ def enable_spyre_context(
             if gm is not None and "__spyre_dim_hints" in gm.meta:
                 recover_spyre_hints(self.graph)
             _pre_scheduling_pass(self)
+            resolve_ordering_deps(self)
             setattr(self, "_spyre_pre_scheduling_complete", True)
         # Upstream scheduler construction, which the pre-scheduling pipeline runs
         # immediately before. Timed separately so the two are not conflated.

@@ -79,7 +79,7 @@ from ..loop_node import (
     all_ops,
     flat_view,
     insert_before,
-    remove_op,
+    remove_buffer_op,
     remove_ops,
     replace_with_ops,
 )
@@ -1326,8 +1326,11 @@ def elide_forwarded_carry_copies(graph: GraphLowering) -> None:
             continue
         _repoint_refs_to_buffer(graph, op.get_name(), source)
         _repoint_direct_references(flat_view(graph.operations), op, source)
-        remove_op(graph.operations, op)
-        graph.removed_buffers.add(op.get_name())
+        # The nested carry's update (``source``) takes over the forwarded copy's
+        # ordering deps. Because ``source`` runs earlier than ``op``,
+        # ``resolve_ordering_deps`` raises if a moved dep would make ``source``
+        # depend on one of its own readers.
+        remove_buffer_op(graph, op, taken_over_by=source)
         # Normally the inner declaration already owns this storage. Keep it
         # that way if a later forwarding declaration was the last writer.
         if getattr(storage, "_loop_carry_record", None) is record:

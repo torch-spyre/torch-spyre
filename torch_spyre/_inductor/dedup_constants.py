@@ -23,7 +23,12 @@ from torch._inductor.virtualized import V
 from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
+from .loop_node import (
+    OpsView,
+    flat_view,
+    hoist_to_front,
+    remove_buffer_op,
+)
 from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
 from .provenance import merge_provenance
 
@@ -170,17 +175,18 @@ def _drop_constant(
     """Remove a duplicate constant from the graph and update bookkeeping."""
     D = dup.get_name()
     C = canonical.get_name()
-    op_name = dup.get_operation_name()
     merge_provenance(
         [canonical, dup],
         canonical,
         pass_name="dedup_and_promote_constants",
         reason="duplicate constant",
     )
-    remove_op(operations, dup)
-    V.graph.removed_buffers.add(D)
-    V.graph.name_to_buffer.pop(D, None)
-    V.graph.name_to_op.pop(op_name, None)
+    remove_buffer_op(
+        V.graph,
+        dup,
+        pop_name_to_buffer=True,
+        pop_name_to_op=True,
+    )
     # Merge the duplicate's users into the canonical's user list so that passes
     # which iterate name_to_users (e.g. scratchpad planning) see the full set.
     extra_users = V.graph.name_to_users.pop(D, [])
