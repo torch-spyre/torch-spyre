@@ -184,6 +184,32 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
+  # Docs-only check, same composite action torch_spyre_tests.yaml uses. A
+  # dispatch passes the ref under test, so the action compares main...ref:
+  # when everything that ref adds is a doc path, no test job runs and the
+  # result gate below reports the skip as a pass. A dispatch without a ref
+  # (or testing main itself) always runs the tests.
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Detect changed files
+    runs-on: ubuntu-latest
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Check which paths changed
+        id: filter
+        uses: ./.github/actions/detect-doc-only-change
+        with:
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+
+  # ---------------------------------------------------------------------------
   # Run the test matrix, defaulting to the integration subset -- same
   # default as the "run-tests" job in torch_spyre_tests.yaml. Callers can
   # still request test_type=regression for complete coverage. Tier names
@@ -192,7 +218,8 @@ jobs:
   # the raw input is forwarded unchanged here.
   # ---------------------------------------------------------------------------
   run-tests:
-    needs: provenance
+    needs: [provenance, changes]
+    if: needs.changes.outputs.code_changed == 'true'
     uses: ./.github/workflows/_test_matrix.yaml
     with:
       runner_label: linux
@@ -268,8 +295,9 @@ jobs:
   # Upstream PyTorch configs carrying this tier, as upstream_tests.yaml runs them on a PR; trunk keeps its current scope.
   run-upstream-tests:
     # After run-tests, like runtests_nightly's model-ops leg: reuses its wheel and never races its run-wide artifact uploads.
-    needs: [upstream-configs, run-tests]
-    if: ${{ !cancelled() && needs.upstream-configs.outputs.has_configs == 'true' && inputs.test_type != 'trunk' }}
+    needs: [changes, upstream-configs, run-tests]
+    if: ${{ !cancelled() && needs.changes.outputs.code_changed == 'true' && needs.upstream-configs.outputs.has_configs == 'true' && inputs.test_type !=
+      'trunk' }}
     uses: ./.github/workflows/_test_matrix.yaml
     with:
       runner_label: linux
@@ -308,11 +336,17 @@ jobs:
   integration-test-result:
     name: Integration test result
     runs-on: ubuntu-latest
-    needs: [run-tests, upstream-configs, run-upstream-tests]
+    needs: [changes, run-tests, upstream-configs, run-upstream-tests]
     if: always()
     steps:
       - name: Evaluate test results
         run: |
+          CHANGES="${{ needs.changes.result }}"
+          CODE_CHANGED="${{ needs.changes.outputs.code_changed }}"
+          if [[ "${CHANGES}" == "success" && "${CODE_CHANGED}" == "false" ]]; then
+            echo "Only doc files changed -- integration tests skipped."
+            exit 0
+          fi
           RESULT="${{ needs.run-tests.result }}"
           UPSTREAM_CHECK="${{ needs.upstream-configs.result }}"
           UPSTREAM_RESULT="${{ needs.run-upstream-tests.result }}"
