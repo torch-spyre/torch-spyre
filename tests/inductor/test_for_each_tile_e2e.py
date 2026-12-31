@@ -4346,5 +4346,176 @@ class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
         torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
 
 
+def _views_of_a_row_tile(tile: int, cols: int) -> dict:
+    """Body outputs whose leading axis is not the tile's rows (#6613)."""
+    return {
+        "unsqueeze": lambda t: t.unsqueeze(0),
+        "reshape_one_tile": lambda t: t.reshape(-1, tile, cols),
+        "reshape_two_halves": lambda t: t.reshape(2, tile // 2, cols),
+        "heads_transposed": lambda t: t.reshape(-1, tile, cols // 64, 64).transpose(
+            1, 2
+        ),
+    }
+
+
+class TestForEachTileStackedViewUnderADeclaredCount(_DynamoResetTestCase):
+    """A map body may return its tile under a new leading axis (#6613).
+
+    The trip count comes from a declared dim, so the loop advances the output by
+    whole tiles. A body output like ``tile.unsqueeze(0)`` puts the tile number
+    above the rows, and that advance was a fraction of a device block, which the
+    compile refused for tiles above 128 rows. Each case runs at four sizes in one
+    graph and matches the tiles stacked on the host.
+    """
+
+    COLS = 768
+    SIZES_IN_TILES = (4, 2, 8, 3)
+
+    def _check_every_size(self, fn, tile, ref_of_rows):
+        from torch._dynamo.utils import counters
+
+        torch._dynamo.reset()
+        counters.clear()
+        low, high = 2 * tile, 8 * tile
+        x_cpu = cached_randn((high, self.COLS), dtype=torch.float16)
+        x = x_cpu.to(
+            DEVICE_NAME,
+            dynamic={0: {"min": low, "max": high, "granularity": tile}},
+        )
+        compiled = torch.compile(fn, fullgraph=True)
+        for trips in self.SIZES_IN_TILES:
+            rows = trips * tile
+            x.resize_((rows, self.COLS))
+            # Every case only moves data (the nested one doubles it, exact in
+            # fp16), so it matches exactly. The reference is the device copy of
+            # the input: the host to device copy itself rounds some fp16 values.
+            torch.testing.assert_close(
+                compiled(x).cpu(),
+                ref_of_rows(x.cpu()),
+                atol=0,
+                rtol=0,
+                msg=f"at {rows} rows",
+            )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    def _stacked(self, view, tile, contiguous=True):
+        def fn(x):
+            torch._check(x.shape[0] >= 2 * tile)
+            torch._check(x.shape[0] <= 8 * tile)
+            torch._check(x.shape[0] % tile == 0)
+
+            def body(_, tiles):
+                y = view(tiles[0])
+                return None, (y.contiguous() if contiguous else y)
+
+            _, out = for_each_tile(
+                body,
+                (x,),
+                dims=(0,),
+                tile_size=tile,
+                out_dim=0,
+            )
+            return out
+
+        return fn
+
+    def test_view_with_a_new_leading_axis(self):
+        for tile in (128, 512):
+            for name, view in _views_of_a_row_tile(tile, self.COLS).items():
+                with self.subTest(view=name, tile=tile):
+
+                    def ref(rows, view=view, tile=tile):
+                        return torch.cat(
+                            [view(t) for t in rows.split(tile)], dim=0
+                        ).contiguous()
+
+                    self._check_every_size(self._stacked(view, tile), tile, ref)
+
+    def test_view_that_keeps_the_rows_leading(self):
+        """A view with the rows still first is stacked as before."""
+        tile = 512
+
+        def view(t):
+            return t.reshape(tile, self.COLS // 64, 64)
+
+        def ref(rows):
+            return rows.reshape(-1, self.COLS // 64, 64)
+
+        self._check_every_size(self._stacked(view, tile), tile, ref)
+
+    def test_view_without_contiguous_in_the_body(self):
+        """A transposed head split returned as is, without ``.contiguous()``."""
+        tile = 512
+        view = _views_of_a_row_tile(tile, self.COLS)["heads_transposed"]
+
+        def ref(rows):
+            return torch.cat([view(t) for t in rows.split(tile)], dim=0).contiguous()
+
+        self._check_every_size(self._stacked(view, tile, contiguous=False), tile, ref)
+
+    def test_body_output_with_the_reserved_key_is_refused(self):
+        """A body dict that looks like the stacked-rows marker is refused, not
+        reshaped, with a declared or a static trip count."""
+        tile = 512
+        key = "for_each_tile rows of a tile of shape 1x512x768"
+        for declared in (True, False):
+            with self.subTest(declared=declared):
+
+                def fn(x):
+                    if declared:
+                        torch._check(x.shape[0] >= 2 * tile)
+                        torch._check(x.shape[0] <= 8 * tile)
+                        torch._check(x.shape[0] % tile == 0)
+                    _, out = for_each_tile(
+                        lambda _, tiles: (None, {key: tiles[0] * 1}),
+                        (x,),
+                        dims=(0,),
+                        tile_size=tile,
+                        out_dim=0,
+                    )
+                    return out
+
+                torch._dynamo.reset()
+                x_cpu = cached_randn((4 * tile, self.COLS), dtype=torch.float16)
+                if declared:
+                    x = x_cpu.to(
+                        DEVICE_NAME,
+                        dynamic={
+                            0: {"min": 2 * tile, "max": 8 * tile, "granularity": tile}
+                        },
+                    )
+                else:
+                    x = x_cpu.to(DEVICE_NAME)
+                with self.assertRaisesRegex(Exception, "that key is reserved"):
+                    torch.compile(fn, fullgraph=True)(x)
+
+    def test_nested_static_inner_loop(self):
+        """The outer loop is declared and the inner one walks the columns."""
+        tile, col_tile = 512, 256
+
+        def fn(x):
+            torch._check(x.shape[0] >= 2 * tile)
+            torch._check(x.shape[0] <= 8 * tile)
+            torch._check(x.shape[0] % tile == 0)
+
+            def outer(_, tiles):
+                _, doubled = for_each_tile(
+                    lambda _, cols: (None, cols[0] * 2),
+                    (tiles[0],),
+                    dims=(1,),
+                    tile_size=col_tile,
+                    out_dim=1,
+                )
+                return None, doubled.unsqueeze(0).contiguous()
+
+            _, out = for_each_tile(outer, (x,), dims=(0,), tile_size=tile, out_dim=0)
+            return out
+
+        def ref(rows):
+            return (rows * 2).reshape(-1, tile, self.COLS)
+
+        self._check_every_size(fn, tile, ref)
+
+
 if __name__ == "__main__":
     unittest.main()
