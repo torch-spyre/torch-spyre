@@ -350,9 +350,9 @@ class _GatherScenarios:
         """index_select by one row of a [3, Q] index (M-RoPE's T/H/W positions).
 
         Past one int64 index stick (Q > 32) the default layout puts the row dim
-        between the index sticks, so the index is laid out with its rows
-        outermost: a graph input by a relayout copy, a computed index by a
-        relabel. The computed index is i + 1, as inductor folds i + 0 away.
+        between the index sticks, and the gather reads the row there, split over
+        cores. Each core starts at its own first entry. The computed index is
+        i + 1, as inductor folds i + 0 away.
         """
         M = 4096
         x = self.to_spyre(torch.rand(M, 64, dtype=torch.float16))
@@ -384,6 +384,17 @@ class _GatherScenarios:
     def test_index_select_by_row_of_2d_index_48_entries(self):
         """Q=48 faulted the card on an older main while 40 and 56 passed."""
         self._index_select_by_row(1, Q=48)
+
+    # Splits whose cores start mid-stick past the first index stick (#7140): 4
+    # entries per core over 20 and 25 cores, and 8 per core over 25.
+    def test_index_select_by_row_of_2d_index_80_entries(self):
+        self._index_select_by_row(1, Q=80)
+
+    def test_index_select_by_row_of_2d_index_100_entries(self):
+        self._index_select_by_row(1, Q=100)
+
+    def test_index_select_by_row_of_2d_index_200_entries(self):
+        self._index_select_by_row(1, Q=200)
 
     def test_index_select_by_row_of_int32_slot_table(self):
         """torch-spyre#3851: a page's slots, row 0 of an [8, 64] int32 table,

@@ -576,8 +576,7 @@ SD_REJECTION_CASES = (
         sd2_nonzero_then_gather,
         "compile",
         InductorError,
-        r"Spyre backend does not support: indirect symbol .* not found in "
-        r"indirect_sizes",
+        r"Spyre backend does not support: identity",
         id="compile-S-SD2",
     ),
     # TODO(#4645): aten::_unique2; when it lands S-SD3 compile becomes a
