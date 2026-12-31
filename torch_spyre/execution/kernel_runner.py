@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import torch
+import torch.autograd.profiler as _autograd_profiler
 from torch_spyre._C import (
     SymbolicArg,
     SymbolicArgKind,
@@ -195,8 +196,21 @@ class SpyreSDSCKernelRunner:
     @with_ffdc(CATEGORY_RUNTIME_LAUNCH, logger)
     def run(self, *args):
         logger.info("RUN: %s %s", self.kernel_name, self.code_dir)
-        with torch.profiler.record_function(f"launch_jobplan:{self.kernel_name}"):
-            if self._symbolic_args is not None:
-                launch_jobplan(self.jobplan, args, self._symbolic_args)
-            else:
-                launch_jobplan(self.jobplan, args)
+        # Open the launch record only while a profiler is recording, as
+        # Inductor's own launcher does (triton_heuristics.py,
+        # `_is_profiler_enabled`). With no profiler, record_function costs
+        # ~4 us per launch for a span nobody keeps. Read on every call: torch
+        # rebinds the flag when a profiler starts or stops. Default True: if
+        # torch renames the flag, keep recording rather than silently drop
+        # launch spans from profiles.
+        if getattr(_autograd_profiler, "_is_profiler_enabled", True):
+            with torch.profiler.record_function(f"launch_jobplan:{self.kernel_name}"):
+                self._launch(args)
+        else:
+            self._launch(args)
+
+    def _launch(self, args):
+        if self._symbolic_args is not None:
+            launch_jobplan(self.jobplan, args, self._symbolic_args)
+        else:
+            launch_jobplan(self.jobplan, args)

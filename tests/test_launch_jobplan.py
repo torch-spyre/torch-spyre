@@ -108,6 +108,10 @@ class TestLaunchJobPlan(TestCase):
         names = {event.name for event in prof.events()}
         self.assertIn("launch::HostCompute", names)
         self.assertIn("launch::Compute", names)
+        self.assertTrue(
+            any(n.startswith("launch_jobplan:") for n in names),
+            "the gated launch_jobplan record must still appear under a profiler",
+        )
         if os.environ.get("FLEX_DEVICE") == "VF":
             self.assertNotIn("launch::H2D", names)
         elif os.environ.get("FLEX_DEVICE") == "PF":
