@@ -38,7 +38,7 @@ from for_each_tile_fixtures import (
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import _allow_scan_graph_caching
 from torch_spyre.constants import DEVICE_NAME
-from torch_spyre._inductor.wsr.for_each_tile import Slice, for_each_tile
+from torch_spyre._inductor.wsr.for_each_tile import Gather, Slice, for_each_tile
 
 G, C = 64, 32  # rows per tile, columns (one FP32 stick)
 
@@ -272,6 +272,100 @@ class TestActiveCountOnDevice(unittest.TestCase):
             Exception, "Unsupported.*active_count needs a static trip count"
         ):
             torch.compile(fn, fullgraph=True)(x, cnt)
+
+
+class TestTripsPastTheCount(unittest.TestCase):
+    """On CPU the loop runs every trip, on Spyre only the count: the trips past
+    the count must be harmless on CPU, through a pad row read or a sink row
+    written, so that both give the same result (#6504, item 8)."""
+
+    TRIPS = 4
+
+    def setUp(self):
+        self._cache = tempfile.TemporaryDirectory(prefix="active_count_")
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = self._cache.name
+        torch._dynamo.reset()
+
+    def tearDown(self):
+        self._cache.cleanup()
+
+    def test_a_running_sum_reads_zero_pad_rows(self):
+        """The tiles past the count are zero, so the CPU's extra trips add
+        nothing to the sum."""
+
+        def fn(x, cnt, init):
+            (acc,), _ = for_each_tile(
+                lambda carry, tiles: ((carry[0] + tiles[0],), None),
+                (x,),
+                dims=(0,),
+                tile_size=G,
+                init=(init,),
+                active_count=cnt.abs(),
+            )
+            return acc
+
+        for count in (1, 2, self.TRIPS):
+            with self.subTest(count=count):
+                torch._dynamo.reset()
+                x = torch.randn(self.TRIPS * G, C)
+                x[count * G :] = 0.0
+                cnt, init = _count_rows([count]), torch.zeros(G, C)
+                want = x[: count * G].view(count, G, C).sum(0)
+                compiled = torch.compile(fn, fullgraph=True)
+                cpu = compiled(x, cnt, init)
+                out = compiled(
+                    x.to(DEVICE_NAME), cnt.to(DEVICE_NAME), init.to(DEVICE_NAME)
+                ).cpu()
+                torch.testing.assert_close(cpu, want)
+                torch.testing.assert_close(out, cpu)
+
+    def test_a_gather_write_sends_them_to_a_sink_row(self):
+        """The trips past the count write the sink rows after the real ones,
+        so the real rows they would own keep their initial value."""
+        from torch_spyre._C import SpyreTensorLayout, get_device_dtype
+
+        trips, rows, width = self.TRIPS, 32, 64
+        sink = trips * rows
+
+        def fn(values, index, cnt, pool):
+            for_each_tile(
+                lambda _, tiles: (None, tiles[0][0] + 1),
+                (values,),
+                dims=0,
+                tile_size=1,
+                out_dim=Gather(0, index),
+                out=pool,
+                active_count=cnt.abs(),
+            )
+
+        layout = SpyreTensorLayout(
+            device_size=[trips, rows // 32, 32],
+            stride_map=[rows, 32, 1],
+            device_dtype=get_device_dtype(torch.int32),
+            valid_elements={(0,): trips, (1, 2): rows},
+        )
+        values = torch.randn(trips, rows, width, dtype=torch.float16) * 0.125
+        initial = torch.full((sink + rows, width), 3.0, dtype=torch.float16)
+        for count in (1, 2, trips):
+            with self.subTest(count=count), torch.inference_mode():
+                torch._dynamo.reset()
+                index = torch.arange(sink, dtype=torch.int32).view(trips, rows)
+                index[count:] = torch.arange(sink, sink + rows, dtype=torch.int32)
+                cnt = _count_rows([count])
+                want = initial[:sink].clone()
+                want[: count * rows] = (values[:count] + 1).view(-1, width)
+                compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+                cpu = initial.clone()
+                compiled(values, index, cnt, cpu)
+                pool = initial.to(DEVICE_NAME)
+                compiled(
+                    values.to(DEVICE_NAME),
+                    index.contiguous().to(DEVICE_NAME, device_layout=layout),
+                    cnt.to(DEVICE_NAME),
+                    pool,
+                )
+                torch.testing.assert_close(cpu[:sink], want, rtol=0, atol=0)
+                torch.testing.assert_close(pool.cpu()[:sink], cpu[:sink])
 
 
 if __name__ == "__main__":
