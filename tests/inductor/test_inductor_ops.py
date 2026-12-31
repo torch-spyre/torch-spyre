@@ -393,8 +393,11 @@ CUMSUM_PARAM_SETS = {
     # fp32
     # 2-D
     "2d_dim_0_fp32": (0, cached_randn((67, 256), dtype=torch.float32)),
+    "2d_dim_0_n1_fp32": (0, cached_randn((1, 256), dtype=torch.float32)),
     "2d_dim_1_fp32": (1, cached_randn((4, 256), dtype=torch.float32)),
     "2d_dim_neg1_fp32": (-1, cached_randn((4, 64), dtype=torch.float32)),
+    "2d_dim_1_fp32_n131072": (1, cached_randn((2, 131072), dtype=torch.float32)),
+    "2d_dim_1_fp32_n151936": (1, cached_randn((2, 151936), dtype=torch.float32)),
     # 3-D
     "3d_dim_0_fp32": (0, cached_randn((9, 3, 64), dtype=torch.float32)),
     "3d_dim_1_fp32": (1, cached_randn((4, 9, 64), dtype=torch.float32)),
