@@ -21,12 +21,14 @@ path) does not load ``_fft`` or its ``torch``/``os`` imports and matrix caches.
 
 The stateless per-row random numbers (``stateless_rng_keys`` /
 ``stateless_uniform``) live in :mod:`torch_spyre.ops._stateless_rng` and are
-re-exported the same way.
+re-exported the same way, and so is the Gumbel-max sampler (``gumbel_max``)
+from :mod:`torch_spyre.ops._gumbel_max`.
 """
 
 _FFT = ["fft", "ifft", "fft2", "ifft2", "fftn", "ifftn"]
 _RNG = ["stateless_rng_keys", "stateless_uniform"]
-__all__ = _FFT + _RNG
+_SAMPLING = ["gumbel_max"]
+__all__ = _FFT + _RNG + _SAMPLING
 
 
 def __getattr__(name: str):
@@ -38,6 +40,10 @@ def __getattr__(name: str):
         from . import _stateless_rng
 
         return getattr(_stateless_rng, name)
+    if name in _SAMPLING:
+        from . import _gumbel_max
+
+        return getattr(_gumbel_max, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
