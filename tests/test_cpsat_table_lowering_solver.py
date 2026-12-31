@@ -31,7 +31,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -48,8 +48,8 @@ def _buffers() -> list[CoreDivisionBuffer]:
             128,
             [0, 1],
             core_divisions=[
-                CoreDivisionAndTiling(splits={"b": 1, "h": 4, "q": 2}),
-                CoreDivisionAndTiling(splits={"b": 2, "h": 4, "q": 4}),
+                CoreDivisionAndTiling.create(splits={"b": 1, "h": 4, "q": 2}),
+                CoreDivisionAndTiling.create(splits={"b": 2, "h": 4, "q": 4}),
             ],
             residency_reason="no consumer reads it from LX",
         ),

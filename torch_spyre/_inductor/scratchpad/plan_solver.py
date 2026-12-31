@@ -21,7 +21,10 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
+from torch_spyre._inductor.optimizer.work_division import (
+    CoreDivisionAndTiling,
+    TileSpec,
+)
 
 from enum import Enum
 
@@ -867,7 +870,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivisionAndTiling(
+            CoreDivisionAndTiling.create(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],

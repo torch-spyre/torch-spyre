@@ -44,7 +44,7 @@ from torch_spyre._inductor.op_spec import (
     OpSpec,
     SourceLoc,
     TensorArg,
-    TensorWorkDivision,
+    AssignedCoreDivision,
     UnimplementedOp,
 )
 from torch_spyre.execution.async_compile import SpyreAsyncCompile
@@ -361,13 +361,15 @@ def test_emitted_script_executes_its_definitions():
 
 
 def test_emitted_script_round_trips_a_work_division():
-    """The operands of an LX relayout spec carry a TensorWorkDivision, which the
+    """The operands of an LX relayout spec carry a AssignedCoreDivision, which the
     spec printer writes as a constructor call. Both printer branches: with and
     without ``num_cores``."""
     c0 = sympify("c0")
     divisions = [
-        TensorWorkDivision({c0: 2}, {c0: sympify("floor(core_id/16)")}, num_cores=32),
-        TensorWorkDivision({c0: 32}, {c0: sympify("core_id")}),
+        AssignedCoreDivision.create(
+            {c0: 2}, {c0: sympify("floor(core_id/16)")}, num_cores=32
+        ),
+        AssignedCoreDivision.create({c0: 32}, {c0: sympify("core_id")}),
     ]
     op = _add_op()
     op.args[0].work_division, op.args[2].work_division = divisions

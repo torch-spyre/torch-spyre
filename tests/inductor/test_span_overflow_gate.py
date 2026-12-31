@@ -69,7 +69,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
 )
-from torch_spyre._inductor.optimizer.tiling import (
+from torch_spyre._inductor.optimizer.work_division import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
@@ -745,17 +745,17 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
     the accumulator, which the apply added too. Both take the drained op's output
     split. An added op that reads another planned op too takes none, whether the
     solve divided that op or not (``buf2``)."""
-    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
     from torch_spyre._inductor.work_division_constraints import (
         JOINT_TILING_AND_DIVISION_ATTR,
     )
 
     x, k = sympy.symbols("x k")
     divisions = {
-        "buf0": CoreDivisionAndTiling(
+        "buf0": CoreDivisionAndTiling.create(
             splits={x: 2, k: 2}, reduction_syms=frozenset({k})
         ),
-        "buf1": CoreDivisionAndTiling(splits={x: 4}),
+        "buf1": CoreDivisionAndTiling.create(splits={x: 4}),
     }
     planned = [
         SimpleNamespace(name=name, core_divisions=[division], chosen_division=0)
@@ -953,7 +953,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
             _DivisionPins=pins,
             _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
-            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
+            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling.create({}),
             _legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
@@ -984,7 +984,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
             _core_division=lambda op,
             splits,
             tiling,
-            tile_splits: CoreDivisionAndTiling(splits, tiling=tiling),
+            tile_splits: CoreDivisionAndTiling.create(splits, tiling=tiling),
         ),
         mock.patch.object(
             coarse_tiling,
@@ -1103,7 +1103,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
     from types import SimpleNamespace
 
-    from torch_spyre._inductor.optimizer.tiling import TileSpec
+    from torch_spyre._inductor.optimizer.work_division import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
     op = SimpleNamespace(

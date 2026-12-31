@@ -349,7 +349,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     from torch_spyre._inductor.scratchpad.plan_solver import (
         CoreDivisionBuffer,
     )
-    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
@@ -358,7 +358,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         ELEMS,
         [0, 1],
         core_divisions=[
-            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+            CoreDivisionAndTiling.create(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
     model = cp_model.CpModel()
@@ -747,7 +747,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     from torch_spyre._inductor.scratchpad.plan_solver import (
         CoreDivisionBuffer,
     )
-    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
     p = CostParams()
     model = cp_model.CpModel()
@@ -762,7 +762,9 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
             f"reader{i}",
             ELEMS,
             [0, 1],
-            core_divisions=[CoreDivisionAndTiling(splits={d0: n}) for n in (8, 16)],
+            core_divisions=[
+                CoreDivisionAndTiling.create(splits={d0: n}) for n in (8, 16)
+            ],
         )
         wrapper = _CoreDivisionBufferWithCpVars(
             buffer=buffer, model=model, capacity_units=ELEMS
@@ -848,7 +850,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     from torch_spyre._inductor.scratchpad.plan_solver import (
         CoreDivisionBuffer,
     )
-    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.work_division import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
@@ -857,7 +859,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         ELEMS,
         [0, 1],
         core_divisions=[
-            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+            CoreDivisionAndTiling.create(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
     model = cp_model.CpModel()
