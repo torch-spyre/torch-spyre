@@ -345,8 +345,12 @@ _SCAN_HOP_NAME = "torch.ops.higher_order.scan"
 # every cached graph that has a ``scan`` in it.
 _SCAN_CACHE_SALT = "torch-spyre-scan-v1"
 
-# torch-spyre's ``Tensor.to`` and ``torch.empty`` wrappers as PyTorch's cache checks
-# see them (``_patch_tensor_for_spyre`` publishes them under these names).
+# torch-spyre's ``Tensor.to`` and ``torch.empty`` wrappers as AOTAutogradCache's
+# check sees them. The safety check already matched them by ``__module__`` and
+# ``__name__``. Only the cache key pickler needs the import path, so
+# ``_patch_tensor_for_spyre`` makes the wrappers module globals. In one process
+# Dynamo inlines ``spyre_empty``, but ``init_process_group()`` clears Dynamo's
+# trace rules, and the rebuilt rules make it a graph node.
 _TENSOR_WRAPPER_NAMES = (
     "torch_spyre._monkey_patch.spyre_to",
     "torch_spyre._monkey_patch.spyre_empty",
@@ -380,8 +384,7 @@ def _allow_scan_graph_caching() -> None:
 
 
 def _allow_tensor_wrapper_caching() -> None:
-    """Let AOTAutogradCache keep graphs that call torch-spyre's ``Tensor.to`` or
-    ``torch.empty`` wrapper.
+    """Let AOTAutogradCache keep graphs that call torch-spyre's tensor wrappers.
 
     On by default; turn off with ``TORCH_SPYRE_CACHE_TENSOR_WRAPPERS=0``. Dynamo keeps
     ``.to`` as an allow_in_graph leaf, so the wrapper is itself a node of the graph,
@@ -389,9 +392,9 @@ def _allow_tensor_wrapper_caching() -> None:
     Such a graph is traced by AOTAutograd again in every process before its FX graph
     cache hit, which a warm start pays for each one.
 
-    The wrappers depend only on their arguments and the target device, and their
-    arguments are graph inputs or constants in the graph, so a cached graph calls them
-    the same way a traced one does. Their code is not in the key: the salt is a hash
+    The wrapper depends only on its arguments and the target device, and its
+    arguments are graph inputs or constants in the graph, so a cached graph calls it
+    the same way a traced one does. Its code is not in the key: the salt is a hash
     of ``_monkey_patch.py``, so a change to that file drops the old entries.
     """
     if os.environ.get("TORCH_SPYRE_CACHE_TENSOR_WRAPPERS", "1") != "1":
@@ -401,11 +404,21 @@ def _allow_tensor_wrapper_caching() -> None:
 
     import torch._inductor.config as inductor_config
 
+    from torch_spyre._inductor.logging_utils import get_inductor_logger
+
+    logger = get_inductor_logger("tensor_wrapper_cache")
     spec = importlib.util.find_spec("torch_spyre._monkey_patch")
     if spec is None or spec.origin is None:
+        logger.debug("Tensor wrapper caching skipped: _monkey_patch not found")
         return
-    with open(spec.origin, "rb") as f:
-        digest = hashlib.sha256(f.read()).hexdigest()[:16]
+    try:
+        with open(spec.origin, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError as e:
+        logger.debug(
+            "Tensor wrapper caching skipped: cannot read %s: %s", spec.origin, e
+        )
+        return
     marked = dict(inductor_config.unsafe_marked_cacheable_functions)
     for name in _TENSOR_WRAPPER_NAMES:
         marked.setdefault(name, f"torch-spyre-tensor-wrappers-{digest}")

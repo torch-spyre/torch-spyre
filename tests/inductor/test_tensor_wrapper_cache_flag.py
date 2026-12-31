@@ -18,8 +18,12 @@ torch-spyre's ``Tensor.to`` or ``torch.empty`` wrapper."""
 import pickle
 from unittest import mock
 
+import pytest
+
 import torch
+import torch._dynamo.trace_rules as trace_rules
 import torch._inductor.config as inductor_config
+import torch.distributed as dist
 from torch._dynamo.utils import counters
 from torch._inductor.utils import fresh_cache
 
@@ -69,12 +73,16 @@ def _cast(x):
     return torch.Tensor.to(x * 2, torch.float16)
 
 
+def _fill(x):
+    return torch.empty(x.shape).fill_(1) + x
+
+
 def _aot_counts():
     c = counters["aot_autograd"]
     return c["autograd_cache_hit"], c["autograd_cache_bypass"]
 
 
-def _compile_twice(flag):
+def _compile_twice(flag, fn=_cast):
     x = torch.randn(4, 8)
     with (
         mock.patch.dict("os.environ", {"TORCH_SPYRE_CACHE_TENSOR_WRAPPERS": flag}),
@@ -85,9 +93,9 @@ def _compile_twice(flag):
         counters.clear()
         for _ in range(2):
             torch._dynamo.reset()
-            out = torch.compile(_cast, backend="inductor", fullgraph=True)(x)
+            out = torch.compile(fn, backend="inductor", fullgraph=True)(x)
         hits, bypasses = _aot_counts()
-    torch.testing.assert_close(out, _cast(x))
+    torch.testing.assert_close(out, fn(x))
     return hits, bypasses
 
 
@@ -98,6 +106,37 @@ def test_graph_with_to_is_cached_by_aot_autograd():
 
 def test_flag_off_bypasses_graph_with_to():
     assert _compile_twice("0") == (0, 2)
+
+
+@pytest.fixture
+def process_group(tmp_path):
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed and no process group yet")
+    store = f"file://{tmp_path / 'store'}"
+    dist.init_process_group("gloo", init_method=store, rank=0, world_size=1)
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+        # init_process_group rebuilt Dynamo's trace rules with torch.empty and
+        # torch.full already wrapped. Build them again from the builtins, as at
+        # import, so later tests see the wrappers inlined.
+        names = ("empty", "full")
+        wrappers = {n: getattr(torch, n) for n in names}
+        for n in names:
+            setattr(torch, n, getattr(torch._C._VariableFunctions, n))
+        try:
+            trace_rules.clear_lru_cache()
+            trace_rules.get_torch_obj_rule_map()
+        finally:
+            for n, w in wrappers.items():
+                setattr(torch, n, w)
+
+
+@pytest.mark.parametrize(("flag", "counts"), [("1", (1, 0)), ("0", (0, 2))])
+def test_empty_wrapper_is_cached_in_a_distributed_process(process_group, flag, counts):
+    """After ``init_process_group`` the ``torch.empty`` wrapper is a graph node."""
+    assert _compile_twice(flag, _fill) == counts
 
 
 def _full_with_layout(x):
