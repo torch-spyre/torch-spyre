@@ -507,7 +507,9 @@ def _hand_off_loop_nodes(graph: GraphLowering) -> None:
     does not patch Inductor and so is not refused: on an unchecked release it
     warns and builds (``spyre_scheduler.warn_if_unsupported_release``).
     """
-    if config.spyre_scheduler or not has_loop_nodes(graph.operations):
+    from . import spyre_scheduler
+
+    if spyre_scheduler.selected(graph) or not has_loop_nodes(graph.operations):
         return
     if not loop_scheduler.loop_scheduler_supported():
         expand(graph)

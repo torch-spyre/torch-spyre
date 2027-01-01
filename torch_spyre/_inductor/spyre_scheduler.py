@@ -66,9 +66,6 @@ Building the loop nodes after dependency analysis is what lets the dependency
 code be upstream's unchanged: renames, users and mutation ordering are computed
 the way Inductor computes them for any flat list, and the loop's dependencies are
 its children's union.
-
-Design: ``docs/superpowers/specs/2026-12-31-spyre-scheduler-subclass-design.md``
-(local) and ``docs/source/compiler/inductor_frontend.md``.
 """
 
 from __future__ import annotations
@@ -98,7 +95,12 @@ from .errors import Unsupported
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import runs_once_outside_loops
 from .loop_node import LoopNode, all_ops, expand, has_loop_nodes, top_level
-from .loop_scheduler import LoopSchedulerNode, _check_members, _descendants
+from .loop_scheduler import (
+    LoopSchedulerNode,
+    _check_members,
+    _descendants,
+    has_spyre_side_effects,
+)
 
 logger = get_inductor_logger("spyre_scheduler")
 
@@ -471,32 +473,11 @@ def _set_order_fields(nodes: list) -> None:
         node.min_input_distance = node.max_input_distance = 0
 
 
-def has_spyre_side_effects(node: BaseSchedulerNode) -> bool:
-    """Whether ``node`` must run although nothing reads what it writes.
-
-    Upstream's own rule, plus two Spyre conventions the stock pass cannot see
-    (formerly a patch of ``SchedulerNode.has_side_effects`` in patches.py):
-
-    - ``_coarse_tile_force_live``: a coarse-tile copy-out whose updated value is
-      read by the NEXT outer-tile trip's copy-in, a read the single-pass IR does
-      not show (``wsr/coarse_tile._lower_reduction``);
-    - a ``ComputedBuffer`` with a ``MutationLayoutSHOULDREMOVE`` layout writes
-      into a pre-existing buffer (``copy_forced``'s destination, for example), so
-      no reader names its output.
-    """
-    op = getattr(node, "node", None)
-    if getattr(op, "_coarse_tile_force_live", False):
-        return True
-    if isinstance(op, ir.ComputedBuffer) and isinstance(
-        op.layout, ir.MutationLayoutSHOULDREMOVE
-    ):
-        return True
-    return node.has_side_effects()
-
-
 def warn_if_unsupported_release() -> None:
     """Warn, once per release, when torch is outside the releases the build
-    pipeline was checked against. The build proceeds (decided 2026-12-31)."""
+    pipeline was checked against. The build proceeds: SpyreScheduler patches no
+    Inductor method, so the attribute test and the ``UPSTREAM_SURFACE`` diff,
+    not a refusal, are the upgrade gate."""
     if loop_scheduler.loop_scheduler_supported():
         return
     supported = ", ".join(
@@ -511,6 +492,25 @@ def warn_if_unsupported_release() -> None:
         supported,
         torch.__version__,
     )
+
+
+_SELECTED = "_spyre_scheduler_selected"
+
+
+def select(graph, use: bool) -> None:
+    """Record on ``graph`` whether this compile uses ``SpyreScheduler``.
+
+    ``enable_spyre_context`` reads ``SPYRE_SCHEDULER`` once, at entry, and
+    decides the patches it installs from it; every later reader asks the graph
+    (``selected``), so a ``config.patch`` inside the compile cannot make the
+    pre-scheduling hand-off and the scheduler disagree."""
+    setattr(graph, _SELECTED, use)
+
+
+def selected(graph) -> bool:
+    """Whether ``graph``'s compile chose ``SpyreScheduler`` (``select``); False
+    for a graph no Spyre compile context has seen."""
+    return getattr(graph, _SELECTED, False)
 
 
 def graph_has_spyre_op(operations) -> bool:

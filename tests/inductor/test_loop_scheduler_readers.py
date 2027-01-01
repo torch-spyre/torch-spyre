@@ -596,14 +596,8 @@ class TestHandOff(_Graph):
         self.assertIsInstance(graph.operations[1], LoopNode)
 
     def test_unsupported_release_with_a_loop_raises_naming_the_release(self):
-        # The patched path's refusal: SpyreScheduler (SPYRE_SCHEDULER=1) warns and
-        # builds instead (test_spyre_scheduler.py, TestReleaseGate).
         for text in ("2.12.0", "2.13.0", "2.15.1"):
-            with (
-                self.subTest(text),
-                mock.patch.object(torch, "__version__", text),
-                config.patch(spyre_scheduler=False),
-            ):
+            with self.subTest(text), mock.patch.object(torch, "__version__", text):
                 graph = self._graph_with_loop()
                 with self.assertRaisesRegex(Unsupported, text) as ctx:
                     self._run(graph)

@@ -45,6 +45,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config as spyre_config
+from torch_spyre._inductor import spyre_scheduler
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_node import LoopCountSource
 from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
@@ -412,6 +413,18 @@ class TestDce(_Graph):
         self.assertEqual(_names(sched.nodes), ["loopnode0", "keep"])
         self.assertNotIn("t", V.graph.removed_buffers)
 
+    def test_loop_with_a_force_live_member_reports_side_effects(self):
+        # No has_side_effects patch is installed here (none is with the switch
+        # on): the loop node must answer with the same rule as the DCE.
+        t = self._buf("t", reads="x")
+        t._coarse_tile_force_live = True
+        keep = self._buf("keep", reads="x")
+        self.outputs = ["keep"]
+        sched = SpyreScheduler([self._loop("loopnode0", [t]), keep])
+        loop = sched.nodes[0]
+        self.assertIsInstance(loop, LoopSchedulerNode)
+        self.assertTrue(loop.has_side_effects())
+
     def test_mutation_layout_write_is_kept(self):
         pre = self._buf("pre", reads="x")
         upd = self._buf("upd", reads="x", mutates="pre")
@@ -674,9 +687,22 @@ class TestReleaseGate(_Graph):
         t = self._buf("t", reads="x")
         loop = self._loop("loopnode0", [t])
         V.graph.operations = [loop]
+        spyre_scheduler.select(V.graph, True)
+        with mock.patch.object(torch, "__version__", "2.98.0"):
+            passes._hand_off_loop_nodes(V.graph)
+        self.assertEqual(V.graph.operations, [loop])
+
+    def test_hand_off_follows_the_choice_made_at_entry_not_the_live_config(self):
+        # The patched stock scheduler was chosen when the compile started; a
+        # config.patch after that must not skip the patched path's refusal.
+        from torch_spyre._inductor import passes
+
+        t = self._buf("t", reads="x")
+        V.graph.operations = [self._loop("loopnode0", [t])]
+        spyre_scheduler.select(V.graph, False)
         with (
             mock.patch.object(torch, "__version__", "2.98.0"),
             spyre_config.patch(spyre_scheduler=True),
+            self.assertRaisesRegex(Unsupported, "2.98.0"),
         ):
             passes._hand_off_loop_nodes(V.graph)
-        self.assertEqual(V.graph.operations, [loop])

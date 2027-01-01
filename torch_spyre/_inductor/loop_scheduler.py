@@ -274,7 +274,31 @@ class LoopSchedulerNode(CountedLoopSchedulerNode):
         _replay_renames(self.snodes, dict(renames))
 
     def has_side_effects(self) -> bool:  # type: ignore[override]
-        return any(s.has_side_effects() for s in self.snodes)
+        return any(has_spyre_side_effects(s) for s in self.snodes)
+
+
+def has_spyre_side_effects(node: BaseSchedulerNode) -> bool:
+    """Whether ``node`` must run although nothing reads what it writes.
+
+    Upstream's own rule, plus two Spyre conventions the stock pass cannot see
+    (which ``patches.py`` also installs as ``SchedulerNode.has_side_effects`` when
+    ``SPYRE_SCHEDULER`` is off, so both paths answer the same):
+
+    - ``_coarse_tile_force_live``: a coarse-tile copy-out whose updated value is
+      read by the NEXT outer-tile trip's copy-in, a read the single-pass IR does
+      not show (``wsr/coarse_tile._lower_reduction``);
+    - a ``ComputedBuffer`` with a ``MutationLayoutSHOULDREMOVE`` layout writes
+      into a pre-existing buffer (``copy_forced``'s destination, for example), so
+      no reader names its output.
+    """
+    op = getattr(node, "node", None)
+    if getattr(op, "_coarse_tile_force_live", False):
+        return True
+    if isinstance(op, ir.ComputedBuffer) and isinstance(
+        op.layout, ir.MutationLayoutSHOULDREMOVE
+    ):
+        return True
+    return node.has_side_effects()
 
 
 def _replay_renames(snodes: Sequence[BaseSchedulerNode], renames: dict[str, str]):

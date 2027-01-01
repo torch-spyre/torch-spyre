@@ -584,6 +584,7 @@ def enable_spyre_context(
     def _spyre_update_scheduler(self: GraphLowering) -> None:
         # Nested compiler contexts may wrap this hook more than once. The
         # graph-mutating pre-scheduling pipeline runs once per GraphLowering.
+        spyre_scheduler.select(self, use_spyre_scheduler)
         if not getattr(self, "_spyre_pre_scheduling_complete", False):
             # recover_spyre_hints runs here (after all post-grad FX passes including
             # decompose_auto_functionalized) rather than in CustomPostPasses.

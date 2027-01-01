@@ -760,6 +760,8 @@ _ALLOWED_REMOVED_BUFFERS_ADD = {
     "loop_node.py",
     "spyre_kernel.py",
     "hbm_pool_planning.py",
+    # SpyreScheduler's dead-node elimination, in Scheduler._init.
+    "spyre_scheduler.py",
 }
 
 # ``(relative_posix_path, enclosing_function)`` allowed to call ``remove_op`` /
