@@ -527,14 +527,16 @@ def build_scheduler(graph) -> Scheduler:
     it: ``SpyreScheduler`` for a graph with a Spyre op, the stock ``Scheduler``
     otherwise (a CPU graph compiled inside a Spyre compile keeps Inductor's own
     pipeline, fusion included)."""
-    operations = graph.operations
-    spyre = graph_has_spyre_op(operations)
-    if not spyre and has_loop_nodes(top_level(operations)):
+    # The real top-level entries, loops included: SpyreScheduler reads the
+    # nesting, and the stock Scheduler gets the same list upstream hands it.
+    entries = list(top_level(graph.operations))
+    spyre = graph_has_spyre_op(entries)
+    if not spyre and has_loop_nodes(entries):
         raise RuntimeError(
             "a graph with no Spyre op holds a LoopNode: only Spyre lowerings make "
             "loops, and the stock scheduler cannot take one"
         )
     cls = SpyreScheduler if spyre else Scheduler
     with inductor_config.patch("triton.store_cubin", False):
-        graph.scheduler = cls(operations)
+        graph.scheduler = cls(entries)
     return graph.scheduler
