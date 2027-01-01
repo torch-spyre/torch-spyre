@@ -29,6 +29,7 @@ from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch_spyre._C import SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import spyre_hint  # noqa: F401
 from torch_spyre._inductor import config
+from torch_spyre._inductor import decompositions as _decompositions
 
 from utils_inductor import (
     DEVICE,
@@ -633,16 +634,47 @@ class TestBuildingBlocks(unittest.TestCase):
             },
         )
 
+        select_sdpa_tiling = _decompositions._select_sdpa_tiling
+
+        def tiled_group(**kwargs):
+            return dataclasses.replace(
+                select_sdpa_tiling(**kwargs), num_group_tiles=query_heads // kv_heads
+            )
+
         expected = sdpa(query, key, value, mask)
-        actual, sources = run_and_get_code(
-            torch.compile(sdpa, dynamic=False),
-            query.to("spyre", device_layout=query_layout),
-            key.to("spyre"),
-            value.to("spyre"),
-            mask.to("spyre"),
-        )
-        torch.testing.assert_close(actual.cpu(), expected, atol=0.01, rtol=0.01)
-        self.assertEqual(sum(source.count("LoopSpec(") for source in sources), 2)
+        # The default decode plan keeps G visible inside the K/V scan (one
+        # loop). A forced G-tile loop keeps the tiled-group path, where the Q
+        # layout must be rebased, covered (a G-tile loop around the scan).
+        for name, selector, expected_loops in (
+            ("group_visible", None, 1),
+            ("group_tiled", tiled_group, 2),
+        ):
+            with self.subTest(plan=name):
+                patch = (
+                    mock.patch.object(
+                        _decompositions, "_select_sdpa_tiling", side_effect=selector
+                    )
+                    if selector is not None
+                    else mock.patch.object(
+                        _decompositions, "_select_sdpa_tiling", new=select_sdpa_tiling
+                    )
+                )
+                # A fresh cache: the patched selector is not part of the compile
+                # cache key, so a cached compile of the same graph would be reused.
+                with fresh_cache(), patch:
+                    torch._dynamo.reset()
+                    actual, sources = run_and_get_code(
+                        torch.compile(sdpa, dynamic=False),
+                        query.to("spyre", device_layout=query_layout),
+                        key.to("spyre"),
+                        value.to("spyre"),
+                        mask.to("spyre"),
+                    )
+                torch.testing.assert_close(actual.cpu(), expected, atol=0.01, rtol=0.01)
+                self.assertEqual(
+                    sum(source.count("LoopSpec(") for source in sources),
+                    expected_loops,
+                )
 
     def test_granite_gqa_prefill_with_finite_broadcast_mask(self):
         """Prefill SDPA accepts the model's ``[B,1,Lq,Lk]`` causal mask.

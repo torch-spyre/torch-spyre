@@ -811,8 +811,11 @@ def _select_sdpa_tiling(
     whose co-live scores (plus a scan's query and output carry) fit LX, and
     ranks those by predicted device time from map tiles, scan blocks, and HBM
     traffic. Decode keeps its separately calibrated selection; a single-block
-    decode plan, batch-mapped or not, is costed as the direct stable body. No
-    model identity or sequence-length cutoff participates in the decision.
+    decode plan, batch-mapped or not, is costed as the direct stable body.
+    Every selected decode plan keeps the G axis visible, so a multi-block K/V
+    scan reads each K/V block once for all query heads of its group (the coarse
+    fallback, taken when no decode plan fits LX, is unchanged). No model
+    identity or sequence-length cutoff participates in the decision.
     """
     quarter_kv_stick_aligned = max(64, ((max_seqlen_kv + 3) // 4 + 63) // 64 * 64)
     fallback_kv_block_limit = min(
@@ -899,7 +902,10 @@ def _select_sdpa_tiling(
         num_batch_tiles = _sdpa_num_batch_tiles(batch_size)
         batch_tile_size = batch_size // num_batch_tiles
         num_head_tiles = 1
-        num_group_tiles = group_extent
+        # G stays visible inside the decode K/V scan: one pass over each K/V
+        # block serves every query head of its group (no serial G-tile loop
+        # re-streaming K/V and repeating the K restickify per group tile).
+        num_group_tiles = 1
         candidates = _sdpa_kv_candidates(
             batch_size=batch_tile_size,
             num_heads=num_heads,
