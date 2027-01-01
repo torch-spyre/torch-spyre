@@ -76,6 +76,16 @@ sink_collective_waits: bool = os.getenv("SPYRE_SINK_COLLECTIVE_WAITS", "0").lowe
     "yes",
 )
 
+# Build each Spyre graph's scheduler with SpyreScheduler (spyre_scheduler.py),
+# which owns Scheduler._init, instead of the stock Scheduler with the per-compile
+# patches of loop_scheduler.py. Off by default while the two are compared; the
+# patched path is deleted once SpyreScheduler is the default.
+spyre_scheduler: bool = os.getenv("SPYRE_SCHEDULER", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # Select who allocates the HBM pool for an SDSC bundle's intermediates:
 # False (default) has the backend self-allocate via
 # sdscbundle.device_mem_allocate, exactly matching pre-existing behavior.

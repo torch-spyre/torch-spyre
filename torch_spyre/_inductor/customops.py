@@ -1037,7 +1037,8 @@ def _(src: torch.Tensor, dtype: torch.dtype, src_off: int) -> torch.Tensor:
 # with_effects lowering delegates straight to lower_spyre_copy_forced
 # below and marks the resulting scheduler op has_side_effects=True, so it
 # is additionally protected from the scheduler's own DCE (see
-# _spyre_scheduler_node_has_side_effects in patches.py).
+# has_spyre_side_effects in loop_scheduler.py: SpyreScheduler's DCE asks it,
+# and patches.py installs it on SchedulerNode when SPYRE_SCHEDULER is off).
 @torch.library.custom_op("spyre::copy_forced", mutates_args=(), device_types="spyre")
 def copy_forced(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(dst).copy_(src)

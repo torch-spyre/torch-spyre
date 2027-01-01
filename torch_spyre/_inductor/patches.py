@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import inspect
 from contextlib import contextmanager
 from functools import wraps
@@ -567,11 +568,23 @@ def enable_spyre_context(
 
     old_update_scheduler = GraphLowering._update_scheduler
 
+    # SPYRE_SCHEDULER (config.spyre_scheduler), read once per compile: on, the
+    # Scheduler is SpyreScheduler (spyre_scheduler.py), which builds loops and
+    # runs its own dead-node elimination, so neither the loop patches nor the
+    # has_side_effects patch below is installed.
+    # Local import: spyre_scheduler pulls in the scheduler machinery, which this
+    # module is imported ahead of.
+    from . import config as spyre_config
+    from . import spyre_scheduler
+
+    use_spyre_scheduler = spyre_config.spyre_scheduler
+
     _pre_scheduling_pass = CustomPreSchedulingPasses()
 
     def _spyre_update_scheduler(self: GraphLowering) -> None:
         # Nested compiler contexts may wrap this hook more than once. The
         # graph-mutating pre-scheduling pipeline runs once per GraphLowering.
+        spyre_scheduler.select(self, use_spyre_scheduler)
         if not getattr(self, "_spyre_pre_scheduling_complete", False):
             # recover_spyre_hints runs here (after all post-grad FX passes including
             # decompose_auto_functionalized) rather than in CustomPostPasses.
@@ -588,7 +601,10 @@ def enable_spyre_context(
         # Upstream scheduler construction, which the pre-scheduling pipeline runs
         # immediately before. Timed separately so the two are not conflated.
         with timing_recorder.stage("stage:GraphLowering:update_scheduler"):
-            old_update_scheduler(self)
+            if use_spyre_scheduler:
+                spyre_scheduler.build_scheduler(self)
+            else:
+                old_update_scheduler(self)
 
     GraphLowering._update_scheduler = _spyre_update_scheduler  # type: ignore[method-assign]
 
@@ -619,7 +635,8 @@ def enable_spyre_context(
             return True
         return old_scheduler_node_has_side_effects(self)
 
-    SchedulerNode.has_side_effects = _spyre_scheduler_node_has_side_effects  # type: ignore[method-assign]
+    if not use_spyre_scheduler:
+        SchedulerNode.has_side_effects = _spyre_scheduler_node_has_side_effects  # type: ignore[method-assign]
 
     # A LoopNode reaching the scheduler becomes one LoopSchedulerNode
     # (loop_scheduler.py).  On a torch release the patch does not support,
@@ -634,7 +651,11 @@ def enable_spyre_context(
     with (
         # First in the header: the same ``with`` closes it however the body, or
         # the entry of a later manager, exits.
-        loop_scheduler_patches_for_compile(),
+        (
+            contextlib.nullcontext()
+            if use_spyre_scheduler
+            else loop_scheduler_patches_for_compile()
+        ),
         _declared_dims_for_compile(declared_dims),
         spyre_data_types(),
         _preserve_spyre_input_storage_offsets(),
