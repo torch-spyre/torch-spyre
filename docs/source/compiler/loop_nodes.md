@@ -510,8 +510,8 @@ body op keeps the op in that body (it runs every trip). Each helper keeps the op
 (the container), a view, or the real nested list.
 
 **Removing a buffer:** pre-scheduling passes remove buffers through
-`remove_buffer_op(graph, op, taken_over_by=...)`, passing the op that now does
-the removed op's work (or `None` when nothing does). Passes never edit
+`remove_buffer_op(graph, op, taken_over_by=...)`, passing the op (or ops) that
+now do the removed op's work (or `None` when nothing does). Passes never edit
 `additional_buffer_deps` or `additional_star_deps` directly. Instead,
 `resolve_ordering_deps(graph)` runs once at scheduler entry (in `patches.py`,
 before `old_update_scheduler` and `loop_scheduler._forward_additional_deps`),

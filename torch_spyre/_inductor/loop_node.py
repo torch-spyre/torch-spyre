@@ -1115,7 +1115,7 @@ def remove_buffer_op(
     graph: Any,
     op: ir.Operation,
     *,
-    taken_over_by: ir.Operation | None = None,
+    taken_over_by: ir.Operation | Sequence[ir.Operation] | None = None,
     pop_name_to_buffer: bool = False,
     pop_name_to_op: bool = False,
 ) -> None:
@@ -1127,8 +1127,8 @@ def remove_buffer_op(
     helper to record:
 
     * each removed buffer's read names (for value-role resolution), and
-    * ``taken_over_by`` (the op that now does ``op``'s work, or ``None`` if
-      nothing does, for key-role transfer).
+    * ``taken_over_by`` (the op or ops that now do ``op``'s work, or ``None``
+      if nothing does, for key-role transfer).
 
     ``op`` may be a :class:`LoopNode`: each leaf's own writes and reads are
     recorded (never the node's ``mutation_targets()``, which it does not own),
@@ -1137,16 +1137,21 @@ def remove_buffer_op(
     ``resolve_ordering_deps(graph)`` consumes these records once at scheduler
     entry, making removal resolution order-independent across passes.
     """
-    takeover_name = (
-        taken_over_by.get_operation_name() if taken_over_by is not None else None
-    )
+    if taken_over_by is None:
+        takeover_names: tuple[str, ...] = ()
+    elif isinstance(taken_over_by, Sequence):
+        takeover_names = tuple(
+            dict.fromkeys(target.get_operation_name() for target in taken_over_by)
+        )
+    else:
+        takeover_names = (taken_over_by.get_operation_name(),)
     removed_reads: dict[str, tuple[str, ...]] | None = getattr(
         graph, _REMOVED_BUFFER_READS_ATTR, None
     )
     if removed_reads is None:
         removed_reads = {}
         setattr(graph, _REMOVED_BUFFER_READS_ATTR, removed_reads)
-    removed_takeover: dict[str, str | None] | None = getattr(
+    removed_takeover: dict[str, tuple[str, ...]] | None = getattr(
         graph, _REMOVED_OP_TAKEOVER_ATTR, None
     )
     if removed_takeover is None:
@@ -1165,12 +1170,12 @@ def remove_buffer_op(
             if pop_name_to_buffer and name_to_buffer is not None:
                 name_to_buffer.pop(buf_name, None)
         leaf_op_name = leaf.get_operation_name()
-        removed_takeover[leaf_op_name] = takeover_name
+        removed_takeover[leaf_op_name] = takeover_names
         if pop_name_to_op and name_to_op is not None:
             name_to_op.pop(leaf_op_name, None)
 
     if isinstance(op, LoopNode):
-        removed_takeover[op.get_operation_name()] = takeover_name
+        removed_takeover[op.get_operation_name()] = takeover_names
 
     remove_op(graph.operations, op)
 
@@ -1210,7 +1215,7 @@ def resolve_ordering_deps(graph: Any) -> None:
     removed_reads: Mapping[str, tuple[str, ...]] = (
         getattr(graph, _REMOVED_BUFFER_READS_ATTR, None) or {}
     )
-    removed_takeover: Mapping[str, str | None] = (
+    removed_takeover: Mapping[str, tuple[str, ...]] = (
         getattr(graph, _REMOVED_OP_TAKEOVER_ATTR, None) or {}
     )
     removed_buffers = getattr(graph, "removed_buffers", ())
@@ -1266,48 +1271,66 @@ def resolve_ordering_deps(graph: Any) -> None:
             if name not in removed_buffers and isinstance(buf, non_op_live):
                 live_buffers.add(name)
 
-    def resolve_value(name: str, visiting: set[str]) -> list[str]:
+    value_cache: dict[str, tuple[str, ...]] = {}
+
+    def resolve_value(name: str, visiting: set[str]) -> tuple[tuple[str, ...], bool]:
         if name in visiting:
-            return []
+            return (), True
+        cached = value_cache.get(name)
+        if cached is not None:
+            return cached, False
         if name in removed_reads:
             next_visiting = visiting | {name}
             out: list[str] = []
+            hit_cycle = False
             for read_name in removed_reads[name]:
-                for resolved in resolve_value(read_name, next_visiting):
+                resolved_names, child_hit = resolve_value(read_name, next_visiting)
+                if child_hit:
+                    hit_cycle = True
+                for resolved in resolved_names:
                     if resolved not in out:
                         out.append(resolved)
-            return out
+            result = tuple(out)
+            if not hit_cycle:
+                value_cache[name] = result
+            return result, hit_cycle
         if name in live_buffers:
-            return [name]
+            return (name,), False
         if name in removed_buffers:
             raise RuntimeError(
                 f"ordering dependency names {name!r}, which was removed without "
-                "remove_buffer_op"
+                "remove_buffer_op; remove it with remove_buffer_op(graph, op, ...) "
+                "in the pass that removed it so its reads are recorded for "
+                "resolve_ordering_deps"
             )
         raise RuntimeError(
             f"ordering dependency names {name!r}, which is not a live buffer "
             "and was not removed via remove_buffer_op"
         )
 
-    def resolve_key(key: str) -> str | None:
-        current: str | None = key
-        visiting: set[str] = set()
-        while current is not None and current in removed_takeover:
+    def resolve_keys(key: str) -> list[str]:
+        def walk(current: str, visiting: set[str]) -> list[str]:
+            if current not in removed_takeover:
+                if current in live_ops:
+                    return [current]
+                raise RuntimeError(
+                    f"ordering dependency is keyed on {key!r}, which is not a live "
+                    "operation and was not removed via remove_buffer_op"
+                )
             if current in visiting:
                 raise RuntimeError(
                     f"resolve_ordering_deps: cycle in taken_over_by chain "
                     f"involving {current!r}"
                 )
-            visiting.add(current)
-            current = removed_takeover[current]
-        if current is None:
-            return None
-        if current in live_ops:
-            return current
-        raise RuntimeError(
-            f"ordering dependency is keyed on {key!r}, which is not a live "
-            "operation and was not removed via remove_buffer_op"
-        )
+            next_visiting = visiting | {current}
+            targets: list[str] = []
+            for next_name in removed_takeover[current]:
+                for target in walk(next_name, next_visiting):
+                    if target not in targets:
+                        targets.append(target)
+            return targets
+
+        return walk(key, set())
 
     def check_no_reader_cycle(orig_key: str, target_key: str, dep_name: str) -> None:
         target_writes = op_own_buffers.get(target_key, set())
@@ -1352,21 +1375,29 @@ def resolve_ordering_deps(graph: Any) -> None:
     for table in tables:
         rebuilt: dict[str, OrderedSet[str]] = {}
         for key, deps in list(table.items()):
-            target_key = resolve_key(key)
-            if target_key is None:
+            target_keys = resolve_keys(key)
+            if not target_keys:
                 continue
-            moved = target_key != key
-            target_own = op_own_buffers.get(target_key, set())
-            resolved_deps: list[str] = []
-            for dep_name in deps:
-                for resolved in resolve_value(dep_name, set()):
-                    if resolved == target_key or resolved in target_own:
-                        continue
-                    if moved:
+            all_resolved = list(
+                dict.fromkeys(
+                    resolved
+                    for dep_name in deps
+                    for resolved in resolve_value(dep_name, set())[0]
+                )
+            )
+            for target_key in target_keys:
+                moved = target_key != key
+                target_own = op_own_buffers.get(target_key, set())
+                resolved_deps = [
+                    resolved
+                    for resolved in all_resolved
+                    if resolved != target_key and resolved not in target_own
+                ]
+                if moved:
+                    for resolved in resolved_deps:
                         check_no_reader_cycle(key, target_key, resolved)
-                    resolved_deps.append(resolved)
-            if resolved_deps:
-                rebuilt.setdefault(target_key, OrderedSet()).update(resolved_deps)
+                if resolved_deps:
+                    rebuilt.setdefault(target_key, OrderedSet()).update(resolved_deps)
         table.clear()
         table.update(rebuilt)
 
