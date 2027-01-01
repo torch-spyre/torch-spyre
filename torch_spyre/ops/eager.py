@@ -789,6 +789,8 @@ COMPILED_OPS = [
     aten.trunc,
     aten.index_select,
     aten.index_copy.out,
+    aten.index_fill.int_Scalar_out,
+    aten.index_fill.int_Tensor_out,
     aten.log,
     aten.log1p,
     aten.mean,
@@ -917,6 +919,26 @@ def _make_inplace_kernel(functional_op):
     return kernel
 
 
+# In-place ops that write through their compiled ``out=`` overload instead of
+# the functional-compute + ``copy_`` kernel, mapped to that ``out`` overload.
+# The copy-back kernel materializes a full ``self``-sized result even when the
+# op touches a few slices; ``out=self`` scatters into an offset-0 ``self``
+# directly, the path ``index_copy_`` already takes via ``index_copy.out``.
+_OUT_ROUTED_INPLACE_OPS = {
+    aten.index_fill_.int_Scalar: aten.index_fill.int_Scalar_out,
+    aten.index_fill_.int_Tensor: aten.index_fill.int_Tensor_out,
+}
+
+
+# Functional ops computed as a clone of ``self`` plus the same ``out=`` overload.
+# Their own standalone-compiled kernel scatters through the layout ``self``
+# inherits from its base, which gives wrong values for a reshape view.
+_OUT_ROUTED_FUNCTIONAL_OPS = {
+    aten.index_fill.int_Scalar: aten.index_fill.int_Scalar_out,
+    aten.index_fill.int_Tensor: aten.index_fill.int_Tensor_out,
+}
+
+
 def register_inplace_kernels(ops):
     """Register the in-place sibling of every compiled op in ``ops``.
 
@@ -929,6 +951,8 @@ def register_inplace_kernels(ops):
     Pairs are accepted only when the in-place and functional signatures match
     modulo the write-alias, and only when the resolved functional overload
     actually got a compiled kernel above -- see :func:`_functional_sibling`.
+    Ops in ``_OUT_ROUTED_INPLACE_OPS`` are skipped; they get their kernel from
+    :func:`register_out_routed_kernels`.
     """
     compiled = {op.name() for op in _compile_kernel_overloads(ops)}
     base_names = {name.partition(".")[0].split("::")[1] for name in compiled}
@@ -944,6 +968,8 @@ def register_inplace_kernels(ops):
             except RuntimeError:
                 # schema-only entries such as ``add_.t`` have no dispatcher op
                 continue
+            if inplace_op in _OUT_ROUTED_INPLACE_OPS:
+                continue
             sibling = _functional_sibling(inplace_op)
             if sibling is None or sibling.name() not in compiled:
                 continue
@@ -952,7 +978,72 @@ def register_inplace_kernels(ops):
             )
 
 
+def _has_canonical_layout(x) -> bool:
+    """Whether ``x`` is tiled on the device as a fresh tensor of its shape is.
+
+    A view keeps its base's device layout: ``y.view(4, 4, 256)`` of a
+    ``[16, 256]`` tensor is still tiled as 16 rows. Decided from the geometry and
+    the layout, not from ``x._base``, which is ``None`` for a view created under
+    ``torch.inference_mode()``.
+    """
+    if not x.is_contiguous():
+        return False
+    layout = x.device_tensor_layout()
+    return layout is None or layout == SpyreTensorLayout(
+        [int(s) for s in x.shape], x.dtype
+    )
+
+
+def _make_out_routed_inplace_kernel(out_op):
+    """Build an in-place kernel that calls ``out_op(self, ..., out=self)``.
+
+    The compiled ``out`` kernel takes ``out`` as a runtime argument, so a
+    ``self`` with the canonical layout is written without a full copy. Any other
+    ``self`` (a reshaped, sliced or transposed view) is cloned to a buffer with
+    the canonical layout, filled there and copied back: a scatter through the
+    inherited layout writes the wrong elements. A canonical ``self`` with a
+    storage offset is handled by :func:`_make_offset_safe_dispatch`.
+    """
+
+    def kernel(self, *args):
+        if self.device.type == "spyre" and not _has_canonical_layout(self):
+            local = self.clone(memory_format=torch.contiguous_format)
+            out_op(local, *args, out=local)
+            self.copy_(local)
+            return self
+        return out_op(self, *args, out=self)
+
+    return kernel
+
+
+def _make_out_routed_functional_kernel(out_op):
+    """Build a functional kernel that fills a canonical-layout clone of ``self``."""
+
+    def kernel(self, *args):
+        local = self.clone(memory_format=torch.contiguous_format)
+        return out_op(local, *args, out=local)
+
+    return kernel
+
+
+def register_out_routed_kernels(ops):
+    """Register the kernels listed in ``_OUT_ROUTED_INPLACE_OPS`` and
+    ``_OUT_ROUTED_FUNCTIONAL_OPS``.
+
+    Only ops whose ``out`` overload got a compiled kernel are registered.
+    """
+    compiled = {op.name() for op in _compile_kernel_overloads(ops)}
+    for routed_ops, make_kernel in (
+        (_OUT_ROUTED_INPLACE_OPS, _make_out_routed_inplace_kernel),
+        (_OUT_ROUTED_FUNCTIONAL_OPS, _make_out_routed_functional_kernel),
+    ):
+        for op, out_op in routed_ops.items():
+            if out_op.name() in compiled:
+                torch.library.register_kernel(op.name(), ["spyre"])(make_kernel(out_op))
+
+
 register_inplace_kernels(COMPILED_OPS)
+register_out_routed_kernels(COMPILED_OPS)
 
 # ``register_inplace_kernels`` cannot derive ``floor_divide_.Tensor``: it pairs
 # overloads by name, but the functional (Tensor, Tensor) overload is
