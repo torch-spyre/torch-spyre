@@ -2624,13 +2624,9 @@ class TestSplitSize1:
                 ),
                 x,
             )
-        else:
-            if consumer == "pointwise":
-                # TODO: Convert to positive test when sub-stick split chunks are supported (#5216)
-                match = r"(?s)NotImplementedError: buf\d+ \(Pointwise\): no mechanism to resolve stick incompatibility.*No mechanism to scatter elements from one stick to multiple sticks"
-            else:
-                # TODO: Convert to positive test once fixed; bare AssertionError in padding.py _pad_restickify_output (#6435)
-                match = r"^AssertionError:"
+        elif consumer == "pointwise":
+            # TODO: Convert to positive test when sub-stick split chunks are supported (#5216)
+            match = r"(?s)NotImplementedError: buf\d+ \(Pointwise\): no mechanism to resolve stick incompatibility.*No mechanism to scatter elements from one stick to multiple sticks"
             with pytest.raises(InductorError, match=match):
                 _compare_modes(
                     execution_mode,
@@ -2639,6 +2635,14 @@ class TestSplitSize1:
                     ),
                     x,
                 )
+        else:
+            _compare_modes(
+                execution_mode,
+                lambda t: torch.stack(
+                    [_apply_consumer(c, consumer) for c in t.split(1, dim=-1)]
+                ),
+                x,
+            )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_split_4d_size1_dim(self, execution_mode, dtype, consumer):

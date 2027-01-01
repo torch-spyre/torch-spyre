@@ -76,6 +76,52 @@ def written(tmp_path, text, name=f"{CASE}_server.log"):
     return tmp_path / name
 
 
+def srow(index, step_ms=40.0, ctx_requests=0, ctx_tokens=0, gen_requests=4,
+         gen_tokens=4):  # fmt: skip
+    """One row exactly as the worker's `StepTraceWriter` appends it."""
+    return {
+        "index": index,
+        "kind": "ttft" if ctx_requests else "itl",
+        "step_ms": step_ms,
+        "ctx_requests": ctx_requests,
+        "ctx_tokens": ctx_tokens,
+        "gen_requests": gen_requests,
+        "gen_tokens": gen_tokens,
+    }
+
+
+def serve_rows(decodes=5, slower=0.0):
+    """What serve_log() logs, timed by the worker instead; `slower` per rank."""
+    out = [srow(0, 412.37 + slower, ctx_requests=1, ctx_tokens=64, gen_requests=0,
+                gen_tokens=0)]  # fmt: skip
+    idx = 1
+    for i in range(decodes):
+        out.append(srow(idx, 120.0 - i + slower, gen_requests=1, gen_tokens=1))
+        idx += 1
+    out.append(srow(idx, 90.5 + slower, ctx_requests=1, ctx_tokens=96))
+    idx += 1
+    for i in range(decodes):
+        out.append(srow(idx, 130.0 - i + slower, gen_requests=2, gen_tokens=2))
+        idx += 1
+    return out
+
+
+def sidecar(directory, rank, pid, rows):
+    """`step_trace.rank<N>.<pid>.jsonl` as the worker leaves it; raw lines pass."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"step_trace.rank{rank}.{pid}.jsonl"
+    body = [r if isinstance(r, str) else json.dumps(r) for r in rows]
+    path.write_text("".join(f"{b}\n" for b in body))
+    return path
+
+
+def served_ranks(directory, world_size=4, pid=5000, decodes=5):
+    """One sidecar per rank of a tp<world_size> case, each rank a touch slower."""
+    for rank in range(world_size):
+        sidecar(directory, rank, pid + rank, serve_rows(decodes, slower=rank))
+    return directory
+
+
 def test_a_realistic_server_log_parses_to_one_step_per_timed_iteration(tmp_path):
     records, counts = step_trace.read_log(written(tmp_path, serve_log()))
     assert counts["iterations"] == 12 and counts["dummy"] == 0
@@ -454,6 +500,207 @@ def test_main_on_a_missing_log_fails_cleanly(tmp_path, capsys):
     assert step_trace.main([str(tmp_path / "nope.log"), "--out", str(tmp_path / "out"),
                             "--case", CASE]) == 2  # fmt: skip
     assert "step_trace:" in capsys.readouterr().err
+
+
+def test_a_directory_of_sidecars_reads_as_one_rank_per_file_with_its_own_rank(tmp_path):
+    served_ranks(tmp_path)
+    per_rank, counts = step_trace.read_sidecars(tmp_path)
+    assert sorted(per_rank) == [0, 1, 2, 3] and counts["rows"] == 48
+    assert counts["malformed"] == 0 and len(counts["files"]) == 4
+    trace = step_trace.emit(per_rank, CASE, 4, backend="spyre")
+    trace_bundle.validate(trace)
+    assert [rk["rank"] for rk in trace["ranks"]] == [0, 1, 2, 3]
+    assert [len(rk["steps"]) for rk in trace["ranks"]] == [12] * 4
+    # Rank 3 ran every step a hair slower, which is what `max` is there for.
+    assert trace["ranks"][3]["steps"][0]["values"]["step_ms"] == 415.37
+    assert trace["rank_rules"] == {"step_ms": "max"} and trace["roles"] == {
+        "total": "step_ms"
+    }
+
+
+def test_sidecar_rows_are_re_indexed_per_kind_and_cold_marked_like_the_log_path(
+    tmp_path,
+):
+    """The same `steps()` runs over both, so the step axis is the one axis."""
+    per_rank, _ = step_trace.read_sidecars(served_ranks(tmp_path, world_size=1))
+    got = step_trace.steps(per_rank[0])
+    logged = step_trace.steps(step_trace.parse_lines(serve_log())[0])
+    assert [(s["kind"], s["index"], s["cold"]) for s in got] == [
+        (s["kind"], s["index"], s["cold"]) for s in logged
+    ]
+    assert [s["values"]["step_ms"] for s in got[:3]] == [412.37, 120.0, 119.0]
+    assert got[0]["values"]["ctx_tokens"] == 64.0
+
+
+def test_the_sidecar_route_names_its_own_reporter_version(tmp_path):
+    per_rank, _ = step_trace.read_sidecars(served_ranks(tmp_path, world_size=2))
+    trace = step_trace.emit(per_rank, CASE, 2,
+                            reporter_version=step_trace.SIDECAR_REPORTER_VERSION)  # fmt: skip
+    assert trace["reporter_version"] == "spyre-worker-step-trace-1"
+    assert trace["reporter_version"] != step_trace.REPORTER_VERSION
+    assert trace["reporter_version_source"] == "inferred"
+
+
+def test_the_sidecars_win_over_a_server_log_beside_them(tmp_path, capsys):
+    """Off cuda the log carries no elapsed time, so the richer input is the default."""
+    written(tmp_path, serve_log())
+    served_ranks(tmp_path)
+    out = str(tmp_path / "out")
+    assert step_trace.main([str(tmp_path), "--out", out, "--case", CASE,
+                            "--world-size", "4"]) == 0  # fmt: skip
+    report = json.loads(capsys.readouterr().out)
+    assert (report["source"], report["ranks"]) == ("sidecar", [0, 1, 2, 3])
+    assert step_trace.main([str(tmp_path), "--out", out, "--case", CASE,
+                            "--source", "log", "--force"]) == 0  # fmt: skip
+    assert json.loads(capsys.readouterr().out)["source"] == "log"
+    trace = json.loads((tmp_path / "out" / "trace.json").read_text())
+    assert [rk["rank"] for rk in trace["ranks"]] == [0]
+    assert trace["reporter_version"] == step_trace.REPORTER_VERSION
+
+
+def test_the_sidecar_source_refuses_a_path_that_holds_none(tmp_path, capsys):
+    """CI asks for the sidecars outright rather than fold a log that cannot be timed."""
+    written(tmp_path, serve_log())
+    assert step_trace.main([str(tmp_path), "--out", str(tmp_path / "out"),
+                            "--case", CASE, "--source", "sidecar"]) == 2  # fmt: skip
+    assert "no step_trace.rank*.jsonl under" in capsys.readouterr().err
+
+
+def test_within_a_rank_the_pid_with_the_most_rows_wins(tmp_path):
+    """A cold-warm case starts the server twice; the cold start serves no request."""
+    sidecar(tmp_path, 0, 4242, serve_rows())
+    sidecar(tmp_path, 0, 9999, [])
+    sidecar(tmp_path, 1, 4243, serve_rows())
+    # Written last, so recency alone would have taken it.
+    sidecar(tmp_path, 1, 9998, serve_rows(decodes=0)[:1])
+    picked = step_trace.pick_sidecars(tmp_path)
+    assert [p.name for p in picked.values()] == [
+        "step_trace.rank0.4242.jsonl",
+        "step_trace.rank1.4243.jsonl",
+    ]
+    assert step_trace.read_sidecars(tmp_path)[1]["rows"] == 24
+
+
+def test_sidecars_in_two_directories_are_two_repeats_and_are_refused(tmp_path):
+    served_ranks(tmp_path / "repeat-001", world_size=1)
+    served_ranks(tmp_path / "repeat-002", world_size=1)
+    with pytest.raises(step_trace.StepTraceError, match="one server run is one trace"):
+        step_trace.read_sidecars(tmp_path)
+    assert step_trace.read_sidecars(tmp_path / "repeat-002")[1]["rows"] == 12
+
+
+def test_a_single_sidecar_file_is_read_as_the_rank_its_name_carries(tmp_path):
+    path = sidecar(tmp_path, 7, 31, serve_rows(decodes=1))
+    per_rank, counts = step_trace.read_sidecars(path)
+    assert sorted(per_rank) == [7] and counts["rows"] == 4
+    trace = step_trace.emit(per_rank, CASE, 8)
+    assert [rk["rank"] for rk in trace["ranks"]] == [7]
+    with pytest.raises(step_trace.StepTraceError, match="no step_trace"):
+        step_trace.read_sidecars(written(tmp_path, serve_log()))
+
+
+def test_a_row_the_writer_tore_off_is_dropped_and_counted(tmp_path):
+    """The last row of a killed server is half written; the rest are still steps."""
+    rows = serve_rows(decodes=1) + ['{"index": 4, "kind": "itl", "step_m']
+    sidecar(tmp_path, 0, 11, rows)
+    per_rank, counts = step_trace.read_sidecars(tmp_path)
+    assert (counts["rows"], counts["malformed"]) == (4, 1)
+    assert len(step_trace.steps(per_rank[0])) == 4
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {**srow(1), "kind": "prefill"},
+        {**srow(1), "step_ms": None},
+        {**srow(1), "step_ms": float("inf")},
+        {**srow(1), "step_ms": "40.0"},
+        {k: v for k, v in srow(1).items() if k != "gen_tokens"},
+        {**srow(1), "index": "1"},
+        {**srow(1), "index": True},
+        [1, 2],
+        "null",
+    ],
+)
+def test_a_row_the_shape_does_not_describe_is_dropped_and_counted(tmp_path, row):
+    """A step row that reached `validate` with a field like this would be refused there."""
+    sidecar(tmp_path, 0, 11, [srow(0, 7.0), row])
+    per_rank, counts = step_trace.read_sidecars(tmp_path)
+    assert (counts["rows"], counts["malformed"]) == (1, 1)
+    trace_bundle.validate(step_trace.emit(per_rank, CASE, 1))
+
+
+def test_a_sidecar_whose_index_restarts_holds_two_runs_and_is_refused(tmp_path):
+    sidecar(tmp_path, 0, 11, serve_rows(decodes=1) + serve_rows(decodes=1))
+    with pytest.raises(step_trace.StepTraceError, match="more than one server run"):
+        step_trace.read_sidecars(tmp_path)
+
+
+def test_the_ranks_of_a_repeat_are_cut_to_the_shortest_of_them(tmp_path, capsys):
+    """A rank killed before its buffer flushed is short; one step set spans the ranks."""
+    sidecar(tmp_path, 0, 11, serve_rows())
+    sidecar(tmp_path, 1, 12, serve_rows()[:10])
+    per_rank, counts = step_trace.read_sidecars(tmp_path)
+    assert counts["rows"] == 22
+    trace = step_trace.emit(per_rank, CASE, 2)
+    trace_bundle.validate(trace)
+    assert [len(rk["steps"]) for rk in trace["ranks"]] == [10, 10]
+    assert step_trace.main([str(tmp_path), "--out", str(tmp_path / "out"),
+                            "--case", CASE, "--world-size", "2"]) == 0  # fmt: skip
+    got = capsys.readouterr()
+    assert json.loads(got.out)["trimmed"] == 2
+    assert "past the shortest rank" in got.err
+
+
+def test_a_rank_that_recorded_nothing_while_the_others_did_is_refused(tmp_path):
+    sidecar(tmp_path, 0, 11, serve_rows(decodes=1))
+    sidecar(tmp_path, 1, 12, [])
+    per_rank, _ = step_trace.read_sidecars(tmp_path)
+    with pytest.raises(step_trace.StepTraceError, match=r"rank\(s\) \[1\] recorded no"):
+        step_trace.emit(per_rank, CASE, 2)
+
+
+def test_sidecars_holding_no_row_at_all_read_as_no_timed_iteration(tmp_path, capsys):
+    sidecar(tmp_path, 0, 11, [])
+    sidecar(tmp_path, 1, 12, [])
+    per_rank, _ = step_trace.read_sidecars(tmp_path)
+    with pytest.raises(step_trace.StepTraceError, match="no timed engine iteration"):
+        step_trace.emit(per_rank, CASE, 2)
+    assert step_trace.main([str(tmp_path), "--out", str(tmp_path / "out"),
+                            "--case", CASE]) == 2  # fmt: skip
+    assert "--enable-logging-iteration-details" in capsys.readouterr().err
+
+
+def test_a_sidecar_of_more_than_max_steps_rows_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(step_trace, "MAX_STEPS", 25)
+    sidecar(tmp_path, 0, 11, [srow(i) for i in range(26)])
+    with pytest.raises(step_trace.StepTraceError, match="more than 25 rows"):
+        step_trace.read_sidecars(tmp_path)
+
+
+def test_an_oversized_sidecar_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    served_ranks(tmp_path, world_size=1)
+    monkeypatch.setattr(step_trace, "MAX_LOG_BYTES", 10)
+    with pytest.raises(step_trace.StepTraceError, match="larger than 10 bytes"):
+        step_trace.read_sidecars(tmp_path)
+
+
+def test_main_writes_a_multi_rank_trace_and_reports_what_it_read(tmp_path, capsys):
+    served_ranks(tmp_path / "raw" / "repeat-001")
+    rc = step_trace.main([str(tmp_path), "--out", str(tmp_path / "out"), "--case",
+                          CASE, "--world-size", "4", "--measured-run-id", MEASURED])  # fmt: skip
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "sidecar" and report["ranks"] == [0, 1, 2, 3]
+    # Per rank, as the ranks of a repeat carry one step set.
+    assert (report["steps"], report["prefill"], report["decode"]) == (12, 2, 10)
+    assert (report["rows"], report["trimmed"]) == (48, 0)
+    assert report["dropped_malformed"] == 0 and len(report["files"]) == 4
+    trace = json.loads((tmp_path / "out" / "trace.json").read_text())
+    trace_bundle.validate(trace)
+    assert trace["measured_run_id"] == MEASURED
+    assert trace["case"]["props"]["world_size"] == 4
+    assert sorted(trace_bundle.emit(trace)) == [f"rank{r}-rep0.json" for r in range(4)]
 
 
 def test_main_selects_the_engine_of_a_mixed_log(tmp_path, capsys):

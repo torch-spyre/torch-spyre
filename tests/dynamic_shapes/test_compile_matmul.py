@@ -118,15 +118,6 @@ _EXTERN_READS_LOOP_OUTPUT = r"reads .* which the loop writes, so it cannot be pl
 # fixed, this becomes a positive test.
 BADDBMM_IN_LOOP = Refusal(InductorError, _EXTERN_READS_LOOP_OUTPUT)
 
-# TODO(#7304): an identity copy of a declared operand has an iteration space set by
-# the declared size and sits outside the loop. When it is supported, this becomes a
-# positive test.
-IDENTITY_OUTSIDE_LOOP = Refusal(
-    InductorError,
-    r"does not support: identity .* outside any for_each_tile loop",
-)
-
-
 # ---------------------------------------------------------------------------
 # Ranges. A range is the tuple (granularity, min, max); granularity = the tile.
 # ---------------------------------------------------------------------------
@@ -546,19 +537,16 @@ def matmul_rhs_transposed_3d(a, w):
     return torch.matmul(a, w.transpose(-2, -1))
 
 
-@expects_raise
 def test_14_a_x_bt_3d_fp16():
-    """(B,32,64) @ (B,48,64)^T -> (B,32,48), both operands declared. The backend
-    refuses it: the transposed operand's whole-tensor clone has an iteration space
-    set by the declared size and sits outside the loop.
-    TODO(#7304): when it is supported, this becomes a positive test."""
+    """(B,32,64) @ (B,48,64)^T -> (B,32,48), both operands declared. The
+    transposed operand's 48-row dim needs a padded copy of the declared input,
+    sized at the declared maximum and made once before the loop."""
     dt = torch.float16
     args = (
         _t(_hi(14), 32, 64, dtype=dt),
         _t(_hi(14), 48, 64, dtype=dt, scale=0.125),
     )
-    with _raises(IDENTITY_OUTSIDE_LOOP):
-        _check(14, matmul_rhs_transposed_3d, args, dt, dyn=(0, 1))
+    _check(14, matmul_rhs_transposed_3d, args, dt, dyn=(0, 1))
 
 
 def matmul_both_transposed(a, w):

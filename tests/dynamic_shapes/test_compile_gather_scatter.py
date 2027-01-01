@@ -394,10 +394,10 @@ def test_gather_non_leading_dim():
 
 @pytest.mark.xfail(
     strict=True,
-    raises=InductorError,
+    raises=AssertionError,
     reason=(
-        "gather at a negative dim: InductorError: TypeError: "
-        "Cannot convert symbols to int, #7421"
+        "gather at a negative dim: compiled torch.gather at dim -1 returns wrong "
+        "values, also with a static batch, #4327"
     ),
 )
 def test_gather_negative_dim():

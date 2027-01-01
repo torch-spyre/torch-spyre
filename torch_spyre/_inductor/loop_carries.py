@@ -44,7 +44,7 @@ from .loop_node import (
     all_ops,
     flat_view,
     has_loop_nodes,
-    remove_op,
+    remove_buffer_op,
     walk_ops,
 )
 from .loop_queries import LoopProgram
@@ -348,8 +348,9 @@ def elide_loop_carry_self_copies(graph: GraphLowering) -> None:
         new_carry = replace(record, update_name=scatter.get_name())
         replacements[id(record)] = new_carry
         scatter._loop_carry_record = new_carry
-        remove_op(graph.operations, op)
-        graph.removed_buffers.add(op.get_name())
+        # The in-place Scatter becomes the carry's update, running later in the
+        # same iteration, so it takes over the removed self-copy's ordering deps.
+        remove_buffer_op(graph, op, taken_over_by=scatter)
         logger.debug(
             "elide_loop_carry_self_copies: removed %s, storage %s, update %s",
             op.get_name(),

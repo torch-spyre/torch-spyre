@@ -58,6 +58,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._inductor.exc import InductorError
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
@@ -3838,7 +3839,7 @@ def fp8_folded_rows_max_fn(q, k_pages):
 
     def body(carry, tiles):
         k_page, q = tiles
-        folded = q.reshape(FS_KV, FS_QG * rows, FS_D)
+        folded = q.reshape(FS_KV, FS_QG * rows, q.shape[-1])
         scale = torch.ops.spyre.quantscalepertokenfp8(folded, 1.0)
         q8 = torch.ops.spyre.quantize_fp8_with_scale(folded, scale)
         k8 = torch.ops.spyre.qfp8wt(k_page[0].transpose(-2, -1).contiguous())
@@ -3850,6 +3851,18 @@ def fp8_folded_rows_max_fn(q, k_pages):
         (FS_KV, FS_QG, rows, 1), float("-inf"), dtype=torch.float16, device=q.device
     )
     return for_each_tile(body, (k_pages, q), dims=(0, None), tile_size=1, init=init)[0]
+
+
+def fp8_folded_rows_max_reference(q, k_pages):
+    """CPU fp32 reference for fp8_folded_rows_max_fn; k_pages hold E4M3 values."""
+    rows = 4
+    folded = q.float().reshape(FS_KV, FS_QG * rows, q.shape[-1])
+    # quantscalepertokenfp8 with scale_ub=1.0: the row's absolute maximum.
+    scale = folded.abs().amax(-1, keepdim=True)
+    q8 = (folded / scale).to(torch.float8_e4m3fn).float()
+    sc = (q8 @ k_pages.float().transpose(-2, -1)) * scale
+    sc = sc.reshape(-1, FS_KV, FS_QG, rows, FS_N)
+    return sc.amax(-1, keepdim=True).amax(0)
 
 
 class TestForEachTileFusionScoringE2E(_DynamoResetTestCase):
@@ -3894,6 +3907,37 @@ class TestForEachTileFusionScoringE2E(_DynamoResetTestCase):
 
         self.assertEqual(tuple(out.shape), (FS_KV, FS_QG, 4, 1))
         self.assertTrue(torch.isfinite(out).all())
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=InductorError,
+        reason="https://github.com/torch-spyre/torch-spyre/issues/7424: an FP8 "
+        "matmul RHS quantized inside a for_each_tile body with K=80 is not padded at "
+        "its producer, as a rank-2 RHS in a loop body is not either; the generic "
+        "padding leaves the matmul without a QFP8WT input, and work division raises "
+        "StopIteration. This RHS is also rank 3 "
+        "(https://github.com/torch-spyre/torch-spyre/issues/7422)",
+    )
+    def test_fp8_quantize_of_rows_folded_in_the_loop_unaligned_d(self):
+        """The prefill body of #6496 with head dim D=80, off a stick."""
+        torch.manual_seed(0)
+        d = 80
+        q = torch.randn(FS_KV, FS_QG, 4, d, dtype=torch.float16)
+        k_pages = (
+            (torch.randn(FS_PAGES, FS_KV, FS_N, d) * 100)
+            .clamp(-448, 448)
+            .to(torch.float8_e4m3fn)
+            .to(torch.float16)
+        )
+
+        compiled = torch.compile(fp8_folded_rows_max_fn, dynamic=False, fullgraph=True)
+        out = compiled(q.to(DEVICE_NAME), k_pages.to(DEVICE_NAME)).cpu()
+
+        ref = fp8_folded_rows_max_reference(q, k_pages)
+        # One E4M3 step (6.25%) of the quantized Q bounds each score's error,
+        # relative to the largest score.
+        tol = 0.0625 * ref.abs().max().item()
+        torch.testing.assert_close(out.float(), ref, atol=tol, rtol=0.0625)
 
 
 class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):

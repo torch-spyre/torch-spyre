@@ -496,8 +496,10 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `insert_at_start(node, op)`, `insert_on_back_edge(node, op)` | first entry of the body (runs every trip, before the rest), or the end of the body (the point a carry copy needs) |
 | `replace_op(ops, old, new)` | put `new` where `old` is; it takes `old`'s chain and its own stamp's tiling |
 | `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
-| `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
+| `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling (low-level; pre-scheduling passes call `remove_buffer_op`) |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
+| `remove_buffer_op(graph, op, *, taken_over_by=None)` | remove a pre-scheduling op, add its written buffers to `removed_buffers`, and record its reads and `taken_over_by` for `resolve_ordering_deps` |
+| `resolve_ordering_deps(graph)` | resolve `additional_buffer_deps` / `additional_star_deps` once at scheduler entry from the records written by `remove_buffer_op` |
 | `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list, the container or a view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
@@ -506,6 +508,18 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 body op keeps the op in that body (it runs every trip). Each helper keeps the op's
 `_loop_chain` and the nodes' `tiling` right, and each accepts `graph.operations`
 (the container), a view, or the real nested list.
+
+**Removing a buffer:** pre-scheduling passes remove buffers through
+`remove_buffer_op(graph, op, taken_over_by=...)`, passing the op that now does
+the removed op's work (or `None` when nothing does). Passes never edit
+`additional_buffer_deps` or `additional_star_deps` directly. Instead,
+`resolve_ordering_deps(graph)` runs once at scheduler entry (in `patches.py`,
+before `old_update_scheduler` and `loop_scheduler._forward_additional_deps`),
+resolving value-role deps transitively through recorded reads, transferring
+key-role entries along `taken_over_by` chains (raising if an upstream takeover
+would depend on one of its own readers), and raising on any unrecorded missing
+or removed name (issues #6418, #6967). Only the post-scheduler sites
+(`spyre_kernel.py`, `hbm_pool_planning.py`) add to `removed_buffers` directly.
 
 A Spyre extern kernel (one that `runs_once_outside_loops`) never goes in a body;
 one on another device is placed like any op. `insert_before`, `insert_after`,

@@ -23,7 +23,7 @@ import pytest
 from spyre_clickhouse_ingest import bundle, step_trace, trace_bundle
 from spyre_clickhouse_ingest.apply_schema import SCHEMA_DIR, SchemaApplier
 from spyre_clickhouse_ingest.writer import BenchmarkWriter, DryRunClient
-from test_step_trace import CASE, MEASURED, line, serve_log
+from test_step_trace import CASE, MEASURED, line, serve_log, served_ranks
 
 session = pytest.importorskip("chdb.session")
 
@@ -44,6 +44,8 @@ RUN = "bbbbbbbb-0000-5000-8000-000000000001"
 TP4 = "bbbbbbbb-0000-5000-8000-000000000002"
 DUMMY = "bbbbbbbb-0000-5000-8000-000000000003"
 LINKED = "bbbbbbbb-0000-5000-8000-000000000004"
+SIDECAR = "bbbbbbbb-0000-5000-8000-000000000005"
+SIDECAR_AGG = "bbbbbbbb-0000-5000-8000-000000000006"
 KEY = f"run_id = '{RUN}'"
 
 # What serve_log() logs: two prefills, each followed by five decodes.
@@ -91,6 +93,15 @@ def ingest(db, text, run=RUN, case=CASE, world_size=1, measured_run_id=""):
     records, _ = step_trace.parse_lines(text)
     trace = step_trace.emit(records, case, world_size, backend="spyre",
                             measured_run_id=measured_run_id)  # fmt: skip
+    db.load(trace, run)
+    return db
+
+
+def ingest_sidecars(db, directory, run, case=CASE, world_size=4):
+    """The worker's per-rank sidecars all the way to rows, the same two producers."""
+    per_rank, _ = step_trace.read_sidecars(directory)
+    trace = step_trace.emit(per_rank, case, world_size, backend="spyre",
+                            reporter_version=step_trace.SIDECAR_REPORTER_VERSION)  # fmt: skip
     db.load(trace, run)
     return db
 
@@ -241,6 +252,41 @@ def test_the_measured_run_is_resolvable_from_the_props_the_views_do_not_expose(s
         f"SELECT count() AS n FROM v_bench_step_records WHERE {only(LINKED)}"
     )
     assert n["n"] == 6
+
+
+def test_the_per_rank_sidecars_land_as_every_rank_of_the_world(served, tmp_path):
+    """What the log route cannot report: a tp4 case complete, each card its own rows."""
+    ingest_sidecars(served, served_ranks(tmp_path), SIDECAR)
+    (c,) = served.rows(f"SELECT * FROM v_bench_rank_coverage WHERE {only(SIDECAR)}")
+    assert (c["ranks_present"], c["world_size"], c["complete"]) == (4, 4, 1)
+    (n,) = served.rows(
+        f"SELECT count() AS n, uniqExact(rank) AS r FROM v_bench_step_records WHERE {only(SIDECAR)}"
+    )
+    assert (n["n"], n["r"]) == (48, 4)
+    (v,) = served.rows(
+        f"SELECT DISTINCT reporter_version, total_signal FROM v_bench_step_records WHERE {only(SIDECAR)}"
+    )
+    assert v["reporter_version"] == "spyre-worker-step-trace-1"
+    assert v["total_signal"] == "step_ms"
+
+
+def test_the_cross_rank_total_of_a_step_is_the_slowest_rank(served, tmp_path):
+    """`max` is declared, so a step costs what the card that finished last cost."""
+    ingest_sidecars(served, served_ranks(tmp_path), SIDECAR_AGG)
+    rows = served.rows(
+        "SELECT step_index, total, n_ranks, slowest_rank, fastest_rank FROM v_bench_step_rank_agg "
+        f"WHERE {only(SIDECAR_AGG)} AND kind = 'itl' ORDER BY step_index"
+    )
+    assert [r["n_ranks"] for r in rows] == [4] * 10
+    assert {r["slowest_rank"] for r in rows} == {3}
+    assert {r["fastest_rank"] for r in rows} == {0}
+    # Rank 3 ran 3 ms behind rank 0, on a first decode step of 120 ms.
+    assert rows[0]["total"] == pytest.approx(123.0)
+    (h,) = served.rows(
+        f"SELECT * FROM v_bench_step_headline WHERE {only(SIDECAR_AGG)} AND kind = 'itl'"
+    )
+    assert h["n_ranks"] == 4 and h["rank_skew"] == pytest.approx(3.0)
+    assert h["slowest_rank"] == 3
 
 
 def test_every_prefill_step_shares_one_step_label(served):
