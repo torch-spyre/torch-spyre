@@ -2632,6 +2632,13 @@ class TestSpyre(TestCase):
         subtest(((64, 128), lambda t: t[::2]), name="rows_step_2"),
         subtest(((64, 128), lambda t: t[3::3, 5::7]), name="box_steps"),
         subtest(((256, 192), lambda t: t.reshape(-1)[::7]), name="flat_step_7"),
+        # Steps that move back in the stick or in the device (a step of 127
+        # is 2 sticks on and 1 element back): pieces with a device stride
+        # below zero.
+        subtest(((256, 192), lambda t: t.reshape(-1)[::127]), name="flat_step_127"),
+        subtest(((256, 192), lambda t: t.reshape(-1)[::999]), name="flat_step_999"),
+        subtest(((64, 192), lambda t: t.reshape(-1)[::40]), name="flat_step_40"),
+        subtest(((64, 192), lambda t: t[:, ::63]), name="cols_step_63"),
         subtest(((64, 128), lambda t: t.t()[:, ::2]), name="transposed_step"),
         subtest(((64, 128), lambda t: t[:, 5:6].expand(64, 7)), name="expanded"),
         subtest(
@@ -2691,11 +2698,11 @@ class TestSpyre(TestCase):
 
     def test_copy_to_cpu_of_view_over_the_piece_limit(self):
         # A copy that would take more than 1024 pieces stages the allocation
-        # instead, and is right. Steps of 1023 in a [2048, 2048] tensor fall at
-        # a new position in the stick nearly every time.
+        # instead, and is right. Steps of 171 in a [2048, 2048] tensor fall at
+        # a new position in the stick and the row nearly every time.
         base = self._flattened_source((2048, 2048), torch.float16)
         d = base.to("spyre")
-        view = lambda t: t.reshape(-1)[::1023]  # noqa: E731
+        view = lambda t: t.reshape(-1)[::171]  # noqa: E731
         self.assertTrue(torch.equal(view(d).cpu(), view(base)))
 
     @parametrize(

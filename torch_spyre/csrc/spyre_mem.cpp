@@ -24,10 +24,12 @@
 #include <c10/core/TensorOptions.h>
 #include <c10/util/ArrayRef.h>
 #include <pybind11/pybind11.h>
+#include <spyrecode-host-functions/sendataconvert/convert_data.h>
 #include <torch/library.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,15 +50,6 @@
 #include "types_mapping.h"
 
 namespace py = pybind11;
-
-namespace deeptools {
-// Exported by libdeeptools-host, which _C links; its header
-// (sendataconvert/sen_data_convert.h) is not installed. Converts with `ci`
-// from `in` into `out`, first checking that every write stays within
-// `out_capacity_bytes`.
-void ConvertData(void* out, size_t out_capacity_bytes, const void* in,
-                 const data_conversion_info& ci);
-}  // namespace deeptools
 
 namespace spyre {
 
@@ -2838,11 +2831,14 @@ namespace {
 // The device offset of a position in the allocation: each dim of the
 // allocation with more than one element is split into the dims of the device
 // layout that tile it (a dim of 192 elements into 3 sticks of 64 elements),
-// and each of those device dims takes a digit, the index along it. The
-// offset is the sum of the digits times the device dims' strides. Along a dim
-// of the view, the offset grows by a fixed amount per step as long as no
-// digit runs past its device dim (no carry), so the view is cut into pieces
-// that each stay inside every device dim (gather_pieces).
+// and each of those device dims takes an index along it, from 0 to its size
+// less one (the code calls these indices digits, as in a number whose every
+// place has its own base). The offset is the sum of the indices times the
+// device dims' strides. Along a dim of the view, each index moves by a fixed
+// amount per step, which is below zero where the step carries out of that
+// device dim (d.view(-1)[::127] moves 2 sticks on and 1 element back), and
+// the offset moves by a fixed amount as long as every index stays inside its
+// device dim. The view is cut into pieces that each do (gather_pieces).
 struct DeviceDigits {
   // Dims of the allocation with more than one element, largest stride first.
   std::vector<int> alloc_dims;
@@ -2911,8 +2907,9 @@ std::optional<DeviceDigits> device_digits(const SpyreTensorImpl& impl) {
 }
 
 // A position (or a step) in elements of the allocation as the coordinates of
-// the allocation's dims and the digits of those. Fails for one that falls
-// into a gap between rows (a padded allocation) or past a dim's end.
+// the allocation's dims and the indices along their device dims. Fails for
+// one that falls into a gap between rows (a padded allocation) or past a
+// dim's end.
 struct Digits {
   std::vector<int64_t> coords;               // per DeviceDigits::alloc_dims
   std::vector<std::vector<int64_t>> digits;  // per DeviceDigits::digits
@@ -2958,14 +2955,14 @@ struct GatherPiece {
 // the DCI, a host-side loop of its own; a view that needs more is staged.
 constexpr size_t kMaxGatherPieces = 1024;
 
-// Cuts the view into pieces along which every digit grows without a carry,
-// each as one DataConversionStrideInfo (sizes innermost first) with the
-// device strides in elements of the device layout and the host strides of
-// `host_strides`. Where a dim of the view runs past a device dim, it is first
-// split into whole periods of that device dim and the rest (d[:, ::2] steps
-// 32 times per stick, then by a stick), and then cut where the digit wraps.
-// Returns nullopt for a view that cannot be described this way, or needs
-// more than kMaxGatherPieces pieces.
+// Cuts the view into pieces along which every index stays inside its device
+// dim, each as one DataConversionStrideInfo (sizes innermost first) with the
+// device strides in elements of the device layout, which can be below zero,
+// and the host strides of `host_strides`. Where a dim of the view runs past a
+// device dim, it is first split into whole periods of that device dim and the
+// rest (d[:, ::2] steps 32 times per stick, then by a stick), and then cut
+// where the index leaves the device dim. Returns nullopt for a view that
+// cannot be described this way, or needs more than kMaxGatherPieces pieces.
 std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t storage_offset,
     c10::IntArrayRef host_strides, const SpyreTensorImpl& impl,
@@ -2990,15 +2987,22 @@ std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
     work.pop_back();
     const auto start = to_digits(piece.offset, dd, impl);
     if (!start) return std::nullopt;
+    // A dim's step at each level: how its first step changes the indices.
     std::vector<Digits> steps_of;
     for (const auto& dim : piece.dims) {
-      auto step = to_digits(dim.stride, dd, impl);
+      auto step = to_digits(piece.offset + dim.stride, dd, impl);
       if (!step) return std::nullopt;
+      for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
+        step->coords[a] -= start->coords[a];
+        for (size_t b = 0; b < dd.digits[a].size(); b++) {
+          step->digits[a][b] -= start->digits[a][b];
+        }
+      }
       steps_of.push_back(std::move(*step));
     }
-    // The first level, innermost first, at which the walk runs past the end:
-    // a device dim (digit b of allocation dim a) or, for a padded dim, the
-    // allocation dim itself (b == -1).
+    // The first level, innermost first, at which the walk leaves [0, size):
+    // device dim b of allocation dim a or, for a padded dim, the allocation
+    // dim itself (b == -1).
     int level_a = -1;
     int level_b = -1;
     int64_t radix = 0;
@@ -3012,18 +3016,20 @@ std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
         level_b = b;
         const int64_t r =
             b >= 0 ? dd.digits[a][b][1] : impl.dma_sizes[dd.alloc_dims[a]];
-        int64_t reach = at(*start);
+        int64_t low = at(*start);
+        int64_t high = low;
         for (size_t k = 0; k < piece.dims.size(); k++) {
-          reach += (piece.dims[k].size - 1) * at(steps_of[k]);
+          const int64_t reach = (piece.dims[k].size - 1) * at(steps_of[k]);
+          (reach < 0 ? low : high) += reach;
         }
-        if (reach >= r) {
+        if (low < 0 || high >= r) {
           radix = r;
           break;
         }
       }
     }
     if (radix == 0) {
-      // No carry: one strided walk.
+      // Inside every device dim: one strided walk.
       const auto device_offset = [&](const Digits& d) {
         int64_t offset = 0;
         for (size_t a = 0; a < dd.alloc_dims.size(); a++) {
@@ -3053,10 +3059,9 @@ std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
     // Split the dim that reaches furthest at that level.
     size_t k = 0;
     int64_t most = -1;
-    int64_t all = at(*start);
     for (size_t j = 0; j < piece.dims.size(); j++) {
-      const int64_t reach = (piece.dims[j].size - 1) * at(steps_of[j]);
-      all += reach;
+      const int64_t reach =
+          std::abs((piece.dims[j].size - 1) * at(steps_of[j]));
       if (reach > most) {
         most = reach;
         k = j;
@@ -3064,14 +3069,22 @@ std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
     }
     const GatherDim dim = piece.dims[k];
     const int64_t step = at(steps_of[k]);
-    const int64_t before = all - (dim.size - 1) * step;  // start + the others
+    // The range of the level over the other dims, from the start.
+    int64_t low = at(*start);
+    int64_t high = low;
+    for (size_t j = 0; j < piece.dims.size(); j++) {
+      if (j == k) continue;
+      const int64_t reach = (piece.dims[j].size - 1) * at(steps_of[j]);
+      (reach < 0 ? low : high) += reach;
+    }
     // Split the dim into whole periods of the level and the rest: after
     // `period` steps the level is back where it started (d[:, ::3] steps 64
     // times over 3 sticks), so the walk is the same in every period and the
     // cuts below happen once per period instead of along the whole dim. For a
     // step that divides the level's size, the period is one pass over it.
-    if (step > 0) {
-      const int64_t period = radix / std::gcd(radix, step);
+    const int64_t residue = (step % radix + radix) % radix;
+    if (residue > 0) {
+      const int64_t period = radix / std::gcd(radix, residue);
       if (period > 1 && period < dim.size) {
         const int64_t periods = dim.size / period;
         const int64_t rest_size = dim.size % period;
@@ -3095,10 +3108,14 @@ std::optional<std::vector<DataConversionStrideInfo>> gather_pieces(
         continue;
       }
     }
-    // Cut the dim where the level wraps (or after its first element, when
-    // the other dims alone run past the end).
-    int64_t head =
-        step > 0 && before < radix ? (radix - 1 - before) / step + 1 : 1;
+    // Cut the dim where the level leaves [0, size) (or after its first
+    // element, when the other dims alone do).
+    int64_t head = 1;
+    if (step > 0 && high < radix) {
+      head = (radix - 1 - high) / step + 1;
+    } else if (step < 0 && low >= 0) {
+      head = low / -step + 1;
+    }
     head = std::clamp<int64_t>(head, 1, dim.size - 1);
     GatherPiece rest = piece;
     piece.dims[k].size = head;
@@ -3161,12 +3178,14 @@ bool copy_d2h_gathered(const at::Tensor& self, const at::Tensor& dst,
   int64_t first = allocation_elements;
   int64_t last = 0;
   for (const auto& dcsi : *pieces) {
-    int64_t end = dcsi.offset_src_;
+    int64_t low = dcsi.offset_src_;
+    int64_t high = low;
     for (size_t d = 0; d < dcsi.size_.size(); d++) {
-      end += (dcsi.size_[d] - 1) * dcsi.stride_src_[d];
+      const int64_t reach = (dcsi.size_[d] - 1) * dcsi.stride_src_[d];
+      (reach < 0 ? low : high) += reach;
     }
-    first = std::min(first, dcsi.offset_src_);
-    last = std::max(last, end + 1);
+    first = std::min(first, low);
+    last = std::max(last, high + 1);
   }
   first = first / stick_elements * stick_elements;
   last = (last + stick_elements - 1) / stick_elements * stick_elements;
