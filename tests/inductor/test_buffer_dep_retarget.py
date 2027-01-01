@@ -258,6 +258,95 @@ class TestRemoveBufferOpAndResolve(unittest.TestCase):
         self.assertNotIn("op7", graph.additional_buffer_deps)
         self.assertEqual(list(graph.additional_buffer_deps["op9"]), ["a"])
 
+    def test_key_role_moves_to_multiple_takeovers(self):
+        src = _StubOp("src", reads=("x",))
+        gone = _StubOp("gone", reads=("x",))
+        c1 = _StubOp("c1", reads=("x",))
+        c2 = _StubOp("c2", reads=("x",))
+        graph = _stub_graph(
+            [src, gone, c1, c2],
+            inputs=["x"],
+            buffer_deps={"gone": OrderedSet(["src", "c1"])},
+        )
+
+        remove_buffer_op(graph, gone, taken_over_by=[c1, c2])
+        resolve_ordering_deps(graph)
+
+        self.assertNotIn("gone", graph.additional_buffer_deps)
+        self.assertEqual(list(graph.additional_buffer_deps["c1"]), ["src"])
+        self.assertEqual(list(graph.additional_buffer_deps["c2"]), ["src", "c1"])
+
+    def test_key_role_diamond_takeover_deduplicates_without_cycle_error(self):
+        src = _StubOp("src", reads=("x",))
+        root = _StubOp("root", reads=("x",))
+        left = _StubOp("left", reads=("x",))
+        right = _StubOp("right", reads=("x",))
+        sink = _StubOp("sink", reads=("x",))
+        graph = _stub_graph(
+            [src, root, left, right, sink],
+            inputs=["x"],
+            buffer_deps={"root": OrderedSet(["src"])},
+        )
+
+        remove_buffer_op(graph, root, taken_over_by=[left, right])
+        remove_buffer_op(graph, left, taken_over_by=sink)
+        remove_buffer_op(graph, right, taken_over_by=sink)
+        resolve_ordering_deps(graph)
+
+        self.assertNotIn("root", graph.additional_buffer_deps)
+        self.assertEqual(list(graph.additional_buffer_deps["sink"]), ["src"])
+
+    def test_resolve_value_memoizes_shared_removed_subgraph(self):
+        src = _StubOp("src", reads=("x",))
+        # Build a deep diamond chain that would be exponential without memoization.
+        ops = [src]
+        prev = src
+        for i in range(25):
+            a = _StubOp(f"a_{i}", reads=(prev.get_name(),))
+            b = _StubOp(f"b_{i}", reads=(prev.get_name(),))
+            join = _StubOp(f"j_{i}", reads=(a.get_name(), b.get_name()))
+            ops.extend([a, b, join])
+            prev = join
+        consumer1 = _StubOp("consumer1", reads=("x",))
+        consumer2 = _StubOp("consumer2", reads=("x",))
+        graph = _stub_graph(
+            [*ops, consumer1, consumer2],
+            inputs=["x"],
+            buffer_deps={
+                "consumer1": OrderedSet([prev.get_name()]),
+                "consumer2": OrderedSet([prev.get_name()]),
+            },
+        )
+        for op in ops:
+            if op is not src:
+                remove_buffer_op(graph, op)
+        resolve_ordering_deps(graph)
+
+        self.assertEqual(list(graph.additional_buffer_deps["consumer1"]), ["src"])
+        self.assertEqual(list(graph.additional_buffer_deps["consumer2"]), ["src"])
+
+    def test_resolve_value_cycle_does_not_poison_cache(self):
+        x = _StubOp("x", reads=())
+        c = _StubOp("c", reads=())
+        a = _StubOp("a", reads=("b", "c"))
+        b = _StubOp("b", reads=("a", "x"))
+        consumer_a = _StubOp("consumer_a", reads=())
+        consumer_b = _StubOp("consumer_b", reads=())
+        graph = _stub_graph(
+            [x, c, a, b, consumer_a, consumer_b],
+            buffer_deps={
+                "consumer_a": OrderedSet(["a"]),
+                "consumer_b": OrderedSet(["b"]),
+            },
+        )
+
+        remove_buffer_op(graph, a)
+        remove_buffer_op(graph, b)
+        resolve_ordering_deps(graph)
+
+        self.assertEqual(list(graph.additional_buffer_deps["consumer_a"]), ["x", "c"])
+        self.assertEqual(list(graph.additional_buffer_deps["consumer_b"]), ["c", "x"])
+
     def test_key_role_with_loop_node_takeover_drops_internal_self_deps(self):
         ext = _StubOp("ext", reads=("x",))
         body_buf = _StubOp("body_buf", reads=("x",))
@@ -383,7 +472,10 @@ class TestRemoveBufferOpAndResolve(unittest.TestCase):
         )
         graph.removed_buffers.add("buf12")
 
-        with self.assertRaisesRegex(RuntimeError, "buf12.*without remove_buffer_op"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "buf12.*without remove_buffer_op.*remove_buffer_op\\(graph, op",
+        ):
             resolve_ordering_deps(graph)
 
     def test_missing_value_name_raises_clear_error(self):
@@ -765,8 +857,6 @@ _ALLOWED_REMOVED_BUFFERS_ADD = {
 # ``(relative_posix_path, enclosing_function)`` allowed to call ``remove_op`` /
 # ``remove_ops`` directly instead of ``remove_buffer_op``.
 _ALLOWED_RAW_REMOVE_OP = {
-    # TODO(PR #7345 follow-up): multi-consumer INLINE_ERASED tile marker.
-    ("wsr/for_each_tile_lowering.py", "_consume_tile_dim_markers"),
     # MultiOutput children of a spliced while_op (no removed_buffers entry).
     ("wsr/while_loop_bridge.py", "splice_while_loop"),
 }

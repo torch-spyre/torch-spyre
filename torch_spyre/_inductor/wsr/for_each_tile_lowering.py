@@ -112,7 +112,6 @@ from ..loop_node import (
     OpsView,
     flat_view,
     remove_buffer_op,
-    remove_op,
     storage_id,
     top_level,
     walk_ops,
@@ -1829,6 +1828,7 @@ def _consume_tile_dim_markers(
         # consumer) redirecting each such reference -- and the marker
         # itself is erased only once every consuming read has been
         # resolved.
+        inlined_consumers: list[ir.Operation] = []
         any_star_dep_consumer = False
         for consumer_op, consumer_dep in consumers:
             if marker_is_mutated:
@@ -1878,6 +1878,7 @@ def _consume_tile_dim_markers(
                 new_consumer, axis_coords = _inline_marker_into_consumer(
                     consumer_op, marker_op, operations
                 )
+                inlined_consumers.append(new_consumer)
                 # Its inner_fn now reads through the inlined marker.
                 read_writes_cache.pop(id(consumer_op), None)
                 # _inline_marker_into_consumer swaps `operations[op_idx]` in
@@ -2042,10 +2043,8 @@ def _consume_tile_dim_markers(
             # surviving marker as an ordinary tile op instead guard on
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
-            # TODO(PR #7345 follow-up): migrate this multi-consumer INLINE_ERASED
-            # marker removal once remove_buffer_op supports multiple takeovers.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
-            remove_op(operations, marker_op)
+            remove_buffer_op(V.graph, marker_op, taken_over_by=inlined_consumers)
             if marker_op in group_ops:
                 group_ops.remove(marker_op)
             group_op_ids.discard(id(marker_op))

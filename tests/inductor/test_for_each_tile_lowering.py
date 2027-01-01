@@ -5585,12 +5585,14 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
                 spec=[
                     "get_read_writes",
                     "get_name",
+                    "get_operation_name",
                     "tile_marker_dim",
                     "data",
                     "layout",
                 ],
             )
             marker_op.get_name.return_value = name
+            marker_op.get_operation_name.return_value = name
             marker_op.tile_marker_dim = 0
             marker_op.data = mock.Mock()
             marker_op.layout = mock.Mock(size=(4,), stride=(1,), offset=0)
@@ -5681,12 +5683,23 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         # test's docstring) calls V.graph.sizevars.statically_known_true(),
         # which a plain mock.Mock() cannot satisfy.
         graph = mock.Mock(
-            spec=["operations", "name_to_buffer", "name_to_op", "sizevars"]
+            spec=[
+                "operations",
+                "name_to_buffer",
+                "name_to_op",
+                "sizevars",
+                "removed_buffers",
+                "_removed_buffer_reads",
+                "_removed_op_takeover",
+            ]
         )
         graph.operations = operations
         graph.name_to_buffer = {}
         graph.name_to_op = {}
         graph.sizevars = SizeVarAllocator()
+        graph.removed_buffers = set()
+        graph._removed_buffer_reads = {}
+        graph._removed_op_takeover = {}
 
         with V.set_graph_handler(graph):
             _consume_tile_dim_markers(group_ops, operations)
