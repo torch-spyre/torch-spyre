@@ -120,6 +120,40 @@ def probe_clean(run_props: dict) -> dict:
     return out
 
 
+def merged_clean(cleans: list) -> dict:
+    """One repeat's clean map from its cases', keeping per key only what the cases agree on.
+
+    The placement row is per (run, repeat) and several of these readings are per CASE: the engine
+    samples the cgroup either side of every case, so `throttled_pct` and `throttle_periods` differ
+    from one case to the next, and `cpu_quota_cores` and `cpu_set` differ too on a leg whose cases
+    were spread over runners of different sizes. A key the cases disagree on names no figure for the
+    repeat and is not recorded, rather than the first case's reading standing in for all of them --
+    which is what the row held before (prod, nightly-2027-01-01: spyre-inference repeat 1 recorded
+    `throttled_pct 29.737` while its 19 cases ranged 4.663 to 942.805, and `cpu_quota_cores 9.375`
+    while some cases ran under 37.5).
+
+    `exclusive` is the one key always written: a repeat whose cases disagree on how clean the node
+    was must read as `unknown` and never fall through to absent, which a baseline filter reads as a
+    run with nothing against it.
+
+    Per key, because the rule before this was all-or-nothing and the whole map collapsed to
+    `{"exclusive": "unknown"}` as soon as any one reading differed. That is a near certainty once the
+    probe block is in it, so the fix that carried the block to the xml route cost those legs the
+    `node` and `co_tenants` they had been recording all along: torch-spyre's 1 Jan x86_64 nightly
+    stored one key where its 30 Dec run stored three.
+    """
+    if not cleans:
+        return {}
+    out = {}
+    for key in {k for c in cleans for k in c}:
+        seen = {c[key] for c in cleans if key in c}
+        if len(seen) == 1:
+            out[key] = seen.pop()
+        elif key == "exclusive":
+            out[key] = "unknown"
+    return out
+
+
 def repeat_hash(parts: dict) -> str:
     return hashlib.sha256(
         json.dumps(parts, sort_keys=True, default=str).encode()
@@ -364,7 +398,7 @@ def ingest(
             "run_id": rid, "repeat": n, "started_at": p["started"], "env_id": p["env"],
             "placement_id": placement_id(nodes, devs, p["links"]), "nodes": nodes, "devices": devs,
             "links": sorted(p["links"]),
-            "clean": p["cleans"][0] if all(c == p["cleans"][0] for c in p["cleans"]) else {"exclusive": "unknown"},
+            "clean": merged_clean(p["cleans"]),
             "props": {**base, "placement.source": "probe" if trust == "ci" else "self_reported",
                       **({"placement.merged": "1"} if p["merged"] else {})},
         })  # fmt: skip

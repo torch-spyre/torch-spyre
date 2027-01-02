@@ -997,6 +997,48 @@ def test_the_placement_carries_the_probe_block_an_env_only_pass_would_otherwise_
     )
 
 
+def test_a_repeat_whose_cases_read_the_cgroup_differently_keeps_what_they_agree_on(
+    tmp_path, db
+):
+    """The readings above are per CASE -- the engine samples the cgroup either side of each one -- and
+    the placement row is per (run, repeat). The rule here used to be all-or-nothing, so one differing
+    percentage collapsed the whole map to `{"exclusive": "unknown"}`: carrying the probe block to the
+    xml route therefore cost those legs the `node` and `co_tenants` they had recorded all along, and
+    torch-spyre's 1 Jan 2027 x86_64 nightly stored one key where its 30 Dec run stored three.
+    """
+    shared = {"run.exec.cpu_quota_cores": "9.375", "run.exec.cpu_pinning": "device_local",
+              "run.clean.throttled": "true"}  # fmt: skip
+    res = [result(name=n, run_props={"run.purpose": "nightly", **shared,
+                                     "run.clean.throttled_pct": pct,
+                                     "run.clean.throttle_periods": periods})
+           for n, pct, periods in (("decode", "22.981", "124"), ("prefill", "48.495", "101"))]  # fmt: skip
+    # The clean object a leg actually writes (bench-on-demand.yml): the node it ran on, beside the
+    # exclusivity. It is the half the collapse took with it.
+    for r in res:
+        for rep in r["status"]["repeats"]:
+            rep["clean"] = {"exclusive": "observed", "co_tenants": "unknown", "node": NODE}
+    ingest(seal(tmp_path, run_dir(tmp_path, *res)), trust="ci", bench_env_only=True)
+    (row,) = db.rows("SELECT clean FROM run_placements ORDER BY repeat LIMIT 1")
+    got = row[0]
+    assert got["cpu_quota_cores"] == "9.375" and got["cpu_pinning"] == "device_local"
+    assert got["throttled"] == "true", "the cases agree that the kernel froze the run"
+    assert got["node"] == NODE, "the placement's own reading is not a casualty of the probe's"
+    # No figure for the repeat, so none is stored: the first case's reading is not the repeat's.
+    assert "throttled_pct" not in got and "throttle_periods" not in got, (
+        "a per-case reading the cases disagree on is not the repeat's"
+    )
+
+
+def test_cases_that_disagree_on_how_clean_the_node_was_read_as_unknown(tmp_path, db):
+    """Absent would be the wrong answer for this one key: a baseline filter reads a run with no
+    cleanliness against it as one with nothing against it."""
+    res = [result(name="decode"), result(name="prefill")]
+    res[1]["status"]["repeats"][0]["clean"] = {"exclusive": "enforced"}
+    ingest(seal(tmp_path, run_dir(tmp_path, *res)), trust="ci", bench_env_only=True)
+    (row,) = db.rows("SELECT clean FROM run_placements ORDER BY repeat LIMIT 1")
+    assert row[0]["exclusive"] == "unknown"
+
+
 def test_env_only_is_idempotent_and_never_conflicts_with_recorded_repeats(tmp_path, db):
     """Re-sending is a retry, and a bundle whose rows already landed through the xml route must not
     read as a repeat conflict: env_only adds no repeats, so it has nothing to conflict about."""
