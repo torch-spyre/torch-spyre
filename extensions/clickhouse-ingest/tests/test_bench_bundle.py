@@ -1016,13 +1016,19 @@ def test_a_repeat_whose_cases_read_the_cgroup_differently_keeps_what_they_agree_
     # exclusivity. It is the half the collapse took with it.
     for r in res:
         for rep in r["status"]["repeats"]:
-            rep["clean"] = {"exclusive": "observed", "co_tenants": "unknown", "node": NODE}
+            rep["clean"] = {
+                "exclusive": "observed",
+                "co_tenants": "unknown",
+                "node": NODE,
+            }
     ingest(seal(tmp_path, run_dir(tmp_path, *res)), trust="ci", bench_env_only=True)
     (row,) = db.rows("SELECT clean FROM run_placements ORDER BY repeat LIMIT 1")
     got = row[0]
     assert got["cpu_quota_cores"] == "9.375" and got["cpu_pinning"] == "device_local"
     assert got["throttled"] == "true", "the cases agree that the kernel froze the run"
-    assert got["node"] == NODE, "the placement's own reading is not a casualty of the probe's"
+    assert got["node"] == NODE, (
+        "the placement's own reading is not a casualty of the probe's"
+    )
     # No figure for the repeat, so none is stored: the first case's reading is not the repeat's.
     assert "throttled_pct" not in got and "throttle_periods" not in got, (
         "a per-case reading the cases disagree on is not the repeat's"
