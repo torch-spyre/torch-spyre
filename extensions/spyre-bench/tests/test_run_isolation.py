@@ -1111,5 +1111,97 @@ class SmallContractTests(unittest.TestCase):
         self.assertIn("purpose", err)
 
 
+class HostLoadTests(unittest.TestCase):
+    """The host CPU and memory a case's process tree used, through the real run loop against a fake /proc.
+
+    These are the vLLM serving harness's own metric names, because both routes measure the same thing on
+    the same cases: spyre-inference's serve benchmarks moved from that route to the bench bundle on
+    26 Dec 2026 and these readings stopped, so on 2 Jan 2027 the dashboard still showed
+    `serve_granite33-8b_tp4_cics` carrying a host CPU figure dated 24 Dec as its newest.
+    """
+
+    def load_case(self, label, seconds=1.4):
+        """A case whose command spends CPU and reports the ticks into its own fake stat as it goes.
+
+        The command writes that file rather than the test doing it, exactly as `throttling_case` bumps
+        cpu.stat while it runs: the readings have to come out of the run loop's own polling.
+        """
+        script = ITMP / f"{label}-cmd.py"
+        script.write_text(
+            "import json, os, sys, time\n"
+            "proc, rdir = sys.argv[1], sys.argv[2]\n"
+            "clk, page, pid = os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE'), os.getpid()\n"
+            "stat = os.path.join(proc, str(pid), 'stat')\n"
+            "end, spent = time.time() + float(sys.argv[3]), 0\n"
+            "while time.time() < end:\n"
+            "    time.sleep(0.1)\n"
+            "    spent += 1\n"
+            "    # A tenth of a core-second per tenth of a second of wall clock, and a 64 MB footprint.\n"
+            "    f = [str(pid), '(a (b) cmd)', 'R', '1', str(pid), str(pid)] + ['0'] * 7\n"
+            "    f += [str(int(spent * clk / 10)), '0'] + ['0'] * 6\n"
+            "    f += ['1234', '0', str(int(64 * 1024 * 1024 / page))]\n"
+            "    open(stat, 'w').write(' '.join(f) + '\\n')\n"
+            "json.dump({'samples': {'llm.batch_latency.mean': [1.0]}}, open(rdir + '/metrics.json', 'w'))\n"
+        )
+        root = fresh(label)
+        proc = root / "proc"
+        real = subprocess.Popen
+
+        def popen(argv, **kw):
+            p = real(argv, **kw)
+            # The entry the kernel would already hold; the run loop takes its baseline from it at once.
+            d = proc / str(p.pid)
+            d.mkdir(parents=True, exist_ok=True)
+            head = [str(p.pid), "(a (b) cmd)", "R", "1", str(p.pid), str(p.pid)]
+            (d / "stat").write_text(" ".join(head + ["0"] * 15 + ["1234", "0", "0"]) + "\n")
+            return p
+
+        plan = one_case_plan(
+            label,
+            command=["{python}", str(script), str(proc), "{repeat_dir}", str(seconds)],
+            repeats=1,
+        )
+        return plan, proc, popen
+
+    def run_load(self, label, **kw):
+        plan, proc, popen = self.load_case(label, **kw)
+        out = fresh(f"{label}-out")
+        code, _, err = run_main(plan, out, "--proc-root", str(proc), popen=popen)
+        return code, err, out
+
+    def samples_of(self, out):
+        return json.loads(next(out.glob("cases/*/result.json")).read_text())["status"]["repeats"][0]["samples"]
+
+    def test_a_case_records_the_host_cpu_and_memory_its_tree_used(self):
+        code, err, out = self.run_load("hostload")
+        self.assertEqual(code, 0, err)
+        samples = self.samples_of(out)
+        for metric in ("host_cpu_pct_total_mean", "host_cpu_pct_total_p99", "host_cpu_pct_total_peak",
+                       "host_mem_mb_mean", "host_mem_mb_p99", "host_mem_mb_peak"):  # fmt: skip
+            self.assertIn(metric, samples, f"{metric} did not reach the repeat: {sorted(samples)}")
+        # About a tenth of a core, which is what the command reports spending. Loose on purpose: the
+        # claim is that a DELTA is read off the tree, not that this host was quiet while it ran.
+        self.assertGreater(samples["host_cpu_pct_total_peak"][0], 1.0)
+        self.assertLess(samples["host_cpu_pct_total_peak"][0], 100.0)
+        self.assertAlmostEqual(samples["host_mem_mb_peak"][0], 64.0, delta=1.0)
+        # The benchmark's own metric survives: the engine's readings are added, never instead of it.
+        self.assertEqual(samples["llm.batch_latency.mean"], [1.0])
+
+    def test_the_readings_are_left_in_the_run_tree_for_a_reader(self):
+        _, err, out = self.run_load("hostload-status")
+        st = json.loads(next(out.glob("cases/*/repeat-001/status.json")).read_text())
+        self.assertIn("host_load", st, err)
+        self.assertAlmostEqual(st["host_load"]["host_mem_mb_peak"], 64.0, delta=1.0)
+
+    def test_a_host_with_no_readable_proc_records_nothing_rather_than_zero(self):
+        """An unwatched run must not read as an idle one, and must still produce its own numbers."""
+        plan, _, popen = self.load_case("hostload-blind", seconds=0.2)
+        out = fresh("hostload-blind-out")
+        code, _, err = run_main(plan, out, "--proc-root", str(fresh("hostload-empty")), popen=popen)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.samples_of(out), {"llm.batch_latency.mean": [1.0]})
+        self.assertNotIn("host_load", json.loads(next(out.glob("cases/*/repeat-001/status.json")).read_text()))
+
+
 if __name__ == "__main__":
     unittest.main()

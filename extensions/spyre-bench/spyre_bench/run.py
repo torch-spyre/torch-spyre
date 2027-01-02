@@ -43,6 +43,7 @@ from pathlib import Path
 from spyre_bench import (
     cliutil,
     engine,
+    hostload,
     ingest_adapter,
     pinning_plan,
     pinning_run,
@@ -365,6 +366,7 @@ def execute_command(
     sys_root="/sys",
     proc_root="/proc",
     throttle=None,
+    load=None,
 ):
     """(returncode | None, reason, pinning props | None). Logs are capped; the group is killed on timeout or interrupt.
 
@@ -376,6 +378,9 @@ def execute_command(
 
     `throttle`, when given, receives the cgroup CPU bandwidth samples taken either side of the command as
     [before, after]; either may be None when the cgroup is not observable (see throttling.sample).
+
+    `load`, when given, receives the host CPU and memory readings of the process tree (hostload.Watch), sampled on the
+    same tick that verifies pinning. Empty when /proc could not be read, never zeroed: see hostload.
     """
     samples = []
     try:
@@ -395,11 +400,16 @@ def execute_command(
         pump.start()
     # Counters are cumulative, so the case is the difference across this pair.
     before = throttling.sample(proc.pid, proc_root, sys_root) if throttle is not None else None
+    # Constructed here rather than at the first poll: CPU is a delta between samples, so the baseline
+    # has to be taken while the tree is still starting or the first interval is lost.
+    watch = hostload.Watch(proc.pid, proc_root) if load is not None else None
     started = placement.starttime(proc.pid) if pin else None
     deadline = time.monotonic() + timeout_s
     result = None
     try:
         while result is None:
+            if watch is not None:
+                watch.poll()
             if pin:
                 sample = placement.verify_pinning(
                     pin, proc.pid, device_numa, sys_root=sys_root, expected_starttime=started, markers=markers
@@ -419,6 +429,8 @@ def execute_command(
     finally:
         if throttle is not None:
             throttle[:] = [before, throttling.resample(before)]
+        if load is not None and watch is not None:
+            load.update(watch.readings())
         reap_group(proc)
         finish_pumps(proc, pumps)
     if truncated is not None:
@@ -600,7 +612,7 @@ def run_case(rec, ctx, popen):
             raise UsageError(str(e)) from None
         argv = pinned.wrap(argv, rdir, uses_wrapper)
         started = now()
-        capped, bandwidth = [], []
+        capped, bandwidth, load = [], [], {}
         rc, reason, pinning = execute_command(
             argv,
             command_env(rec, vals, ctx["quiet"], ctx["pass_env"], ctx["pass_prefixes"]),
@@ -617,6 +629,7 @@ def run_case(rec, ctx, popen):
             sys_root=ctx["sys_root"],
             proc_root=ctx["proc_root"],
             throttle=bandwidth,
+            load=load,
         )
         pinning = pinned.recorded(pinning)
         ended = now()
@@ -625,6 +638,11 @@ def run_case(rec, ctx, popen):
         if repeat == schedule[0][0]:
             outcome["_notes"] += bandwidth_notes(rec, bw, ctx)
         samples, props, warm, notes = read_sidecar(rdir, ctx["max_metrics"])
+        # The engine's own readings, after the sidecar's and not merged into the cap: `max_metrics`
+        # bounds what a BENCHMARK may write, and six observations of the host are not the benchmark's
+        # to spend. A case that names one of these itself keeps its own value -- it measured the thing
+        # directly, where this watches the process tree from outside.
+        samples = {**{k: [v] for k, v in load.items()}, **samples}
         sidecar_seen = sidecar_seen or (rdir / "metrics.json").is_file()
         notes += [f"{name} log truncated at {ctx['max_log']} bytes" for name in capped]
         notes += [
@@ -645,6 +663,7 @@ def run_case(rec, ctx, popen):
             "duration_s": round(window_s, 3),
             **({"pinning": pinning} if pinning else {}),
             **({"bandwidth": bw} if bw else {}),
+            **({"host_load": load} if load else {}),
             **({"notes": notes} if notes else {}),
         }
         planfile.write_file(out, rdir / "status.json", planfile.dump(info))
